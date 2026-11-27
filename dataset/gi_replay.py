@@ -395,6 +395,19 @@ def main():
         if a.batch > 1:
             result = run_batch(a, dev, out, base, step, rec)
             raise _BatchDone(result)
+        # 采前导航 (单帧/会话跨会话场景覆盖): 本会话新鲜进世界后移到不同机位再抓; 位置跨会话持久 → 累积覆盖
+        if a.pre_nav > 0 and not a.probe:
+            for k in range(a.pre_nav):
+                try:
+                    navigate_between(a.serial, LAND, a.nav_seed * 13 + k)
+                except Exception as e:
+                    step(f"采前导航异常: {e}")
+            time.sleep(2)
+            okl, hp, ap = lenient_in_world(a.serial)
+            rec["pre_nav"] = {"steps": a.pre_nav, "seed": a.nav_seed, "in_world": okl, "hp": hp, "arrow": ap}
+            if not okl:
+                raise RuntimeError(f"采前导航后不在世界 (hp={hp} arrow={ap})")
+            step(f"采前导航 {a.pre_nav} 步完成 (hp={hp} arrow={ap})")
         label = "replay_probe" if a.probe else "replay"
         seg = f"{base}/{label}"
         mover = Mover(a.serial, a.move) if a.move != "none" else None
@@ -529,10 +542,13 @@ def main():
                                 and "Override" not in rec["restore"]["wm_size"] and not rec["restore"]["game_running"])
     step("收尾完成")
     print(json.dumps(rec["restore"], ensure_ascii=False))
-    # 批量/多会话: 设备已还原后, 在节点上逐帧 QC + 生成登记清单 (仅本地文件, 不碰设备)
-    _bcap = rec.get("sessions", {}).get("captured") or rec.get("batch", {}).get("captured")
+    # 批量/多会话/单帧: 设备已还原后, 在节点上逐帧 QC + 生成登记清单 (仅本地文件, 不碰设备)
     _rdir = rec.get("sessions", {}).get("replay_dir") or rec.get("batch", {}).get("replay_dir")
-    if a.qc and _bcap and _rdir:
+    if not _rdir:
+        _single = os.path.join(out, "replay")   # 单帧路径 label="replay"
+        if os.path.isdir(_single):
+            _rdir = _single
+    if a.qc and _rdir and os.path.isdir(_rdir) and any("_replay_" in f for f in os.listdir(_rdir)):
         try:
             import beauty_batch
             rdir = _rdir
