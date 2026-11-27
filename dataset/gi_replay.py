@@ -109,24 +109,14 @@ def run_sessions(a, dev, out, base, step, rec):
                 continue
             step(f"s{i}: enter 漏判, 宽松兜底在世界 (hp={hp} arrow={ap})")
         time.sleep(a.settle)
-        if a.pre_nav > 0:
-            for k in range(a.pre_nav):
-                try:
-                    navigate_between(serial, LAND, a.nav_seed * 13 + i * 3 + k)
-                except Exception as e:
-                    step(f"s{i} nav 异常: {e}")
-            time.sleep(2)
-            okl, hp, ap = lenient_in_world(serial)
-            if not okl:
-                step(f"s{i}: 导航后不在世界 (hp={hp} arrow={ap}), 跳过")
-                ses["frames"].append({"i": i, "frame": None, "reason": f"nav_out hp={hp} arrow={ap}"})
-                dev.shell(f"am force-stop {a.pkg}")
-                continue
+        # 先抓 (进世界+稳定后的稳态, 与已验证单帧路径一致), 再导航到下一会话的机位。
         label = f"s{i}"
         seg = f"{base}/{label}"
         dev.shell(f"setprop debug.knobs.framedump_go {label}")
+        mover = Mover(a.serial, "static", LAND)   # 采集时轻点空白保持 60fps (单帧路径同款)
+        mover.__enter__()
         frame, rf = None, []
-        deadline = time.time() + 70
+        deadline = time.time() + 80
         while time.time() < deadline:
             rf = [x.strip() for x in dev.su(f"ls {seg} 2>/dev/null").split() if "_replay_" in x]
             if rf:
@@ -135,6 +125,7 @@ def run_sessions(a, dev, out, base, step, rec):
                 if len(rf) >= 12:
                     break
             time.sleep(1)
+        mover.__exit__()
         if frame is None:
             step(f"s{i}: 未命中/未读回")
             ses["frames"].append({"i": i, "frame": None, "reason": "no_capture"})
@@ -153,6 +144,13 @@ def run_sessions(a, dev, out, base, step, rec):
         captured.append((label, frame))
         ses["frames"].append({"i": i, "frame": frame, "nfiles": len(rf), "enter_s": secs, "taps": taps})
         step(f"s{i}: 帧 {frame}, {len(rf)} 读回文件 (enter {secs}s)")
+        # 抓完后导航移到新机位 (下一会话冷启动在此位置 → 跨帧覆盖); 失败无所谓, 下会话重进
+        if a.pre_nav > 0 and i < a.sessions - 1:
+            try:
+                for k in range(a.pre_nav):
+                    navigate_between(serial, LAND, a.nav_seed * 13 + i * 3 + k)
+            except Exception as e:
+                step(f"s{i} 采后导航异常: {e}")
         dev.shell(f"am force-stop {a.pkg}")
         dev.su(f"rm -rf {seg}")   # 已拉, 删掉省设备空间
     pulled = [f for f in os.listdir(sdir_out) if "_replay_" in f and f.endswith(".raw")]
