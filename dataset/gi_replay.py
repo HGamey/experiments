@@ -59,7 +59,8 @@ def lenient_in_world(serial):
                 for (r, g, b) in [gi_enter.pixel(shot, fx, fy)]
                 if (g > 180 and 100 < r < 200 and b < 100) or (r > 220 and g < 130 and b < 130))
     lap = gi_enter.arrow_px(shot)
-    return (lgood >= 3 or lap >= 30), lgood, round(float(lap), 1)
+    # 阈值放宽 (残血细红条 hp≈2 + 白天小地图冲淡 arrow≈20 的边界态也算在世界): 假阳性无害 —— 不在 3D 世界则 beauty pass 不渲染 → no_capture, 不产坏帧。
+    return (lgood >= 2 or lap >= 15), lgood, round(float(lap), 1)
 
 
 def cam_turn(serial, size, frac):
@@ -386,7 +387,7 @@ def main():
                         if (g > 180 and 100 < r < 200 and b < 100) or (r > 220 and g < 130 and b < 130)) if shot else 0
             lap = gi_enter.arrow_px(shot) if shot else 0.0
             rec["enter"]["lenient"] = {"hp_good": lgood, "arrow_px": round(lap, 1)}
-            if shot and (lgood >= 3 or lap >= 30):
+            if shot and (lgood >= 2 or lap >= 15):   # 放宽: 边界在世界态也放行, 假阳性→no_capture 无害
                 step(f"enter_world 漏判, 宽松兜底判在世界 (hp_good={lgood} arrow_px={lap:.0f})")
             else:
                 raise RuntimeError(f"没进世界 (lenient hp_good={lgood} arrow_px={lap:.0f})")
