@@ -52,6 +52,7 @@ def main():
     ap.add_argument("--att-rule", default="noui=ac24d328:0", help="framedump_att 规则 (取 sigs_seen + 参考图)")
     ap.add_argument("--probe", action="store_true", help="只读探针: 录命令流并汇总, 不注入")
     ap.add_argument("--beauty", action="store_true", help="beauty 链: 捕获 G-buffer/光照/tonemap 三 pass (framedump_replay_beauty=1); 配 --probe 只读探针写 beauty.json")
+    ap.add_argument("--beauty-stage", default="full", choices=["light", "full"], help="light=只到 lit-HDR(T1)+深度; full=加 tonemap(T2)")
     ap.add_argument("--n", type=int, default=16, help="framedump 段的 present 数 (重渲染只抓命中的第一帧)")
     ap.add_argument("--move", default="static", choices=["none", "run", "turn", "static"], help="采集时的运动 (static 不伤角色)")
     ap.add_argument("--settle", type=int, default=12, help="进世界后稳定秒数")
@@ -87,6 +88,7 @@ def main():
                  "debug.knobs.framedump_replay_heights": a.heights}
         if a.beauty:
             props["debug.knobs.framedump_replay_beauty"] = "1"
+            props["debug.knobs.framedump_beauty_stage"] = a.beauty_stage
         else:
             props["debug.knobs.framedump_replay"] = a.sig
         if a.probe:
