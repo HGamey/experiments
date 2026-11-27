@@ -81,6 +81,91 @@ def navigate_between(serial, size, i):
     time.sleep(0.6)
 
 
+def run_sessions(a, dev, out, base, step, rec):
+    """单帧/会话 × N (已验证路径): 每次 force-stop 游戏 → 冷启动进世界 → 采前导航(变机位) → 开一段抓 1 帧 →
+    拉回 → force-stop(丢弃该段状态, 规避多段 stall)。所有帧落 out/replay/。防发热靠单帧 + 会话间冷启动留白。"""
+    from framedump_probe import temps
+    serial = a.serial
+    ses = {"planned": a.sessions, "scene": a.scene, "pre_nav": a.pre_nav, "nav_seed": a.nav_seed, "frames": []}
+    rec["sessions"] = ses
+    try:
+        ses["temps_before"] = temps(dev, "before")
+    except Exception as e:
+        ses["temps_before"] = f"err: {e}"
+    sdir_out = os.path.join(out, "replay")
+    os.makedirs(sdir_out, exist_ok=True)
+    captured = []
+    for i in range(a.sessions):
+        dev.shell(f"am force-stop {a.pkg}")
+        dev.shell("setprop debug.knobs.framedump_go ''")
+        time.sleep(1)
+        ok, secs, taps = gi_enter.enter_world(serial, a.pkg, cold=True, timeout=a.enter_timeout, log=step,
+                                              fail_png=os.path.join(out, f"enter_fail_{i}.png"))
+        if not ok:
+            okl, hp, ap = lenient_in_world(serial)
+            if not okl:
+                step(f"s{i}: 没进世界 (hp={hp} arrow={ap}), 跳过")
+                ses["frames"].append({"i": i, "frame": None, "reason": f"enter_fail hp={hp} arrow={ap}"})
+                continue
+            step(f"s{i}: enter 漏判, 宽松兜底在世界 (hp={hp} arrow={ap})")
+        time.sleep(a.settle)
+        if a.pre_nav > 0:
+            for k in range(a.pre_nav):
+                try:
+                    navigate_between(serial, LAND, a.nav_seed * 13 + i * 3 + k)
+                except Exception as e:
+                    step(f"s{i} nav 异常: {e}")
+            time.sleep(2)
+            okl, hp, ap = lenient_in_world(serial)
+            if not okl:
+                step(f"s{i}: 导航后不在世界 (hp={hp} arrow={ap}), 跳过")
+                ses["frames"].append({"i": i, "frame": None, "reason": f"nav_out hp={hp} arrow={ap}"})
+                dev.shell(f"am force-stop {a.pkg}")
+                continue
+        label = f"s{i}"
+        seg = f"{base}/{label}"
+        dev.shell(f"setprop debug.knobs.framedump_go {label}")
+        frame, rf = None, []
+        deadline = time.time() + 70
+        while time.time() < deadline:
+            rf = [x.strip() for x in dev.su(f"ls {seg} 2>/dev/null").split() if "_replay_" in x]
+            if rf:
+                m = re.search(r"f(\d+)_replay_", rf[0])
+                frame = m.group(1) if m else "?"
+                if len(rf) >= 12:
+                    break
+            time.sleep(1)
+        if frame is None:
+            step(f"s{i}: 未命中/未读回")
+            ses["frames"].append({"i": i, "frame": None, "reason": "no_capture"})
+            dev.shell(f"am force-stop {a.pkg}")
+            continue
+        time.sleep(2)
+        rf = [x.strip() for x in dev.su(f"ls {seg} 2>/dev/null").split() if "_replay_" in x]
+        p = subprocess.Popen(["adb", "-s", serial, "exec-out",
+                              f"su -c {shlex.quote(f'cd {seg} && tar -cf - $(ls -d f*_replay_*.raw replay.json 2>/dev/null)')}"],
+                             stdout=subprocess.PIPE, pass_fds=lock_fds())
+        t = subprocess.run(["tar", "-C", sdir_out, "-xf", "-"], stdin=p.stdout, timeout=1800)
+        p.wait(timeout=120)
+        rj = os.path.join(sdir_out, "replay.json")
+        if t.returncode == 0 and os.path.exists(rj):
+            os.replace(rj, os.path.join(sdir_out, f"{label}_replay.json"))
+        captured.append((label, frame))
+        ses["frames"].append({"i": i, "frame": frame, "nfiles": len(rf), "enter_s": secs, "taps": taps})
+        step(f"s{i}: 帧 {frame}, {len(rf)} 读回文件 (enter {secs}s)")
+        dev.shell(f"am force-stop {a.pkg}")
+        dev.su(f"rm -rf {seg}")   # 已拉, 删掉省设备空间
+    pulled = [f for f in os.listdir(sdir_out) if "_replay_" in f and f.endswith(".raw")]
+    bytes_total = sum(os.path.getsize(os.path.join(sdir_out, f)) for f in pulled)
+    ses.update({"captured": len(captured), "pulled_raw": len(pulled), "bytes": bytes_total, "replay_dir": sdir_out})
+    try:
+        ses["temps_after"] = temps(dev, "after")
+    except Exception as e:
+        ses["temps_after"] = f"err: {e}"
+    step(f"单帧×会话: 采 {len(captured)}/{a.sessions} 帧, 拉 {len(pulled)} raw, {bytes_total / 1e6:.0f} MB")
+    return 0 if captured else 1
+
+
 def run_batch(a, dev, out, base, step, rec):
     """一次会话抓 a.batch 帧: 每帧一个 framedump_go 段 (灰层 start_session 每段 rp_arm 重置 beauty 捕获状态),
     段间导航变机位。只抓命中的第一帧/段 (防发热), 段间留白让上一段写完 + 降温。
@@ -212,6 +297,9 @@ def main():
     ap.add_argument("--enter-timeout", type=int, default=900, help="进世界超时秒数")
     ap.add_argument("--batch", type=int, default=1, help="一次会话抓多少帧 (每帧一个 framedump_go 段, 段间导航变机位; 1=原单帧)")
     ap.add_argument("--batch-gap", type=float, default=8.0, help="两次捕获之间的等待秒数 (让上一段写完 + 降温)")
+    ap.add_argument("--sessions", type=int, default=0, help="单帧/会话 × N: 每次冷启动游戏→进世界→采前导航→抓 1 帧→强停 (规避多段 stall, 用已验证单帧路径)")
+    ap.add_argument("--pre-nav", type=int, default=0, help="采前导航步数 (每步=净转镜头+偶尔短前冲, 变机位做跨帧覆盖)")
+    ap.add_argument("--nav-seed", type=int, default=0, help="采前导航的随机种子基数 (不同会话给不同机位)")
     ap.add_argument("--fan", action="store_true", help="采集期间开红魔散热风扇 (/sys/kernel/fan/fan_enable), 收尾还原")
     ap.add_argument("--scene", default="", help="场景标签 (写进 report, 供登记归类)")
     ap.add_argument("--qc", action="store_true", help="批量: 收尾后在节点上逐帧 QC + 生成登记清单 (beauty_batch, 需 numpy/PIL)")
@@ -277,6 +365,14 @@ def main():
                 break
         if phase != "ready":
             raise RuntimeError(f"session not ready (phase={phase}, exit={proc.poll()})")
+        FAN = "/sys/kernel/fan/fan_enable"
+        if a.fan:
+            rec["before"]["fan"] = dev.su(f"cat {FAN} 2>/dev/null").strip()
+            dev.su(f"echo 1 > {FAN}")
+            step(f"风扇: {rec['before'].get('fan')} -> {dev.su(f'cat {FAN} 2>/dev/null').strip()}")
+        if a.sessions > 0:   # 单帧/会话 × N: 自己做每次冷启动+进世界
+            result = run_sessions(a, dev, out, base, step, rec)
+            raise _BatchDone(result)
         ok, secs, taps = gi_enter.enter_world(a.serial, a.pkg, cold=False, timeout=a.enter_timeout, log=step,
                                               fail_png=os.path.join(out, "enter_fail.png"))
         rec["enter"] = {"ok": ok, "seconds": secs, "taps": taps}
@@ -295,11 +391,6 @@ def main():
                 raise RuntimeError(f"没进世界 (lenient hp_good={lgood} arrow_px={lap:.0f})")
         time.sleep(a.settle)
         gi_enter.save_png(a.serial, os.path.join(out, "shot.png"))
-        FAN = "/sys/kernel/fan/fan_enable"
-        if a.fan:
-            rec["before"]["fan"] = dev.su(f"cat {FAN} 2>/dev/null").strip()
-            dev.su(f"echo 1 > {FAN}")
-            step(f"风扇: {rec['before'].get('fan')} -> {dev.su(f'cat {FAN} 2>/dev/null').strip()}")
         if a.batch > 1:
             result = run_batch(a, dev, out, base, step, rec)
             raise _BatchDone(result)
@@ -437,11 +528,13 @@ def main():
                                 and "Override" not in rec["restore"]["wm_size"] and not rec["restore"]["game_running"])
     step("收尾完成")
     print(json.dumps(rec["restore"], ensure_ascii=False))
-    # 批量: 设备已还原后, 在节点上逐帧 QC + 生成登记清单 (仅本地文件, 不碰设备)
-    if a.batch > 1 and a.qc and rec.get("batch", {}).get("captured"):
+    # 批量/多会话: 设备已还原后, 在节点上逐帧 QC + 生成登记清单 (仅本地文件, 不碰设备)
+    _bcap = rec.get("sessions", {}).get("captured") or rec.get("batch", {}).get("captured")
+    _rdir = rec.get("sessions", {}).get("replay_dir") or rec.get("batch", {}).get("replay_dir")
+    if a.qc and _bcap and _rdir:
         try:
             import beauty_batch
-            rdir = rec["batch"]["replay_dir"]
+            rdir = _rdir
             jobid = os.environ.get("PF_JOB_ID") or "SELF"
             jobsub = "/".join(rdir.rstrip("/").split("/")[-2:])
             summary, _res_m, _ds_m = beauty_batch.qc_and_manifest(
