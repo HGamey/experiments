@@ -551,13 +551,18 @@ def main():
             _rdir = _single
     if a.qc and _rdir and os.path.isdir(_rdir) and any("_replay_" in f for f in os.listdir(_rdir)):
         try:
-            import beauty_batch
+            import beauty_batch, glob as _glob, shutil as _shutil
             rdir = _rdir
             jobid = os.environ.get("PF_JOB_ID") or "SELF"
             jobsub = "/".join(rdir.rstrip("/").split("/")[-2:])
+            # 写到 $PF_JOB_OUT/batch_qc (已知顶层路径, 便于 `pf-node out <job> batch_qc` 只下这一小块)
+            qc_out = os.path.join(os.environ.get("PF_JOB_OUT") or out, "batch_qc")
             summary, _res_m, _ds_m = beauty_batch.qc_and_manifest(
-                rdir, os.path.join(out, "batch_qc"), jobid, a.scene, a.result_id, a.dataset_name, a.version,
+                rdir, qc_out, jobid, a.scene, a.result_id, a.dataset_name, a.version,
                 supersedes=(a.supersedes or None), expect_tiers=a.expect_tiers, mindiff=a.mindiff, jobsub=jobsub)
+            # 把最小档 tonemapped 拷进 batch_qc (跨帧覆盖去重用, 聚合时只下 batch_qc)
+            for sm in _glob.glob(os.path.join(rdir, "f*_replay_t_a0_*x540.raw"))[:1]:
+                _shutil.copy(sm, qc_out)
             rec["batch_qc"] = summary["aggregate"]
             step(f"批量 QC: 保留 {summary['aggregate']['frames_kept']}/{summary['aggregate']['frames_total']} 帧, "
                  f"档 {summary['aggregate']['tiers']}, 通道 {summary['aggregate']['channels']}")
