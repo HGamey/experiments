@@ -166,7 +166,7 @@ def main():
                     rep_frame = json.load(open(os.path.join(sdir_out, "replay.json"))).get("frame")
                 except Exception:
                     pass
-        want = [x for x in allf if x.endswith((".json", ".csv")) or "_replay_a" in x]
+        want = [x for x in allf if x.endswith((".json", ".csv")) or "_replay_" in x]
         ref_frames = set()
         if rep_frame is not None:
             ref_frames.add(f"f{int(rep_frame):010d}")
@@ -218,7 +218,7 @@ def main():
         elif a.probe:
             result = 0 if (rec.get("recorded_cmds") or 0) > 0 else 1
         else:
-            result = 0 if done and any("_replay_a" in f for f, _ in pulled) else 1
+            result = 0 if done and any("_replay_" in f for f, _ in pulled) else 1
         step(f"{label}: done={done} pulled={len(pulled)} recorded_cmds={rec.get('recorded_cmds')} result={result}")
     except Exception as e:
         rec["error"] = f"{type(e).__name__}: {e}"
