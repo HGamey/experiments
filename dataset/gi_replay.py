@@ -94,9 +94,21 @@ def run_batch(a, dev, out, base, step, rec):
         bat["temps_before"] = temps(dev, "before")
     except Exception as e:
         bat["temps_before"] = f"err: {e}"
-    seg_of, captured = {}, []
+    def seg_has(seg, fn):
+        return bool(dev.su(f"[ -f {seg}/{fn} ] && echo 1").strip())
+
+    seg_of, captured, prev_seg = {}, [], None
     for i in range(a.batch):
         if i > 0:
+            # 诊断/健壮: 等上一段 finalize (写 summary.json) 再开下一段; go-poll 要 !g_finalizing 才开新段
+            fz_t0 = time.time()
+            finalized = False
+            while time.time() - fz_t0 < 60:
+                if prev_seg and seg_has(prev_seg, "summary.json"):
+                    finalized = True
+                    break
+                time.sleep(1)
+            step(f"b{i}: 上段 finalize={'yes' if finalized else 'NO(>60s)'} ({round(time.time()-fz_t0,1)}s)")
             try:
                 navigate_between(serial, LAND, i)
             except Exception as e:
@@ -109,6 +121,7 @@ def run_batch(a, dev, out, base, step, rec):
             break
         label = f"b{i}"
         seg = f"{base}/{label}"
+        prev_seg = seg
         dev.shell(f"setprop debug.knobs.framedump_go {label}")
         frame, rf = None, []
         deadline = time.time() + max(60, a.batch_gap + 50)
@@ -139,7 +152,8 @@ def run_batch(a, dev, out, base, step, rec):
         rf = [x.strip() for x in dev.su(f"ls {seg} 2>/dev/null").split() if "_replay_" in x]
         seg_of[label] = seg
         captured.append((label, frame))
-        bat["frames"].append({"label": label, "frame": frame, "nfiles": len(rf)})
+        bat["frames"].append({"label": label, "frame": frame, "nfiles": len(rf),
+                              "has_session": seg_has(seg, "session.json")})
         step(f"b{i}: 帧 {frame}, {len(rf)} 个读回文件 (hp={hp} arrow={ap})")
         time.sleep(a.batch_gap)   # 让段结束 (n presents + finalize) 再开下一段
     sdir_out = os.path.join(out, "replay")
