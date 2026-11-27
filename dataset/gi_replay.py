@@ -51,6 +51,7 @@ def main():
     ap.add_argument("--atts", default="", help="要读回的附件下标 CSV (空=自动: 第0颜色+深度)")
     ap.add_argument("--att-rule", default="noui=ac24d328:0", help="framedump_att 规则 (取 sigs_seen + 参考图)")
     ap.add_argument("--probe", action="store_true", help="只读探针: 录命令流并汇总, 不注入")
+    ap.add_argument("--beauty", action="store_true", help="beauty 链: 捕获 G-buffer/光照/tonemap 三 pass (framedump_replay_beauty=1); 配 --probe 只读探针写 beauty.json")
     ap.add_argument("--n", type=int, default=16, help="framedump 段的 present 数 (重渲染只抓命中的第一帧)")
     ap.add_argument("--move", default="static", choices=["none", "run", "turn", "static"], help="采集时的运动 (static 不伤角色)")
     ap.add_argument("--settle", type=int, default=12, help="进世界后稳定秒数")
@@ -83,7 +84,11 @@ def main():
         dev.shell("input keyevent KEYCODE_WAKEUP; am kill-all")
         dev.shell(f"am force-stop {a.pkg}")
         props = {"debug.knobs.framedump": "1", "debug.knobs.framedump_n": str(a.n),
-                 "debug.knobs.framedump_replay": a.sig, "debug.knobs.framedump_replay_heights": a.heights}
+                 "debug.knobs.framedump_replay_heights": a.heights}
+        if a.beauty:
+            props["debug.knobs.framedump_replay_beauty"] = "1"
+        else:
+            props["debug.knobs.framedump_replay"] = a.sig
         if a.probe:
             props["debug.knobs.framedump_replay_probe"] = "1"
         if a.atts:
@@ -131,17 +136,14 @@ def main():
             mover.__enter__()
             time.sleep(2)
         dev.shell(f"setprop debug.knobs.framedump_go {label}")
-        # 等 replay.json (重放) 或 summary.json (探针) 出现
-        want = "replay.json" if not a.probe else "summary.json"
+        # beauty probe 等 beauty.json; 单 pass replay 等 replay.json; 其余探针等 summary.json。summary 出现=段已结束(兜底)。
+        want = "beauty.json" if (a.beauty and a.probe) else ("replay.json" if not a.probe else "summary.json")
         done, names = False, ""
         for _ in range(a.n // 20 + 180):
             names = dev.su(f"ls {seg} 2>/dev/null")
-            if want in names or "refused.json" in names:
+            if want in names or "summary.json" in names or "refused.json" in names:
                 done = want in names
-                if not a.probe and done:
-                    break
-                if a.probe and ("summary.json" in names):
-                    done = True
+                if done or (a.probe and "summary.json" in names):
                     break
             time.sleep(1)
         # 探针: 多等一会儿让 summary 写完; 重放: replay.json 出了就停
@@ -182,7 +184,7 @@ def main():
                 open(os.path.join(sdir_out, os.path.basename(f)), "wb").write(b)
                 pulled.append((f, len(b)))
         rec["pulled"] = pulled
-        for jf in ("session.json", "summary.json", "replay.json"):
+        for jf in ("session.json", "summary.json", "replay.json", "beauty.json"):
             p = os.path.join(sdir_out, jf)
             if os.path.exists(p):
                 try:
@@ -206,7 +208,14 @@ def main():
             except Exception:
                 rec["replay_last"] = last.group(1)
         # 判成功
-        if a.probe:
+        if a.beauty and a.probe:
+            bj = rec.get("beauty")
+            result = 0 if isinstance(bj, dict) and bj.get("beauty_probe") else 1
+            if isinstance(bj, dict):
+                step(f"beauty probe: gbuf_hits={bj.get('light_gbuf_hits')} taa_hits={bj.get('tone_taa_hits')} "
+                     f"taa_found={bj.get('taa_out', {}).get('found')} roles(gbuf/light/tone)="
+                     f"{bool(bj.get('gbuf'))}/{bool(bj.get('light'))}/{bool(bj.get('tone'))}")
+        elif a.probe:
             result = 0 if (rec.get("recorded_cmds") or 0) > 0 else 1
         else:
             result = 0 if done and any("_replay_a" in f for f, _ in pulled) else 1
