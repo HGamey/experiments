@@ -112,9 +112,10 @@ def run_sessions(a, dev, out, base, step, rec):
         # 先抓 (进世界+稳定后的稳态, 与已验证单帧路径一致), 再导航到下一会话的机位。
         label = f"s{i}"
         seg = f"{base}/{label}"
-        dev.shell(f"setprop debug.knobs.framedump_go {label}")
         mover = Mover(a.serial, "static", LAND)   # 采集时轻点空白保持 60fps (单帧路径同款)
         mover.__enter__()
+        time.sleep(2)                              # 先让游戏稳定在 60fps 再开段 (与单帧路径一致)
+        dev.shell(f"setprop debug.knobs.framedump_go {label}")
         frame, rf = None, []
         deadline = time.time() + 80
         while time.time() < deadline:
