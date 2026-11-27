@@ -108,6 +108,14 @@ def run_batch(a, dev, out, base, step, rec):
                     finalized = True
                     break
                 time.sleep(1)
+            if not finalized and prev_seg:
+                # 诊断: 上段没 finalize —— 列出段目录看抓了多少 present(f*.raw)、有没有 index.csv/summary.json
+                pls = dev.su(f"ls -1 {prev_seg} 2>/dev/null").split()
+                bat.setdefault("finalize_diag", []).append({
+                    "seg": prev_seg, "n_present_raw": sum(1 for x in pls if re.match(r"f\d+\.raw$", x)),
+                    "n_replay_raw": sum(1 for x in pls if "_replay_" in x),
+                    "has_index": "index.csv" in pls, "has_summary": "summary.json" in pls,
+                    "files": sorted(x for x in pls if not x.startswith("f0"))[:20]})
             step(f"b{i}: 上段 finalize={'yes' if finalized else 'NO(>60s)'} ({round(time.time()-fz_t0,1)}s)")
             try:
                 navigate_between(serial, LAND, i)
