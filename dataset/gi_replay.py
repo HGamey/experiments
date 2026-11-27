@@ -40,6 +40,120 @@ from cruise import CAM_X, CAM_Y, STICK, lock_fds  # noqa: E402
 from framedump_probe import game_layer  # noqa: E402
 from fd_att_probe import Mover, pull_bytes  # noqa: E402
 
+LAND = (2688, 1216)   # 红魔横屏物理尺寸 (批量不改 wm size, 送显原生; 导航输入按此比例坐标注入)
+
+
+class _BatchDone(Exception):
+    """批量采集完成, 带退出码跳到收尾 (不是错误)。"""
+    def __init__(self, result):
+        self.result = result
+
+
+def lenient_in_world(serial):
+    """宽松在世界判定 (残血细红条 + 白天小地图被冲淡时的兜底): 血条命中>=3 或小地图箭头>=30 (登录/加载页≈0)。
+    返回 (ok, hp_good, arrow_px)。"""
+    shot = gi_enter.raw_shot(serial)
+    if not shot:
+        return False, 0, 0.0
+    lgood = sum(1 for fx, fy in gi_enter.HP_POINTS_WIDE
+                for (r, g, b) in [gi_enter.pixel(shot, fx, fy)]
+                if (g > 180 and 100 < r < 200 and b < 100) or (r > 220 and g < 130 and b < 130))
+    lap = gi_enter.arrow_px(shot)
+    return (lgood >= 3 or lap >= 30), lgood, round(float(lap), 1)
+
+
+def cam_turn(serial, size, frac):
+    """水平拖镜头净转一个方向 (约 800°/屏宽): frac>0 右拖 (朝向增大)。单指一划, 不与摇杆混。"""
+    w_, h_ = size
+    cx, cy = int(sum(CAM_X) / 2 * w_), int(sum(CAM_Y) / 2 * h_)
+    dx = int(frac * w_)
+    subprocess.run(["adb", "-s", serial, "shell", f"input swipe {cx} {cy} {cx + dx} {cy} 700"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, pass_fds=lock_fds())
+
+
+def navigate_between(serial, size, i):
+    """两次捕获之间变机位 (跨帧场景/视角覆盖): 净转镜头 (安全, 累积覆盖方位) + 每隔一次短前冲
+    (变位置, <=2s 降低掉崖/进高危区风险)。方向随 i 轮换。"""
+    cam_turn(serial, size, 0.10)
+    if i % 2 == 0:
+        with Mover(serial, "run", size, (i * 61) % 360):
+            time.sleep(1.8)
+    time.sleep(0.6)
+
+
+def run_batch(a, dev, out, base, step, rec):
+    """一次会话抓 a.batch 帧: 每帧一个 framedump_go 段 (灰层 start_session 每段 rp_arm 重置 beauty 捕获状态),
+    段间导航变机位。只抓命中的第一帧/段 (防发热), 段间留白让上一段写完 + 降温。
+    读回文件为完成判据 (replay.json 可能滞后)。所有段的 _replay_ 文件拉到 out/replay/ (帧号不冲突)。"""
+    from framedump_probe import temps
+    serial = a.serial
+    bat = {"planned": a.batch, "gap_s": a.batch_gap, "scene": a.scene, "n": a.n, "nav": "cam_turn(0.10)+short_run",
+           "frames": []}
+    rec["batch"] = bat
+    try:
+        bat["temps_before"] = temps(dev, "before")
+    except Exception as e:
+        bat["temps_before"] = f"err: {e}"
+    seg_of, captured = {}, []
+    for i in range(a.batch):
+        if i > 0:
+            try:
+                navigate_between(serial, LAND, i)
+            except Exception as e:
+                step(f"nav b{i} 异常: {e}")
+        time.sleep(1.5)
+        ok, hp, ap = lenient_in_world(serial)
+        if not ok:
+            step(f"b{i}: 不在世界 (hp={hp} arrow={ap}), 停止批量 (已采 {len(captured)})")
+            bat["stopped"] = f"not_in_world@b{i} hp={hp} arrow={ap}"
+            break
+        label = f"b{i}"
+        seg = f"{base}/{label}"
+        dev.shell(f"setprop debug.knobs.framedump_go {label}")
+        frame, rf = None, []
+        deadline = time.time() + max(60, a.batch_gap + 50)
+        while time.time() < deadline:
+            names = dev.su(f"ls {seg} 2>/dev/null")
+            rf = [x.strip() for x in names.split() if "_replay_" in x]
+            if rf:
+                m = re.search(r"f(\d+)_replay_", rf[0])
+                frame = m.group(1) if m else "?"
+                if len(rf) >= 12:   # 全档全通道 = 16; >=12 认为基本齐
+                    break
+            time.sleep(1)
+        if frame is None:
+            step(f"b{i}: 未命中/未读回 ({seg})")
+            bat["frames"].append({"label": label, "frame": None, "nfiles": 0})
+            continue
+        time.sleep(2)   # 让剩余档写完
+        rf = [x.strip() for x in dev.su(f"ls {seg} 2>/dev/null").split() if "_replay_" in x]
+        seg_of[label] = seg
+        captured.append((label, frame))
+        bat["frames"].append({"label": label, "frame": frame, "nfiles": len(rf)})
+        step(f"b{i}: 帧 {frame}, {len(rf)} 个读回文件 (hp={hp} arrow={ap})")
+        time.sleep(a.batch_gap)   # 让段结束 (n presents + finalize) 再开下一段
+    sdir_out = os.path.join(out, "replay")
+    os.makedirs(sdir_out, exist_ok=True)
+    for label, frame in captured:
+        seg = seg_of[label]
+        p = subprocess.Popen(["adb", "-s", serial, "exec-out",
+                              f"su -c {shlex.quote(f'cd {seg} && tar -cf - $(ls -d f*_replay_*.raw replay.json 2>/dev/null)')}"],
+                             stdout=subprocess.PIPE, pass_fds=lock_fds())
+        t = subprocess.run(["tar", "-C", sdir_out, "-xf", "-"], stdin=p.stdout, timeout=1800)
+        p.wait(timeout=120)
+        rj = os.path.join(sdir_out, "replay.json")
+        if t.returncode == 0 and os.path.exists(rj):
+            os.replace(rj, os.path.join(sdir_out, f"{label}_replay.json"))
+    pulled = [f for f in os.listdir(sdir_out) if "_replay_" in f and f.endswith(".raw")]
+    bytes_total = sum(os.path.getsize(os.path.join(sdir_out, f)) for f in pulled)
+    bat.update({"captured": len(captured), "pulled_raw": len(pulled), "bytes": bytes_total, "replay_dir": sdir_out})
+    try:
+        bat["temps_after"] = temps(dev, "after")
+    except Exception as e:
+        bat["temps_after"] = f"err: {e}"
+    step(f"批量: 采 {len(captured)} 帧, 拉 {len(pulled)} raw, {bytes_total / 1e6:.0f} MB")
+    return 0 if captured else 1
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -57,6 +171,10 @@ def main():
     ap.add_argument("--move", default="static", choices=["none", "run", "turn", "static"], help="采集时的运动 (static 不伤角色)")
     ap.add_argument("--settle", type=int, default=12, help="进世界后稳定秒数")
     ap.add_argument("--enter-timeout", type=int, default=900, help="进世界超时秒数")
+    ap.add_argument("--batch", type=int, default=1, help="一次会话抓多少帧 (每帧一个 framedump_go 段, 段间导航变机位; 1=原单帧)")
+    ap.add_argument("--batch-gap", type=float, default=8.0, help="两次捕获之间的等待秒数 (让上一段写完 + 降温)")
+    ap.add_argument("--fan", action="store_true", help="采集期间开红魔散热风扇 (/sys/kernel/fan/fan_enable), 收尾还原")
+    ap.add_argument("--scene", default="", help="场景标签 (写进 report, 供登记归类)")
     a = ap.parse_args()
     out = os.path.join(os.environ.get("PF_JOB_OUT") or os.path.join(ROOT, "_runs"), f"gi_replay_{time.strftime('%Y%m%d-%H%M%S')}")
     os.makedirs(out)
@@ -131,6 +249,14 @@ def main():
                 raise RuntimeError(f"没进世界 (lenient hp_good={lgood} arrow_px={lap:.0f})")
         time.sleep(a.settle)
         gi_enter.save_png(a.serial, os.path.join(out, "shot.png"))
+        FAN = "/sys/kernel/fan/fan_enable"
+        if a.fan:
+            rec["before"]["fan"] = dev.su(f"cat {FAN} 2>/dev/null").strip()
+            dev.su(f"echo 1 > {FAN}")
+            step(f"风扇: {rec['before'].get('fan')} -> {dev.su(f'cat {FAN} 2>/dev/null').strip()}")
+        if a.batch > 1:
+            result = run_batch(a, dev, out, base, step, rec)
+            raise _BatchDone(result)
         label = "replay_probe" if a.probe else "replay"
         seg = f"{base}/{label}"
         mover = Mover(a.serial, a.move) if a.move != "none" else None
@@ -228,6 +354,8 @@ def main():
         else:
             result = 0 if done and any("_replay_" in f for f, _ in pulled) else 1
         step(f"{label}: done={done} pulled={len(pulled)} recorded_cmds={rec.get('recorded_cmds')} result={result}")
+    except _BatchDone as bd:
+        result = bd.result
     except Exception as e:
         rec["error"] = f"{type(e).__name__}: {e}"
         step(rec["error"])
@@ -245,6 +373,8 @@ def main():
         dev.su(f"rm -rf {base}")
         for k in re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M):
             dev.shell(f"setprop {k} ''")
+        if a.fan and rec["before"].get("fan") in ("0", "1"):
+            dev.su(f"echo {rec['before']['fan']} > /sys/kernel/fan/fan_enable")
     dev.shell("input keyevent KEYCODE_HOME")
     if rec["before"]["wakefulness"] != "Awake":
         dev.shell("input keyevent KEYCODE_SLEEP")
@@ -255,6 +385,8 @@ def main():
                       "knobs_left": re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M),
                       "output_dir_left": dev.su(f"ls {base} 2>/dev/null").strip(),
                       "game_running": bool(dev.shell(f"pidof {a.pkg}").strip())}
+    if a.fan:
+        rec["restore"]["fan"] = dev.su("cat /sys/kernel/fan/fan_enable 2>/dev/null").strip()
     rec["restore"]["ok"] = bool(layer_ok and not rec["restore"]["knobs_left"] and not rec["restore"]["output_dir_left"]
                                 and "Override" not in rec["restore"]["wm_size"] and not rec["restore"]["game_running"])
     step("收尾完成")
