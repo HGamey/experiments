@@ -52,8 +52,9 @@ def main():
     ap.add_argument("--att-rule", default="noui=ac24d328:0", help="framedump_att 规则 (取 sigs_seen + 参考图)")
     ap.add_argument("--probe", action="store_true", help="只读探针: 录命令流并汇总, 不注入")
     ap.add_argument("--n", type=int, default=16, help="framedump 段的 present 数 (重渲染只抓命中的第一帧)")
-    ap.add_argument("--move", default="run", choices=["none", "run", "turn", "static"], help="采集时的运动")
+    ap.add_argument("--move", default="static", choices=["none", "run", "turn", "static"], help="采集时的运动 (static 不伤角色)")
     ap.add_argument("--settle", type=int, default=12, help="进世界后稳定秒数")
+    ap.add_argument("--enter-timeout", type=int, default=900, help="进世界超时秒数")
     a = ap.parse_args()
     out = os.path.join(os.environ.get("PF_JOB_OUT") or os.path.join(ROOT, "_runs"), f"gi_replay_{time.strftime('%Y%m%d-%H%M%S')}")
     os.makedirs(out)
@@ -105,11 +106,22 @@ def main():
                 break
         if phase != "ready":
             raise RuntimeError(f"session not ready (phase={phase}, exit={proc.poll()})")
-        ok, secs, taps = gi_enter.enter_world(a.serial, a.pkg, cold=False, timeout=600, log=step,
+        ok, secs, taps = gi_enter.enter_world(a.serial, a.pkg, cold=False, timeout=a.enter_timeout, log=step,
                                               fail_png=os.path.join(out, "enter_fail.png"))
         rec["enter"] = {"ok": ok, "seconds": secs, "taps": taps}
         if not ok:
-            raise RuntimeError("没进世界")
+            # enter_world 的 in_world 在「血条残血成细红条 + 白天小地图箭头被冲淡」时会漏判 (真机实测 arrow_px≈56 < 阈值 133)。
+            # 本地宽松兜底: 重新截一张, 血条命中 >=3 或小地图箭头 >=30 (登录/加载页箭头≈0) 就当在世界里, 不动 gi_enter。
+            shot = gi_enter.raw_shot(a.serial)
+            lgood = sum(1 for fx, fy in gi_enter.HP_POINTS_WIDE
+                        for (r, g, b) in [gi_enter.pixel(shot, fx, fy)]
+                        if (g > 180 and 100 < r < 200 and b < 100) or (r > 220 and g < 130 and b < 130)) if shot else 0
+            lap = gi_enter.arrow_px(shot) if shot else 0.0
+            rec["enter"]["lenient"] = {"hp_good": lgood, "arrow_px": round(lap, 1)}
+            if shot and (lgood >= 3 or lap >= 30):
+                step(f"enter_world 漏判, 宽松兜底判在世界 (hp_good={lgood} arrow_px={lap:.0f})")
+            else:
+                raise RuntimeError(f"没进世界 (lenient hp_good={lgood} arrow_px={lap:.0f})")
         time.sleep(a.settle)
         gi_enter.save_png(a.serial, os.path.join(out, "shot.png"))
         label = "replay_probe" if a.probe else "replay"
