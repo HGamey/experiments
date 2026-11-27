@@ -97,6 +97,10 @@ def run_batch(a, dev, out, base, step, rec):
     def seg_has(seg, fn):
         return bool(dev.su(f"[ -f {seg}/{fn} ] && echo 1").strip())
 
+    def game_pid():
+        return dev.shell(f"pidof {a.pkg}").strip()
+
+    bat["pid_start"] = game_pid()
     seg_of, captured, prev_seg = {}, [], None
     for i in range(a.batch):
         if i > 0:
@@ -109,14 +113,17 @@ def run_batch(a, dev, out, base, step, rec):
                     break
                 time.sleep(1)
             if not finalized and prev_seg:
-                # 诊断: 上段没 finalize —— 列出段目录看抓了多少 present(f*.raw)、有没有 index.csv/summary.json
+                # 诊断: 上段没 finalize —— 列目录 + index.csv (present 处理明细) + 游戏 PID (重启/设备丢失?)
                 pls = dev.su(f"ls -1 {prev_seg} 2>/dev/null").split()
+                idx = dev.su(f"cat {prev_seg}/index.csv 2>/dev/null")
+                idx_lines = [x for x in idx.splitlines() if x.strip()]
                 bat.setdefault("finalize_diag", []).append({
                     "seg": prev_seg, "n_present_raw": sum(1 for x in pls if re.match(r"f\d+\.raw$", x)),
                     "n_replay_raw": sum(1 for x in pls if "_replay_" in x),
                     "has_index": "index.csv" in pls, "has_summary": "summary.json" in pls,
-                    "files": sorted(x for x in pls if not x.startswith("f0"))[:20]})
-            step(f"b{i}: 上段 finalize={'yes' if finalized else 'NO(>60s)'} ({round(time.time()-fz_t0,1)}s)")
+                    "index_rows": len(idx_lines) - 1, "index_head": idx_lines[:3], "index_tail": idx_lines[-3:],
+                    "pid_start": bat["pid_start"], "pid_now": game_pid()})
+            step(f"b{i}: 上段 finalize={'yes' if finalized else 'NO(>60s)'} ({round(time.time()-fz_t0,1)}s), pid {bat['pid_start']}->{game_pid()}")
             try:
                 navigate_between(serial, LAND, i)
             except Exception as e:
