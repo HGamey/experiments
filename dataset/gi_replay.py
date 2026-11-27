@@ -46,12 +46,12 @@ def main():
     ap.add_argument("serial")
     ap.add_argument("--pkg", default="com.miHoYo.Yuanshen")
     ap.add_argument("--so", required=True, help="新层 (本机文件)")
-    ap.add_argument("--sig", default="0ed8a53d", help="目标 pass 的 sig 前缀 (默认主不透明 pass)")
+    ap.add_argument("--sig", default="fmt43:1", help="目标 pass 匹配 (默认 fmt43:1 = 主不透明 pass 的唯一全尺寸特征, 对 sig 轮换稳健)")
     ap.add_argument("--heights", default="540,720,1080,1440")
     ap.add_argument("--atts", default="", help="要读回的附件下标 CSV (空=自动: 第0颜色+深度)")
-    ap.add_argument("--att-rule", default="noui=ac24d328:0,depth=0ed8a53d:3", help="framedump_att 规则 (取 sigs_seen + 参考图)")
+    ap.add_argument("--att-rule", default="noui=ac24d328:0", help="framedump_att 规则 (取 sigs_seen + 参考图)")
     ap.add_argument("--probe", action="store_true", help="只读探针: 录命令流并汇总, 不注入")
-    ap.add_argument("--n", type=int, default=120, help="framedump 段的 present 数 (重渲染只抓命中的第一帧)")
+    ap.add_argument("--n", type=int, default=16, help="framedump 段的 present 数 (重渲染只抓命中的第一帧)")
     ap.add_argument("--move", default="run", choices=["none", "run", "turn", "static"], help="采集时的运动")
     ap.add_argument("--settle", type=int, default=12, help="进世界后稳定秒数")
     a = ap.parse_args()
@@ -136,12 +136,35 @@ def main():
         time.sleep(2)
         if mover:
             mover.__exit__()
-        names = dev.su(f"ls -la {seg} 2>/dev/null")
-        rec["seg_listing"] = names
+        names = dev.su(f"ls {seg} 2>/dev/null")
+        allf = [x.strip() for x in names.split() if x.strip()]
+        rec["seg_files"] = len(allf)
         sdir_out = os.path.join(out, label)
         os.makedirs(sdir_out, exist_ok=True)
+        # 选择要拉的文件: 所有 json/csv + 所有 replay 输出; 参考帧(present/noui/depth)只取 replay 命中帧 + 兜底一帧, 避免整段几百个 raw
+        rep_frame = None
+        rj = [x for x in allf if x == "replay.json"]
+        if rj:
+            b = pull_bytes(a.serial, f"{seg}/replay.json", timeout=120)
+            if b:
+                open(os.path.join(sdir_out, "replay.json"), "wb").write(b)
+                try:
+                    rep_frame = json.load(open(os.path.join(sdir_out, "replay.json"))).get("frame")
+                except Exception:
+                    pass
+        want = [x for x in allf if x.endswith((".json", ".csv")) or "_replay_a" in x]
+        ref_frames = set()
+        if rep_frame is not None:
+            ref_frames.add(f"f{int(rep_frame):010d}")
+        # 兜底: 段中间一帧的参考图
+        present = sorted(x for x in allf if re.match(r"f\d+\.raw$", x))
+        if present:
+            ref_frames.add(present[len(present) // 2][:11])
+        for x in allf:
+            if re.match(r"f\d+(_noui|_depth)?\.raw$", x) and x[:11] in ref_frames:
+                want.append(x)
         pulled = []
-        for f in re.findall(r"(\S+\.(?:json|csv|raw))\s*$", names, re.M):
+        for f in dict.fromkeys(want):
             b = pull_bytes(a.serial, f"{seg}/{f}", timeout=600)
             if b:
                 open(os.path.join(sdir_out, os.path.basename(f)), "wb").write(b)
@@ -154,13 +177,28 @@ def main():
                     rec[jf.replace(".json", "")] = json.load(open(p))
                 except Exception as e:
                     rec[jf] = f"parse_error: {e}"
-        rec["logcat"] = dev.shell("logcat -d | grep -E 'framedump|refknobs|replay' | tail -120")
+        # 从灰层 marker 读 replay 段 (recorded_cmds/done) —— 红魔 logcat 是空的, 不能靠它
+        marker = ""
+        for mf in sorted(__import__("glob").glob(os.path.join(sdir, "**", "output-*.raw"), recursive=True)):
+            try:
+                marker = open(mf, "rb").read().decode("utf-8", "replace")
+            except Exception:
+                pass
+        mm = re.search(r'"replay":\{[^{]*?"recorded_cmds":(\d+)[^{}]*(?:,"last":\{[^{}]*\})?\}', marker)
+        rec["replay_marker"] = mm.group(0)[:800] if mm else None
+        rec["recorded_cmds"] = int(mm.group(1)) if mm else None
+        last = re.search(r'"last":(\{[^{}]*\})', marker)
+        if last:
+            try:
+                rec["replay_last"] = json.loads(last.group(1))
+            except Exception:
+                rec["replay_last"] = last.group(1)
         # 判成功
         if a.probe:
-            result = 0 if "summary.json" in names and "replay" in (rec.get("logcat") or "") else 1
+            result = 0 if (rec.get("recorded_cmds") or 0) > 0 else 1
         else:
-            result = 0 if done and any("replay_a" in f for f, _ in pulled) else 1
-        step(f"{label}: done={done} pulled={len(pulled)} result={result}")
+            result = 0 if done and any("_replay_a" in f for f, _ in pulled) else 1
+        step(f"{label}: done={done} pulled={len(pulled)} recorded_cmds={rec.get('recorded_cmds')} result={result}")
     except Exception as e:
         rec["error"] = f"{type(e).__name__}: {e}"
         step(rec["error"])
