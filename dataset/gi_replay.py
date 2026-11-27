@@ -140,9 +140,15 @@ def main():
         dev.shell(f"setprop debug.knobs.framedump_go {label}")
         # beauty probe 等 beauty.json; 单 pass replay 等 replay.json; 其余探针等 summary.json。summary 出现=段已结束(兜底)。
         want = "beauty.json" if (a.beauty and a.probe) else ("replay.json" if not a.probe else "summary.json")
+        beauty_inject = a.beauty and not a.probe
         done, names = False, ""
         for _ in range(a.n // 20 + 180):
             names = dev.su(f"ls {seg} 2>/dev/null")
+            # beauty 注入: 读回文件 (f*_replay_*_a*) 一旦出现即算完成 (layer 的 replay.json 写入有时滞后)
+            if beauty_inject and "_replay_" in names:
+                done = True
+                time.sleep(3)
+                break
             if want in names or "summary.json" in names or "refused.json" in names:
                 done = want in names
                 if done or (a.probe and "summary.json" in names):
