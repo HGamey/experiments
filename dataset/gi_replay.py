@@ -387,10 +387,15 @@ def main():
                         if (g > 180 and 100 < r < 200 and b < 100) or (r > 220 and g < 130 and b < 130)) if shot else 0
             lap = gi_enter.arrow_px(shot) if shot else 0.0
             rec["enter"]["lenient"] = {"hp_good": lgood, "arrow_px": round(lap, 1)}
-            if shot and (lgood >= 2 or lap >= 15):   # 放宽: 边界在世界态也放行, 假阳性→no_capture 无害
+            # in_world 检测对本号常双失手 (残血 50/912 细红条采样落空 + 白天小地图箭头冲淡), 但角色其实在世界。
+            # 不再硬门: 只要前台是游戏就继续抓 —— 真不在世界 (loading/login) 则 beauty pass 不渲染 → no_capture, 不产坏帧。
+            fg = gi_enter.focus(a.serial)
+            if shot and (lgood >= 2 or lap >= 15):
                 step(f"enter_world 漏判, 宽松兜底判在世界 (hp_good={lgood} arrow_px={lap:.0f})")
+            elif a.pkg in fg:
+                step(f"enter 检测不到在世界 (hp={lgood} arrow={lap:.0f}) 但前台是游戏, 仍尝试抓 (不在世界→no_capture)")
             else:
-                raise RuntimeError(f"没进世界 (lenient hp_good={lgood} arrow_px={lap:.0f})")
+                raise RuntimeError(f"没进世界且前台不是游戏 ({fg[-80:]})")
         time.sleep(a.settle)
         gi_enter.save_png(a.serial, os.path.join(out, "shot.png"))
         if a.batch > 1:
@@ -406,9 +411,7 @@ def main():
             time.sleep(2)
             okl, hp, ap = lenient_in_world(a.serial)
             rec["pre_nav"] = {"steps": a.pre_nav, "seed": a.nav_seed, "in_world": okl, "hp": hp, "arrow": ap}
-            if not okl:
-                raise RuntimeError(f"采前导航后不在世界 (hp={hp} arrow={ap})")
-            step(f"采前导航 {a.pre_nav} 步完成 (hp={hp} arrow={ap})")
+            step(f"采前导航 {a.pre_nav} 步完成 (hp={hp} arrow={ap}, 检测不到也继续抓)")
         label = "replay_probe" if a.probe else "replay"
         seg = f"{base}/{label}"
         mover = Mover(a.serial, a.move) if a.move != "none" else None
