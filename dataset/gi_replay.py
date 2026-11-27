@@ -122,8 +122,18 @@ def run_batch(a, dev, out, base, step, rec):
                     break
             time.sleep(1)
         if frame is None:
-            step(f"b{i}: 未命中/未读回 ({seg})")
-            bat["frames"].append({"label": label, "frame": None, "nfiles": 0})
+            # 诊断: 拉本段同步写的小文件 (session.json=段已开, summary.json=已 finalize, refused.json=拒抓) —— 不信 marker
+            diag = {}
+            for fn in ("session.json", "summary.json", "refused.json"):
+                b = pull_bytes(serial, f"{seg}/{fn}", timeout=60)
+                if b:
+                    try:
+                        diag[fn] = json.loads(b.decode("utf-8", "replace"))
+                    except Exception:
+                        diag[fn] = b.decode("utf-8", "replace")[:300]
+            ls = dev.su(f"ls {seg} 2>/dev/null").split()
+            step(f"b{i}: 未命中/未读回 ({seg}); 段文件={ls[:8]} diag_keys={list(diag)}")
+            bat["frames"].append({"label": label, "frame": None, "nfiles": 0, "seg_ls": ls[:12], "diag": diag})
             continue
         time.sleep(2)   # 让剩余档写完
         rf = [x.strip() for x in dev.su(f"ls {seg} 2>/dev/null").split() if "_replay_" in x]
@@ -175,6 +185,13 @@ def main():
     ap.add_argument("--batch-gap", type=float, default=8.0, help="两次捕获之间的等待秒数 (让上一段写完 + 降温)")
     ap.add_argument("--fan", action="store_true", help="采集期间开红魔散热风扇 (/sys/kernel/fan/fan_enable), 收尾还原")
     ap.add_argument("--scene", default="", help="场景标签 (写进 report, 供登记归类)")
+    ap.add_argument("--qc", action="store_true", help="批量: 收尾后在节点上逐帧 QC + 生成登记清单 (beauty_batch, 需 numpy/PIL)")
+    ap.add_argument("--result-id", default="gi-native-beauty-batch")
+    ap.add_argument("--dataset-name", default="原神原生多分辨率 beauty 批量")
+    ap.add_argument("--version", default=time.strftime("%Y%m%d"))
+    ap.add_argument("--supersedes", default="")
+    ap.add_argument("--expect-tiers", type=int, default=4)
+    ap.add_argument("--mindiff", type=float, default=1.5, help="批量 QC: 相邻保留帧最小档平均绝对差下限 (低于=同机位静止, 剔除)")
     a = ap.parse_args()
     out = os.path.join(os.environ.get("PF_JOB_OUT") or os.path.join(ROOT, "_runs"), f"gi_replay_{time.strftime('%Y%m%d-%H%M%S')}")
     os.makedirs(out)
@@ -391,6 +408,22 @@ def main():
                                 and "Override" not in rec["restore"]["wm_size"] and not rec["restore"]["game_running"])
     step("收尾完成")
     print(json.dumps(rec["restore"], ensure_ascii=False))
+    # 批量: 设备已还原后, 在节点上逐帧 QC + 生成登记清单 (仅本地文件, 不碰设备)
+    if a.batch > 1 and a.qc and rec.get("batch", {}).get("captured"):
+        try:
+            import beauty_batch
+            rdir = rec["batch"]["replay_dir"]
+            jobid = os.environ.get("PF_JOB_ID") or "SELF"
+            jobsub = "/".join(rdir.rstrip("/").split("/")[-2:])
+            summary, _res_m, _ds_m = beauty_batch.qc_and_manifest(
+                rdir, os.path.join(out, "batch_qc"), jobid, a.scene, a.result_id, a.dataset_name, a.version,
+                supersedes=(a.supersedes or None), expect_tiers=a.expect_tiers, mindiff=a.mindiff, jobsub=jobsub)
+            rec["batch_qc"] = summary["aggregate"]
+            step(f"批量 QC: 保留 {summary['aggregate']['frames_kept']}/{summary['aggregate']['frames_total']} 帧, "
+                 f"档 {summary['aggregate']['tiers']}, 通道 {summary['aggregate']['channels']}")
+        except Exception as e:
+            rec["batch_qc_error"] = f"{type(e).__name__}: {e}"
+            step(rec["batch_qc_error"])
     json.dump(rec, open(os.path.join(out, "report.json"), "w"), ensure_ascii=False, indent=1)
     if not rec["restore"]["ok"]:
         return 2
