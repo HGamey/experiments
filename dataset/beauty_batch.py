@@ -357,7 +357,7 @@ def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, ve
                    "research_id": "gi-native-multires-20261125", "direction_id": "gray-rerender-native-multires",
                    "scene": scene},
         "origin": {"producer": "claude-researcher / dataset/gi_replay.py --beauty --batch + gray layer framedump_replay_beauty",
-                   "evidence_origin": "device"},
+                   "evidence_origin": "device", "observed_at": int(__import__("time").time())},
         "outcome": "unknown",
         "source_outcome": f"灰层 beauty 链批量: 一会话多段, 每段重放同一帧 G-buffer→延迟光照" + ("→tonemap" if has_tone else "") +
                           f" 到 4 档原生尺寸, 跨 pass 重绑上游输出, 读回 {chan_list}, 严格对齐。段间导航 → {len(kept)} 帧跨机位覆盖。登记证明机制 + 规模, 不代表训练效果。",
@@ -383,7 +383,8 @@ def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, ve
                     "frames": len(kept), "scenes": 1, "splits": None, "size_bytes": size_bytes,
                     "location": f"job:{job}:{jobsub}/"},
     }
-    summary["supersedes"] = supersedes   # 记录; 登记时作为 results register 的 CLI 参数, 不写进 manifest
+    if supersedes:   # 清单字段 (results register 读): 一个旧 result_id 或一组 (最多 16)
+        res["supersedes"] = supersedes if isinstance(supersedes, list) else [supersedes]
     pre = os.path.join(out_dir, result_id)
     json.dump(ds, open(f"{pre}-dataset.json", "w"), ensure_ascii=False, indent=1)
     json.dump(res, open(f"{pre}-result.json", "w"), ensure_ascii=False, indent=1)
