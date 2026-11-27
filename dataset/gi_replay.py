@@ -351,8 +351,10 @@ def main():
             props["debug.knobs.framedump_att"] = a.att_rule
         dev.shell("; ".join(f"setprop {k} {shlex.quote(v)}" for k, v in props.items()))
         rec["props"] = props
+        # 多会话 (--sessions) 每次冷启动进世界 ~2-3 分钟, 灰层会话上限要够长; 否则默认 1800s
+        sess_max = max(1800, a.sessions * 240 + 600) if a.sessions > 0 else 1800
         cmd = [PF, "gray-layer", "session", "--mode", "probe", "--package", a.pkg, "--serial", a.serial, "--out", sdir,
-               "--so", a.so, "--max-seconds", "1800"]
+               "--so", a.so, "--max-seconds", str(sess_max)]
         proc = subprocess.Popen(cmd, stdout=open(sdir + ".log", "w"), stderr=subprocess.STDOUT, env=ab.SESSION_ENV, pass_fds=lock_fds())
         phase = None
         for _ in range(300):
