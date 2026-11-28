@@ -31,8 +31,12 @@ import os
 import re
 import sys
 
-import numpy as np
-from PIL import Image
+try:                       # 节点作业环境可能没有 numpy/PIL: 没有就只出 sha256/尺寸/结构清单, 解码类 QC(对齐/深度/亮度/锐度/sheet)本地做
+    import numpy as np
+    from PIL import Image
+    HAVE_NP = True
+except Exception:
+    HAVE_NP = False
 
 TONE_FMT = "R8G8B8A8_UNORM(37)"
 LIT_FMT = "B10G11R11_UFLOAT_PACK32(122)"
@@ -197,6 +201,10 @@ def qc_frame(fr, chans, expect_tiers):
                 info["reasons"].append(f"{chan}@{w}x{h} 字节 {os.path.getsize(p)}≠{w*h*EXPECT_BYTES[chan]}")
     if info["reasons"]:
         return False, info, {}
+    if not HAVE_NP:          # 节点无 numpy: 结构(档齐全+字节精确)已过 → 保留; 解码类 QC(近黑/深度/对齐)留到本地抽检
+        info["decode_qc"] = "skipped_no_numpy"
+        info["keep"] = True
+        return True, info, {}
     # 2) 解码 + sanity
     tone_rgb, depth_arr = {}, {}
     for (w, h) in tiers:
@@ -214,7 +222,8 @@ def qc_frame(fr, chans, expect_tiers):
         dnz = float((d > 1e-6).mean())
         dstats.append({"wh": f"{w}x{h}", "nonzero": round(dnz, 4), "min": round(float(d.min()), 5),
                        "max": round(float(d.max()), 5)})
-        if dnz < 0.9 or d.max() >= 1.0 or d.min() <= 0.0:
+        # reverse-Z: 0=远平面/天空(合法), 近处→1。合法范围 [0,1); 退化情形=几乎无几何(dnz 过低)或近端饱和(max≥1)/全远(max≤0)
+        if dnz < 0.5 or d.max() >= 1.0 or d.max() <= 0.0:
             info["reasons"].append(f"depth@{w}x{h} 异常 (nz={dnz:.2f} min={d.min():.3f} max={d.max():.3f})")
     info["tonemapped_stats"] = tstats
     info["depth_stats"] = dstats
@@ -266,7 +275,7 @@ def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, ve
                 if nv:
                     nv["frame"] = f"f{fr}"
                     sharp_evidence.append(nv)
-            if make_sheets and len(kept) in (1, max(1, len(fr_order) // 2), len(fr_order)):
+            if HAVE_NP and make_sheets and tone_rgb and len(kept) in (1, max(1, len(fr_order) // 2), len(fr_order)):
                 try:
                     sheet(tone_rgb, os.path.join(out_dir, f"sheet_tone_f{fr}.png"))
                 except Exception:
@@ -328,7 +337,8 @@ def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, ve
                "mean": round(float(np.mean(align_psnr_1440to1080)), 2) if align_psnr_1440to1080 else None,
                "min": round(float(np.min(align_psnr_1440to1080)), 2) if align_psnr_1440to1080 else None,
                "max": round(float(np.max(align_psnr_1440to1080)), 2) if align_psnr_1440to1080 else None},
-           "sharp_native_vs_upsample": sharp_evidence, "scene": scene}
+           "sharp_native_vs_upsample": sharp_evidence, "scene": scene,
+           "qc_mode": "full" if HAVE_NP else "structural_only(sha256+tiers+bytes; decode-QC deferred to local)"}
     summary = {"replay_dir": replay_dir, "job": job, "aggregate": agg, "per_frame": per_frame,
                "dropped": [{"frame": i["frame"], "reasons": i["reasons"]} for i in per_frame if not i.get("keep")]}
     json.dump(summary, open(os.path.join(out_dir, "qc_summary.json"), "w"), ensure_ascii=False, indent=1)
