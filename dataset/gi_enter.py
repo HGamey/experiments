@@ -42,7 +42,8 @@ def pixel(shot, fx, fy):
     return px[o], px[o + 1], px[o + 2]
 
 
-HP_POINTS_WIDE = [(x, 0.918) for x in (0.405, 0.41, 0.415, 0.42, 0.43, 0.44, 0.45, 0.46)]
+# On ultrawide layouts a nearly empty health bar can fit entirely between x=0.42 and 0.43.
+HP_POINTS_WIDE = [(x, 0.918) for x in (0.405, 0.41, 0.415, 0.42, 0.422, 0.424, 0.426, 0.428, 0.43, 0.44, 0.45, 0.46)]
 
 
 def arrow_px(shot):
