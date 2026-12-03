@@ -100,7 +100,8 @@ def capture(args, out):
     proc = None
     created = False
     try:
-        root("mkdir " + shlex.quote(base))
+        if root("test ! -e " + shlex.quote(base) + " && echo absent") != "absent":
+            raise RuntimeError("capture directory already exists")
         created = True
         apply(props)
         with (out / "control.log").open('w') as log:
@@ -164,9 +165,10 @@ def capture(args, out):
                         if marker:
                             (out / "last-marker.json").write_text(marker)
                             break
-                    pid = report.get("pid") or shell("pidof " + PACKAGE)
+                    pid = report.get("pid") or shell("pidof " + PACKAGE + " || true")
                     if pid and pid.isdigit():
                         (out / "replay.log").write_text(adb(serial,"logcat","-d","--pid="+pid,"-s","refknobs:I","*:S")[-200000:])
+                if proc.poll() is None:
                     proc.send_signal(signal.SIGINT)
                 proc.wait(timeout=125)
             control = Path(ctrl) / "session-control.json"
