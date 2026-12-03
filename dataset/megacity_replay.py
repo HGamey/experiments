@@ -128,7 +128,7 @@ def capture(args, out):
         apply(props)
         with (out / "control.log").open('w') as log:
             proc = subprocess.Popen([replay.PF, "gray-layer", "session", "--package", PACKAGE, "--so", args.so,
-                "--serial", serial, "--mode", "probe", "--out", ctrl, "--max-seconds", "560"],
+                "--serial", serial, "--mode", "probe", "--keep-prop", "--out", ctrl, "--max-seconds", "560"],
                 stdout=log, stderr=subprocess.STDOUT, env=replay.ab.SESSION_ENV, pass_fds=replay.lock_fds())
         deadline = time.monotonic() + 100
         while time.monotonic() < deadline and proc.poll() is None:
