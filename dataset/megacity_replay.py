@@ -22,6 +22,29 @@ SIG = "c3a64d53ba8837bb"
 TAPS = {"dashboard": (1400, 712), "menu": (580, 610), "guide": (1400, 636)}
 
 
+def prepare_references(directory, target):
+    """Derive signatures locally from the four verified screenshots of a flight."""
+    from PIL import Image
+    screens = [
+        ("dashboard", "1", (1115,500,1680,756), 6),
+        ("menu", "2", (396,575,767,822), 5),
+        ("guide", "3", (1083,1098,1745,1165), 4),
+        ("flight", "ingame-before", (72,68,166,170), 2),
+    ]
+    refs = {}
+    for name, suffix, rect, step in screens:
+        with Image.open(directory/f"capture-mc-cap-{suffix}.png") as im:
+            rgb = im.convert("RGB")
+        x0, y0, x1, y1 = rect
+        luma = []
+        for y in range(y0, y1, step):
+            for x in range(x0, x1, step):
+                r, g, b = rgb.getpixel((x,y))
+                luma.append((r + 2*g + b)//4)
+        refs[name] = {"rect":rect, "step":step, "luma":luma}
+    target.write_text(json.dumps(refs,separators=(",",":")))
+
+
 def adb(serial, *args, binary=False, timeout=60):
     result = subprocess.run(["adb", "-s", serial, *args], check=True, capture_output=True,
                             timeout=timeout, pass_fds=replay.lock_fds())
@@ -100,8 +123,7 @@ def capture(args, out):
     proc = None
     created = False
     try:
-        if root("test ! -e " + shlex.quote(base) + " && echo absent") != "absent":
-            raise RuntimeError("capture directory already exists")
+        root("test ! -e " + shlex.quote(base))
         created = True
         apply(props)
         with (out / "control.log").open('w') as log:
@@ -160,14 +182,17 @@ def capture(args, out):
         try:
             if proc:
                 if proc.poll() is None:
-                    for p in [f"/sdcard/Android/data/{PACKAGE}/files/knobs_layer_out.json",f"/data/data/{PACKAGE}/knobs_layer_out.json"]:
-                        marker = root(f"cat {p} 2>/dev/null || true")
-                        if marker:
-                            (out / "last-marker.json").write_text(marker)
-                            break
-                    pid = report.get("pid") or shell("pidof " + PACKAGE + " || true")
-                    if pid and pid.isdigit():
-                        (out / "replay.log").write_text(adb(serial,"logcat","-d","--pid="+pid,"-s","refknobs:I","*:S")[-200000:])
+                    try:
+                        for p in [f"/sdcard/Android/data/{PACKAGE}/files/knobs_layer_out.json",f"/data/data/{PACKAGE}/knobs_layer_out.json"]:
+                            marker = root(f"cat {p} 2>/dev/null || true")
+                            if marker:
+                                (out / "last-marker.json").write_text(marker)
+                                break
+                        pid = report.get("pid") or shell("pidof " + PACKAGE + " || true")
+                        if pid and pid.isdigit():
+                            (out / "replay.log").write_text(adb(serial,"logcat","-d","--pid="+pid,"-s","refknobs:I","*:S")[-200000:])
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        report["diagnostics_error"] = str(exc)
                 if proc.poll() is None:
                     proc.send_signal(signal.SIGINT)
                 proc.wait(timeout=125)
@@ -198,8 +223,20 @@ def main():
         os.execv(replay.PF,[replay.PF,"lease","--serial",args.serial,"--",sys.executable,"-I",str(Path(__file__).resolve()),*sys.argv[1:]])
     out = Path(os.environ["PF_JOB_OUT"]) / "megacity"
     out.mkdir()
+    def stop(signum, _):
+        signal.signal(signum, signal.SIG_IGN)
+        raise RuntimeError("capture interrupted")
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
     return capture(args,out)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    if sys.argv[1:2] == ["prepare-references"]:
+        parser = argparse.ArgumentParser(description=prepare_references.__doc__)
+        parser.add_argument("directory", type=Path)
+        parser.add_argument("target", type=Path)
+        paths = parser.parse_args(sys.argv[2:])
+        prepare_references(paths.directory, paths.target)
+    else:
+        sys.exit(main())
