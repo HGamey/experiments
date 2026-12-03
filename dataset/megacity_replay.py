@@ -107,10 +107,11 @@ def capture(args, out):
         return shell("su -c " + shlex.quote(cmd))
     label = "mc_replay_" + str(time.time_ns())
     base = f"/data/data/{PACKAGE}/files/{label}"
+    heights = (909,) if args.compare_source else HEIGHTS
     ctrl = str(out / "control")
     props = {"framedump": "1", "framedump_dir": base, "framedump_n": "5",
              "framedump_slots": "2", "framedump_go": "",
-             "framedump_replay": SIG, "framedump_replay_heights": ",".join(map(str, HEIGHTS)),
+             "framedump_replay_ref": str(int(args.compare_source)), "framedump_replay": SIG, "framedump_replay_heights": ",".join(map(str, heights)),
              "framedump_replay_atts": "0,1", "framedump_replay_probe": "0",
              "framedump_replay_beauty": "0", "framedump_att": ""}
     props = {"debug.knobs." + k: v for k, v in props.items()}
@@ -119,7 +120,7 @@ def capture(args, out):
         shell(" && ".join(f"setprop {k} {shlex.quote(v)}" for k, v in values.items()))
     refs = json.loads(Path(args.references).read_text())
     report = {"package": PACKAGE, "frames": [], "pass_signature": SIG, "source_size": [2000,909],
-              "height_tiers": HEIGHTS, "samples": 4, "outputs": {"a0":"D24_UNORM","a1":"B10G11R11_UFLOAT"}}
+              "height_tiers": heights, "samples": 4, "outputs": {"a0":"D24_UNORM","a1":"B10G11R11_UFLOAT"}}
     proc = None
     created = False
     try:
@@ -160,9 +161,11 @@ def capture(args, out):
             manifest = json.loads(root(f"cat {path}/replay.json"))
             frame = manifest["frame"]
             names = []
-            for h in HEIGHTS:
+            for h in heights:
                 w = ((h*2000 + 909//2)//909 + 1) & ~1
                 names.extend(f"f{frame:010d}_replay_a{a}_{w}x{h}.raw" for a in (0, 1))
+            if args.compare_source:
+                names.append(f"f{frame:010d}_replay_s_a1_2000x909.raw")
             if not manifest["fence_ok"] or sorted(manifest["files"]) != sorted(names):
                 raise RuntimeError(f"{segment}: incomplete manifest {manifest}")
             local = out / segment
@@ -215,6 +218,7 @@ def main():
     ap.add_argument("serial")
     ap.add_argument("--so", required=True)
     ap.add_argument("--references", required=True, help="Screen signatures from a verified Megacity flight on this display")
+    ap.add_argument("--compare-source", action="store_true", help="Compare a source-size replay with the original opaque HDR in the same frame")
     ap.add_argument("--frames", type=int, default=3)
     ap.add_argument("--interval", type=float, default=3)
     args=ap.parse_args()
