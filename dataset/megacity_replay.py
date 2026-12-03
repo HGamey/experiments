@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Capture the opaque forward pass of a single Megacity Metro flight with a leased device."""
 import argparse
+from array import array
 import json
 import math
 import os
@@ -99,6 +100,26 @@ def enter_flight(serial, refs, out):
     raise RuntimeError(f"unrecognized screen; no further input (scores={scores})")
 
 
+def check_raw(path, pixels):
+    if path.stat().st_size != pixels*4:
+        raise ValueError(f"{path.name}: wrong byte count")
+    words = array("I")
+    with path.open("rb") as raw:
+        words.fromfile(raw, pixels)
+    if sys.byteorder != "little":
+        words.byteswap()
+    if "_a0_" in path.name:
+        depth = (v & 0xffffff for v in words)
+        first = next(depth)
+        if all(v == first for v in depth):
+            raise ValueError(f"{path.name}: constant D24 depth {first}")
+    else:
+        if not any(words) or min(words) == max(words):
+            raise ValueError(f"{path.name}: constant HDR")
+        if any((v & 0x7c0) == 0x7c0 or (v & 0x3e0000) == 0x3e0000 or (v & 0xf8000000) == 0xf8000000 for v in words):
+            raise ValueError(f"{path.name}: nonfinite HDR")
+
+
 def capture(args, out):
     serial = args.serial
     def shell(cmd):
@@ -173,7 +194,7 @@ def capture(args, out):
             replay.pull_replay_segment(serial, path, f"{frame:010d}", str(local), timeout=180)
             for name in names:
                 w, h = map(int, name.split("_")[-1].split(".")[0].split("x"))
-                if (local/name).stat().st_size != w*h*4: raise RuntimeError(f"{name}: wrong byte count")
+                check_raw(local/name, w*h)
             if any(r["frame"] >= frame for r in report["frames"]): raise RuntimeError("frame did not advance")
             report["frames"].append({"frame":frame, "pid":pid, "path":segment, "files":names})
             print("captured", segment, frame, flush=True)
