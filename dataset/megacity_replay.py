@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""Capture the opaque forward pass of a single Megacity Metro flight with a leased device."""
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import shlex
+import signal
+import subprocess
+import sys
+import time
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import gi_replay as replay
+from gi_enter import raw_shot
+
+PACKAGE = "com.unity.megacity.metro"
+HEIGHTS = (540, 720, 1080, 1440)
+SIG = "c3a64d53ba8837bb"
+TAPS = {"dashboard": (1400, 712), "menu": (580, 610), "guide": (1400, 636)}
+
+
+def adb(serial, *args, binary=False, timeout=60):
+    result = subprocess.run(["adb", "-s", serial, *args], check=True, capture_output=True,
+                            timeout=timeout, pass_fds=replay.lock_fds())
+    return result.stdout if binary else result.stdout.decode(errors="replace").strip()
+
+
+def screen_match(shot, reference):
+    if not shot or shot[:2] != (2800, 1272):
+        return 0.0
+    width, _, rgba = shot
+    x0, y0, x1, y1 = reference["rect"]
+    step = reference["step"]
+    actual = []
+    for y in range(y0, y1, step):
+        for x in range(x0, x1, step):
+            off = 4 * (y * width + x)
+            r, g, b = rgba[off:off+3]
+            actual.append((r + 2*g + b)//4)
+    expected = reference["luma"]
+    ma, me = sum(actual)/len(actual), sum(expected)/len(expected)
+    aa = sum((v-ma)**2 for v in actual)
+    ee = sum((v-me)**2 for v in expected)
+    if not aa or not ee:
+        return 0.0
+    gain = math.sqrt(aa/ee)
+    if gain < .64 or gain > 1.60:
+        return 0.0
+    return sum((a-ma)*(e-me) for a, e in zip(actual, expected))/math.sqrt(aa*ee)
+
+
+def enter_flight(serial, refs, out):
+    order = [*TAPS, "flight"]
+    next_screen = 0
+    until = time.monotonic() + 95
+    while time.monotonic() < until:
+        shot = raw_shot(serial)
+        scores = {name: round(screen_match(shot, refs[name]), 3) for name in order}
+        state = max(scores, key=scores.get)
+        if scores[state] >= .76 and order.index(state) >= next_screen:
+            print("recognized", state, scores, flush=True)
+            (out / (state + ".png")).write_bytes(adb(serial, "exec-out", "screencap -p", binary=True))
+            if state == "flight":
+                return
+            x, y = TAPS[state]
+            adb(serial, "shell", f"input tap {x} {y}")
+            next_screen = order.index(state) + 1
+            until = time.monotonic() + 65
+            time.sleep(2)
+        else:
+            time.sleep(1.5)
+    (out / "unrecognized.png").write_bytes(adb(serial, "exec-out", "screencap -p", binary=True))
+    raise RuntimeError(f"unrecognized screen; no further input (scores={scores})")
+
+
+def capture(args, out):
+    serial = args.serial
+    def shell(cmd):
+        return adb(serial, "shell", cmd)
+    def root(cmd):
+        return shell("su -c " + shlex.quote(cmd))
+    label = "mc_replay_" + str(time.time_ns())
+    base = f"/data/data/{PACKAGE}/files/{label}"
+    ctrl = str(out / "control")
+    props = {"framedump": "1", "framedump_dir": base, "framedump_n": "5",
+             "framedump_slots": "2", "framedump_go": "",
+             "framedump_replay": SIG, "framedump_replay_heights": ",".join(map(str, HEIGHTS)),
+             "framedump_replay_atts": "0,1", "framedump_replay_probe": "0",
+             "framedump_replay_beauty": "0", "framedump_att": ""}
+    props = {"debug.knobs." + k: v for k, v in props.items()}
+    originals = {k: shell("getprop " + k) for k in props}
+    def apply(values):
+        shell(" && ".join(f"setprop {k} {shlex.quote(v)}" for k, v in values.items()))
+    refs = json.loads(Path(args.references).read_text())
+    report = {"package": PACKAGE, "frames": [], "pass_signature": SIG, "source_size": [2000,909],
+              "height_tiers": HEIGHTS, "samples": 4, "outputs": {"a0":"D24_UNORM","a1":"B10G11R11_UFLOAT"}}
+    proc = None
+    created = False
+    try:
+        root("mkdir " + shlex.quote(base))
+        created = True
+        apply(props)
+        with (out / "control.log").open('w') as log:
+            proc = subprocess.Popen([replay.PF, "gray-layer", "session", "--package", PACKAGE, "--so", args.so,
+                "--serial", serial, "--mode", "probe", "--out", ctrl, "--max-seconds", "560"],
+                stdout=log, stderr=subprocess.STDOUT, env=replay.ab.SESSION_ENV, pass_fds=replay.lock_fds())
+        deadline = time.monotonic() + 100
+        while time.monotonic() < deadline and proc.poll() is None:
+            code, state = replay.ab.pf_json(replay.PF, "gray-layer", "session-status", "--out", ctrl, "--json")
+            if code == 0 and state.get("phase") == "ready":
+                break
+            time.sleep(1)
+        else:
+            raise RuntimeError("gray session failed to become ready")
+        enter_flight(serial, refs, out)
+        pid = shell("pidof " + PACKAGE)
+        if not pid: raise RuntimeError("no flight process")
+        report["pid"] = pid
+        for i in range(args.frames):
+            if i: time.sleep(args.interval)
+            if shell("pidof " + PACKAGE) != pid: raise RuntimeError("flight process changed")
+            segment = f"flight_{i+1}"
+            path = base + "/" + segment
+            shell("setprop debug.knobs.framedump_go " + segment)
+            deadline = time.monotonic() + 65
+            while time.monotonic() < deadline:
+                files = root(f"ls {path} 2>/dev/null || true").split()
+                if "summary.json" in files and "replay.json" in files: break
+                if "summary.json" in files and not any("replay" in f for f in files):
+                    raise RuntimeError(f"{segment}: finalized without a replay")
+                if shell("pidof " + PACKAGE) != pid: raise RuntimeError("process exited during capture")
+                time.sleep(1)
+            else: raise RuntimeError(f"{segment}: timed out; files={files}")
+            manifest = json.loads(root(f"cat {path}/replay.json"))
+            frame = manifest["frame"]
+            names = []
+            for h in HEIGHTS:
+                w = ((h*2000 + 909//2)//909 + 1) & ~1
+                names.extend(f"f{frame:010d}_replay_a{a}_{w}x{h}.raw" for a in (0, 1))
+            if not manifest["fence_ok"] or sorted(manifest["files"]) != sorted(names):
+                raise RuntimeError(f"{segment}: incomplete manifest {manifest}")
+            local = out / segment
+            local.mkdir()
+            replay.pull_replay_segment(serial, path, f"{frame:010d}", str(local), timeout=180)
+            for name in names:
+                w, h = map(int, name.split("_")[-1].split(".")[0].split("x"))
+                if (local/name).stat().st_size != w*h*4: raise RuntimeError(f"{name}: wrong byte count")
+            if any(r["frame"] >= frame for r in report["frames"]): raise RuntimeError("frame did not advance")
+            report["frames"].append({"frame":frame, "pid":pid, "path":segment, "files":names})
+            print("captured", segment, frame, flush=True)
+            root(f"rm -r {shlex.quote(path)}")
+        if shell("pidof " + PACKAGE) != pid: raise RuntimeError("process changed at capture end")
+    except Exception as error:
+        report["error"] = str(error)
+    finally:
+        try:
+            if proc:
+                if proc.poll() is None:
+                    for p in [f"/sdcard/Android/data/{PACKAGE}/files/knobs_layer_out.json",f"/data/data/{PACKAGE}/knobs_layer_out.json"]:
+                        marker = root(f"cat {p} 2>/dev/null || true")
+                        if marker:
+                            (out / "last-marker.json").write_text(marker)
+                            break
+                    pid = report.get("pid") or shell("pidof " + PACKAGE)
+                    if pid and pid.isdigit():
+                        (out / "replay.log").write_text(adb(serial,"logcat","-d","--pid="+pid,"-s","refknobs:I","*:S")[-200000:])
+                    proc.send_signal(signal.SIGINT)
+                proc.wait(timeout=125)
+            control = Path(ctrl) / "session-control.json"
+            report["recovery"] = json.loads(control.read_text())["recovery"] if control.exists() else None
+        finally:
+            if created: root("rm -rf " + shlex.quote(base))
+            apply(originals)
+            report["restored"] = (all(shell("getprop " + k) == v for k,v in originals.items())
+                and root("test ! -e " + shlex.quote(base) + " && echo absent") == "absent"
+                and not shell("pidof " + PACKAGE + " || true")
+                and (report.get("recovery") or {}).get("status") == "reported_complete")
+            (out/"report.json").write_text(json.dumps(report, indent=2))
+    print(json.dumps({k:v for k,v in report.items() if k not in ("recovery","frames")}), flush=True)
+    return 0 if report.get("restored") and not report.get("error") and len(report["frames"])==args.frames else 1
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("serial")
+    ap.add_argument("--so", required=True)
+    ap.add_argument("--references", required=True, help="Screen signatures from a verified Megacity flight on this display")
+    ap.add_argument("--frames", type=int, default=3)
+    ap.add_argument("--interval", type=float, default=3)
+    args=ap.parse_args()
+    if args.frames < 1 or args.interval < 0: ap.error("invalid capture count or interval")
+    if not replay.lock_fds():
+        os.execv(replay.PF,[replay.PF,"lease","--serial",args.serial,"--",sys.executable,"-I",str(Path(__file__).resolve()),*sys.argv[1:]])
+    out = Path(os.environ["PF_JOB_OUT"]) / "megacity"
+    out.mkdir()
+    return capture(args,out)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
