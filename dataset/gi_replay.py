@@ -5,6 +5,8 @@
     pf-node --experiment <提交> --research <研究ID> --resource device:<serial> --detach \\
       experiment dataset/gi_replay.py <serial> --so <层> [--probe] [--sig 0ed8a53d] [--heights 540,720,1080,1440]
 
+真人游玩: --human-play --play-seconds 1800 --interval 12 --max-battery-c 40。进世界后请等日志提示再操作；到时或取消会关闭游戏。
+
 一组: 冷启动原神 → 进世界 → (可选走动) → 开一段 framedump, 命中目标 pass(sig 匹配) 时:
   --probe 只读探针: 录目标 pass 的命令流并汇总 (看 viewport/scissor 是否动态、draw 数、是否 secondary CB), 不建图不注入。
   重放模式: 把命令流重放到 540/720/1080/1440 等档的自有 FB, 读回 color+depth → f<帧>_replay_a<att>_<w>x<h>.raw + replay.json。
@@ -15,18 +17,21 @@
 """
 import argparse
 import json
+import math
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.environ.get("PF_ROOT") or os.path.dirname(os.path.dirname(HERE))
 PF = os.environ.get("PHONEFARM_BIN") or os.path.join(ROOT, "src", "target", "release", "phonefarm")
-if __name__ == "__main__" and not os.environ.get("PF_LOCK_FDS"):
+if __name__ == "__main__" and not os.environ.get("PF_LOCK_FDS") and not {"-h", "--help"}.intersection(sys.argv[1:]):
     serial = next((x for x in sys.argv[1:] if not x.startswith("-")), None)
     if not serial:
         sys.exit(__doc__)
@@ -166,10 +171,146 @@ def run_sessions(a, dev, out, base, step, rec):
     return 0 if captured else 1
 
 
+def pull_replay_segment(serial, seg, frame, directory, timeout=1800):
+    archive = f"cd {shlex.quote(seg)} && tar -cf - f{frame}_replay_*.raw replay.json summary.json index.csv"
+    with subprocess.Popen(["adb", "-s", serial, "exec-out", f"su -c {shlex.quote(archive)}"],
+                          stdout=subprocess.PIPE, pass_fds=lock_fds()) as proc:
+        try:
+            subprocess.run(["tar", "-C", directory, "-xf", "-"], stdin=proc.stdout, check=True, timeout=timeout)
+            if proc.wait(timeout=120):
+                raise RuntimeError("设备归档失败")
+        finally:
+            proc.stdout.close()
+            if proc.poll() is None:
+                proc.kill()
+
+
+def beauty_frame_means(channels, heights):
+    from beauty_batch import EXPECT_BYTES
+    sizes = sorted(channels.get("tonemapped", {}), key=lambda size: size[1])
+    if [h for w, h in sizes] != heights:
+        raise ValueError(f"成品色档位 {sizes} 与要求 {heights} 不符")
+    for channel, bpp in EXPECT_BYTES.items():
+        if set(channels.get(channel, {})) != set(sizes):
+            raise ValueError(f"{channel} 档位不齐")
+        for (w, h), path in channels[channel].items():
+            if os.path.getsize(path) != w * h * bpp:
+                raise ValueError(f"{os.path.basename(path)} 字节数不符")
+    means = {}
+    for (w, h), path in channels["tonemapped"].items():
+        with open(path, "rb") as f:
+            rgba = f.read()
+        total = sum(sum(rgba[c::4]) for c in range(3))
+        if not total:
+            raise ValueError(f"{os.path.basename(path)} 成品色全黑")
+        means[f"{w}x{h}"] = round(total / (3 * w * h), 4)
+    return means
+
+
+def capture_play_segment(a, dev, out, base, label, deadline, cancelled, seen):
+    from beauty_batch import group_frames
+    seg = f"{base}/{label}"
+    dev.shell(f"setprop debug.knobs.framedump_go {label}")
+    names = set()
+    while not cancelled.is_set() and time.monotonic() < deadline:
+        names = set(dev.su(f"ls {seg} 2>/dev/null").split())
+        if "refused.json" in names:
+            raise ValueError(f"层拒绝采集：{pull_bytes(a.serial, seg + '/refused.json').decode().strip()}")
+        if {"summary.json", "replay.json"} <= names:
+            break
+        cancelled.wait(0.25)
+    if cancelled.is_set():
+        raise InterruptedError("作业取消")
+    if not {"replay.json", "summary.json"} <= names:
+        raise ValueError(f"采集窗口结束，缺少 {sorted({'replay.json', 'summary.json'} - names)}")
+
+    try:
+        manifest = json.loads(pull_bytes(a.serial, seg + "/replay.json"))
+        number = manifest["frame"]
+        if type(number) is not int or number < 0 or manifest.get("fence_ok") is not True:
+            raise ValueError("重画清单的帧号或 GPU 栅栏无效")
+        if number in seen:
+            raise ValueError(f"帧号 {number} 重复")
+        frame = f"{number:010d}"
+        with tempfile.TemporaryDirectory(dir=out) as staging:
+            pull_replay_segment(a.serial, seg, frame, staging, timeout=120)
+            with open(os.path.join(staging, "summary.json")) as f:
+                summary = json.load(f)
+            if (summary["label"] != label or summary["err"] or
+                    not summary["first_frame"] <= number <= summary["last_frame"]):
+                raise ValueError("段摘要的标签、错误字段或帧号范围异常")
+            raw = sorted(name for name in os.listdir(staging) if name.endswith(".raw"))
+            heights = sorted(map(int, a.heights.split(",")))
+            if sorted(manifest["files"]) != raw or len(raw) != 4 * len(heights):
+                raise ValueError(f"重画清单或文件数异常（拉回 {len(raw)} 个）")
+            means = beauty_frame_means(group_frames(staging).get(frame, {}), heights)
+            byte_count = sum(os.path.getsize(os.path.join(staging, name)) for name in raw)
+            os.rename(staging, os.path.join(out, label))
+        seen.add(number)
+        return {"frame": number, "files": len(raw), "bytes": byte_count, "rgb_mean": means}
+    finally:
+        # The segment has finalized. Keep phone storage bounded during long play sessions.
+        dev.su(f"rm -rf {seg}")
+
+
+def run_human_play(a, dev, out, base, step, rec, cancelled):
+    directory = os.path.join(out, "replay")
+    os.makedirs(directory)
+    start = time.monotonic()
+    until = start + a.play_seconds
+    play = rec["human_play"]
+    play.update(handoff_at=time.time(), frames=[], captured=0)
+    step("已进世界，现在可以操作。计时开始，结束或取消时会关闭游戏。")
+    seen = set()
+    slot = 1
+    while not cancelled.is_set():
+        due = start + slot * a.interval
+        if cancelled.wait(max(0, min(due, until) - time.monotonic())) or due > until:
+            break
+        # If a transfer spans multiple periods, resume at the next tick without a burst.
+        now = time.monotonic()
+        if now >= until:
+            break
+        latest = max(slot, int((now - start) / a.interval))
+        if latest > slot:
+            step(f"上次采集占用 {latest - slot} 个采集时点，跳过这些时点")
+        slot = latest
+        label = f"play{slot:04d}"
+        item = {"label": label, "scheduled_s": round(slot * a.interval, 3), "checked_at": time.time(),
+                "battery_c": None}
+        play["frames"].append(item)
+        try:
+            item["battery_c"] = ab.batt_temp_c(dev)
+            if item["battery_c"] is None:
+                item.update(status="paused", reason="电池温度不可读")
+            elif item["battery_c"] > a.max_battery_c:
+                item.update(status="paused", reason="电池温度超过阈值")
+            elif dev.shell(f"pidof {a.pkg}").strip() != rec["session_pid"]:
+                item.update(status="invalid", reason="游戏进程发生变化")
+            elif not cancelled.is_set() and time.monotonic() < until:
+                item["triggered_at"] = time.time()
+                item.update(capture_play_segment(a, dev, directory, base, label,
+                            min(until, start + (slot + 1) * a.interval), cancelled, seen))
+                item["status"] = "complete"
+                play["captured"] += 1
+            else:
+                item.update(status="skipped", reason="已到收尾时间")
+        except (ValueError, TypeError, KeyError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            item.update(status="cancelled" if cancelled.is_set() else "invalid", reason=str(exc))
+        item["finished_at"] = time.time()
+        step(f"{label} 电池 {item['battery_c']} °C，{item['status']}，"
+             + (f"帧 {item['frame']}，{item['files']} 文件" if "frame" in item else item["reason"]))
+        slot += 1
+    play["ended_at"] = time.time()
+    play["end_reason"] = "cancelled" if cancelled.is_set() else "duration"
+    step(f"真人游玩结束，完整采集 {play['captured']} 段，开始关闭游戏并恢复设备")
+    return 130 if cancelled.is_set() else int(not play["captured"])
+
+
 def run_batch(a, dev, out, base, step, rec):
     """一次会话抓 a.batch 帧: 每帧一个 framedump_go 段 (灰层 start_session 每段 rp_arm 重置 beauty 捕获状态),
     段间导航变机位。只抓命中的第一帧/段 (防发热), 段间留白让上一段写完 + 降温。
-    读回文件为完成判据 (replay.json 可能滞后)。所有段的 _replay_ 文件拉到 out/replay/ (帧号不冲突)。"""
+    等 replay.json 和 summary.json 确认读回与整段收尾。所有段的 _replay_ 文件拉到 out/replay/ (帧号不冲突)。"""
     from framedump_probe import temps
     serial = a.serial
     bat = {"planned": a.batch, "gap_s": a.batch_gap, "scene": a.scene, "n": a.n, "nav": "cam_turn(0.10)+short_run",
@@ -179,36 +320,13 @@ def run_batch(a, dev, out, base, step, rec):
         bat["temps_before"] = temps(dev, "before")
     except Exception as e:
         bat["temps_before"] = f"err: {e}"
-    def seg_has(seg, fn):
-        return bool(dev.su(f"[ -f {seg}/{fn} ] && echo 1").strip())
-
     def game_pid():
         return dev.shell(f"pidof {a.pkg}").strip()
 
     bat["pid_start"] = game_pid()
-    seg_of, captured, prev_seg = {}, [], None
+    captured = []
     for i in range(a.batch):
         if i > 0:
-            # 诊断/健壮: 等上一段 finalize (写 summary.json) 再开下一段; go-poll 要 !g_finalizing 才开新段
-            fz_t0 = time.time()
-            finalized = False
-            while time.time() - fz_t0 < 60:
-                if prev_seg and seg_has(prev_seg, "summary.json"):
-                    finalized = True
-                    break
-                time.sleep(1)
-            if not finalized and prev_seg:
-                # 诊断: 上段没 finalize —— 列目录 + index.csv (present 处理明细) + 游戏 PID (重启/设备丢失?)
-                pls = dev.su(f"ls -1 {prev_seg} 2>/dev/null").split()
-                idx = dev.su(f"cat {prev_seg}/index.csv 2>/dev/null")
-                idx_lines = [x for x in idx.splitlines() if x.strip()]
-                bat.setdefault("finalize_diag", []).append({
-                    "seg": prev_seg, "n_present_raw": sum(1 for x in pls if re.match(r"f\d+\.raw$", x)),
-                    "n_replay_raw": sum(1 for x in pls if "_replay_" in x),
-                    "has_index": "index.csv" in pls, "has_summary": "summary.json" in pls,
-                    "index_rows": len(idx_lines) - 1, "index_head": idx_lines[:3], "index_tail": idx_lines[-3:],
-                    "pid_start": bat["pid_start"], "pid_now": game_pid()})
-            step(f"b{i}: 上段 finalize={'yes' if finalized else 'NO(>60s)'} ({round(time.time()-fz_t0,1)}s), pid {bat['pid_start']}->{game_pid()}")
             try:
                 navigate_between(serial, LAND, i)
             except Exception as e:
@@ -221,19 +339,19 @@ def run_batch(a, dev, out, base, step, rec):
             break
         label = f"b{i}"
         seg = f"{base}/{label}"
-        prev_seg = seg
         dev.shell(f"setprop debug.knobs.framedump_go {label}")
-        frame, rf = None, []
-        deadline = time.time() + max(60, a.batch_gap + 50)
-        while time.time() < deadline:
-            names = dev.su(f"ls {seg} 2>/dev/null")
-            rf = [x.strip() for x in names.split() if "_replay_" in x]
-            if rf:
-                m = re.search(r"f(\d+)_replay_", rf[0])
-                frame = m.group(1) if m else "?"
-                if len(rf) >= 12:   # 全档全通道 = 16; >=12 认为基本齐
-                    break
-            time.sleep(1)
+        triggered = time.monotonic()
+        names = []
+        while time.monotonic() - triggered < max(60, a.batch_gap + 50):
+            names = dev.su(f"ls {seg} 2>/dev/null").split()
+            if ("summary.json" in names and "replay.json" in names) or "refused.json" in names:
+                break
+            time.sleep(0.25)
+        ready_s = round(time.monotonic() - triggered, 3)
+        rf = sorted(x for x in names if "_replay_" in x and x.endswith(".raw"))
+        frame = None
+        if "replay.json" in names and "summary.json" in names and rf:
+            frame = re.fullmatch(r"f(\d+)_replay_.*", rf[0]).group(1)
         if frame is None:
             # 诊断: 拉本段同步写的小文件 (session.json=段已开, summary.json=已 finalize, refused.json=拒抓) —— 不信 marker
             diag = {}
@@ -247,27 +365,24 @@ def run_batch(a, dev, out, base, step, rec):
             ls = dev.su(f"ls {seg} 2>/dev/null").split()
             step(f"b{i}: 未命中/未读回 ({seg}); 段文件={ls[:8]} diag_keys={list(diag)}")
             bat["frames"].append({"label": label, "frame": None, "nfiles": 0, "seg_ls": ls[:12], "diag": diag})
-            continue
-        time.sleep(2)   # 让剩余档写完
-        rf = [x.strip() for x in dev.su(f"ls {seg} 2>/dev/null").split() if "_replay_" in x]
-        seg_of[label] = seg
-        captured.append((label, frame))
+            break
+        pid = game_pid()
         bat["frames"].append({"label": label, "frame": frame, "nfiles": len(rf),
-                              "has_session": seg_has(seg, "session.json")})
-        step(f"b{i}: 帧 {frame}, {len(rf)} 个读回文件 (hp={hp} arrow={ap})")
-        time.sleep(a.batch_gap)   # 让段结束 (n presents + finalize) 再开下一段
+                              "pid": pid, "ready_s": ready_s})
+        if not pid or pid != bat["pid_start"] or pid != rec["session_pid"]:
+            step(f"{label}: 游戏进程发生变化")
+            break
+        captured.append((label, frame))
+        step(f"{label}: 帧 {frame}, {len(rf)} 个读回文件, 段已收尾 ({ready_s}s)")
+        if i + 1 < a.batch:
+            time.sleep(a.batch_gap)
     sdir_out = os.path.join(out, "replay")
     os.makedirs(sdir_out, exist_ok=True)
     for label, frame in captured:
-        seg = seg_of[label]
-        p = subprocess.Popen(["adb", "-s", serial, "exec-out",
-                              f"su -c {shlex.quote(f'cd {seg} && tar -cf - $(ls -d f*_replay_*.raw replay.json 2>/dev/null)')}"],
-                             stdout=subprocess.PIPE, pass_fds=lock_fds())
-        t = subprocess.run(["tar", "-C", sdir_out, "-xf", "-"], stdin=p.stdout, timeout=1800)
-        p.wait(timeout=120)
-        rj = os.path.join(sdir_out, "replay.json")
-        if t.returncode == 0 and os.path.exists(rj):
-            os.replace(rj, os.path.join(sdir_out, f"{label}_replay.json"))
+        seg = f"{base}/{label}"
+        pull_replay_segment(serial, seg, frame, sdir_out)
+        for name in ("replay.json", "summary.json", "index.csv"):
+            os.rename(os.path.join(sdir_out, name), os.path.join(sdir_out, f"{label}_{name}"))
     pulled = [f for f in os.listdir(sdir_out) if "_replay_" in f and f.endswith(".raw")]
     bytes_total = sum(os.path.getsize(os.path.join(sdir_out, f)) for f in pulled)
     bat.update({"captured": len(captured), "pulled_raw": len(pulled), "bytes": bytes_total, "replay_dir": sdir_out})
@@ -276,7 +391,18 @@ def run_batch(a, dev, out, base, step, rec):
     except Exception as e:
         bat["temps_after"] = f"err: {e}"
     step(f"批量: 采 {len(captured)} 帧, 拉 {len(pulled)} raw, {bytes_total / 1e6:.0f} MB")
-    return 0 if captured else 1
+    bat["pid_end"] = game_pid()
+    if a.beauty and a.beauty_stage == "full" and not a.probe:
+        from beauty_batch import group_frames
+        frames = group_frames(sdir_out)
+        heights = sorted(map(int, a.heights.split(",")))
+        for record in bat["frames"]:
+            try:
+                record["rgb_mean"] = beauty_frame_means(frames.get(record["frame"], {}), heights)
+            except ValueError as exc:
+                step(f"{record['label']}: {exc}")
+                return 1
+    return 0 if len(set(f for _, f in captured)) == a.batch and bat["pid_end"] == bat["pid_start"] else 1
 
 
 def main():
@@ -287,7 +413,7 @@ def main():
     ap.add_argument("--sig", default="fmt43:1", help="目标 pass 匹配 (默认 fmt43:1 = 主不透明 pass 的唯一全尺寸特征, 对 sig 轮换稳健)")
     ap.add_argument("--heights", default="540,720,1080,1440")
     ap.add_argument("--atts", default="", help="要读回的附件下标 CSV (空=自动: 第0颜色+深度)")
-    ap.add_argument("--att-rule", default="noui=ac24d328:0", help="framedump_att 规则 (取 sigs_seen + 参考图)")
+    ap.add_argument("--att-rule", help="framedump_att 规则 (取 sigs_seen + 参考图)")
     ap.add_argument("--probe", action="store_true", help="只读探针: 录命令流并汇总, 不注入")
     ap.add_argument("--beauty", action="store_true", help="beauty 链: 捕获 G-buffer/光照/tonemap 三 pass (framedump_replay_beauty=1); 配 --probe 只读探针写 beauty.json")
     ap.add_argument("--beauty-stage", default="full", choices=["light", "full"], help="light=只到 lit-HDR(T1)+深度; full=加 tonemap(T2)")
@@ -309,7 +435,25 @@ def main():
     ap.add_argument("--supersedes", default="")
     ap.add_argument("--expect-tiers", type=int, default=4)
     ap.add_argument("--mindiff", type=float, default=1.5, help="批量 QC: 相邻保留帧最小档平均绝对差下限 (低于=同机位静止, 剔除)")
+    ap.add_argument("--human-play", action="store_true", help="进世界后把手机交给玩家，按时采集；结束或取消会关闭游戏")
+    ap.add_argument("--play-seconds", type=int, default=1800, help="从交接开始计时的真人游玩秒数（默认 1800）")
+    ap.add_argument("--interval", type=float, default=12, help="真人游玩采集间隔秒数（默认 12）")
+    ap.add_argument("--max-battery-c", type=float, default=40, help="超过此电池温度暂停采集（默认 40 °C）")
     a = ap.parse_args()
+    if a.att_rule is None:
+        a.att_rule = "" if a.human_play else "noui=ac24d328:0"
+    if a.human_play:
+        if a.sessions or a.batch != 1 or a.pre_nav or a.probe or a.beauty_stage != "full" or a.move not in ("static", "none"):
+            ap.error("--human-play 使用单次进世界和完整成品色采集，与导航、多会话和探针互斥")
+        if not math.isfinite(a.interval) or a.interval <= 0 or a.play_seconds <= 0 or not math.isfinite(a.max_battery_c):
+            ap.error("游玩时长与间隔必须为正，温度必须是有限数值")
+        if a.play_seconds + a.enter_timeout + 120 > 3600:
+            ap.error("灰层会话上限为 3600 秒，请给进世界和收尾预留时间（游玩秒数 + 进世界超时 + 120 ≤ 3600）")
+        a.beauty = True
+    cancelled = threading.Event()
+    if a.human_play:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, lambda *_: cancelled.set())
     out = os.path.join(os.environ.get("PF_JOB_OUT") or os.path.join(ROOT, "_runs"), f"gi_replay_{time.strftime('%Y%m%d-%H%M%S')}")
     os.makedirs(out)
     dev = ab.Dev(a.serial)
@@ -322,6 +466,12 @@ def main():
         print(msg, flush=True)
         json.dump(rec, open(os.path.join(out, "report.json"), "w"), ensure_ascii=False, indent=1)
 
+    if a.human_play:
+        rec["human_play"] = {"duration_s": a.play_seconds, "interval_s": a.interval,
+                             "max_battery_c": a.max_battery_c, "closes_game_on_exit": True}
+        step(f"真人游玩 {a.play_seconds} 秒，每 {a.interval:g} 秒采一次，电池超过 {a.max_battery_c:g} °C 暂停。"
+             "结束或取消时会关闭游戏并恢复设备。请等到日志显示「现在可以操作」再开始玩。")
+
     m = re.search(r"versionName=(\S+)", dev.shell(f"dumpsys package {a.pkg} | grep versionName"))
     rec["game_version"] = m.group(1) if m else None
     rec["before"] = {"wm_size": dev.shell("wm size").strip(), "debug.vulkan.layers": dev.prop("debug.vulkan.layers"),
@@ -330,8 +480,16 @@ def main():
     if rec["before"]["debug.vulkan.layers"] or rec["before"]["knobs"] or "Override" in rec["before"]["wm_size"]:
         step(f"手机上已有层/knobs/wm size 覆盖, 不动: {rec['before']}")
         return 1
+    fan_path = "/sys/kernel/fan/fan_enable"
+    if a.fan:
+        rec["before"]["fan"] = dev.su(f"cat {fan_path} 2>/dev/null").strip()
+        if a.human_play and rec["before"]["fan"] not in ("0", "1"):
+            step("无法读取风扇原状态，结束真人作业")
+            return 1
     base = f"/data/data/{a.pkg}/files/i3dump"
     proc, sdir = None, os.path.join(out, "session")
+    if cancelled.is_set():
+        return 130
     result = 1
     try:
         dev.shell("input keyevent KEYCODE_WAKEUP; am kill-all")
@@ -353,12 +511,15 @@ def main():
         rec["props"] = props
         # 多会话 (--sessions) 每次冷启动进世界 ~2-3 分钟, 灰层会话上限要够长; 否则默认 1800s
         sess_max = max(1800, a.sessions * 240 + 600) if a.sessions > 0 else 1800
+        if a.human_play:
+            sess_max = a.play_seconds + a.enter_timeout + 120
         cmd = [PF, "gray-layer", "session", "--mode", "probe", "--package", a.pkg, "--serial", a.serial, "--out", sdir,
                "--so", a.so, "--max-seconds", str(sess_max)]
         proc = subprocess.Popen(cmd, stdout=open(sdir + ".log", "w"), stderr=subprocess.STDOUT, env=ab.SESSION_ENV, pass_fds=lock_fds())
         phase = None
         for _ in range(300):
-            time.sleep(2)
+            if cancelled.wait(2):
+                raise _BatchDone(130)
             if proc.poll() is not None:
                 break
             code, s = ab.pf_json(PF, "gray-layer", "session-status", "--out", sdir, "--json")
@@ -367,17 +528,25 @@ def main():
                 break
         if phase != "ready":
             raise RuntimeError(f"session not ready (phase={phase}, exit={proc.poll()})")
-        FAN = "/sys/kernel/fan/fan_enable"
         if a.fan:
-            rec["before"]["fan"] = dev.su(f"cat {FAN} 2>/dev/null").strip()
-            dev.su(f"echo 1 > {FAN}")
-            step(f"风扇: {rec['before'].get('fan')} -> {dev.su(f'cat {FAN} 2>/dev/null').strip()}")
+            dev.su(f"echo 1 > {fan_path}")
+            step(f"风扇: {rec['before'].get('fan')} -> {dev.su(f'cat {fan_path} 2>/dev/null').strip()}")
         if a.sessions > 0:   # 单帧/会话 × N: 自己做每次冷启动+进世界
             result = run_sessions(a, dev, out, base, step, rec)
             raise _BatchDone(result)
+        if a.batch > 1 or a.human_play:
+            rec["session_pid"] = dev.shell(f"pidof {a.pkg}").strip()
         ok, secs, taps = gi_enter.enter_world(a.serial, a.pkg, cold=False, timeout=a.enter_timeout, log=step,
+                                              relaunch=0 if a.batch > 1 or a.human_play else 2, cancelled=cancelled,
                                               fail_png=os.path.join(out, "enter_fail.png"))
         rec["enter"] = {"ok": ok, "seconds": secs, "taps": taps}
+        if cancelled.is_set():
+            raise _BatchDone(130)
+        if a.human_play:
+            if not ok or not rec["session_pid"]:
+                raise RuntimeError("未确认游戏已进世界，结束真人作业")
+            result = run_human_play(a, dev, out, base, step, rec, cancelled)
+            raise _BatchDone(result)
         if not ok:
             # enter_world 的 in_world 在「血条残血成细红条 + 白天小地图箭头被冲淡」时会漏判 (真机实测 arrow_px≈56 < 阈值 133)。
             # 本地宽松兜底: 重新截一张, 血条命中 >=3 或小地图箭头 >=30 (登录/加载页箭头≈0) 就当在世界里, 不动 gi_enter。
@@ -517,7 +686,11 @@ def main():
         result = 1
     finally:
         if proc and proc.poll() is None:
-            ab.session_action(PF, sdir, "stop")
+            if a.human_play and cancelled.is_set():
+                # The gray session handles SIGINT by restoring its own device state.
+                proc.send_signal(signal.SIGINT)
+            else:
+                ab.session_action(PF, sdir, "stop")
         if proc:
             try:
                 proc.wait(timeout=300)
@@ -526,24 +699,34 @@ def main():
                 proc.wait(timeout=60)
         dev.shell(f"am force-stop {a.pkg}")
         dev.su(f"rm -rf {base}")
-        for k in re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M):
-            dev.shell(f"setprop {k} ''")
+        active_knobs = re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M)
+        if active_knobs:
+            dev.shell("; ".join(f"setprop {shlex.quote(k)} ''" for k in active_knobs))
         if a.fan and rec["before"].get("fan") in ("0", "1"):
-            dev.su(f"echo {rec['before']['fan']} > /sys/kernel/fan/fan_enable")
-    dev.shell("input keyevent KEYCODE_HOME")
+            dev.su(f"echo {rec['before']['fan']} > {fan_path}")
+    if not a.human_play:
+        dev.shell("input keyevent KEYCODE_HOME")
     if rec["before"]["wakefulness"] != "Awake":
-        dev.shell("input keyevent KEYCODE_SLEEP")
-    time.sleep(2)
+        dev.shell("cmd power sleep" if a.human_play else "input keyevent KEYCODE_SLEEP")
+    if not a.human_play or rec["before"]["wakefulness"] != "Awake":
+        time.sleep(2)
     layer_ok, info = ab.layer_absent(dev, a.pkg)
     rec["restore"] = {"focus": gi_enter.focus(a.serial)[-160:], "wm_size": dev.shell("wm size").strip(),
                       "layer_removed": layer_ok, "layer_info": info,
                       "knobs_left": re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M),
-                      "output_dir_left": dev.su(f"ls {base} 2>/dev/null").strip(),
+                      "output_dir_left": dev.su(f"ls -d {base} 2>/dev/null").strip(),
                       "game_running": bool(dev.shell(f"pidof {a.pkg}").strip())}
     if a.fan:
-        rec["restore"]["fan"] = dev.su("cat /sys/kernel/fan/fan_enable 2>/dev/null").strip()
+        rec["restore"]["fan"] = dev.su(f"cat {fan_path} 2>/dev/null").strip()
     rec["restore"]["ok"] = bool(layer_ok and not rec["restore"]["knobs_left"] and not rec["restore"]["output_dir_left"]
                                 and "Override" not in rec["restore"]["wm_size"] and not rec["restore"]["game_running"])
+    if a.human_play:
+        play = rec["human_play"]
+        play.setdefault("end_reason", "cancelled" if cancelled.is_set() else "error")
+        after = re.search(r"mWakefulness=(\w+)", dev.shell("dumpsys power"))
+        rec["restore"]["wakefulness"] = after.group(1) if after else None
+        rec["restore"]["ok"] &= (bool(after) and (after.group(1) == "Awake") == (rec["before"]["wakefulness"] == "Awake")
+                                 and (not a.fan or rec["restore"]["fan"] == rec["before"]["fan"]))
     step("收尾完成")
     print(json.dumps(rec["restore"], ensure_ascii=False))
     # 批量/多会话/单帧: 设备已还原后, 在节点上逐帧 QC + 生成登记清单 (仅本地文件, 不碰设备)

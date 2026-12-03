@@ -42,7 +42,8 @@ def pixel(shot, fx, fy):
     return px[o], px[o + 1], px[o + 2]
 
 
-HP_POINTS_WIDE = [(x, 0.918) for x in (0.405, 0.41, 0.415, 0.42, 0.43, 0.44, 0.45, 0.46)]
+# On ultrawide layouts a nearly empty health bar can fit entirely between x=0.42 and 0.43.
+HP_POINTS_WIDE = [(x, 0.918) for x in (0.405, 0.41, 0.415, 0.42, 0.422, 0.424, 0.426, 0.428, 0.43, 0.44, 0.45, 0.46)]
 
 
 def arrow_px(shot):
@@ -86,7 +87,7 @@ def focus(serial):
     return out.strip()
 
 
-def enter_world(serial, pkg, cold=True, timeout=900, tap_every=6.0, first_tap_after=20.0, log=print, fail_png=None, relaunch=2):
+def enter_world(serial, pkg, cold=True, timeout=900, tap_every=6.0, first_tap_after=20.0, log=print, fail_png=None, relaunch=2, cancelled=None):
     """冷启动 (cold) 或接着当前画面进世界。返回 (ok, 秒数, 点了几下)。连续两次看到血条才算进了。"""
     sh = lambda c: subprocess.run(["adb", "-s", serial, "shell", c], capture_output=True, text=True, timeout=60,
                                   pass_fds=_lock_fds()).stdout
@@ -101,7 +102,10 @@ def enter_world(serial, pkg, cold=True, timeout=900, tap_every=6.0, first_tap_af
         launch()
     seen, taps, last_tap, launches, away = 0, 0, 0.0, 0, 0
     while time.time() - t0 < timeout:
-        time.sleep(2)
+        if cancelled is None:
+            time.sleep(2)
+        elif cancelled.wait(2):
+            return False, round(time.time() - t0, 1), taps
         f = focus(serial)
         if pkg not in f:
             away += 1
