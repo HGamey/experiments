@@ -169,7 +169,7 @@ def run_sessions(a, dev, out, base, step, rec):
 def run_batch(a, dev, out, base, step, rec):
     """一次会话抓 a.batch 帧: 每帧一个 framedump_go 段 (灰层 start_session 每段 rp_arm 重置 beauty 捕获状态),
     段间导航变机位。只抓命中的第一帧/段 (防发热), 段间留白让上一段写完 + 降温。
-    读回文件为完成判据 (replay.json 可能滞后)。所有段的 _replay_ 文件拉到 out/replay/ (帧号不冲突)。"""
+    等 replay.json 和 summary.json 确认读回与整段收尾。所有段的 _replay_ 文件拉到 out/replay/ (帧号不冲突)。"""
     from framedump_probe import temps
     serial = a.serial
     bat = {"planned": a.batch, "gap_s": a.batch_gap, "scene": a.scene, "n": a.n, "nav": "cam_turn(0.10)+short_run",
@@ -179,36 +179,13 @@ def run_batch(a, dev, out, base, step, rec):
         bat["temps_before"] = temps(dev, "before")
     except Exception as e:
         bat["temps_before"] = f"err: {e}"
-    def seg_has(seg, fn):
-        return bool(dev.su(f"[ -f {seg}/{fn} ] && echo 1").strip())
-
     def game_pid():
         return dev.shell(f"pidof {a.pkg}").strip()
 
     bat["pid_start"] = game_pid()
-    seg_of, captured, prev_seg = {}, [], None
+    captured = []
     for i in range(a.batch):
         if i > 0:
-            # 诊断/健壮: 等上一段 finalize (写 summary.json) 再开下一段; go-poll 要 !g_finalizing 才开新段
-            fz_t0 = time.time()
-            finalized = False
-            while time.time() - fz_t0 < 60:
-                if prev_seg and seg_has(prev_seg, "summary.json"):
-                    finalized = True
-                    break
-                time.sleep(1)
-            if not finalized and prev_seg:
-                # 诊断: 上段没 finalize —— 列目录 + index.csv (present 处理明细) + 游戏 PID (重启/设备丢失?)
-                pls = dev.su(f"ls -1 {prev_seg} 2>/dev/null").split()
-                idx = dev.su(f"cat {prev_seg}/index.csv 2>/dev/null")
-                idx_lines = [x for x in idx.splitlines() if x.strip()]
-                bat.setdefault("finalize_diag", []).append({
-                    "seg": prev_seg, "n_present_raw": sum(1 for x in pls if re.match(r"f\d+\.raw$", x)),
-                    "n_replay_raw": sum(1 for x in pls if "_replay_" in x),
-                    "has_index": "index.csv" in pls, "has_summary": "summary.json" in pls,
-                    "index_rows": len(idx_lines) - 1, "index_head": idx_lines[:3], "index_tail": idx_lines[-3:],
-                    "pid_start": bat["pid_start"], "pid_now": game_pid()})
-            step(f"b{i}: 上段 finalize={'yes' if finalized else 'NO(>60s)'} ({round(time.time()-fz_t0,1)}s), pid {bat['pid_start']}->{game_pid()}")
             try:
                 navigate_between(serial, LAND, i)
             except Exception as e:
@@ -221,19 +198,19 @@ def run_batch(a, dev, out, base, step, rec):
             break
         label = f"b{i}"
         seg = f"{base}/{label}"
-        prev_seg = seg
         dev.shell(f"setprop debug.knobs.framedump_go {label}")
-        frame, rf = None, []
-        deadline = time.time() + max(60, a.batch_gap + 50)
-        while time.time() < deadline:
-            names = dev.su(f"ls {seg} 2>/dev/null")
-            rf = [x.strip() for x in names.split() if "_replay_" in x]
-            if rf:
-                m = re.search(r"f(\d+)_replay_", rf[0])
-                frame = m.group(1) if m else "?"
-                if len(rf) >= 12:   # 全档全通道 = 16; >=12 认为基本齐
-                    break
-            time.sleep(1)
+        triggered = time.monotonic()
+        names = []
+        while time.monotonic() - triggered < max(60, a.batch_gap + 50):
+            names = dev.su(f"ls {seg} 2>/dev/null").split()
+            if ("summary.json" in names and "replay.json" in names) or "refused.json" in names:
+                break
+            time.sleep(0.25)
+        ready_s = round(time.monotonic() - triggered, 3)
+        rf = sorted(x for x in names if "_replay_" in x and x.endswith(".raw"))
+        frame = None
+        if "replay.json" in names and "summary.json" in names and rf:
+            frame = re.fullmatch(r"f(\d+)_replay_.*", rf[0]).group(1)
         if frame is None:
             # 诊断: 拉本段同步写的小文件 (session.json=段已开, summary.json=已 finalize, refused.json=拒抓) —— 不信 marker
             diag = {}
@@ -247,27 +224,32 @@ def run_batch(a, dev, out, base, step, rec):
             ls = dev.su(f"ls {seg} 2>/dev/null").split()
             step(f"b{i}: 未命中/未读回 ({seg}); 段文件={ls[:8]} diag_keys={list(diag)}")
             bat["frames"].append({"label": label, "frame": None, "nfiles": 0, "seg_ls": ls[:12], "diag": diag})
-            continue
-        time.sleep(2)   # 让剩余档写完
-        rf = [x.strip() for x in dev.su(f"ls {seg} 2>/dev/null").split() if "_replay_" in x]
-        seg_of[label] = seg
-        captured.append((label, frame))
+            break
+        pid = game_pid()
         bat["frames"].append({"label": label, "frame": frame, "nfiles": len(rf),
-                              "has_session": seg_has(seg, "session.json")})
-        step(f"b{i}: 帧 {frame}, {len(rf)} 个读回文件 (hp={hp} arrow={ap})")
-        time.sleep(a.batch_gap)   # 让段结束 (n presents + finalize) 再开下一段
+                              "pid": pid, "ready_s": ready_s})
+        if not pid or pid != bat["pid_start"] or pid != rec["session_pid"]:
+            step(f"{label}: 游戏进程发生变化")
+            break
+        captured.append((label, frame))
+        step(f"{label}: 帧 {frame}, {len(rf)} 个读回文件, 段已收尾 ({ready_s}s)")
+        if i + 1 < a.batch:
+            time.sleep(a.batch_gap)
     sdir_out = os.path.join(out, "replay")
     os.makedirs(sdir_out, exist_ok=True)
     for label, frame in captured:
-        seg = seg_of[label]
-        p = subprocess.Popen(["adb", "-s", serial, "exec-out",
-                              f"su -c {shlex.quote(f'cd {seg} && tar -cf - $(ls -d f*_replay_*.raw replay.json 2>/dev/null)')}"],
-                             stdout=subprocess.PIPE, pass_fds=lock_fds())
-        t = subprocess.run(["tar", "-C", sdir_out, "-xf", "-"], stdin=p.stdout, timeout=1800)
-        p.wait(timeout=120)
-        rj = os.path.join(sdir_out, "replay.json")
-        if t.returncode == 0 and os.path.exists(rj):
-            os.replace(rj, os.path.join(sdir_out, f"{label}_replay.json"))
+        seg = f"{base}/{label}"
+        archive = f"cd {shlex.quote(seg)} && tar -cf - f{frame}_replay_*.raw replay.json summary.json index.csv"
+        with subprocess.Popen(["adb", "-s", serial, "exec-out", f"su -c {shlex.quote(archive)}"],
+                              stdout=subprocess.PIPE, pass_fds=lock_fds()) as p:
+            try:
+                subprocess.run(["tar", "-C", sdir_out, "-xf", "-"], stdin=p.stdout, check=True, timeout=1800)
+            finally:
+                p.stdout.close()
+            if p.wait(timeout=120):
+                raise RuntimeError(f"{label}: 设备归档失败")
+        for name in ("replay.json", "summary.json", "index.csv"):
+            os.rename(os.path.join(sdir_out, name), os.path.join(sdir_out, f"{label}_{name}"))
     pulled = [f for f in os.listdir(sdir_out) if "_replay_" in f and f.endswith(".raw")]
     bytes_total = sum(os.path.getsize(os.path.join(sdir_out, f)) for f in pulled)
     bat.update({"captured": len(captured), "pulled_raw": len(pulled), "bytes": bytes_total, "replay_dir": sdir_out})
@@ -276,7 +258,28 @@ def run_batch(a, dev, out, base, step, rec):
     except Exception as e:
         bat["temps_after"] = f"err: {e}"
     step(f"批量: 采 {len(captured)} 帧, 拉 {len(pulled)} raw, {bytes_total / 1e6:.0f} MB")
-    return 0 if captured else 1
+    bat["pid_end"] = game_pid()
+    if a.beauty and a.beauty_stage == "full" and not a.probe:
+        from beauty_batch import EXPECT_BYTES, group_frames
+        frames = group_frames(sdir_out)
+        heights = sorted(map(int, a.heights.split(",")))
+        for record in bat["frames"]:
+            channels = frames.get(record["frame"], {})
+            sizes = sorted(channels.get("tonemapped", {}), key=lambda size: size[1])
+            if [h for w, h in sizes] != heights or any(set(channels.get(c, {})) != set(sizes) for c in EXPECT_BYTES):
+                return 1
+            for channel, bpp in EXPECT_BYTES.items():
+                if any(os.path.getsize(channels[channel][w, h]) != w * h * bpp for w, h in sizes):
+                    return 1
+            means = {}
+            for (w, h), path in channels["tonemapped"].items():
+                with open(path, "rb") as f:
+                    rgba = f.read()
+                means[f"{w}x{h}"] = round(sum(sum(rgba[c::4]) for c in range(3)) / (3 * w * h), 4)
+            record["rgb_mean"] = means
+            if not all(means.values()):
+                return 1
+    return 0 if len(set(f for _, f in captured)) == a.batch and bat["pid_end"] == bat["pid_start"] else 1
 
 
 def main():
@@ -375,7 +378,10 @@ def main():
         if a.sessions > 0:   # 单帧/会话 × N: 自己做每次冷启动+进世界
             result = run_sessions(a, dev, out, base, step, rec)
             raise _BatchDone(result)
+        if a.batch > 1:
+            rec["session_pid"] = dev.shell(f"pidof {a.pkg}").strip()
         ok, secs, taps = gi_enter.enter_world(a.serial, a.pkg, cold=False, timeout=a.enter_timeout, log=step,
+                                              relaunch=0 if a.batch > 1 else 2,
                                               fail_png=os.path.join(out, "enter_fail.png"))
         rec["enter"] = {"ok": ok, "seconds": secs, "taps": taps}
         if not ok:
