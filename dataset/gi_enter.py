@@ -87,7 +87,7 @@ def focus(serial):
     return out.strip()
 
 
-def enter_world(serial, pkg, cold=True, timeout=900, tap_every=6.0, first_tap_after=20.0, log=print, fail_png=None, relaunch=2):
+def enter_world(serial, pkg, cold=True, timeout=900, tap_every=6.0, first_tap_after=20.0, log=print, fail_png=None, relaunch=2, cancelled=None):
     """冷启动 (cold) 或接着当前画面进世界。返回 (ok, 秒数, 点了几下)。连续两次看到血条才算进了。"""
     sh = lambda c: subprocess.run(["adb", "-s", serial, "shell", c], capture_output=True, text=True, timeout=60,
                                   pass_fds=_lock_fds()).stdout
@@ -102,7 +102,10 @@ def enter_world(serial, pkg, cold=True, timeout=900, tap_every=6.0, first_tap_af
         launch()
     seen, taps, last_tap, launches, away = 0, 0, 0.0, 0, 0
     while time.time() - t0 < timeout:
-        time.sleep(2)
+        if cancelled is None:
+            time.sleep(2)
+        elif cancelled.wait(2):
+            return False, round(time.time() - t0, 1), taps
         f = focus(serial)
         if pkg not in f:
             away += 1
