@@ -101,6 +101,21 @@ def enter_flight(serial, refs, out):
     raise RuntimeError(f"unrecognized screen; no further input (scores={scores})")
 
 
+def move_ship(serial, segment):
+    # The left half of the flight view controls aim. The right slider controls throttle.
+    turn = (220, 180, -140, 200, -230, -180, 160, -170)
+    pitch = (-35, 0, 25, 0, -20, 28, 0, 20)
+    i = (segment - 2) % len(turn)
+    steps = [(650, 675, 650 + turn[i], 675 + pitch[i], 480)]
+    if i in (0, 4):
+        steps.append((2630, 947, 2630, 817, 550))
+    elif i in (2, 6):
+        steps.append((2630, 817, 2630, 947, 550))
+    for x, y, end_x, end_y, ms in steps:
+        adb(serial, "shell", f"input swipe {x} {y} {end_x} {end_y} {ms}")
+    return steps
+
+
 def pull_frame(serial, directory, local, names):
     command = shlex.join(["tar", "-czf", "-", "-C", directory, *names])
     with subprocess.Popen(["adb", "-s", serial, "exec-out", "su -c " + shlex.quote(command)],
@@ -166,7 +181,7 @@ def capture(args, out):
         apply(props)
         with (out / "control.log").open('w') as log:
             proc = subprocess.Popen([replay.PF, "gray-layer", "session", "--package", PACKAGE, "--so", args.so,
-                "--serial", serial, "--mode", "probe", "--keep-prop", "--out", ctrl, "--max-seconds", "560"],
+                "--serial", serial, "--mode", "probe", "--keep-prop", "--out", ctrl, "--max-seconds", str(args.session_seconds)],
                 stdout=log, stderr=subprocess.STDOUT, env=replay.ab.SESSION_ENV, pass_fds=replay.lock_fds())
         deadline = time.monotonic() + 100
         while time.monotonic() < deadline and proc.poll() is None:
@@ -181,10 +196,15 @@ def capture(args, out):
         if not pid: raise RuntimeError("no flight process")
         report["pid"] = pid
         for i in range(args.frames):
-            if i: time.sleep(args.interval)
             if shell("pidof " + PACKAGE) != pid: raise RuntimeError("flight process changed")
+            movement = []
+            if i:
+                if args.navigate:
+                    movement = move_ship(serial, i+1)
+                time.sleep(args.interval)
             segment = f"flight_{i+1}"
             path = base + "/" + segment
+            trigger = time.monotonic()
             shell("setprop debug.knobs.framedump_go " + segment)
             deadline = time.monotonic() + 65
             while time.monotonic() < deadline:
@@ -216,7 +236,8 @@ def capture(args, out):
                 w, h = map(int, name.split("_")[-1].split(".")[0].split("x"))
                 check_raw(local/name, w*h)
             if any(r["frame"] >= frame for r in report["frames"]): raise RuntimeError("frame did not advance")
-            entry = {"frame": frame, "pid": pid, "path": segment, "files": names}
+            entry = {"frame": frame, "pid": pid, "path": segment, "files": names,
+                     "navigation_swipes": movement, "trigger_monotonic": trigger}
             # The swapchain can drop a busy readback slot. Only export an exact frame match.
             with (local/"index.csv").open() as index:
                 present = next((row["file"] for row in csv.DictReader(index) if int(row["frame"]) == frame), "")
@@ -274,7 +295,10 @@ def main():
     ap.add_argument("--compare-source", action="store_true", help="Compare a source-size replay with the original opaque HDR in the same frame")
     ap.add_argument("--frames", type=int, default=3)
     ap.add_argument("--interval", type=float, default=3)
+    ap.add_argument("--navigate", action="store_true", help="Move or turn the ship between captures in the same flight")
+    ap.add_argument("--session-seconds", type=int, default=560, help="Maximum managed session duration")
     args=ap.parse_args()
+    if args.session_seconds < 1: ap.error("session duration must be positive")
     if args.frames < 1 or args.interval < 0: ap.error("invalid capture count or interval")
     if not replay.lock_fds():
         os.execv(replay.PF,[replay.PF,"lease","--serial",args.serial,"--",sys.executable,"-I",str(Path(__file__).resolve()),*sys.argv[1:]])
