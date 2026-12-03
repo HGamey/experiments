@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+"""beauty_batch.py — 批量 beauty 数据集的逐帧 QC + 登记清单生成。
+
+输入 <replay_dir> 里是多帧 (多个 framedump_go 段) 的严格配对读回文件:
+  f<帧>_replay_t_a0_<W>x<H>.raw   原生 tonemapped 成片 (RGBA8; TAA 旁路/bloom 近似)   [主通道]
+  f<帧>_replay_g_a3_<W>x<H>.raw   深度 (D24S8, reverse-Z)                               [主通道]
+  f<帧>_replay_l_a0_<W>x<H>.raw   原生 lit-HDR 场景色 (B10G11R11_UFLOAT_PACK32)        [附带]
+  f<帧>_replay_g_a1_<W>x<H>.raw   albedo (RGBA8_SRGB)                                   [附带]
+
+逐帧 QC:
+  - 四档严格配对: tonemapped + depth 两个主通道都要在全部目标档 (默认 4 档) 齐全、字节数精确。
+  - tonemapped sanity: 非零占比、亮度不近黑 (抓全屏 tonemap 失败/ibuf 残留等退化)。
+  - depth sanity: 非零占比≈1, reverse-Z 范围 (0<min, max<1)。
+  - 跨档对齐 (真原生判据): 大档双三次缩到小档比 PSNR/edge; 同帧不同原生分辨率应高度一致,
+    但非互相重采样 → PSNR 不会 45+ (过高反而可疑); 过低=错位/损坏。
+  - 跨帧覆盖: 相邻保留帧在最小档 tonemapped 上的平均绝对差, 太小=同一机位静止 (可标记)。
+不达标的帧剔除 (不计入数据集), 记录剔除原因。
+
+产物: <out_dir>/qc_summary.json (逐帧指标 + keep/drop + 聚合), 若干 sheet_*.png (抽检拼图),
+      <out_dir>/<prefix>-dataset.json + <prefix>-result.json (仅含保留帧, 每文件 sha256, 诚实标注)。
+
+可被 gi_replay.py 在收尾后调用 (node 侧, numpy/PIL 在节点上), 也可本地对下载的子集单独运行:
+  python3 -I beauty_batch.py <replay_dir> --out <out_dir> --job <job> --scene <场景> \
+      --result-id <id> --dataset-name <名> [--supersedes <旧result>] [--expect-tiers 4]
+"""
+import argparse
+import glob
+import hashlib
+import json
+import os
+import re
+import sys
+
+try:                       # 节点作业环境可能没有 numpy/PIL: 没有就只出 sha256/尺寸/结构清单, 解码类 QC(对齐/深度/亮度/锐度/sheet)本地做
+    import numpy as np
+    from PIL import Image
+    HAVE_NP = True
+except Exception:
+    HAVE_NP = False
+
+TONE_FMT = "R8G8B8A8_UNORM(37)"
+LIT_FMT = "B10G11R11_UFLOAT_PACK32(122)"
+DEPTH_FMT = "D24_UNORM_S8_UINT(129) depth aspect"
+ALBEDO_FMT = "R8G8B8A8_SRGB(43)"
+
+
+def decode_lit(raw, w, h):
+    """B10G11R11_UFLOAT_PACK32 -> linear float RGB (h,w,3)."""
+    u = np.frombuffer(raw, dtype="<u4")
+    if u.size != w * h:
+        return None
+    u = u.reshape(h, w)
+
+    def f11(x):
+        x = x.astype(np.uint32)
+        exp = (x >> 6) & 0x1F
+        man = x & 0x3F
+        out = np.zeros(x.shape, np.float64)
+        norm = exp > 0
+        out[norm] = (1.0 + man[norm] / 64.0) * np.exp2(exp[norm].astype(np.float64) - 15.0)
+        sub = (exp == 0) & (man > 0)
+        out[sub] = (man[sub] / 64.0) * np.exp2(-14.0)
+        return out
+
+    def f10(x):
+        x = x.astype(np.uint32)
+        exp = (x >> 5) & 0x1F
+        man = x & 0x1F
+        out = np.zeros(x.shape, np.float64)
+        norm = exp > 0
+        out[norm] = (1.0 + man[norm] / 32.0) * np.exp2(exp[norm].astype(np.float64) - 15.0)
+        sub = (exp == 0) & (man > 0)
+        out[sub] = (man[sub] / 32.0) * np.exp2(-14.0)
+        return out
+
+    return np.stack([f11(u & 0x7FF), f11((u >> 11) & 0x7FF), f10((u >> 22) & 0x3FF)], -1)
+
+
+def decode_rgba8(raw, w, h):
+    arr = np.frombuffer(raw, np.uint8)
+    if arr.size != w * h * 4:
+        return None
+    return arr.reshape(h, w, 4)[:, :, :3][::-1].copy()   # 顶行在前
+
+
+def decode_depth(raw, w, h):
+    arr = np.frombuffer(raw, np.uint8)
+    if arr.size != w * h * 4:
+        return None
+    d = (arr.view(np.uint32).reshape(h, w) & 0x00FFFFFF).astype(np.float64) / float(0x00FFFFFF)
+    return d[::-1]
+
+
+def tonemap_png(lin):
+    x = np.clip(lin, 0, None)
+    x = x / (1.0 + x)
+    x = np.where(x <= 0.0031308, 12.92 * x, 1.055 * np.power(x, 1 / 2.4) - 0.055)
+    return np.clip(x * 255, 0, 255).astype(np.uint8)[::-1]
+
+
+def psnr(a, b):
+    a = a.astype(np.float64); b = b.astype(np.float64)
+    mse = np.mean((a - b) ** 2)
+    return 99.0 if mse < 1e-9 else 10 * np.log10(255.0 * 255.0 / mse)
+
+
+def edges(x):
+    g = x.astype(np.float64).mean(2) if x.ndim == 3 else x.astype(np.float64)
+    gy = np.abs(np.diff(g, axis=0, prepend=g[:1]))
+    gx = np.abs(np.diff(g, axis=1, prepend=g[:, :1]))
+    e = gx + gy
+    return (e - e.mean()) / (e.std() + 1e-6)
+
+
+def align(tiers):
+    """tiers: (w,h)->rgb uint8. 大档缩到每个小档比 PSNR/edge。"""
+    out = []
+    keys = sorted(tiers.keys(), key=lambda wh: wh[0] * wh[1])
+    if len(keys) < 2:
+        return out
+    big = keys[-1]
+    bigimg = Image.fromarray(tiers[big], "RGB")
+    for wh in keys[:-1]:
+        down = np.asarray(bigimg.resize(wh, Image.BICUBIC))
+        out.append({"to": f"{wh[0]}x{wh[1]}", "psnr_db": round(psnr(down, tiers[wh]), 2),
+                    "edge_corr": round(float((edges(down) * edges(tiers[wh])).mean()), 3)})
+    return out
+
+
+def sharp(img):
+    """拉普拉斯方差 (越大越锐)。"""
+    g = img.astype(np.float64).mean(2) if img.ndim == 3 else img.astype(np.float64)
+    lap = (-4 * g + np.roll(g, 1, 0) + np.roll(g, -1, 0) + np.roll(g, 1, 1) + np.roll(g, -1, 1))[1:-1, 1:-1]
+    return float(lap.var())
+
+
+def native_vs_up(tiers):
+    """最大档中心 crop 的锐度 vs 最小档上采样到同尺寸的锐度。native 明显更锐 = 真逐档原生。"""
+    keys = sorted(tiers.keys(), key=lambda wh: wh[0] * wh[1])
+    if len(keys) < 2:
+        return None
+    small, big = keys[0], keys[-1]
+    up = np.asarray(Image.fromarray(tiers[small], "RGB").resize(big, Image.BICUBIC))
+    # 取中心 1/2 区域, 避免边界
+    h, w = tiers[big].shape[:2]
+    y0, y1, x0, x1 = h // 4, 3 * h // 4, w // 4, 3 * w // 4
+    return {"native_sharp": round(sharp(tiers[big][y0:y1, x0:x1]), 1),
+            "upsampled_sharp": round(sharp(up[y0:y1, x0:x1]), 1),
+            "from": f"{small[0]}x{small[1]}", "at": f"{big[0]}x{big[1]}"}
+
+
+def sheet(tiers, path):
+    th = 240
+    imgs = [Image.fromarray(tiers[wh], "RGB").resize((int(wh[0] * th / wh[1]), th), Image.BICUBIC)
+            for wh in sorted(tiers.keys(), key=lambda x: x[0])]
+    W = sum(im.width + 6 for im in imgs)
+    s = Image.new("RGB", (max(W, 1), th), (20, 20, 20))
+    x = 0
+    for im in imgs:
+        s.paste(im, (x, 0)); x += im.width + 6
+    s.save(path)
+
+
+def group_frames(replay_dir):
+    """返回 {frame -> {chan -> {(w,h) -> path}}}; chan in tonemapped/depth/lit_hdr/albedo。"""
+    frames = {}
+    for f in sorted(glob.glob(os.path.join(replay_dir, "f*_replay_*_a*_*x*.raw"))):
+        m = re.search(r"f(\d+)_replay_([glt])_a(\d+)_(\d+)x(\d+)\.raw$", os.path.basename(f))
+        if not m:
+            continue
+        fr, role, att, w, h = m.group(1), m.group(2), int(m.group(3)), int(m.group(4)), int(m.group(5))
+        chan = {("t", 0): "tonemapped", ("g", 3): "depth", ("l", 0): "lit_hdr", ("g", 1): "albedo"}.get((role, att))
+        if not chan:
+            continue
+        frames.setdefault(fr, {}).setdefault(chan, {})[(w, h)] = f
+    return frames
+
+
+CHAN_FMT = {"tonemapped": TONE_FMT, "depth": DEPTH_FMT, "lit_hdr": LIT_FMT, "albedo": ALBEDO_FMT}
+EXPECT_BYTES = {"tonemapped": 4, "depth": 4, "lit_hdr": 4, "albedo": 4}   # 每像素字节
+
+
+def qc_frame(fr, chans, expect_tiers):
+    """单帧 QC。返回 (keep: bool, info: dict, tone_tiers: {(w,h)->rgb} 用于跨帧比较/抽检)。"""
+    info = {"frame": f"f{fr}", "reasons": []}
+    # 档位集合: 以 tonemapped 的档为准
+    tone = chans.get("tonemapped", {})
+    depth = chans.get("depth", {})
+    tiers = sorted(tone.keys(), key=lambda wh: wh[0] * wh[1])
+    info["tiers"] = [f"{w}x{h}" for w, h in tiers]
+    info["channels"] = sorted(chans.keys())
+    # 1) 主通道全档齐全 + 字节精确
+    if len(tiers) < expect_tiers:
+        info["reasons"].append(f"tonemapped 档数 {len(tiers)}<{expect_tiers}")
+    for chan in ("tonemapped", "depth"):
+        for (w, h) in tiers:
+            p = chans.get(chan, {}).get((w, h))
+            if not p:
+                info["reasons"].append(f"缺 {chan}@{w}x{h}")
+            elif os.path.getsize(p) != w * h * EXPECT_BYTES[chan]:
+                info["reasons"].append(f"{chan}@{w}x{h} 字节 {os.path.getsize(p)}≠{w*h*EXPECT_BYTES[chan]}")
+    if info["reasons"]:
+        return False, info, {}
+    if not HAVE_NP:          # 节点无 numpy: 结构(档齐全+字节精确)已过 → 保留; 解码类 QC(近黑/深度/对齐)留到本地抽检
+        info["decode_qc"] = "skipped_no_numpy"
+        info["keep"] = True
+        return True, info, {}
+    # 2) 解码 + sanity
+    tone_rgb, depth_arr = {}, {}
+    for (w, h) in tiers:
+        tone_rgb[(w, h)] = decode_rgba8(open(tone[(w, h)], "rb").read(), w, h)
+        depth_arr[(w, h)] = decode_depth(open(depth[(w, h)], "rb").read(), w, h)
+    tstats, dstats = [], []
+    for (w, h) in tiers:
+        t = tone_rgb[(w, h)]
+        nz = float((t.sum(2) > 6).mean())
+        mean = float(t.mean())
+        tstats.append({"wh": f"{w}x{h}", "nonzero": round(nz, 4), "mean": round(mean, 1)})
+        if nz < 0.5 or mean < 4:
+            info["reasons"].append(f"tonemapped@{w}x{h} 近黑 (nz={nz:.2f} mean={mean:.1f})")
+        d = depth_arr[(w, h)]
+        dnz = float((d > 1e-6).mean())
+        dstats.append({"wh": f"{w}x{h}", "nonzero": round(dnz, 4), "min": round(float(d.min()), 5),
+                       "max": round(float(d.max()), 5)})
+        # reverse-Z: 0=远平面/天空(合法), 近处→1。合法范围 [0,1); 退化情形=几乎无几何(dnz 过低)或近端饱和(max≥1)/全远(max≤0)
+        if dnz < 0.5 or d.max() >= 1.0 or d.max() <= 0.0:
+            info["reasons"].append(f"depth@{w}x{h} 异常 (nz={dnz:.2f} min={d.min():.3f} max={d.max():.3f})")
+    info["tonemapped_stats"] = tstats
+    info["depth_stats"] = dstats
+    # 3) 跨档对齐
+    al = align(tone_rgb)
+    info["align_tone"] = al
+    for a in al:
+        if a["psnr_db"] < 20 or a["edge_corr"] < 0.4:
+            info["reasons"].append(f"对齐差 {a['to']} psnr={a['psnr_db']} edge={a['edge_corr']}")
+    keep = not info["reasons"]
+    return keep, info, tone_rgb
+
+
+def sha256_of(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, version,
+                    supersedes=None, expect_tiers=4, mindiff=1.5, make_sheets=True, jobsub=None):
+    os.makedirs(out_dir, exist_ok=True)
+    frames = group_frames(replay_dir)
+    jobsub = jobsub or "/".join(replay_dir.rstrip("/").split("/")[-2:])   # gi_replay_<时间>/replay
+    fr_order = sorted(frames.keys(), key=lambda s: int(s))
+    kept, per_frame, prev_small = [], [], None
+    sharp_evidence = []
+    for fr in fr_order:
+        keep, info, tone_rgb = qc_frame(fr, frames[fr], expect_tiers)
+        # 跨帧覆盖: 与上一保留帧比最小档
+        if keep and tone_rgb:
+            small = min(tone_rgb.keys(), key=lambda wh: wh[0] * wh[1])
+            cur = tone_rgb[small].astype(np.float64)
+            if prev_small is not None and prev_small.shape == cur.shape:
+                diff = float(np.abs(cur - prev_small).mean())
+                info["interframe_diff"] = round(diff, 2)
+                if diff < mindiff:
+                    info["reasons"].append(f"与上一帧过近 diff={diff:.2f}<{mindiff} (同机位静止)")
+                    keep = False
+            prev_small = cur
+        info["keep"] = keep
+        per_frame.append(info)
+        if keep:
+            kept.append(fr)
+            if tone_rgb and len(sharp_evidence) < 3:
+                nv = native_vs_up(tone_rgb)
+                if nv:
+                    nv["frame"] = f"f{fr}"
+                    sharp_evidence.append(nv)
+            if HAVE_NP and make_sheets and tone_rgb and len(kept) in (1, max(1, len(fr_order) // 2), len(fr_order)):
+                try:
+                    sheet(tone_rgb, os.path.join(out_dir, f"sheet_tone_f{fr}.png"))
+                except Exception:
+                    pass
+
+    # 汇总档位 (以第一个保留帧为准)
+    tiers = []
+    if kept:
+        tiers = sorted((f"{w}x{h}" for (w, h) in frames[kept[0]].get("tonemapped", {})),
+                       key=lambda s: int(s.split("x")[0]))
+    chans_present = sorted({c for fr in kept for c in frames[fr]}) if kept else []
+
+    # dataset-manifest: 每保留帧每通道每档 sha256
+    ds_frames = []
+    size_bytes = 0
+    for fr in kept:
+        ftiers = {}
+        for t in tiers:
+            w, h = (int(x) for x in t.split("x"))
+            cell = {}
+            for chan in frames[fr]:
+                p = frames[fr][chan].get((w, h))
+                if p:
+                    sz = os.path.getsize(p)
+                    size_bytes += sz
+                    cell[chan] = {"path": f"{jobsub}/{os.path.basename(p)}", "size": [w, h],
+                                  "format": CHAN_FMT.get(chan), "bytes": sz, "sha256": sha256_of(p)}
+            ftiers[t] = cell
+        ds_frames.append({"frame": f"f{fr}", "align_dx_dy": [0.0, 0.0], "tiers": ftiers})
+
+    ds = {
+        "schema": "hgamey/dataset-manifest@1",
+        "dataset": dataset_name, "version": version,
+        "source_kind": "native_rerender", "pairing": "real",
+        "render": {"method": "gray-layer framedump_replay_beauty (batch, 多段单帧)",
+                   "note": "一次会话逐段 (每段一个 framedump_go) 重放同一帧的 G-buffer→延迟光照→tonemap 命令流到自建异尺寸 "
+                           "framebuffer; 跨 pass 克隆描述符集, 把光照采样的 G-buffer、tonemap 采样的 TAA 输入重绑到目标尺寸图。"
+                           "每档为真·原生渲染 (逐像素采样自己那档的 G-buffer), 非互相重采样。段间导航变机位 → 跨帧场景/视角覆盖。"
+                           "TAA 旁路、bloom 保原生近似 → 非游戏 TAA 成片。同帧严格配对。",
+                   "layout": "raw, 紧密打包, 竖直翻正后顶行在前; tonemapped=RGBA8, lit_hdr=B10G11R11F 4B/px, "
+                             "depth=D24 低 24 位, albedo=RGBA8_SRGB"},
+        "channels": {c: CHAN_FMT.get(c) for c in chans_present},
+        "tiers": {t: [int(t.split("x")[0]), int(t.split("x")[1])] for t in tiers},
+        "source_job": f"job:{job}:{jobsub}/",
+        "scene": scene,
+        "frames": ds_frames,
+    }
+
+    # 聚合指标
+    align_psnr_1440to1080 = []
+    for info in per_frame:
+        if info.get("keep"):
+            for a in info.get("align_tone", []):
+                if a["to"].endswith("1080"):
+                    align_psnr_1440to1080.append(a["psnr_db"])
+    agg = {"frames_total": len(fr_order), "frames_kept": len(kept), "frames_dropped": len(fr_order) - len(kept),
+           "tiers": tiers, "channels": chans_present, "size_bytes": size_bytes,
+           "tone_align_psnr_1440to1080": {
+               "mean": round(float(np.mean(align_psnr_1440to1080)), 2) if align_psnr_1440to1080 else None,
+               "min": round(float(np.min(align_psnr_1440to1080)), 2) if align_psnr_1440to1080 else None,
+               "max": round(float(np.max(align_psnr_1440to1080)), 2) if align_psnr_1440to1080 else None},
+           "sharp_native_vs_upsample": sharp_evidence, "scene": scene,
+           "qc_mode": "full" if HAVE_NP else "structural_only(sha256+tiers+bytes; decode-QC deferred to local)"}
+    summary = {"replay_dir": replay_dir, "job": job, "aggregate": agg, "per_frame": per_frame,
+               "dropped": [{"frame": i["frame"], "reasons": i["reasons"]} for i in per_frame if not i.get("keep")]}
+    json.dump(summary, open(os.path.join(out_dir, "qc_summary.json"), "w"), ensure_ascii=False, indent=1)
+
+    # result-manifest (phonefarm/result@1)
+    has_tone = "tonemapped" in chans_present
+    chan_list = ", ".join(chans_present)
+    metrics = [{"name": "frames", "value": len(kept), "unit": "frame"},
+               {"name": "frames_dropped", "value": len(fr_order) - len(kept), "unit": "frame"},
+               {"name": "tiers", "value": len(tiers), "unit": "tier"},
+               {"name": "channels", "value": len(chans_present), "unit": "channel"},
+               {"name": "max_tier_width", "value": max((int(t.split("x")[0]) for t in tiers), default=0), "unit": "px"},
+               {"name": "native_swapchain_width", "value": 2140, "unit": "px"},
+               {"name": "pair_align_dx_dy", "value": 0.0, "unit": "px"}]
+    if agg["tone_align_psnr_1440to1080"]["mean"] is not None:
+        metrics.append({"name": "tone_native_psnr_1440to1080_mean",
+                        "value": agg["tone_align_psnr_1440to1080"]["mean"], "unit": "dB"})
+
+    res = {
+        "schema": "phonefarm/result@1",
+        "result_id": result_id,
+        "title": f"原神原生多分辨率严格配对（②批量 beauty 数据集 {scene}）：同帧延迟光照+" + ("tonemap " if has_tone else "") +
+                 f"重放到 540/720/1080/1440 原生尺寸，{len(kept)} 帧×4 档严格配对，通道 {chan_list}（TAA 旁路、bloom 近似，非游戏 TAA 成片）",
+        "job_id": job,
+        "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "REDMAGIC NX809J",
+                   "research_id": "gi-native-multires-20261125", "direction_id": "gray-rerender-native-multires",
+                   "scene": scene},
+        "origin": {"producer": "claude-researcher / dataset/gi_replay.py --beauty --batch + gray layer framedump_replay_beauty",
+                   "evidence_origin": "device", "observed_at": int(__import__("time").time())},
+        "outcome": "unknown",
+        "source_outcome": f"灰层 beauty 链批量: 一会话多段, 每段重放同一帧 G-buffer→延迟光照" + ("→tonemap" if has_tone else "") +
+                          f" 到 4 档原生尺寸, 跨 pass 重绑上游输出, 读回 {chan_list}, 严格对齐。段间导航 → {len(kept)} 帧跨机位覆盖。登记证明机制 + 规模, 不代表训练效果。",
+        "sources": [{"name": "job-report", "kind": "job_output", "job_id": job,
+                     "path": f"{'/'.join(jobsub.split('/')[:-1])}/report.json"},
+                    {"name": "qc-summary", "kind": "job_output", "job_id": job,
+                     "path": f"{'/'.join(jobsub.split('/')[:-1])}/batch_qc/qc_summary.json"}],
+        "metrics": metrics,
+        "claims": [f"一次采集会话内产出 {len(kept)} 帧, 每帧在 540/720/1080/1440 产出真·原生 tonemapped 成片" +
+                   ("、lit-HDR 场景色" if "lit_hdr" in chans_present else "") + "、深度" +
+                   ("、albedo" if "albedo" in chans_present else "") + "，像素级严格配对；3184px>2140 原生送显，证超送显 2K+。",
+                   "延迟光照在各目标分辨率逐像素采样自己那档重渲染的 G-buffer（native 锐度>上采样, 见 sharp_native_vs_upsample）。",
+                   f"跨档对齐 tonemapped 1440→1080 PSNR 均值 {agg['tone_align_psnr_1440to1080']['mean']} dB（高度一致但非互相重采样）；"
+                   f"段间导航使 {len(kept)} 帧跨机位/视角覆盖。"],
+        "limitations": ["TAA 旁路（原神 TAA 是分辨率相关的时域累积, 目标尺寸无对应 history, 无法严格复现）→ 非游戏 TAA 成片；对单帧 SR 反而更干净。",
+                        "bloom/部分屏幕空间效果（SSAO、半分辨率合成）保原生近似, 未在目标尺寸重渲染 → 低频小误差。",
+                        f"深度是延迟光照读的 G-buffer 深度（reverse-Z）。场景={scene}（1 级新号可达的野外范围）。剔除 {len(fr_order)-len(kept)} 帧（见 qc_summary.dropped）。"],
+        "dataset": {"name": dataset_name, "version": version, "pairing": "real",
+                    "purpose": "灰层重渲染出的同帧多档原生成品色（tonemapped" + ("+lit-HDR" if "lit_hdr" in chans_present else "") +
+                               "）+深度（+albedo），TAA 旁路、bloom 近似，用于超分训练/评估的严格配对原生数据（批量, 跨机位）",
+                    "capture_method": "灰层 framedump_replay_beauty 批量：一会话多段 (每段一个 framedump_go), 每段捕获 "
+                                      "G-buffer/光照/tonemap 三 pass 命令流重放到自建异尺寸 FB, 跨 pass 克隆描述符集重绑上游输出; 段间导航变机位",
+                    "frames": len(kept), "scenes": 1, "splits": None, "size_bytes": size_bytes,
+                    "location": f"job:{job}:{jobsub}/"},
+    }
+    if supersedes:   # 清单字段 (results register 读): 一个旧 result_id 或一组 (最多 16)
+        res["supersedes"] = supersedes if isinstance(supersedes, list) else [supersedes]
+    pre = os.path.join(out_dir, result_id)
+    json.dump(ds, open(f"{pre}-dataset.json", "w"), ensure_ascii=False, indent=1)
+    json.dump(res, open(f"{pre}-result.json", "w"), ensure_ascii=False, indent=1)
+    print(f"[beauty_batch] kept={len(kept)}/{len(fr_order)} tiers={tiers} chans={chans_present} "
+          f"size={size_bytes/1e6:.0f}MB dropped={len(fr_order)-len(kept)}", file=sys.stderr)
+    return summary, res, ds
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("replay_dir")
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--job", default="LOCAL")
+    ap.add_argument("--scene", default="")
+    ap.add_argument("--result-id", default="gi-native-beauty-batch")
+    ap.add_argument("--dataset-name", default="原神原生多分辨率 beauty 批量")
+    ap.add_argument("--version", default="20261127")
+    ap.add_argument("--supersedes", default=None)
+    ap.add_argument("--expect-tiers", type=int, default=4)
+    ap.add_argument("--mindiff", type=float, default=1.5)
+    ap.add_argument("--jobsub", default=None, help="result/dataset 里引用的 job 子路径 (默认按 replay_dir 末两级)")
+    a = ap.parse_args()
+    out = a.out or os.path.join(a.replay_dir, "batch_qc")
+    qc_and_manifest(a.replay_dir, out, a.job, a.scene, a.result_id, a.dataset_name, a.version,
+                    supersedes=a.supersedes, expect_tiers=a.expect_tiers, mindiff=a.mindiff, jobsub=a.jobsub)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

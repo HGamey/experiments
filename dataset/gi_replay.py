@@ -1,0 +1,582 @@
+#!/usr/bin/env python3
+"""gi_replay.py — 灰层「异尺寸重渲染」(framedump_replay) 的上机验证: 同一帧把主 3D pass 重放到多档原生尺寸, 严格配对。
+
+平台 (--so 是本机文件, pf-node 自动上传):
+    pf-node --experiment <提交> --research <研究ID> --resource device:<serial> --detach \\
+      experiment dataset/gi_replay.py <serial> --so <层> [--probe] [--sig 0ed8a53d] [--heights 540,720,1080,1440]
+
+一组: 冷启动原神 → 进世界 → (可选走动) → 开一段 framedump, 命中目标 pass(sig 匹配) 时:
+  --probe 只读探针: 录目标 pass 的命令流并汇总 (看 viewport/scissor 是否动态、draw 数、是否 secondary CB), 不建图不注入。
+  重放模式: 把命令流重放到 540/720/1080/1440 等档的自有 FB, 读回 color+depth → f<帧>_replay_a<att>_<w>x<h>.raw + replay.json。
+同时开 framedump_att(noui=ac24d328:0,depth=0ed8a53d:3) 取 sigs_seen 兜底 + 同帧参考图。
+产物 ($PF_JOB_OUT/gi_replay_<时间>/): session.json summary.json index.csv replay.json f*.raw(送显/att/replay) shot.png report.json logcat。
+收尾: 停会话摘层, 清 debug.knobs.*, 强停游戏, 删输出目录, 逐项回读进 report.json 的 restore。
+退出码: 0 采完且(探针: 录到命令 / 重放: 出了 replay.json), 1 没采完/没命中, 2 收尾没通过。
+"""
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.environ.get("PF_ROOT") or os.path.dirname(os.path.dirname(HERE))
+PF = os.environ.get("PHONEFARM_BIN") or os.path.join(ROOT, "src", "target", "release", "phonefarm")
+if __name__ == "__main__" and not os.environ.get("PF_LOCK_FDS"):
+    serial = next((x for x in sys.argv[1:] if not x.startswith("-")), None)
+    if not serial:
+        sys.exit(__doc__)
+    label = os.environ.get("DEVLOCK_LABEL", "")
+    os.execv(PF, [PF, "lease", "--serial", serial, "--label", (label + "-" if label else "") + f"girep@{serial}", "--",
+                  sys.executable, "-I", os.path.abspath(__file__), *sys.argv[1:]])
+sys.path[:0] = [HERE, os.path.join(os.path.dirname(HERE), "selfsr")]
+import selfsr_ab as ab  # noqa: E402
+import gi_enter  # noqa: E402
+from cruise import CAM_X, CAM_Y, STICK, lock_fds  # noqa: E402
+from framedump_probe import game_layer  # noqa: E402
+from fd_att_probe import Mover, pull_bytes  # noqa: E402
+
+LAND = (2688, 1216)   # 红魔横屏物理尺寸 (批量不改 wm size, 送显原生; 导航输入按此比例坐标注入)
+
+
+class _BatchDone(Exception):
+    """批量采集完成, 带退出码跳到收尾 (不是错误)。"""
+    def __init__(self, result):
+        self.result = result
+
+
+def lenient_in_world(serial):
+    """宽松在世界判定 (残血细红条 + 白天小地图被冲淡时的兜底): 血条命中>=3 或小地图箭头>=30 (登录/加载页≈0)。
+    返回 (ok, hp_good, arrow_px)。"""
+    shot = gi_enter.raw_shot(serial)
+    if not shot:
+        return False, 0, 0.0
+    lgood = sum(1 for fx, fy in gi_enter.HP_POINTS_WIDE
+                for (r, g, b) in [gi_enter.pixel(shot, fx, fy)]
+                if (g > 180 and 100 < r < 200 and b < 100) or (r > 220 and g < 130 and b < 130))
+    lap = gi_enter.arrow_px(shot)
+    # 阈值放宽 (残血细红条 hp≈2 + 白天小地图冲淡 arrow≈20 的边界态也算在世界): 假阳性无害 —— 不在 3D 世界则 beauty pass 不渲染 → no_capture, 不产坏帧。
+    return (lgood >= 2 or lap >= 15), lgood, round(float(lap), 1)
+
+
+def cam_turn(serial, size, frac):
+    """水平拖镜头净转一个方向 (约 800°/屏宽): frac>0 右拖 (朝向增大)。单指一划, 不与摇杆混。"""
+    w_, h_ = size
+    cx, cy = int(sum(CAM_X) / 2 * w_), int(sum(CAM_Y) / 2 * h_)
+    dx = int(frac * w_)
+    subprocess.run(["adb", "-s", serial, "shell", f"input swipe {cx} {cy} {cx + dx} {cy} 700"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, pass_fds=lock_fds())
+
+
+def navigate_between(serial, size, i):
+    """两次捕获之间变机位 (跨帧场景/视角覆盖): 净转镜头 (安全, 累积覆盖方位) + 每隔一次短前冲
+    (变位置, <=2s 降低掉崖/进高危区风险)。方向随 i 轮换。"""
+    cam_turn(serial, size, 0.10)
+    if i % 2 == 0:
+        with Mover(serial, "run", size, (i * 61) % 360):
+            time.sleep(1.8)
+    time.sleep(0.6)
+
+
+def run_sessions(a, dev, out, base, step, rec):
+    """单帧/会话 × N (已验证路径): 每次 force-stop 游戏 → 冷启动进世界 → 采前导航(变机位) → 开一段抓 1 帧 →
+    拉回 → force-stop(丢弃该段状态, 规避多段 stall)。所有帧落 out/replay/。防发热靠单帧 + 会话间冷启动留白。"""
+    from framedump_probe import temps
+    serial = a.serial
+    ses = {"planned": a.sessions, "scene": a.scene, "pre_nav": a.pre_nav, "nav_seed": a.nav_seed, "frames": []}
+    rec["sessions"] = ses
+    try:
+        ses["temps_before"] = temps(dev, "before")
+    except Exception as e:
+        ses["temps_before"] = f"err: {e}"
+    sdir_out = os.path.join(out, "replay")
+    os.makedirs(sdir_out, exist_ok=True)
+    captured = []
+    for i in range(a.sessions):
+        dev.shell(f"am force-stop {a.pkg}")
+        dev.shell("setprop debug.knobs.framedump_go ''")
+        time.sleep(1)
+        ok, secs, taps = gi_enter.enter_world(serial, a.pkg, cold=True, timeout=a.enter_timeout, log=step,
+                                              fail_png=os.path.join(out, f"enter_fail_{i}.png"))
+        if not ok:
+            okl, hp, ap = lenient_in_world(serial)
+            if not okl:
+                step(f"s{i}: 没进世界 (hp={hp} arrow={ap}), 跳过")
+                ses["frames"].append({"i": i, "frame": None, "reason": f"enter_fail hp={hp} arrow={ap}"})
+                continue
+            step(f"s{i}: enter 漏判, 宽松兜底在世界 (hp={hp} arrow={ap})")
+        time.sleep(a.settle)
+        # 先抓 (进世界+稳定后的稳态, 与已验证单帧路径一致), 再导航到下一会话的机位。
+        label = f"s{i}"
+        seg = f"{base}/{label}"
+        mover = Mover(a.serial, "static", LAND)   # 采集时轻点空白保持 60fps (单帧路径同款)
+        mover.__enter__()
+        time.sleep(2)                              # 先让游戏稳定在 60fps 再开段 (与单帧路径一致)
+        dev.shell(f"setprop debug.knobs.framedump_go {label}")
+        frame, rf = None, []
+        deadline = time.time() + 80
+        while time.time() < deadline:
+            rf = [x.strip() for x in dev.su(f"ls {seg} 2>/dev/null").split() if "_replay_" in x]
+            if rf:
+                m = re.search(r"f(\d+)_replay_", rf[0])
+                frame = m.group(1) if m else "?"
+                if len(rf) >= 12:
+                    break
+            time.sleep(1)
+        mover.__exit__()
+        if frame is None:
+            step(f"s{i}: 未命中/未读回")
+            ses["frames"].append({"i": i, "frame": None, "reason": "no_capture"})
+            dev.shell(f"am force-stop {a.pkg}")
+            continue
+        time.sleep(2)
+        rf = [x.strip() for x in dev.su(f"ls {seg} 2>/dev/null").split() if "_replay_" in x]
+        p = subprocess.Popen(["adb", "-s", serial, "exec-out",
+                              f"su -c {shlex.quote(f'cd {seg} && tar -cf - $(ls -d f*_replay_*.raw replay.json 2>/dev/null)')}"],
+                             stdout=subprocess.PIPE, pass_fds=lock_fds())
+        t = subprocess.run(["tar", "-C", sdir_out, "-xf", "-"], stdin=p.stdout, timeout=1800)
+        p.wait(timeout=120)
+        rj = os.path.join(sdir_out, "replay.json")
+        if t.returncode == 0 and os.path.exists(rj):
+            os.replace(rj, os.path.join(sdir_out, f"{label}_replay.json"))
+        captured.append((label, frame))
+        ses["frames"].append({"i": i, "frame": frame, "nfiles": len(rf), "enter_s": secs, "taps": taps})
+        step(f"s{i}: 帧 {frame}, {len(rf)} 读回文件 (enter {secs}s)")
+        # 抓完后导航移到新机位 (下一会话冷启动在此位置 → 跨帧覆盖); 失败无所谓, 下会话重进
+        if a.pre_nav > 0 and i < a.sessions - 1:
+            try:
+                for k in range(a.pre_nav):
+                    navigate_between(serial, LAND, a.nav_seed * 13 + i * 3 + k)
+            except Exception as e:
+                step(f"s{i} 采后导航异常: {e}")
+        dev.shell(f"am force-stop {a.pkg}")
+        dev.su(f"rm -rf {seg}")   # 已拉, 删掉省设备空间
+    pulled = [f for f in os.listdir(sdir_out) if "_replay_" in f and f.endswith(".raw")]
+    bytes_total = sum(os.path.getsize(os.path.join(sdir_out, f)) for f in pulled)
+    ses.update({"captured": len(captured), "pulled_raw": len(pulled), "bytes": bytes_total, "replay_dir": sdir_out})
+    try:
+        ses["temps_after"] = temps(dev, "after")
+    except Exception as e:
+        ses["temps_after"] = f"err: {e}"
+    step(f"单帧×会话: 采 {len(captured)}/{a.sessions} 帧, 拉 {len(pulled)} raw, {bytes_total / 1e6:.0f} MB")
+    return 0 if captured else 1
+
+
+def run_batch(a, dev, out, base, step, rec):
+    """一次会话抓 a.batch 帧: 每帧一个 framedump_go 段 (灰层 start_session 每段 rp_arm 重置 beauty 捕获状态),
+    段间导航变机位。只抓命中的第一帧/段 (防发热), 段间留白让上一段写完 + 降温。
+    读回文件为完成判据 (replay.json 可能滞后)。所有段的 _replay_ 文件拉到 out/replay/ (帧号不冲突)。"""
+    from framedump_probe import temps
+    serial = a.serial
+    bat = {"planned": a.batch, "gap_s": a.batch_gap, "scene": a.scene, "n": a.n, "nav": "cam_turn(0.10)+short_run",
+           "frames": []}
+    rec["batch"] = bat
+    try:
+        bat["temps_before"] = temps(dev, "before")
+    except Exception as e:
+        bat["temps_before"] = f"err: {e}"
+    def seg_has(seg, fn):
+        return bool(dev.su(f"[ -f {seg}/{fn} ] && echo 1").strip())
+
+    def game_pid():
+        return dev.shell(f"pidof {a.pkg}").strip()
+
+    bat["pid_start"] = game_pid()
+    seg_of, captured, prev_seg = {}, [], None
+    for i in range(a.batch):
+        if i > 0:
+            # 诊断/健壮: 等上一段 finalize (写 summary.json) 再开下一段; go-poll 要 !g_finalizing 才开新段
+            fz_t0 = time.time()
+            finalized = False
+            while time.time() - fz_t0 < 60:
+                if prev_seg and seg_has(prev_seg, "summary.json"):
+                    finalized = True
+                    break
+                time.sleep(1)
+            if not finalized and prev_seg:
+                # 诊断: 上段没 finalize —— 列目录 + index.csv (present 处理明细) + 游戏 PID (重启/设备丢失?)
+                pls = dev.su(f"ls -1 {prev_seg} 2>/dev/null").split()
+                idx = dev.su(f"cat {prev_seg}/index.csv 2>/dev/null")
+                idx_lines = [x for x in idx.splitlines() if x.strip()]
+                bat.setdefault("finalize_diag", []).append({
+                    "seg": prev_seg, "n_present_raw": sum(1 for x in pls if re.match(r"f\d+\.raw$", x)),
+                    "n_replay_raw": sum(1 for x in pls if "_replay_" in x),
+                    "has_index": "index.csv" in pls, "has_summary": "summary.json" in pls,
+                    "index_rows": len(idx_lines) - 1, "index_head": idx_lines[:3], "index_tail": idx_lines[-3:],
+                    "pid_start": bat["pid_start"], "pid_now": game_pid()})
+            step(f"b{i}: 上段 finalize={'yes' if finalized else 'NO(>60s)'} ({round(time.time()-fz_t0,1)}s), pid {bat['pid_start']}->{game_pid()}")
+            try:
+                navigate_between(serial, LAND, i)
+            except Exception as e:
+                step(f"nav b{i} 异常: {e}")
+        time.sleep(1.5)
+        ok, hp, ap = lenient_in_world(serial)
+        if not ok:
+            step(f"b{i}: 不在世界 (hp={hp} arrow={ap}), 停止批量 (已采 {len(captured)})")
+            bat["stopped"] = f"not_in_world@b{i} hp={hp} arrow={ap}"
+            break
+        label = f"b{i}"
+        seg = f"{base}/{label}"
+        prev_seg = seg
+        dev.shell(f"setprop debug.knobs.framedump_go {label}")
+        frame, rf = None, []
+        deadline = time.time() + max(60, a.batch_gap + 50)
+        while time.time() < deadline:
+            names = dev.su(f"ls {seg} 2>/dev/null")
+            rf = [x.strip() for x in names.split() if "_replay_" in x]
+            if rf:
+                m = re.search(r"f(\d+)_replay_", rf[0])
+                frame = m.group(1) if m else "?"
+                if len(rf) >= 12:   # 全档全通道 = 16; >=12 认为基本齐
+                    break
+            time.sleep(1)
+        if frame is None:
+            # 诊断: 拉本段同步写的小文件 (session.json=段已开, summary.json=已 finalize, refused.json=拒抓) —— 不信 marker
+            diag = {}
+            for fn in ("session.json", "summary.json", "refused.json"):
+                b = pull_bytes(serial, f"{seg}/{fn}", timeout=60)
+                if b:
+                    try:
+                        diag[fn] = json.loads(b.decode("utf-8", "replace"))
+                    except Exception:
+                        diag[fn] = b.decode("utf-8", "replace")[:300]
+            ls = dev.su(f"ls {seg} 2>/dev/null").split()
+            step(f"b{i}: 未命中/未读回 ({seg}); 段文件={ls[:8]} diag_keys={list(diag)}")
+            bat["frames"].append({"label": label, "frame": None, "nfiles": 0, "seg_ls": ls[:12], "diag": diag})
+            continue
+        time.sleep(2)   # 让剩余档写完
+        rf = [x.strip() for x in dev.su(f"ls {seg} 2>/dev/null").split() if "_replay_" in x]
+        seg_of[label] = seg
+        captured.append((label, frame))
+        bat["frames"].append({"label": label, "frame": frame, "nfiles": len(rf),
+                              "has_session": seg_has(seg, "session.json")})
+        step(f"b{i}: 帧 {frame}, {len(rf)} 个读回文件 (hp={hp} arrow={ap})")
+        time.sleep(a.batch_gap)   # 让段结束 (n presents + finalize) 再开下一段
+    sdir_out = os.path.join(out, "replay")
+    os.makedirs(sdir_out, exist_ok=True)
+    for label, frame in captured:
+        seg = seg_of[label]
+        p = subprocess.Popen(["adb", "-s", serial, "exec-out",
+                              f"su -c {shlex.quote(f'cd {seg} && tar -cf - $(ls -d f*_replay_*.raw replay.json 2>/dev/null)')}"],
+                             stdout=subprocess.PIPE, pass_fds=lock_fds())
+        t = subprocess.run(["tar", "-C", sdir_out, "-xf", "-"], stdin=p.stdout, timeout=1800)
+        p.wait(timeout=120)
+        rj = os.path.join(sdir_out, "replay.json")
+        if t.returncode == 0 and os.path.exists(rj):
+            os.replace(rj, os.path.join(sdir_out, f"{label}_replay.json"))
+    pulled = [f for f in os.listdir(sdir_out) if "_replay_" in f and f.endswith(".raw")]
+    bytes_total = sum(os.path.getsize(os.path.join(sdir_out, f)) for f in pulled)
+    bat.update({"captured": len(captured), "pulled_raw": len(pulled), "bytes": bytes_total, "replay_dir": sdir_out})
+    try:
+        bat["temps_after"] = temps(dev, "after")
+    except Exception as e:
+        bat["temps_after"] = f"err: {e}"
+    step(f"批量: 采 {len(captured)} 帧, 拉 {len(pulled)} raw, {bytes_total / 1e6:.0f} MB")
+    return 0 if captured else 1
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("serial")
+    ap.add_argument("--pkg", default="com.miHoYo.Yuanshen")
+    ap.add_argument("--so", required=True, help="新层 (本机文件)")
+    ap.add_argument("--sig", default="fmt43:1", help="目标 pass 匹配 (默认 fmt43:1 = 主不透明 pass 的唯一全尺寸特征, 对 sig 轮换稳健)")
+    ap.add_argument("--heights", default="540,720,1080,1440")
+    ap.add_argument("--atts", default="", help="要读回的附件下标 CSV (空=自动: 第0颜色+深度)")
+    ap.add_argument("--att-rule", default="noui=ac24d328:0", help="framedump_att 规则 (取 sigs_seen + 参考图)")
+    ap.add_argument("--probe", action="store_true", help="只读探针: 录命令流并汇总, 不注入")
+    ap.add_argument("--beauty", action="store_true", help="beauty 链: 捕获 G-buffer/光照/tonemap 三 pass (framedump_replay_beauty=1); 配 --probe 只读探针写 beauty.json")
+    ap.add_argument("--beauty-stage", default="full", choices=["light", "full"], help="light=只到 lit-HDR(T1)+深度; full=加 tonemap(T2)")
+    ap.add_argument("--n", type=int, default=16, help="framedump 段的 present 数 (重渲染只抓命中的第一帧)")
+    ap.add_argument("--move", default="static", choices=["none", "run", "turn", "static"], help="采集时的运动 (static 不伤角色)")
+    ap.add_argument("--settle", type=int, default=12, help="进世界后稳定秒数")
+    ap.add_argument("--enter-timeout", type=int, default=900, help="进世界超时秒数")
+    ap.add_argument("--batch", type=int, default=1, help="一次会话抓多少帧 (每帧一个 framedump_go 段, 段间导航变机位; 1=原单帧)")
+    ap.add_argument("--batch-gap", type=float, default=8.0, help="两次捕获之间的等待秒数 (让上一段写完 + 降温)")
+    ap.add_argument("--sessions", type=int, default=0, help="单帧/会话 × N: 每次冷启动游戏→进世界→采前导航→抓 1 帧→强停 (规避多段 stall, 用已验证单帧路径)")
+    ap.add_argument("--pre-nav", type=int, default=0, help="采前导航步数 (每步=净转镜头+偶尔短前冲, 变机位做跨帧覆盖)")
+    ap.add_argument("--nav-seed", type=int, default=0, help="采前导航的随机种子基数 (不同会话给不同机位)")
+    ap.add_argument("--fan", action="store_true", help="采集期间开红魔散热风扇 (/sys/kernel/fan/fan_enable), 收尾还原")
+    ap.add_argument("--scene", default="", help="场景标签 (写进 report, 供登记归类)")
+    ap.add_argument("--qc", action="store_true", help="批量: 收尾后在节点上逐帧 QC + 生成登记清单 (beauty_batch, 需 numpy/PIL)")
+    ap.add_argument("--result-id", default="gi-native-beauty-batch")
+    ap.add_argument("--dataset-name", default="原神原生多分辨率 beauty 批量")
+    ap.add_argument("--version", default=time.strftime("%Y%m%d"))
+    ap.add_argument("--supersedes", default="")
+    ap.add_argument("--expect-tiers", type=int, default=4)
+    ap.add_argument("--mindiff", type=float, default=1.5, help="批量 QC: 相邻保留帧最小档平均绝对差下限 (低于=同机位静止, 剔除)")
+    a = ap.parse_args()
+    out = os.path.join(os.environ.get("PF_JOB_OUT") or os.path.join(ROOT, "_runs"), f"gi_replay_{time.strftime('%Y%m%d-%H%M%S')}")
+    os.makedirs(out)
+    dev = ab.Dev(a.serial)
+    rec = {"pkg": a.pkg, "sig": a.sig, "heights": a.heights, "probe": a.probe,
+           "experiment_commit": os.environ.get("PF_EXPERIMENT_COMMIT"),
+           "so_sha256": __import__("hashlib").sha256(open(a.so, "rb").read()).hexdigest(), "steps": []}
+
+    def step(msg):
+        rec["steps"].append({"t": round(time.time(), 1), "msg": msg})
+        print(msg, flush=True)
+        json.dump(rec, open(os.path.join(out, "report.json"), "w"), ensure_ascii=False, indent=1)
+
+    m = re.search(r"versionName=(\S+)", dev.shell(f"dumpsys package {a.pkg} | grep versionName"))
+    rec["game_version"] = m.group(1) if m else None
+    rec["before"] = {"wm_size": dev.shell("wm size").strip(), "debug.vulkan.layers": dev.prop("debug.vulkan.layers"),
+                     "knobs": dev.shell("getprop | grep '^\\[debug.knobs' | grep -v ': \\[\\]'").strip(),
+                     "wakefulness": (re.search(r"mWakefulness=(\w+)", dev.shell("dumpsys power")) or [None, None])[1]}
+    if rec["before"]["debug.vulkan.layers"] or rec["before"]["knobs"] or "Override" in rec["before"]["wm_size"]:
+        step(f"手机上已有层/knobs/wm size 覆盖, 不动: {rec['before']}")
+        return 1
+    base = f"/data/data/{a.pkg}/files/i3dump"
+    proc, sdir = None, os.path.join(out, "session")
+    result = 1
+    try:
+        dev.shell("input keyevent KEYCODE_WAKEUP; am kill-all")
+        dev.shell(f"am force-stop {a.pkg}")
+        props = {"debug.knobs.framedump": "1", "debug.knobs.framedump_n": str(a.n),
+                 "debug.knobs.framedump_replay_heights": a.heights}
+        if a.beauty:
+            props["debug.knobs.framedump_replay_beauty"] = "1"
+            props["debug.knobs.framedump_beauty_stage"] = a.beauty_stage
+        else:
+            props["debug.knobs.framedump_replay"] = a.sig
+        if a.probe:
+            props["debug.knobs.framedump_replay_probe"] = "1"
+        if a.atts:
+            props["debug.knobs.framedump_replay_atts"] = a.atts
+        if a.att_rule:
+            props["debug.knobs.framedump_att"] = a.att_rule
+        dev.shell("; ".join(f"setprop {k} {shlex.quote(v)}" for k, v in props.items()))
+        rec["props"] = props
+        # 多会话 (--sessions) 每次冷启动进世界 ~2-3 分钟, 灰层会话上限要够长; 否则默认 1800s
+        sess_max = max(1800, a.sessions * 240 + 600) if a.sessions > 0 else 1800
+        cmd = [PF, "gray-layer", "session", "--mode", "probe", "--package", a.pkg, "--serial", a.serial, "--out", sdir,
+               "--so", a.so, "--max-seconds", str(sess_max)]
+        proc = subprocess.Popen(cmd, stdout=open(sdir + ".log", "w"), stderr=subprocess.STDOUT, env=ab.SESSION_ENV, pass_fds=lock_fds())
+        phase = None
+        for _ in range(300):
+            time.sleep(2)
+            if proc.poll() is not None:
+                break
+            code, s = ab.pf_json(PF, "gray-layer", "session-status", "--out", sdir, "--json")
+            phase = s.get("phase") if code == 0 else None
+            if phase == "ready":
+                break
+        if phase != "ready":
+            raise RuntimeError(f"session not ready (phase={phase}, exit={proc.poll()})")
+        FAN = "/sys/kernel/fan/fan_enable"
+        if a.fan:
+            rec["before"]["fan"] = dev.su(f"cat {FAN} 2>/dev/null").strip()
+            dev.su(f"echo 1 > {FAN}")
+            step(f"风扇: {rec['before'].get('fan')} -> {dev.su(f'cat {FAN} 2>/dev/null').strip()}")
+        if a.sessions > 0:   # 单帧/会话 × N: 自己做每次冷启动+进世界
+            result = run_sessions(a, dev, out, base, step, rec)
+            raise _BatchDone(result)
+        ok, secs, taps = gi_enter.enter_world(a.serial, a.pkg, cold=False, timeout=a.enter_timeout, log=step,
+                                              fail_png=os.path.join(out, "enter_fail.png"))
+        rec["enter"] = {"ok": ok, "seconds": secs, "taps": taps}
+        if not ok:
+            # enter_world 的 in_world 在「血条残血成细红条 + 白天小地图箭头被冲淡」时会漏判 (真机实测 arrow_px≈56 < 阈值 133)。
+            # 本地宽松兜底: 重新截一张, 血条命中 >=3 或小地图箭头 >=30 (登录/加载页箭头≈0) 就当在世界里, 不动 gi_enter。
+            shot = gi_enter.raw_shot(a.serial)
+            lgood = sum(1 for fx, fy in gi_enter.HP_POINTS_WIDE
+                        for (r, g, b) in [gi_enter.pixel(shot, fx, fy)]
+                        if (g > 180 and 100 < r < 200 and b < 100) or (r > 220 and g < 130 and b < 130)) if shot else 0
+            lap = gi_enter.arrow_px(shot) if shot else 0.0
+            rec["enter"]["lenient"] = {"hp_good": lgood, "arrow_px": round(lap, 1)}
+            # in_world 检测对本号常双失手 (残血 50/912 细红条采样落空 + 白天小地图箭头冲淡), 但角色其实在世界。
+            # 不再硬门: 只要前台是游戏就继续抓 —— 真不在世界 (loading/login) 则 beauty pass 不渲染 → no_capture, 不产坏帧。
+            fg = gi_enter.focus(a.serial)
+            if shot and (lgood >= 2 or lap >= 15):
+                step(f"enter_world 漏判, 宽松兜底判在世界 (hp_good={lgood} arrow_px={lap:.0f})")
+            elif a.pkg in fg:
+                step(f"enter 检测不到在世界 (hp={lgood} arrow={lap:.0f}) 但前台是游戏, 仍尝试抓 (不在世界→no_capture)")
+            else:
+                raise RuntimeError(f"没进世界且前台不是游戏 ({fg[-80:]})")
+        time.sleep(a.settle)
+        gi_enter.save_png(a.serial, os.path.join(out, "shot.png"))
+        if a.batch > 1:
+            result = run_batch(a, dev, out, base, step, rec)
+            raise _BatchDone(result)
+        # 采前导航 (单帧/会话跨会话场景覆盖): 本会话新鲜进世界后移到不同机位再抓; 位置跨会话持久 → 累积覆盖
+        if a.pre_nav > 0 and not a.probe:
+            for k in range(a.pre_nav):
+                try:
+                    navigate_between(a.serial, LAND, a.nav_seed * 13 + k)
+                except Exception as e:
+                    step(f"采前导航异常: {e}")
+            time.sleep(2)
+            okl, hp, ap = lenient_in_world(a.serial)
+            rec["pre_nav"] = {"steps": a.pre_nav, "seed": a.nav_seed, "in_world": okl, "hp": hp, "arrow": ap}
+            step(f"采前导航 {a.pre_nav} 步完成 (hp={hp} arrow={ap}, 检测不到也继续抓)")
+        label = "replay_probe" if a.probe else "replay"
+        seg = f"{base}/{label}"
+        mover = Mover(a.serial, a.move) if a.move != "none" else None
+        if mover:
+            mover.__enter__()
+            time.sleep(2)
+        dev.shell(f"setprop debug.knobs.framedump_go {label}")
+        # beauty probe 等 beauty.json; 单 pass replay 等 replay.json; 其余探针等 summary.json。summary 出现=段已结束(兜底)。
+        want = "beauty.json" if (a.beauty and a.probe) else ("replay.json" if not a.probe else "summary.json")
+        beauty_inject = a.beauty and not a.probe
+        done, names = False, ""
+        for _ in range(a.n // 20 + 180):
+            names = dev.su(f"ls {seg} 2>/dev/null")
+            # beauty 注入: 读回文件 (f*_replay_*_a*) 一旦出现即算完成 (layer 的 replay.json 写入有时滞后)
+            if beauty_inject and "_replay_" in names:
+                done = True
+                time.sleep(3)
+                break
+            if want in names or "summary.json" in names or "refused.json" in names:
+                done = want in names
+                if done or (a.probe and "summary.json" in names):
+                    break
+            time.sleep(1)
+        # 探针: 多等一会儿让 summary 写完; 重放: replay.json 出了就停
+        time.sleep(2)
+        if mover:
+            mover.__exit__()
+        names = dev.su(f"ls {seg} 2>/dev/null")
+        allf = [x.strip() for x in names.split() if x.strip()]
+        rec["seg_files"] = len(allf)
+        sdir_out = os.path.join(out, label)
+        os.makedirs(sdir_out, exist_ok=True)
+        # 选择要拉的文件: 所有 json/csv + 所有 replay 输出; 参考帧(present/noui/depth)只取 replay 命中帧 + 兜底一帧, 避免整段几百个 raw
+        rep_frame = None
+        rj = [x for x in allf if x == "replay.json"]
+        if rj:
+            b = pull_bytes(a.serial, f"{seg}/replay.json", timeout=120)
+            if b:
+                open(os.path.join(sdir_out, "replay.json"), "wb").write(b)
+                try:
+                    rep_frame = json.load(open(os.path.join(sdir_out, "replay.json"))).get("frame")
+                except Exception:
+                    pass
+        want = [x for x in allf if x.endswith((".json", ".csv")) or "_replay_" in x]
+        ref_frames = set()
+        if rep_frame is not None:
+            ref_frames.add(f"f{int(rep_frame):010d}")
+        # 兜底: 段中间一帧的参考图
+        present = sorted(x for x in allf if re.match(r"f\d+\.raw$", x))
+        if present:
+            ref_frames.add(present[len(present) // 2][:11])
+        for x in allf:
+            if re.match(r"f\d+(_noui|_depth)?\.raw$", x) and x[:11] in ref_frames:
+                want.append(x)
+        pulled = []
+        for f in dict.fromkeys(want):
+            b = pull_bytes(a.serial, f"{seg}/{f}", timeout=600)
+            if b:
+                open(os.path.join(sdir_out, os.path.basename(f)), "wb").write(b)
+                pulled.append((f, len(b)))
+        rec["pulled"] = pulled
+        for jf in ("session.json", "summary.json", "replay.json", "beauty.json"):
+            p = os.path.join(sdir_out, jf)
+            if os.path.exists(p):
+                try:
+                    rec[jf.replace(".json", "")] = json.load(open(p))
+                except Exception as e:
+                    rec[jf] = f"parse_error: {e}"
+        # 从灰层 marker 读 replay 段 (recorded_cmds/done) —— 红魔 logcat 是空的, 不能靠它
+        marker = ""
+        for mf in sorted(__import__("glob").glob(os.path.join(sdir, "**", "output-*.raw"), recursive=True)):
+            try:
+                marker = open(mf, "rb").read().decode("utf-8", "replace")
+            except Exception:
+                pass
+        mm = re.search(r'"replay":\{[^{]*?"recorded_cmds":(\d+)[^{}]*(?:,"last":\{[^{}]*\})?\}', marker)
+        rec["replay_marker"] = mm.group(0)[:800] if mm else None
+        rec["recorded_cmds"] = int(mm.group(1)) if mm else None
+        last = re.search(r'"last":(\{[^{}]*\})', marker)
+        if last:
+            try:
+                rec["replay_last"] = json.loads(last.group(1))
+            except Exception:
+                rec["replay_last"] = last.group(1)
+        # 判成功
+        if a.beauty and a.probe:
+            bj = rec.get("beauty")
+            result = 0 if isinstance(bj, dict) and bj.get("beauty_probe") else 1
+            if isinstance(bj, dict):
+                step(f"beauty probe: gbuf_hits={bj.get('light_gbuf_hits')} taa_hits={bj.get('tone_taa_hits')} "
+                     f"taa_found={bj.get('taa_out', {}).get('found')} roles(gbuf/light/tone)="
+                     f"{bool(bj.get('gbuf'))}/{bool(bj.get('light'))}/{bool(bj.get('tone'))}")
+        elif a.probe:
+            result = 0 if (rec.get("recorded_cmds") or 0) > 0 else 1
+        else:
+            result = 0 if done and any("_replay_" in f for f, _ in pulled) else 1
+        step(f"{label}: done={done} pulled={len(pulled)} recorded_cmds={rec.get('recorded_cmds')} result={result}")
+    except _BatchDone as bd:
+        result = bd.result
+    except Exception as e:
+        rec["error"] = f"{type(e).__name__}: {e}"
+        step(rec["error"])
+        result = 1
+    finally:
+        if proc and proc.poll() is None:
+            ab.session_action(PF, sdir, "stop")
+        if proc:
+            try:
+                proc.wait(timeout=300)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                proc.wait(timeout=60)
+        dev.shell(f"am force-stop {a.pkg}")
+        dev.su(f"rm -rf {base}")
+        for k in re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M):
+            dev.shell(f"setprop {k} ''")
+        if a.fan and rec["before"].get("fan") in ("0", "1"):
+            dev.su(f"echo {rec['before']['fan']} > /sys/kernel/fan/fan_enable")
+    dev.shell("input keyevent KEYCODE_HOME")
+    if rec["before"]["wakefulness"] != "Awake":
+        dev.shell("input keyevent KEYCODE_SLEEP")
+    time.sleep(2)
+    layer_ok, info = ab.layer_absent(dev, a.pkg)
+    rec["restore"] = {"focus": gi_enter.focus(a.serial)[-160:], "wm_size": dev.shell("wm size").strip(),
+                      "layer_removed": layer_ok, "layer_info": info,
+                      "knobs_left": re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M),
+                      "output_dir_left": dev.su(f"ls {base} 2>/dev/null").strip(),
+                      "game_running": bool(dev.shell(f"pidof {a.pkg}").strip())}
+    if a.fan:
+        rec["restore"]["fan"] = dev.su("cat /sys/kernel/fan/fan_enable 2>/dev/null").strip()
+    rec["restore"]["ok"] = bool(layer_ok and not rec["restore"]["knobs_left"] and not rec["restore"]["output_dir_left"]
+                                and "Override" not in rec["restore"]["wm_size"] and not rec["restore"]["game_running"])
+    step("收尾完成")
+    print(json.dumps(rec["restore"], ensure_ascii=False))
+    # 批量/多会话/单帧: 设备已还原后, 在节点上逐帧 QC + 生成登记清单 (仅本地文件, 不碰设备)
+    _rdir = rec.get("sessions", {}).get("replay_dir") or rec.get("batch", {}).get("replay_dir")
+    if not _rdir:
+        _single = os.path.join(out, "replay")   # 单帧路径 label="replay"
+        if os.path.isdir(_single):
+            _rdir = _single
+    if a.qc and _rdir and os.path.isdir(_rdir) and any("_replay_" in f for f in os.listdir(_rdir)):
+        try:
+            import beauty_batch, glob as _glob, shutil as _shutil
+            rdir = _rdir
+            jobid = os.environ.get("PF_JOB_ID") or "SELF"
+            jobsub = "/".join(rdir.rstrip("/").split("/")[-2:])
+            # 写到 $PF_JOB_OUT/batch_qc (已知顶层路径, 便于 `pf-node out <job> batch_qc` 只下这一小块)
+            qc_out = os.path.join(os.environ.get("PF_JOB_OUT") or out, "batch_qc")
+            summary, _res_m, _ds_m = beauty_batch.qc_and_manifest(
+                rdir, qc_out, jobid, a.scene, a.result_id, a.dataset_name, a.version,
+                supersedes=(a.supersedes or None), expect_tiers=a.expect_tiers, mindiff=a.mindiff, jobsub=jobsub)
+            # 把最小档 tonemapped 拷进 batch_qc (跨帧覆盖去重用, 聚合时只下 batch_qc)
+            for sm in _glob.glob(os.path.join(rdir, "f*_replay_t_a0_*x540.raw"))[:1]:
+                _shutil.copy(sm, qc_out)
+            rec["batch_qc"] = summary["aggregate"]
+            step(f"批量 QC: 保留 {summary['aggregate']['frames_kept']}/{summary['aggregate']['frames_total']} 帧, "
+                 f"档 {summary['aggregate']['tiers']}, 通道 {summary['aggregate']['channels']}")
+        except Exception as e:
+            rec["batch_qc_error"] = f"{type(e).__name__}: {e}"
+            step(rec["batch_qc_error"])
+    json.dump(rec, open(os.path.join(out, "report.json"), "w"), ensure_ascii=False, indent=1)
+    if not rec["restore"]["ok"]:
+        return 2
+    return result
+
+
+if __name__ == "__main__":
+    sys.exit(main())
