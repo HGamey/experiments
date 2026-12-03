@@ -2,6 +2,7 @@
 """Capture the opaque forward pass of a single Megacity Metro flight with a leased device."""
 import argparse
 from array import array
+import csv
 import json
 import math
 import os
@@ -196,7 +197,17 @@ def capture(args, out):
                 w, h = map(int, name.split("_")[-1].split(".")[0].split("x"))
                 check_raw(local/name, w*h)
             if any(r["frame"] >= frame for r in report["frames"]): raise RuntimeError("frame did not advance")
-            report["frames"].append({"frame":frame, "pid":pid, "path":segment, "files":names})
+            entry = {"frame": frame, "pid": pid, "path": segment, "files": names}
+            # The swapchain can drop a busy readback slot. Only export an exact frame match.
+            with (local/"index.csv").open() as index:
+                present = next((row["file"] for row in csv.DictReader(index) if int(row["frame"]) == frame), "")
+            if present == f"f{frame:010d}.raw":
+                rgba = adb(serial, "exec-out", "su -c " + shlex.quote(f"cat {path}/{present}"), binary=True)
+                if len(rgba) == 2000*909*4:
+                    filename = f"f{frame:010d}_present_2000x909.rgba8"
+                    (local/filename).write_bytes(rgba)
+                    entry["source_present"] = filename
+            report["frames"].append(entry)
             print("captured", segment, frame, flush=True)
             root(f"rm -r {shlex.quote(path)}")
         if shell("pidof " + PACKAGE) != pid: raise RuntimeError("process changed at capture end")
