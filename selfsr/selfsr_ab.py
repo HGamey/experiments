@@ -115,7 +115,7 @@ def session_action(pf, out, action, params=None):
     code, rec = pf_json(pf, "gray-layer", "session-action", "--out", out, "--request", "-", "--json",
                         inp=json.dumps(req))
     for _ in range(300):
-        if code != 0 or rec.get("status") in ("completed", "failed", "rejected", "unknown"):
+        if code != 0 or rec.get("status") in ("completed", "failed", "rejected", "not_executed", "unknown"):
             break
         time.sleep(1)
         code, rec = pf_json(pf, "gray-layer", "session-status", "--out", out, "--request-id", rid, "--json")

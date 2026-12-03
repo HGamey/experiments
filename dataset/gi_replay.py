@@ -295,7 +295,7 @@ def run_human_play(a, dev, out, base, step, rec, cancelled):
                 play["captured"] += 1
             else:
                 item.update(status="skipped", reason="已到收尾时间")
-        except (ValueError, KeyError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        except (ValueError, TypeError, KeyError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
             item.update(status="cancelled" if cancelled.is_set() else "invalid", reason=str(exc))
         item["finished_at"] = time.time()
         step(f"{label} 电池 {item['battery_c']} °C，{item['status']}，"
@@ -480,6 +480,12 @@ def main():
     if rec["before"]["debug.vulkan.layers"] or rec["before"]["knobs"] or "Override" in rec["before"]["wm_size"]:
         step(f"手机上已有层/knobs/wm size 覆盖, 不动: {rec['before']}")
         return 1
+    fan_path = "/sys/kernel/fan/fan_enable"
+    if a.fan:
+        rec["before"]["fan"] = dev.su(f"cat {fan_path} 2>/dev/null").strip()
+        if a.human_play and rec["before"]["fan"] not in ("0", "1"):
+            step("无法读取风扇原状态，结束真人作业")
+            return 1
     base = f"/data/data/{a.pkg}/files/i3dump"
     proc, sdir = None, os.path.join(out, "session")
     if cancelled.is_set():
@@ -522,11 +528,9 @@ def main():
                 break
         if phase != "ready":
             raise RuntimeError(f"session not ready (phase={phase}, exit={proc.poll()})")
-        FAN = "/sys/kernel/fan/fan_enable"
         if a.fan:
-            rec["before"]["fan"] = dev.su(f"cat {FAN} 2>/dev/null").strip()
-            dev.su(f"echo 1 > {FAN}")
-            step(f"风扇: {rec['before'].get('fan')} -> {dev.su(f'cat {FAN} 2>/dev/null').strip()}")
+            dev.su(f"echo 1 > {fan_path}")
+            step(f"风扇: {rec['before'].get('fan')} -> {dev.su(f'cat {fan_path} 2>/dev/null').strip()}")
         if a.sessions > 0:   # 单帧/会话 × N: 自己做每次冷启动+进世界
             result = run_sessions(a, dev, out, base, step, rec)
             raise _BatchDone(result)
@@ -682,7 +686,11 @@ def main():
         result = 1
     finally:
         if proc and proc.poll() is None:
-            ab.session_action(PF, sdir, "stop")
+            if a.human_play and cancelled.is_set():
+                # The gray session handles SIGINT by restoring its own device state.
+                proc.send_signal(signal.SIGINT)
+            else:
+                ab.session_action(PF, sdir, "stop")
         if proc:
             try:
                 proc.wait(timeout=300)
@@ -691,23 +699,25 @@ def main():
                 proc.wait(timeout=60)
         dev.shell(f"am force-stop {a.pkg}")
         dev.su(f"rm -rf {base}")
-        for k in re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M):
-            dev.shell(f"setprop {k} ''")
+        active_knobs = re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M)
+        if active_knobs:
+            dev.shell("; ".join(f"setprop {shlex.quote(k)} ''" for k in active_knobs))
         if a.fan and rec["before"].get("fan") in ("0", "1"):
-            dev.su(f"echo {rec['before']['fan']} > /sys/kernel/fan/fan_enable")
+            dev.su(f"echo {rec['before']['fan']} > {fan_path}")
     if not a.human_play:
         dev.shell("input keyevent KEYCODE_HOME")
     if rec["before"]["wakefulness"] != "Awake":
         dev.shell("cmd power sleep" if a.human_play else "input keyevent KEYCODE_SLEEP")
-    time.sleep(2)
+    if not a.human_play or rec["before"]["wakefulness"] != "Awake":
+        time.sleep(2)
     layer_ok, info = ab.layer_absent(dev, a.pkg)
     rec["restore"] = {"focus": gi_enter.focus(a.serial)[-160:], "wm_size": dev.shell("wm size").strip(),
                       "layer_removed": layer_ok, "layer_info": info,
                       "knobs_left": re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M),
-                      "output_dir_left": dev.su(f"ls {base} 2>/dev/null").strip(),
+                      "output_dir_left": dev.su(f"ls -d {base} 2>/dev/null").strip(),
                       "game_running": bool(dev.shell(f"pidof {a.pkg}").strip())}
     if a.fan:
-        rec["restore"]["fan"] = dev.su("cat /sys/kernel/fan/fan_enable 2>/dev/null").strip()
+        rec["restore"]["fan"] = dev.su(f"cat {fan_path} 2>/dev/null").strip()
     rec["restore"]["ok"] = bool(layer_ok and not rec["restore"]["knobs_left"] and not rec["restore"]["output_dir_left"]
                                 and "Override" not in rec["restore"]["wm_size"] and not rec["restore"]["game_running"])
     if a.human_play:
