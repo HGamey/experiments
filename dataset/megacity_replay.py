@@ -101,6 +101,21 @@ def enter_flight(serial, refs, out):
     raise RuntimeError(f"unrecognized screen; no further input (scores={scores})")
 
 
+def pull_frame(serial, directory, local, names):
+    command = shlex.join(["tar", "-czf", "-", "-C", directory, *names])
+    with subprocess.Popen(["adb", "-s", serial, "exec-out", "su -c " + shlex.quote(command)],
+                          stdout=subprocess.PIPE, pass_fds=replay.lock_fds()) as source:
+        try:
+            subprocess.run(["tar", "-C", str(local), "-xzf", "-"], stdin=source.stdout,
+                           check=True, timeout=180)
+            if source.wait(timeout=15):
+                raise RuntimeError("device frame archive failed")
+        finally:
+            source.stdout.close()
+            if source.poll() is None:
+                source.kill()
+
+
 def check_raw(path, pixels):
     if path.stat().st_size != pixels*4:
         raise ValueError(f"{path.name}: wrong byte count")
@@ -192,7 +207,11 @@ def capture(args, out):
                 raise RuntimeError(f"{segment}: incomplete manifest {manifest}")
             local = out / segment
             local.mkdir()
-            replay.pull_replay_segment(serial, path, f"{frame:010d}", str(local), timeout=180)
+            swap_name = f"f{frame:010d}.raw"
+            members = [*names, "index.csv", "summary.json", "replay.json"]
+            if swap_name in files:
+                members.append(swap_name)
+            pull_frame(serial, path, local, members)
             for name in names:
                 w, h = map(int, name.split("_")[-1].split(".")[0].split("x"))
                 check_raw(local/name, w*h)
@@ -201,12 +220,14 @@ def capture(args, out):
             # The swapchain can drop a busy readback slot. Only export an exact frame match.
             with (local/"index.csv").open() as index:
                 present = next((row["file"] for row in csv.DictReader(index) if int(row["frame"]) == frame), "")
-            if present == f"f{frame:010d}.raw":
-                rgba = adb(serial, "exec-out", "su -c " + shlex.quote(f"cat {path}/{present}"), binary=True)
-                if len(rgba) == 2000*909*4:
+            swap = local/swap_name
+            if swap.exists():
+                if present == swap_name and swap.stat().st_size == 2000*909*4:
                     filename = f"f{frame:010d}_present_2000x909.rgba8"
-                    (local/filename).write_bytes(rgba)
+                    swap.rename(local/filename)
                     entry["source_present"] = filename
+                else:
+                    swap.unlink()
             report["frames"].append(entry)
             print("captured", segment, frame, flush=True)
             root(f"rm -r {shlex.quote(path)}")
