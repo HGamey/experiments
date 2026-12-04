@@ -19,6 +19,7 @@ import argparse
 import json
 import math
 import os
+import random
 import re
 import shlex
 import signal
@@ -75,6 +76,25 @@ def cam_turn(serial, size, frac):
     dx = int(frac * w_)
     subprocess.run(["adb", "-s", serial, "shell", f"input swipe {cx} {cy} {cx + dx} {cy} 700"],
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, pass_fds=lock_fds())
+
+
+def cam_pitch(serial, size, frac):
+    """竖直拖镜头改俯仰: frac>0 下拖。起点同 cam_turn 的空白区。"""
+    w_, h_ = size
+    cx, cy = int(sum(CAM_X) / 2 * w_), int(sum(CAM_Y) / 2 * h_)
+    subprocess.run(["adb", "-s", serial, "shell", f"input swipe {cx} {cy} {cx} {cy + int(frac * h_)} 500"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, pass_fds=lock_fds())
+
+
+def navigate_varied(serial, size, rng):
+    """按会话种子随机变机位: 重进游戏总回到同一出生点, 固定的一串走位会让每局拍到同一串机位。
+    净转镜头左右 4–35% 屏宽 (约 30–280°), 俯仰 ±18% 屏高, 一半的段再短跑 0.8–2 s (方向随机, <=2s 同 navigate_between)。"""
+    cam_turn(serial, size, rng.choice((-1, 1)) * rng.uniform(0.04, 0.35))
+    cam_pitch(serial, size, rng.uniform(-0.18, 0.18))
+    if rng.random() < 0.5:
+        with Mover(serial, "run", size, rng.randrange(360)):
+            time.sleep(rng.uniform(0.8, 2.0))
+    time.sleep(0.6)
 
 
 def navigate_between(serial, size, i):
@@ -313,8 +333,9 @@ def run_batch(a, dev, out, base, step, rec):
     等 replay.json 和 summary.json 确认读回与整段收尾。所有段的 _replay_ 文件拉到 out/replay/ (帧号不冲突)。"""
     from framedump_probe import temps
     serial = a.serial
-    bat = {"planned": a.batch, "gap_s": a.batch_gap, "scene": a.scene, "n": a.n, "nav": "cam_turn(0.10)+short_run",
-           "frames": []}
+    rng = random.Random(a.nav_seed) if a.nav_seed else None
+    bat = {"planned": a.batch, "gap_s": a.batch_gap, "scene": a.scene, "n": a.n,
+           "nav": f"varied(seed={a.nav_seed})" if rng else "cam_turn(0.10)+short_run", "frames": []}
     rec["batch"] = bat
     try:
         bat["temps_before"] = temps(dev, "before")
@@ -328,7 +349,7 @@ def run_batch(a, dev, out, base, step, rec):
     for i in range(a.batch):
         if i > 0:
             try:
-                navigate_between(serial, LAND, i)
+                navigate_varied(serial, LAND, rng) if rng else navigate_between(serial, LAND, i)
             except Exception as e:
                 step(f"nav b{i} 异常: {e}")
         time.sleep(1.5)
@@ -425,7 +446,7 @@ def main():
     ap.add_argument("--batch-gap", type=float, default=8.0, help="两次捕获之间的等待秒数 (让上一段写完 + 降温)")
     ap.add_argument("--sessions", type=int, default=0, help="单帧/会话 × N: 每次冷启动游戏→进世界→采前导航→抓 1 帧→强停 (规避多段 stall, 用已验证单帧路径)")
     ap.add_argument("--pre-nav", type=int, default=0, help="采前导航步数 (每步=净转镜头+偶尔短前冲, 变机位做跨帧覆盖)")
-    ap.add_argument("--nav-seed", type=int, default=0, help="采前导航的随机种子基数 (不同会话给不同机位)")
+    ap.add_argument("--nav-seed", type=int, default=0, help="采前导航的随机种子基数 (不同会话给不同机位); 批量时非 0 = 段间按此种子随机变机位")
     ap.add_argument("--fan", action="store_true", help="采集期间开红魔散热风扇 (/sys/kernel/fan/fan_enable), 收尾还原")
     ap.add_argument("--scene", default="", help="场景标签 (写进 report, 供登记归类)")
     ap.add_argument("--qc", action="store_true", help="批量: 收尾后在节点上逐帧 QC + 生成登记清单 (beauty_batch, 需 numpy/PIL)")
