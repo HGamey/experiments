@@ -273,17 +273,43 @@ def sha256_of(path):
     return h.hexdigest()
 
 
-def unreplayed_draws(replay_dir):
-    """{帧 -> 光照里没重放的 draw 数}。层只读游戏屏幕尺寸中间结果的光照 draw 不重放 (replay.json 里标 "replayed": false),
-    这一层光照就缺了, 帧不能要。"""
-    counts = {}
+def unreplayed_draws(manifest):
+    """光照里没重放的 draw 数 (各档取最多的)。层只读游戏屏幕尺寸中间结果的光照 draw 不重放 (replay.json 里标
+    "replayed": false), 这一层光照就缺了, 帧不能要。"""
+    return max((sum(draw.get("replayed") is False for draw in tier.get("light") or []) for tier in manifest.get("reads", [])),
+               default=0)
+
+
+def native_history(manifest):
+    """重放的光照和中间段 (reads[].light / reads[].between) 读到的游戏自己的屏幕尺寸图, 去重成 [(w, h, kind)]。
+    正常帧里这些都换成了本档的图; 剩下的是上一帧留下的历史 (时域 pass 读上一帧的光照等), 没有本档版本。
+    屏幕尺寸 = 游戏渲染区 (G-buffer 附件尺寸) 的 1、1/2、1/4、1/8; 贴图、阴影图这类固定尺寸的不算。"""
+    gbuffer = (manifest.get("passes") or {}).get("gbuffer") or []
+    if not gbuffer:
+        return []
+    aw, ah = gbuffer[0]["w"], gbuffer[0]["h"]
+    screen = {(aw // k, ah // k) for k in (1, 2, 4, 8)}
+    found = set()
+    for tier in manifest.get("reads", []):
+        draws = list(tier.get("light") or [])
+        for step in tier.get("between") or []:
+            draws += step.get("draws") or []
+        for draw in draws:
+            for read in draw.get("reads", []):
+                if read["kind"] in ("native", "other") and (read["w"], read["h"]) in screen:
+                    found.add((read["w"], read["h"], read["kind"]))
+    return sorted(found)
+
+
+def manifest_flags(replay_dir):
+    """{帧 -> 这一帧 replay.json 里质检要看的: unreplayed (没重放的光照 draw 数), native_history, tone_check (诊断段)}"""
+    flags = {}
     for path in glob.glob(os.path.join(replay_dir, "*replay.json")):
         with open(path) as f:
             manifest = json.loads(f.readline())
-        counts[f"{manifest['frame']:010d}"] = max(
-            (sum(draw.get("replayed") is False for draw in tier.get("light") or []) for tier in manifest.get("reads", [])),
-            default=0)
-    return counts
+        flags[f"{manifest['frame']:010d}"] = {"unreplayed": unreplayed_draws(manifest), "native_history": native_history(manifest),
+                                             "tone_check": bool((manifest.get("passes") or {}).get("tone_check"))}
+    return flags
 
 
 def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, version,
@@ -294,11 +320,19 @@ def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, ve
     fr_order = sorted(frames.keys(), key=lambda s: int(s))
     kept, per_frame, prev_small = [], [], None
     sharp_evidence = []
-    unreplayed = unreplayed_draws(replay_dir)
+    flags = manifest_flags(replay_dir)
     for fr in fr_order:
         keep, info, tone_rgb = qc_frame(fr, frames[fr], expect_tiers)
-        if unreplayed.get(fr):
-            info["reasons"].append(f"光照有 {unreplayed[fr]} 笔 draw 没重放 (replayed:false)")
+        flag = flags.get(fr, {})
+        if flag.get("unreplayed"):
+            info["reasons"].append(f"光照有 {flag['unreplayed']} 笔 draw 没重放 (replayed:false)")
+            keep = False
+        if flag.get("native_history"):
+            info["native_history"] = flag["native_history"]
+            info["reasons"].append(f"native_history: 光照读到游戏上一帧留下的原生图 {flag['native_history']}")
+            keep = False
+        if flag.get("tone_check"):
+            info["reasons"].append("诊断段: 原生档的 tonemap 读游戏自己的 TAA 输出")
             keep = False
         # 跨帧覆盖: 与上一保留帧比最小档
         if keep and tone_rgb:

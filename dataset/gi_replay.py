@@ -307,7 +307,7 @@ def beauty_frame_means(channels, heights):
 
 
 def capture_play_segment(a, dev, out, base, label, deadline, cancelled, seen):
-    from beauty_batch import group_frames
+    from beauty_batch import group_frames, native_history
     seg = f"{base}/{label}"
     dev.shell(f"setprop debug.knobs.framedump_go {label}")
     names = set()
@@ -346,7 +346,8 @@ def capture_play_segment(a, dev, out, base, label, deadline, cancelled, seen):
             byte_count = sum(os.path.getsize(os.path.join(staging, name)) for name in raw)
             os.rename(staging, os.path.join(out, label))
         seen.add(number)
-        return {"frame": number, "files": len(raw), "bytes": byte_count, "rgb_mean": means}
+        return {"frame": number, "files": len(raw), "bytes": byte_count, "rgb_mean": means,
+                "native_history": native_history(manifest)}
     finally:
         # The segment has finalized. Keep phone storage bounded during long play sessions.
         dev.su(f"rm -rf {seg}")
@@ -406,6 +407,14 @@ def run_human_play(a, dev, out, base, step, rec, cancelled):
     return 130 if cancelled.is_set() else int(not play["captured"])
 
 
+def tone_check_identical(dev, seg, raws):
+    """诊断段: 原生档我们的成品 (t) 和游戏自己的成品 (T) 在设备上比 md5。"""
+    game = next(x for x in raws if "_replay_T_a0_" in x)
+    ours = game.replace("_replay_T_a0_", "_replay_t_a0_")
+    sums = dict(reversed(line.split()) for line in dev.su(f"cd {seg} && md5sum {game} {ours}").splitlines() if line.strip())
+    return ours in sums and sums.get(game) == sums[ours]
+
+
 BATCH_COOL_S = 300   # 批量里电池超过 --max-battery-c 时原地等降温的最长秒数, 等不下来就停批
 
 
@@ -455,6 +464,9 @@ def run_batch(a, dev, out, base, step, rec):
             break
         label = f"b{i}"
         seg = f"{base}/{label}"
+        tone_check = i < a.tone_check
+        if a.tone_check:   # 层每段开始时读这个开关
+            dev.shell(f"setprop debug.knobs.framedump_beauty_tone_check {int(tone_check)}")
         dev.shell(f"setprop debug.knobs.framedump_go {label}")
         triggered = time.monotonic()
         names = []
@@ -492,6 +504,13 @@ def run_batch(a, dev, out, base, step, rec):
             break
         captured.append((label, frame))
         step(f"{label}: 帧 {frame}, {len(rf)} 个读回文件, 段已收尾 ({ready_s}s)")
+        if tone_check:
+            same = tone_check_identical(dev, seg, rf)
+            bat["frames"][-1]["tone_check"] = same
+            step(f"{label}: 诊断段, 原生档 tonemap 读游戏的 TAA 输出, 和游戏成品{'逐字节相同' if same else '不一致'}")
+            if not same:
+                bat["stopped"] = f"tone_check_differs@{label}"
+                break
     sdir_out = os.path.join(out, "replay")
     os.makedirs(sdir_out, exist_ok=True)
     for label, frame in captured:
@@ -542,6 +561,9 @@ def main():
     ap.add_argument("--enter-timeout", type=int, default=900, help="进世界超时秒数")
     ap.add_argument("--batch", type=int, default=1, help="一次会话抓多少帧 (每帧一个 framedump_go 段, 段间导航变机位; 1=原单帧)")
     ap.add_argument("--batch-gap", type=float, default=8.0, help="两次捕获之间的等待秒数 (让上一段写完 + 降温)")
+    ap.add_argument("--tone-check", type=int, default=0,
+                    help="批量: 前 N 段是诊断段 (层加游戏渲染尺寸那一档, 那一档的 tonemap 读游戏自己的 TAA 输出), 段后在设备上比"
+                         "我们的成品和游戏的成品, 不是逐字节相同就停批; 这几段质检不收")
     ap.add_argument("--sessions", type=int, default=0, help="单帧/会话 × N: 每次冷启动游戏→进世界→采前导航→抓 1 帧→强停 (规避多段 stall, 用已验证单帧路径)")
     ap.add_argument("--pre-nav", type=int, default=0, help="采前导航步数 (每步=净转镜头+偶尔短前冲, 变机位做跨帧覆盖)")
     ap.add_argument("--nav-seed", type=int, default=0, help="采前导航的随机种子基数 (不同会话给不同机位); 批量时非 0 = 段间按此种子随机变机位")
