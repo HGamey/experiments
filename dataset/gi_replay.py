@@ -516,6 +516,8 @@ def main():
     ap.add_argument("--so", required=True, help="新层 (本机文件)")
     ap.add_argument("--sig", default="fmt43:1", help="目标 pass 匹配 (默认 fmt43:1 = 主不透明 pass 的唯一全尺寸特征, 对 sig 轮换稳健)")
     ap.add_argument("--heights", default="540,720,1080,1440")
+    ap.add_argument("--knob", action="append", default=[], metavar="名=值",
+                    help="另设一个 debug.knobs.<名> 属性 (层的诊断开关, 可重复); 收尾时和其余 debug.knobs.* 一起清掉")
     ap.add_argument("--atts", default="", help="要读回的附件下标 CSV (空=自动: 第0颜色+深度)")
     ap.add_argument("--att-rule", help="framedump_att 规则 (取 sigs_seen + 参考图)")
     ap.add_argument("--probe", action="store_true", help="只读探针: 录命令流并汇总, 不注入")
@@ -614,6 +616,9 @@ def main():
             props["debug.knobs.framedump_replay_atts"] = a.atts
         if a.att_rule:
             props["debug.knobs.framedump_att"] = a.att_rule
+        for item in a.knob:
+            name, value = item.split("=", 1)
+            props[f"debug.knobs.{name}"] = value
         dev.shell("; ".join(f"setprop {k} {shlex.quote(v)}" for k, v in props.items()))
         rec["props"] = props
         # 多会话 (--sessions) 每次冷启动进世界 ~2-3 分钟, 灰层会话上限要够长; 否则默认 1800s
