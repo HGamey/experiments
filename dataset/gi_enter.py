@@ -87,8 +87,10 @@ def focus(serial):
     return out.strip()
 
 
-def enter_world(serial, pkg, cold=True, timeout=900, tap_every=6.0, first_tap_after=20.0, log=print, fail_png=None, relaunch=2, cancelled=None):
-    """冷启动 (cold) 或接着当前画面进世界。返回 (ok, 秒数, 点了几下)。连续两次看到血条才算进了。"""
+def enter_world(serial, pkg, cold=True, timeout=900, tap_every=6.0, first_tap_after=20.0, log=print, fail_png=None, relaunch=2, cancelled=None,
+                door_png=None):
+    """冷启动 (cold) 或接着当前画面进世界。返回 (ok, 秒数, 点了几下)。连续两次看到血条才算进了。
+    door_png: 第一次点屏幕前存一张截图 (门口/检查更新页, 左下角是客户端资源版本串)。"""
     sh = lambda c: subprocess.run(["adb", "-s", serial, "shell", c], capture_output=True, text=True, timeout=60,
                                   pass_fds=_lock_fds()).stdout
     launch = lambda: sh(f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1")
@@ -132,6 +134,8 @@ def enter_world(serial, pkg, cold=True, timeout=900, tap_every=6.0, first_tap_af
         seen = 0
         if time.time() - t0 >= first_tap_after and time.time() - last_tap >= tap_every and shot:
             w, h, _ = shot
+            if door_png and not taps:
+                save_png(serial, door_png)
             sh(f"input tap {w // 2} {h // 2}")
             taps += 1
             last_tap = time.time()

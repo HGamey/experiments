@@ -560,7 +560,8 @@ def main():
             rec["session_pid"] = dev.shell(f"pidof {a.pkg}").strip()
         ok, secs, taps = gi_enter.enter_world(a.serial, a.pkg, cold=False, timeout=a.enter_timeout, log=step,
                                               relaunch=0 if a.batch > 1 or a.human_play else 2, cancelled=cancelled,
-                                              fail_png=os.path.join(out, "enter_fail.png"))
+                                              fail_png=os.path.join(out, "enter_fail.png"),
+                                              door_png=os.path.join(out, "door.png"))
         rec["enter"] = {"ok": ok, "seconds": secs, "taps": taps}
         if cancelled.is_set():
             raise _BatchDone(130)
