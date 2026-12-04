@@ -119,10 +119,10 @@ def touchscreen(serial):
     raise RuntimeError("找不到多点触控的触摸屏 (getevent -lp 里没有 ABS_MT_POSITION_X/Y)")
 
 
-def pinch_out(serial, times, frames=30, spread=(0.05, 0.22)):
-    """双指张开把镜头拉近人物, 做 times 次 (原神手机版只能双指缩放镜头, 单指 swipe 做不到)。
-    root 往触摸屏直接写多点触控事件 (MT 协议 B, 两个 slot): 两指从屏幕中心沿横屏的横向反向分开, 各从 spread[0]
-    到 spread[1] 屏宽。屏幕中心在竖屏原始坐标里也是中心, 横屏的横向是原始 Y 轴, 所以不管横屏方向是 1 还是 3 都一样。
+def pinch(serial, times, spread, frames=30):
+    """双指缩放镜头 times 次 (原神手机版只能双指缩放, 单指 swipe 做不到): 两指以屏幕中心对称, 各从 spread[0] 到
+    spread[1] 屏宽 (变大=张开=拉近, 变小=捏合=推远)。root 往触摸屏直接写多点触控事件 (MT 协议 B, 两个 slot)。
+    屏幕中心在竖屏原始坐标里也是中心, 横屏的横向是原始 Y 轴, 所以不管横屏方向是 1 还是 3 都一样。
     事件按帧在本机排好推上手机, 每帧一次 dd 写进 /dev/input/eventX, 帧间 16 ms, 手势是连续的。"""
     node, max_x, max_y, has = touchscreen(serial)
     cx, cy = max_x // 2, max_y // 2
@@ -159,6 +159,21 @@ def pinch_out(serial, times, frames=30, spread=(0.05, 0.22)):
     subprocess.run(["adb", "-s", serial, "shell", f"su -c {shlex.quote(script)}"], check=True, stdout=subprocess.DEVNULL,
                    timeout=60 + times * 5, pass_fds=lock_fds())
     return {"device": node, "max": [max_x, max_y], "gestures": times, "frames": frames, "spread": list(spread), **has}
+
+
+ZOOM_FAR, ZOOM_STEP = (0.22, 0.05), (0.10, 0.13)
+
+
+def zoom_in(serial, steps, out):
+    """先捏合两次把镜头推到最远 (起点和上一局留下的镜头距离无关), 再张开 steps 小步拉近; 每步后存 zoom_<k>.png。"""
+    info = pinch(serial, 2, ZOOM_FAR)
+    time.sleep(1)
+    gi_enter.save_png(serial, os.path.join(out, "zoom_0.png"))
+    for k in range(1, steps + 1):
+        pinch(serial, 1, ZOOM_STEP)
+        time.sleep(1)
+        gi_enter.save_png(serial, os.path.join(out, f"zoom_{k}.png"))
+    return {**info, "gestures": None, "spread": None, "far": list(ZOOM_FAR), "step": list(ZOOM_STEP), "steps": steps}
 
 
 def navigate_between(serial, size, i):
@@ -513,7 +528,7 @@ def main():
     ap.add_argument("--nav-seed", type=int, default=0, help="采前导航的随机种子基数 (不同会话给不同机位); 批量时非 0 = 段间按此种子随机变机位")
     ap.add_argument("--nav-run-prob", type=float, default=0.4,
                     help="随机变机位时每段短跑的概率 (0=只转镜头和俯仰, 人物站在崖边等不宜跑的地方用)")
-    ap.add_argument("--zoom-in", type=int, default=0, help="进世界后、采集前双指张开拉近镜头的次数 (人物放大; 0=不动镜头)")
+    ap.add_argument("--zoom-in", type=int, default=0, help="进世界后、采集前先把镜头推到最远, 再双指张开拉近这么多小步 (人物放大; 0=不动镜头)")
     ap.add_argument("--fan", action="store_true", help="采集期间开红魔散热风扇 (/sys/kernel/fan/fan_enable), 收尾还原")
     ap.add_argument("--scene", default="", help="场景标签 (写进 report, 供登记归类)")
     ap.add_argument("--qc", action="store_true", help="批量: 收尾后在节点上逐帧 QC + 生成登记清单 (beauty_batch, 需 numpy/PIL)")
@@ -656,8 +671,8 @@ def main():
                 raise RuntimeError(f"没进世界且前台不是游戏 ({fg[-80:]})")
         time.sleep(a.settle)
         if a.zoom_in > 0:
-            rec["zoom_in"] = pinch_out(a.serial, a.zoom_in)
-            step(f"双指张开拉近镜头 {a.zoom_in} 次 ({rec['zoom_in']['device']})")
+            rec["zoom_in"] = zoom_in(a.serial, a.zoom_in, out)
+            step(f"镜头先推到最远, 再双指张开拉近 {a.zoom_in} 步 ({rec['zoom_in']['device']})")
             time.sleep(2)
         gi_enter.save_png(a.serial, os.path.join(out, "shot.png"))
         if a.batch > 1:
