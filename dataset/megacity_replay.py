@@ -192,6 +192,22 @@ def preview_grid(path, width, height, channel):
     return values
 
 
+def best_grid_offset(reference, observed, channel):
+    """Search translations of one grid cell in either dimension using the common interior."""
+    def plane(grid):
+        if channel == "depth":
+            return grid
+        return [(r + 2*g + b)/4 for r,g,b in zip(grid[::3],grid[1::3],grid[2::3])]
+    a, b = plane(reference), plane(observed)
+    stride = 128
+    offsets = [(0, 0)] + [(x,y) for x in (-1,0,1) for y in (-1,0,1) if x or y]
+    interior = [y*stride+x for y in range(1,57) for x in range(1,127)]
+    def error(offset):
+        shift = offset[1]*stride+offset[0]
+        return sum(abs(a[pos]-b[pos+shift]) for pos in interior)
+    return min(offsets, key=error)
+
+
 def capture_burst(args, out, base, root, shell, report, heights, atts, stop_rendering):
     count = args.burst or args.baseline_presents
     label = "burst" if args.burst else "baseline"
@@ -264,20 +280,27 @@ def capture_burst(args, out, base, root, shell, report, heights, atts, stop_rend
             grids[(h,channel)]=grid
             checks[name]={"bytes":w*h*4,"sha256":sha.hexdigest()}
             raw_bytes+=w*h*4
-        differences={}; alignment={}
+        differences={}; alignment={}; offsets={}
         for (h,c),g in grids.items():
             if h!=min(heights) and c!="present":
                 ref=grids[min(heights),c]
                 mse=statistics.mean((a-b)**2 for a,b in zip(ref,g))
                 peak=1 if c=="depth" else 255
                 alignment[f"{h}_{c}_rmse"]=math.sqrt(mse)/peak
+                offsets[f"{h}_{c}"]=best_grid_offset(ref,g,c)
             elif (h,c) in previous:
                 differences[c]=statistics.mean(abs(a-b) for a,b in zip(g,previous[h,c]))
         previous=grids
         report["frames"].append({"frame":frame,"present_ns":timestamp,"interval_ns":delta,"files":checks,
-                                 "adjacent_mae":differences,"cross_tier_normalized_rmse":alignment})
+                                 "adjacent_mae":differences,"cross_tier_normalized_rmse":alignment,
+                                 "best_grid_offset_xy":offsets})
         print("verified",label,i+1,"/",count,"frame",frame,flush=True)
     report["raw_bytes"]=raw_bytes
+    if args.burst:
+        replay_bytes=sum(meta["bytes"] for frame in report["frames"] for name,meta in frame["files"].items()
+                         if "_replay_" in name)
+        if summary["replay_frames_written"]!=count or summary["replay_bytes_written"]!=replay_bytes:
+            raise ValueError("writer totals differ from verified replay files")
 
 
 def capture(args, out):
