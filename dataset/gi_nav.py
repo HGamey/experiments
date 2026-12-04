@@ -39,7 +39,7 @@ STICK_R = 0.13              # 推杆半径, 按画面高度的比例
 CAM = (0.56, 0.40)          # 拖镜头起点: 队伍栏左侧、技能区上方的空白
 SPRINT = (0.922, 0.861)     # 冲刺键 (按住持续冲刺, 耗体力)
 JUMP = (0.922, 0.653)       # 跳跃键
-MINIMAP = (0.109, 0.144)    # 小地图圆心; 点它打开大地图
+MINIMAP = gi_enter.MINIMAP_C # 小地图圆心 (角色箭头所在); 点它打开大地图
 SLOT_STICK, SLOT_CAM, SLOT_BTN = 7, 8, 9   # 用高位槽, 不和真实触摸 (0 起) 撞
 SLOT_TAP = 6
 
@@ -178,7 +178,8 @@ class Touch:
 
 def minimap(shot):
     """读小地图 (北朝上): 角色箭头朝向 heading (度, 0 北 90 东) 和任务标记 (黄色菱形) 的方位 / 距离 (按小地图半径归一)。
-    shot = gi_enter.raw_shot()。箭头是带后缘缺口的青色三角, 离重心最远的几个点是箭尖。读不到的字段为 None。"""
+    shot = gi_enter.raw_shot()。箭头近似等边三角形, 后缘中间 (两翼夹的一截尾巴) 最亮 (G≈250, 前部≈220):
+    从亮处的重心指向整个箭头的重心就是箭尖方向 (离重心最远的点常落在翼上, 不能当箭尖)。读不到的字段为 None。"""
     if not shot:
         return {"heading": None, "quest_bearing": None, "quest_dist": None}
     w, h, _ = shot
@@ -186,19 +187,19 @@ def minimap(shot):
     cx, cy = MINIMAP[0] * W, MINIMAP[1] * H
     out = {"heading": None, "arrow_px": 0, "quest_bearing": None, "quest_dist": None, "quest_px": 0}
     ra = 0.03 * H
-    pts = []
+    green = {}
     for y in range(int(cy - ra), int(cy + ra)):
         for x in range(int(cx - ra), int(cx + ra)):
             r, g, b = gi_enter.pixel(shot, x / (W - 1), y / (H - 1))
             if r < 80 and g > 180 and b > 225:          # 箭头是饱和的纯青 (0,230,255); 白天背后的海和天 r 都 > 80
-                pts.append((x, y))
-    pts = _component(pts, (int(cx), int(cy)))
+                green[x, y] = g
+    pts = _component(list(green), (int(cx), int(cy)))
     out["arrow_px"] = len(pts)
-    if len(pts) >= 0.1 * ra * ra:
+    back = [p for p in pts if green[p] >= 245]
+    if len(pts) >= 0.1 * ra * ra and back:
         mx, my = sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts)
-        far = sorted(pts, key=lambda p: (p[0] - mx) ** 2 + (p[1] - my) ** 2)[-5:]
-        tx, ty = sum(p[0] for p in far) / 5, sum(p[1] for p in far) / 5
-        out["heading"] = round(math.degrees(math.atan2(tx - mx, -(ty - my))) % 360, 1)
+        bx, by = sum(p[0] for p in back) / len(back), sum(p[1] for p in back) / len(back)
+        out["heading"] = round(math.degrees(math.atan2(mx - bx, -(my - by))) % 360, 1)
     rq, step = 0.125 * H, max(1, int(H / 540))
     ye = []
     for y in range(int(cy - rq), int(cy + rq), step):

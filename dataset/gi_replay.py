@@ -409,7 +409,8 @@ def run_human_play(a, dev, out, base, step, rec, cancelled):
 def run_batch(a, dev, out, base, step, rec):
     """一次会话抓 a.batch 帧: 每帧一个 framedump_go 段 (灰层 start_session 每段 rp_arm 重置 beauty 捕获状态),
     段间导航变机位。只抓命中的第一帧/段 (防发热), 段间留白让上一段写完 + 降温。
-    等 replay.json 和 summary.json 确认读回与整段收尾。所有段的 _replay_ 文件拉到 out/replay/ (帧号不冲突)。"""
+    等 replay.json 和 summary.json 确认读回与整段收尾。所有段的 _replay_ 文件拉到 out/replay/ (帧号不冲突)。
+    某段未命中就记进 report (batch.missed) 接着采下一段; 一段都没出文件才算失败。"""
     from framedump_probe import temps
     serial = a.serial
     rng = random.Random(a.nav_seed) if a.nav_seed else None
@@ -424,8 +425,11 @@ def run_batch(a, dev, out, base, step, rec):
         return dev.shell(f"pidof {a.pkg}").strip()
 
     bat["pid_start"] = game_pid()
+    bat["missed"] = []
     captured = []
     for i in range(a.batch):
+        if i > 0:
+            time.sleep(a.batch_gap)
         if i > 0 or rng:   # 随机走位从第一段前就走: 每局出生点相同, 原地第一帧各局都一样
             try:
                 navigate_varied(serial, LAND, rng, a.nav_run_prob) if rng else navigate_between(serial, LAND, i)
@@ -463,9 +467,10 @@ def run_batch(a, dev, out, base, step, rec):
                     except Exception:
                         diag[fn] = b.decode("utf-8", "replace")[:300]
             ls = dev.su(f"ls {seg} 2>/dev/null").split()
-            step(f"b{i}: 未命中/未读回 ({seg}); 段文件={ls[:8]} diag_keys={list(diag)}")
+            step(f"b{i}: 未命中/未读回 ({seg}); 段文件={ls[:8]} diag_keys={list(diag)}, 接着采下一段")
             bat["frames"].append({"label": label, "frame": None, "nfiles": 0, "seg_ls": ls[:12], "diag": diag})
-            break
+            bat["missed"].append(label)
+            continue
         pid = game_pid()
         bat["frames"].append({"label": label, "frame": frame, "nfiles": len(rf),
                               "pid": pid, "ready_s": ready_s})
@@ -474,8 +479,6 @@ def run_batch(a, dev, out, base, step, rec):
             break
         captured.append((label, frame))
         step(f"{label}: 帧 {frame}, {len(rf)} 个读回文件, 段已收尾 ({ready_s}s)")
-        if i + 1 < a.batch:
-            time.sleep(a.batch_gap)
     sdir_out = os.path.join(out, "replay")
     os.makedirs(sdir_out, exist_ok=True)
     for label, frame in captured:
@@ -490,19 +493,20 @@ def run_batch(a, dev, out, base, step, rec):
         bat["temps_after"] = temps(dev, "after")
     except Exception as e:
         bat["temps_after"] = f"err: {e}"
-    step(f"批量: 采 {len(captured)} 帧, 拉 {len(pulled)} raw, {bytes_total / 1e6:.0f} MB")
+    step(f"批量: 采 {len(captured)} 帧, 拉 {len(pulled)} raw, {bytes_total / 1e6:.0f} MB, 未命中 {bat['missed']}")
     bat["pid_end"] = game_pid()
     if a.beauty and a.beauty_stage == "full" and not a.probe:
         from beauty_batch import group_frames
         frames = group_frames(sdir_out)
         heights = sorted(map(int, a.heights.split(",")))
-        for record in bat["frames"]:
+        kept = {label for label, _ in captured}
+        for record in (r for r in bat["frames"] if r["label"] in kept):
             try:
                 record["rgb_mean"] = beauty_frame_means(frames.get(record["frame"], {}), heights)
             except ValueError as exc:
                 step(f"{record['label']}: {exc}")
                 return 1
-    return 0 if len(set(f for _, f in captured)) == a.batch and bat["pid_end"] == bat["pid_start"] else 1
+    return 0 if captured else 1
 
 
 def main():
