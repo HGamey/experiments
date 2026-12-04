@@ -406,9 +406,13 @@ def run_human_play(a, dev, out, base, step, rec, cancelled):
     return 130 if cancelled.is_set() else int(not play["captured"])
 
 
+BATCH_COOL_S = 300   # 批量里电池超过 --max-battery-c 时原地等降温的最长秒数, 等不下来就停批
+
+
 def run_batch(a, dev, out, base, step, rec):
     """一次会话抓 a.batch 帧: 每帧一个 framedump_go 段 (灰层 start_session 每段 rp_arm 重置 beauty 捕获状态),
     段间导航变机位。只抓命中的第一帧/段 (防发热), 段间留白让上一段写完 + 降温。
+    每段采之前看电池: 超过 --max-battery-c 就原地等降温 (最多 BATCH_COOL_S 秒), 还降不下来就停批。
     等 replay.json 和 summary.json 确认读回与整段收尾。所有段的 _replay_ 文件拉到 out/replay/ (帧号不冲突)。
     某段未命中就记进 report (batch.missed) 接着采下一段; 一段都没出文件才算失败。"""
     from framedump_probe import temps
@@ -430,6 +434,14 @@ def run_batch(a, dev, out, base, step, rec):
     for i in range(a.batch):
         if i > 0:
             time.sleep(a.batch_gap)
+        battery = ab.batt_temp_c(dev)
+        if battery is None or battery > a.max_battery_c:
+            step(f"b{i}: 电池 {battery} °C，超过 {a.max_battery_c:g} °C，等降温 (最多 {BATCH_COOL_S} 秒)")
+            battery = ab.wait_batt_temp(dev, a.max_battery_c, rising=False, max_s=BATCH_COOL_S)
+        if battery is None or battery > a.max_battery_c:
+            step(f"b{i}: 电池 {battery} °C，停止批量 (已采 {len(captured)})")
+            bat["stopped"] = f"battery@b{i} {battery}"
+            break
         if i > 0 or rng:   # 随机走位从第一段前就走: 每局出生点相同, 原地第一帧各局都一样
             try:
                 navigate_varied(serial, LAND, rng, a.nav_run_prob) if rng else navigate_between(serial, LAND, i)
@@ -468,11 +480,12 @@ def run_batch(a, dev, out, base, step, rec):
                         diag[fn] = b.decode("utf-8", "replace")[:300]
             ls = dev.su(f"ls {seg} 2>/dev/null").split()
             step(f"b{i}: 未命中/未读回 ({seg}); 段文件={ls[:8]} diag_keys={list(diag)}, 接着采下一段")
-            bat["frames"].append({"label": label, "frame": None, "nfiles": 0, "seg_ls": ls[:12], "diag": diag})
+            bat["frames"].append({"label": label, "frame": None, "nfiles": 0, "battery_c": battery, "seg_ls": ls[:12],
+                                  "diag": diag})
             bat["missed"].append(label)
             continue
         pid = game_pid()
-        bat["frames"].append({"label": label, "frame": frame, "nfiles": len(rf),
+        bat["frames"].append({"label": label, "frame": frame, "nfiles": len(rf), "battery_c": battery,
                               "pid": pid, "ready_s": ready_s})
         if not pid or pid != bat["pid_start"] or pid != rec["session_pid"]:
             step(f"{label}: 游戏进程发生变化")
