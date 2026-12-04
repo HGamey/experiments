@@ -347,7 +347,7 @@ def run_batch(a, dev, out, base, step, rec):
     bat["pid_start"] = game_pid()
     captured = []
     for i in range(a.batch):
-        if i > 0:
+        if i > 0 or rng:   # 随机走位从第一段前就走: 每局出生点相同, 原地第一帧各局都一样
             try:
                 navigate_varied(serial, LAND, rng) if rng else navigate_between(serial, LAND, i)
             except Exception as e:
