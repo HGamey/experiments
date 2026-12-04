@@ -180,6 +180,29 @@ CHAN_FMT = {"tonemapped": TONE_FMT, "depth": DEPTH_FMT, "lit_hdr": LIT_FMT, "alb
 EXPECT_BYTES = {"tonemapped": 4, "depth": 4, "lit_hdr": 4, "albedo": 4}   # 每像素字节
 
 
+NATIVE_SHARE = 0.5   # 光照和成品的原生比值至少要有物体本色的一半
+
+
+def lap_var(rgb):
+    g = rgb.astype(np.float64) @ [0.299, 0.587, 0.114]
+    return float((4 * g[1:-1, 1:-1] - g[:-2, 1:-1] - g[2:, 1:-1] - g[1:-1, :-2] - g[1:-1, 2:]).var())
+
+
+def native_ratios(chans, lo, hi):
+    """逐通道: 最高档对最低档双三次放大到同尺寸的 Laplacian 方差比。按档原生画的通道和物体本色同一量级 (1440 对 540 约 11–19);
+    层把光照 pass 的 G-buffer 换成本档图像那一步没生效时, 光照是从游戏原生分辨率重采样的, 光照和成品只有 1–3。"""
+    decode = {"albedo": decode_rgba8, "lit_hdr": lambda raw, w, h: tonemap_png(decode_lit(raw, w, h)), "tonemapped": decode_rgba8}
+    ratios = {}
+    for chan, fn in decode.items():
+        paths = chans.get(chan, {})
+        if lo in paths and hi in paths:
+            top = fn(open(paths[hi], "rb").read(), *hi)
+            low = np.ascontiguousarray(fn(open(paths[lo], "rb").read(), *lo))
+            up = np.asarray(Image.fromarray(low).resize(hi, Image.BICUBIC))
+            ratios[chan] = round(lap_var(top) / max(lap_var(up), 1e-9), 2)
+    return ratios
+
+
 def qc_frame(fr, chans, expect_tiers):
     """单帧 QC。返回 (keep: bool, info: dict, tone_tiers: {(w,h)->rgb} 用于跨帧比较/抽检)。"""
     info = {"frame": f"f{fr}", "reasons": []}
@@ -233,6 +256,11 @@ def qc_frame(fr, chans, expect_tiers):
     for a in al:
         if a["psnr_db"] < 20 or a["edge_corr"] < 0.4:
             info["reasons"].append(f"对齐差 {a['to']} psnr={a['psnr_db']} edge={a['edge_corr']}")
+    # 4) 逐通道原生性 (旧的「原生比 540 放大更锐」查不出从游戏原生分辨率重采样的光照)
+    ratios = info["native_lap_ratio"] = native_ratios(chans, tiers[0], tiers[-1])
+    shaded = [ratios[c] for c in ("lit_hdr", "tonemapped") if c in ratios]
+    if "albedo" in ratios and shaded and min(shaded) < NATIVE_SHARE * ratios["albedo"]:
+        info["reasons"].append(f"光照/成品不是按档原生 (Laplacian 方差比 {ratios}, 低于物体本色的 {NATIVE_SHARE:g})")
     keep = not info["reasons"]
     return keep, info, tone_rgb
 
