@@ -23,6 +23,7 @@ import random
 import re
 import shlex
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -96,6 +97,68 @@ def navigate_varied(serial, size, rng, run_prob=0.4):
         with Mover(serial, "run", size, rng.randrange(360)):
             time.sleep(rng.uniform(0.6, 1.4))
     time.sleep(0.6)
+
+
+TOUCH_EVENT = struct.Struct("<qqHHi")   # arm64 input_event: timeval (内核写入时忽略), type, code, value
+EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
+BTN_TOUCH, BTN_TOOL_FINGER = 0x14A, 0x145
+ABS_MT_SLOT, ABS_MT_TOUCH_MAJOR, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_TRACKING_ID, ABS_MT_PRESSURE = 0x2F, 0x30, 0x35, 0x36, 0x39, 0x3A
+
+
+def touchscreen(serial):
+    """getevent -lp 里报 ABS_MT_POSITION_X/Y 的设备: (节点, X 最大值, Y 最大值, 是否报压力/接触面积/手指工具)。"""
+    text = subprocess.run(["adb", "-s", serial, "shell", "getevent -lp"], capture_output=True, text=True, timeout=30,
+                          pass_fds=lock_fds()).stdout
+    for block in re.split(r"(?=add device \d+:)", text):
+        node = re.search(r"add device \d+:\s*(/dev/input/event\d+)", block)
+        x = re.search(r"ABS_MT_POSITION_X\s*:.*?max (\d+)", block)
+        y = re.search(r"ABS_MT_POSITION_Y\s*:.*?max (\d+)", block)
+        if node and x and y:
+            return (node.group(1), int(x.group(1)), int(y.group(1)),
+                    {"pressure": "ABS_MT_PRESSURE" in block, "major": "ABS_MT_TOUCH_MAJOR" in block, "tool": "BTN_TOOL_FINGER" in block})
+    raise RuntimeError("找不到多点触控的触摸屏 (getevent -lp 里没有 ABS_MT_POSITION_X/Y)")
+
+
+def pinch_out(serial, times, frames=30, spread=(0.05, 0.22)):
+    """双指张开把镜头拉近人物, 做 times 次 (原神手机版只能双指缩放镜头, 单指 swipe 做不到)。
+    root 往触摸屏直接写多点触控事件 (MT 协议 B, 两个 slot): 两指从屏幕中心沿横屏的横向反向分开, 各从 spread[0]
+    到 spread[1] 屏宽。屏幕中心在竖屏原始坐标里也是中心, 横屏的横向是原始 Y 轴, 所以不管横屏方向是 1 还是 3 都一样。
+    事件按帧在本机排好推上手机, 每帧一次 dd 写进 /dev/input/eventX, 帧间 16 ms, 手势是连续的。"""
+    node, max_x, max_y, has = touchscreen(serial)
+    cx, cy = max_x // 2, max_y // 2
+
+    def put(*events):
+        return b"".join(TOUCH_EVENT.pack(0, 0, *e) for e in events)
+
+    def fingers(offset, down=False):
+        events = []
+        for slot, sign in ((0, -1), (1, 1)):
+            events += [(EV_ABS, ABS_MT_SLOT, slot)]
+            if down:
+                events += [(EV_ABS, ABS_MT_TRACKING_ID, 4600 + slot)]
+                events += [(EV_ABS, ABS_MT_TOUCH_MAJOR, 8)] if has["major"] else []
+                events += [(EV_ABS, ABS_MT_PRESSURE, 60)] if has["pressure"] else []
+            events += [(EV_ABS, ABS_MT_POSITION_X, cx), (EV_ABS, ABS_MT_POSITION_Y, cy + sign * offset)]
+        return events
+
+    ys = [int(max_y * (spread[0] + (spread[1] - spread[0]) * k / (frames - 1))) for k in range(frames)]
+    down = put(*fingers(ys[0], True), (EV_KEY, BTN_TOUCH, 1), *([(EV_KEY, BTN_TOOL_FINGER, 1)] if has["tool"] else []), (EV_SYN, 0, 0))
+    moves = [put(*fingers(y), (EV_SYN, 0, 0)) for y in ys[1:]]
+    up = put((EV_ABS, ABS_MT_SLOT, 0), (EV_ABS, ABS_MT_TRACKING_ID, -1), (EV_ABS, ABS_MT_SLOT, 1), (EV_ABS, ABS_MT_TRACKING_ID, -1),
+             (EV_KEY, BTN_TOUCH, 0), *([(EV_KEY, BTN_TOOL_FINGER, 0)] if has["tool"] else []), (EV_SYN, 0, 0))
+    remote = "/data/local/tmp/gi_pinch"
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, data in (("down", down), ("move", b"".join(moves)), ("up", up)):
+            with open(os.path.join(tmp, name), "wb") as f:
+                f.write(data)
+            subprocess.run(["adb", "-s", serial, "push", os.path.join(tmp, name), f"{remote}_{name}"], check=True,
+                           stdout=subprocess.DEVNULL, timeout=60, pass_fds=lock_fds())
+    script = (f"for n in $(seq {times}); do cat {remote}_down > {node}; for i in $(seq 0 {len(moves) - 1}); do "
+              f"dd if={remote}_move of={node} bs={len(moves[0])} skip=$i count=1 2>/dev/null; sleep 0.016; done; "
+              f"cat {remote}_up > {node}; sleep 0.8; done; rm -f {remote}_down {remote}_move {remote}_up")
+    subprocess.run(["adb", "-s", serial, "shell", f"su -c {shlex.quote(script)}"], check=True, stdout=subprocess.DEVNULL,
+                   timeout=60 + times * 5, pass_fds=lock_fds())
+    return {"device": node, "max": [max_x, max_y], "gestures": times, "frames": frames, "spread": list(spread), **has}
 
 
 def navigate_between(serial, size, i):
@@ -450,6 +513,7 @@ def main():
     ap.add_argument("--nav-seed", type=int, default=0, help="采前导航的随机种子基数 (不同会话给不同机位); 批量时非 0 = 段间按此种子随机变机位")
     ap.add_argument("--nav-run-prob", type=float, default=0.4,
                     help="随机变机位时每段短跑的概率 (0=只转镜头和俯仰, 人物站在崖边等不宜跑的地方用)")
+    ap.add_argument("--zoom-in", type=int, default=0, help="进世界后、采集前双指张开拉近镜头的次数 (人物放大; 0=不动镜头)")
     ap.add_argument("--fan", action="store_true", help="采集期间开红魔散热风扇 (/sys/kernel/fan/fan_enable), 收尾还原")
     ap.add_argument("--scene", default="", help="场景标签 (写进 report, 供登记归类)")
     ap.add_argument("--qc", action="store_true", help="批量: 收尾后在节点上逐帧 QC + 生成登记清单 (beauty_batch, 需 numpy/PIL)")
@@ -591,6 +655,10 @@ def main():
             else:
                 raise RuntimeError(f"没进世界且前台不是游戏 ({fg[-80:]})")
         time.sleep(a.settle)
+        if a.zoom_in > 0:
+            rec["zoom_in"] = pinch_out(a.serial, a.zoom_in)
+            step(f"双指张开拉近镜头 {a.zoom_in} 次 ({rec['zoom_in']['device']})")
+            time.sleep(2)
         gi_enter.save_png(a.serial, os.path.join(out, "shot.png"))
         if a.batch > 1:
             result = run_batch(a, dev, out, base, step, rec)
