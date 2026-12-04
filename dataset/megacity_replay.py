@@ -120,8 +120,10 @@ def move_ship(serial, segment):
     return steps
 
 
-def pull_frame(serial, directory, local, names):
-    command = shlex.join(["tar", "-czf", "-", "-C", directory, *names])
+def pull_frame(serial, directory, local, names, fast=False):
+    command = shlex.join(["tar", "-cf" if fast else "-czf", "-", "-C", directory, *names])
+    if fast:
+        command += " | gzip -1"
     with subprocess.Popen(["adb", "-s", serial, "exec-out", "su -c " + shlex.quote(command)],
                           stdout=subprocess.PIPE, pass_fds=replay.lock_fds()) as source:
         try:
@@ -190,7 +192,7 @@ def preview_grid(path, width, height, channel):
     return values
 
 
-def capture_burst(args, out, base, root, shell, report, heights, atts):
+def capture_burst(args, out, base, root, shell, report, heights, atts, stop_rendering):
     count = args.burst or args.baseline_presents
     label = "burst" if args.burst else "baseline"
     directory = base+"/"+label
@@ -213,6 +215,10 @@ def capture_burst(args, out, base, root, shell, report, heights, atts):
     if summary["err"] or summary["last_frame"]-summary["first_frame"]+1!=count:
         raise ValueError(f"incomplete sequence: {summary}")
     print("GPU sequence completed", label, summary["first_frame"], summary["last_frame"], flush=True)
+    report["pid_after_sequence"] = shell("pidof " + PACKAGE + " || true")
+    if report["pid_after_sequence"] != report["pid"]:
+        raise RuntimeError("flight process changed before readback completed")
+    stop_rendering()
     names=root(f"ls {directory}").split()
     # Transfer completed, immutable frame files in small groups; do not stage a second archive on the phone.
     metadata=[n for n in names if n.endswith((".csv",".json"))]
@@ -245,7 +251,7 @@ def capture_burst(args, out, base, root, shell, report, heights, atts):
             if row["file"]==prefix+".raw":
                 entries[row["file"]]=(2000,909,"present")
             elif args.present_reference: raise ValueError(f"missing present reference {frame}")
-        if entries: pull_frame(args.serial,directory,local,list(entries))
+        if entries: pull_frame(args.serial,directory,local,list(entries),fast=True)
         checks={}; grids={}
         for name,(w,h,channel) in entries.items():
             file=local/name
@@ -324,9 +330,13 @@ def capture(args, out):
         pid = shell("pidof " + PACKAGE)
         if not pid: raise RuntimeError("no flight process")
         report["pid"] = pid
-        if args.burst or args.baseline_presents:
-            capture_burst(args,out,base,root,shell,report,heights,atts)
-        for i in range(0 if args.burst or args.baseline_presents else args.frames):
+        sequence = args.burst or args.baseline_presents
+        if sequence:
+            def stop_rendering():
+                proc.send_signal(signal.SIGINT)
+                proc.wait(timeout=125)
+            capture_burst(args,out,base,root,shell,report,heights,atts,stop_rendering)
+        for i in range(0 if sequence else args.frames):
             if shell("pidof " + PACKAGE) != pid: raise RuntimeError("flight process changed")
             movement = []
             if i:
@@ -383,7 +393,7 @@ def capture(args, out):
             report["frames"].append(entry)
             print("captured", segment, frame, flush=True)
             root(f"rm -r {shlex.quote(path)}")
-        if shell("pidof " + PACKAGE) != pid: raise RuntimeError("process changed at capture end")
+        if not sequence and shell("pidof " + PACKAGE) != pid: raise RuntimeError("process changed at capture end")
     except Exception as error:
         report["error"] = str(error)
     finally:
@@ -443,7 +453,7 @@ def main():
     if any(n and not 2<=n<=36000 for n in (args.baseline_presents,)) or not 0<=args.burst<=36000: ap.error("invalid sequence length")
     if args.present_reference and not args.burst: ap.error("--present-reference requires --burst")
     if args.compare_source and (args.burst or args.baseline_presents or "hdr" not in args.channels): ap.error("source comparison requires single-frame HDR")
-    if args.session_seconds < 1: ap.error("session duration must be positive")
+    if not 1 <= args.session_seconds <= 3600: ap.error("managed session duration must be between 1 and 3600 seconds")
     if args.frames < 1 or args.interval < 0: ap.error("invalid capture count or interval")
     if not replay.lock_fds():
         os.execv(replay.PF,[replay.PF,"lease","--serial",args.serial,"--",sys.executable,"-I",str(Path(__file__).resolve()),*sys.argv[1:]])
