@@ -88,12 +88,13 @@ def cam_pitch(serial, size, frac):
 
 def navigate_varied(serial, size, rng):
     """按会话种子随机变机位: 重进游戏总回到同一出生点, 固定的一串走位会让每局拍到同一串机位。
-    净转镜头左右 4–35% 屏宽 (约 30–280°), 俯仰 ±18% 屏高, 一半的段再短跑 0.8–2 s (方向随机, <=2s 同 navigate_between)。"""
+    净转镜头左右 4–35% 屏宽 (约 30–280°), 俯仰 ±18% 屏高, 四成的段再短跑 0.6–1.4 s (方向随机)。
+    跑得短: 新手号血少, 随机方向跑下坡边的摔落伤害就可能送命; 换机位主要靠转镜头和俯仰。"""
     cam_turn(serial, size, rng.choice((-1, 1)) * rng.uniform(0.04, 0.35))
     cam_pitch(serial, size, rng.uniform(-0.18, 0.18))
-    if rng.random() < 0.5:
+    if rng.random() < 0.4:
         with Mover(serial, "run", size, rng.randrange(360)):
-            time.sleep(rng.uniform(0.8, 2.0))
+            time.sleep(rng.uniform(0.6, 1.4))
     time.sleep(0.6)
 
 
