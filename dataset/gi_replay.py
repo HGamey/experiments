@@ -86,13 +86,13 @@ def cam_pitch(serial, size, frac):
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, pass_fds=lock_fds())
 
 
-def navigate_varied(serial, size, rng):
+def navigate_varied(serial, size, rng, run_prob=0.4):
     """按会话种子随机变机位: 重进游戏总回到同一出生点, 固定的一串走位会让每局拍到同一串机位。
     净转镜头左右 4–35% 屏宽 (约 30–280°), 俯仰 ±18% 屏高, 四成的段再短跑 0.6–1.4 s (方向随机)。
     跑得短: 新手号血少, 随机方向跑下坡边的摔落伤害就可能送命; 换机位主要靠转镜头和俯仰。"""
     cam_turn(serial, size, rng.choice((-1, 1)) * rng.uniform(0.04, 0.35))
     cam_pitch(serial, size, rng.uniform(-0.18, 0.18))
-    if rng.random() < 0.4:
+    if rng.random() < run_prob:
         with Mover(serial, "run", size, rng.randrange(360)):
             time.sleep(rng.uniform(0.6, 1.4))
     time.sleep(0.6)
@@ -350,7 +350,7 @@ def run_batch(a, dev, out, base, step, rec):
     for i in range(a.batch):
         if i > 0 or rng:   # 随机走位从第一段前就走: 每局出生点相同, 原地第一帧各局都一样
             try:
-                navigate_varied(serial, LAND, rng) if rng else navigate_between(serial, LAND, i)
+                navigate_varied(serial, LAND, rng, a.nav_run_prob) if rng else navigate_between(serial, LAND, i)
             except Exception as e:
                 step(f"nav b{i} 异常: {e}")
         time.sleep(1.5)
@@ -448,6 +448,8 @@ def main():
     ap.add_argument("--sessions", type=int, default=0, help="单帧/会话 × N: 每次冷启动游戏→进世界→采前导航→抓 1 帧→强停 (规避多段 stall, 用已验证单帧路径)")
     ap.add_argument("--pre-nav", type=int, default=0, help="采前导航步数 (每步=净转镜头+偶尔短前冲, 变机位做跨帧覆盖)")
     ap.add_argument("--nav-seed", type=int, default=0, help="采前导航的随机种子基数 (不同会话给不同机位); 批量时非 0 = 段间按此种子随机变机位")
+    ap.add_argument("--nav-run-prob", type=float, default=0.4,
+                    help="随机变机位时每段短跑的概率 (0=只转镜头和俯仰, 人物站在崖边等不宜跑的地方用)")
     ap.add_argument("--fan", action="store_true", help="采集期间开红魔散热风扇 (/sys/kernel/fan/fan_enable), 收尾还原")
     ap.add_argument("--scene", default="", help="场景标签 (写进 report, 供登记归类)")
     ap.add_argument("--qc", action="store_true", help="批量: 收尾后在节点上逐帧 QC + 生成登记清单 (beauty_batch, 需 numpy/PIL)")
@@ -560,7 +562,8 @@ def main():
             rec["session_pid"] = dev.shell(f"pidof {a.pkg}").strip()
         ok, secs, taps = gi_enter.enter_world(a.serial, a.pkg, cold=False, timeout=a.enter_timeout, log=step,
                                               relaunch=0 if a.batch > 1 or a.human_play else 2, cancelled=cancelled,
-                                              fail_png=os.path.join(out, "enter_fail.png"))
+                                              fail_png=os.path.join(out, "enter_fail.png"),
+                                              door_png=os.path.join(out, "door.png"))
         rec["enter"] = {"ok": ok, "seconds": secs, "taps": taps}
         if cancelled.is_set():
             raise _BatchDone(130)
