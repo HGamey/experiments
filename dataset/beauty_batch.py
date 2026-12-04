@@ -273,6 +273,19 @@ def sha256_of(path):
     return h.hexdigest()
 
 
+def unreplayed_draws(replay_dir):
+    """{帧 -> 光照里没重放的 draw 数}。层只读游戏屏幕尺寸中间结果的光照 draw 不重放 (replay.json 里标 "replayed": false),
+    这一层光照就缺了, 帧不能要。"""
+    counts = {}
+    for path in glob.glob(os.path.join(replay_dir, "*replay.json")):
+        with open(path) as f:
+            manifest = json.loads(f.readline())
+        counts[f"{manifest['frame']:010d}"] = max(
+            (sum(draw.get("replayed") is False for draw in tier.get("light") or []) for tier in manifest.get("reads", [])),
+            default=0)
+    return counts
+
+
 def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, version,
                     supersedes=None, expect_tiers=4, mindiff=1.5, make_sheets=True, jobsub=None):
     os.makedirs(out_dir, exist_ok=True)
@@ -281,8 +294,12 @@ def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, ve
     fr_order = sorted(frames.keys(), key=lambda s: int(s))
     kept, per_frame, prev_small = [], [], None
     sharp_evidence = []
+    unreplayed = unreplayed_draws(replay_dir)
     for fr in fr_order:
         keep, info, tone_rgb = qc_frame(fr, frames[fr], expect_tiers)
+        if unreplayed.get(fr):
+            info["reasons"].append(f"光照有 {unreplayed[fr]} 笔 draw 没重放 (replayed:false)")
+            keep = False
         # 跨帧覆盖: 与上一保留帧比最小档
         if keep and tone_rgb:
             small = min(tone_rgb.keys(), key=lambda wh: wh[0] * wh[1])
