@@ -3,6 +3,10 @@
 import argparse
 from array import array
 import csv
+import hashlib
+import mmap
+import statistics
+import struct
 import json
 import math
 import os
@@ -116,8 +120,10 @@ def move_ship(serial, segment):
     return steps
 
 
-def pull_frame(serial, directory, local, names):
-    command = shlex.join(["tar", "-czf", "-", "-C", directory, *names])
+def pull_frame(serial, directory, local, names, fast=False):
+    command = shlex.join(["tar", "-cf" if fast else "-czf", "-", "-C", directory, *names])
+    if fast:
+        command += " | gzip -1"
     with subprocess.Popen(["adb", "-s", serial, "exec-out", "su -c " + shlex.quote(command)],
                           stdout=subprocess.PIPE, pass_fds=replay.lock_fds()) as source:
         try:
@@ -151,6 +157,152 @@ def check_raw(path, pixels):
             raise ValueError(f"{path.name}: nonfinite HDR")
 
 
+def interval_stats(times):
+    if len(times) < 2:
+        raise ValueError("at least two present timestamps are required")
+    intervals = sorted((b-a)/1e6 for a,b in zip(times,times[1:]))
+    if intervals[0] <= 0:
+        raise ValueError("non-increasing present timestamps")
+    def percentile(q):
+        x=(len(intervals)-1)*q
+        return intervals[int(x)] + (intervals[math.ceil(x)]-intervals[int(x)])*(x-int(x))
+    return {"frames":len(times), "fps":1000/statistics.mean(intervals),
+            "p50_ms":percentile(.50), "p95_ms":percentile(.95), "max_ms":intervals[-1]}
+
+
+def preview_grid(path, width, height, channel):
+    """Same 128x58 normalized pixel centers for every tier; fixed Reinhard+sRGB for HDR."""
+    def display(bits, mantissa):
+        power, frac = bits >> mantissa, bits & ((1<<mantissa)-1)
+        if power == 31: raise ValueError(f"nonfinite HDR in {path.name}")
+        linear = math.ldexp((int(power != 0) + frac/(1<<mantissa)), max(power,1)-15)
+        x = linear/(1+linear)
+        return round(255*(12.92*x if x<=.0031308 else 1.055*x**(1/2.4)-.055))
+    with path.open("rb") as src, mmap.mmap(src.fileno(),0,access=mmap.ACCESS_READ) as data:
+        values=[]
+        for j in range(58):
+            row=((2*j+1)*height//116)*width
+            for i in range(128):
+                pos=4*(row+(2*i+1)*width//256)
+                pixel=struct.unpack_from("<I",data,pos)[0]
+                if channel=="depth": values.append((pixel&0xffffff)/0xffffff)
+                elif channel=="present": values.extend(data[pos:pos+3])
+                else:
+                    values.extend((display(pixel&2047,6),display((pixel>>11)&2047,6),display(pixel>>22,5)))
+    return values
+
+
+def best_grid_offset(reference, observed, channel):
+    """Search translations of one grid cell in either dimension using the common interior."""
+    def plane(grid):
+        if channel == "depth":
+            return grid
+        return [(r + 2*g + b)/4 for r,g,b in zip(grid[::3],grid[1::3],grid[2::3])]
+    a, b = plane(reference), plane(observed)
+    stride = 128
+    offsets = [(0, 0)] + [(x,y) for x in (-1,0,1) for y in (-1,0,1) if x or y]
+    interior = [y*stride+x for y in range(1,57) for x in range(1,127)]
+    def error(offset):
+        shift = offset[1]*stride+offset[0]
+        return sum(abs(a[pos]-b[pos+shift]) for pos in interior)
+    return min(offsets, key=error)
+
+
+def capture_burst(args, out, base, root, shell, report, heights, atts, stop_rendering):
+    count = args.burst or args.baseline_presents
+    label = "burst" if args.burst else "baseline"
+    directory = base+"/"+label
+    local = out/label
+    local.mkdir()
+    # Same short aim/throttle maneuver in each flight, including the no-replay control.
+    time.sleep(2)
+    report["movement"] = move_ship(args.serial, 2)
+    shell("setprop debug.knobs.framedump_go "+label)
+    deadline=time.monotonic()+max(75,3*count)
+    while time.monotonic()<deadline:
+        if root(f"test -e {directory}/summary.json && echo yes || true")=="yes": break
+        if root(f"test -e {directory}/refused.json && echo yes || true")=="yes":
+            raise RuntimeError(root(f"cat {directory}/refused.json"))
+        if shell("pidof "+PACKAGE)!=report["pid"]: raise RuntimeError("flight exited during sequence")
+        time.sleep(.4)
+    else: raise RuntimeError("sequence summary timed out")
+    summary=json.loads(root(f"cat {directory}/summary.json"))
+    report["capture_summary"]=summary
+    if summary["err"] or summary["last_frame"]-summary["first_frame"]+1!=count:
+        raise ValueError(f"incomplete sequence: {summary}")
+    print("GPU sequence completed", label, summary["first_frame"], summary["last_frame"], flush=True)
+    report["pid_after_sequence"] = shell("pidof " + PACKAGE + " || true")
+    if report["pid_after_sequence"] != report["pid"]:
+        raise RuntimeError("flight process changed before readback completed")
+    stop_rendering()
+    names=root(f"ls {directory}").split()
+    # Transfer completed, immutable frame files in small groups; do not stage a second archive on the phone.
+    metadata=[n for n in names if n.endswith((".csv",".json"))]
+    pull_frame(args.serial,directory,local,metadata)
+    with (local/"idle.csv").open() as f:
+        report["idle_timing"]=interval_stats([int(r["present_ns"]) for r in csv.DictReader(f)])
+    with (local/"index.csv").open() as f:
+        rows=sorted(csv.DictReader(f),key=lambda r:int(r["frame"]))
+    if [int(r["frame"]) for r in rows]!=list(range(summary["first_frame"],summary["last_frame"]+1)):
+        raise ValueError("present index has a gap")
+    times=[int(r["t_ns"]) for r in rows]
+    report["timing"]=interval_stats(times) if len(times)>1 else None
+    previous={}; raw_bytes=0
+    for i,row in enumerate(rows):
+        frame=int(row["frame"])
+        prefix=f"f{frame:010d}"
+        timestamp=int(row["t_ns"]); delta=int(row["dt_ns"])
+        if i and delta!=timestamp-times[i-1]: raise ValueError("present interval mismatch")
+        entries={}
+        if args.burst:
+            manifest=json.loads((local/(prefix+".replay.json")).read_text())
+            for h in heights:
+                w=((h*2000+909//2)//909+1)&~1
+                for att in atts:
+                    entries[f"{prefix}_replay_a{att}_{w}x{h}.raw"]=(w,h,"hdr" if att==1 else "depth")
+            if (not manifest["fence_ok"] or manifest["frame"]!=frame or manifest["present_ns"]!=timestamp
+                or manifest["interval_ns"]!=delta or sorted(manifest["files"])!=sorted(entries)):
+                raise ValueError(f"invalid replay manifest for {frame}")
+        if args.baseline_presents or args.present_reference:
+            if row["file"]==prefix+".raw":
+                entries[row["file"]]=(2000,909,"present")
+            elif args.present_reference: raise ValueError(f"missing present reference {frame}")
+        if entries: pull_frame(args.serial,directory,local,list(entries),fast=True)
+        checks={}; grids={}
+        for name,(w,h,channel) in entries.items():
+            file=local/name
+            if file.stat().st_size!=w*h*4: raise ValueError(f"{name}: incorrect byte count")
+            with file.open("rb") as raw:
+                sha=hashlib.sha256()
+                for chunk in iter(lambda:raw.read(1<<20),b""): sha.update(chunk)
+            grid=preview_grid(file,w,h,channel)
+            if min(grid)==max(grid): raise ValueError(f"{name}: constant channel")
+            grids[(h,channel)]=grid
+            checks[name]={"bytes":w*h*4,"sha256":sha.hexdigest()}
+            raw_bytes+=w*h*4
+        differences={}; alignment={}; offsets={}
+        for (h,c),g in grids.items():
+            if h!=min(heights) and c!="present":
+                ref=grids[min(heights),c]
+                mse=statistics.mean((a-b)**2 for a,b in zip(ref,g))
+                peak=1 if c=="depth" else 255
+                alignment[f"{h}_{c}_rmse"]=math.sqrt(mse)/peak
+                offsets[f"{h}_{c}"]=best_grid_offset(ref,g,c)
+            elif (h,c) in previous:
+                differences[c]=statistics.mean(abs(a-b) for a,b in zip(g,previous[h,c]))
+        previous=grids
+        report["frames"].append({"frame":frame,"present_ns":timestamp,"interval_ns":delta,"files":checks,
+                                 "adjacent_mae":differences,"cross_tier_normalized_rmse":alignment,
+                                 "best_grid_offset_xy":offsets})
+        print("verified",label,i+1,"/",count,"frame",frame,flush=True)
+    report["raw_bytes"]=raw_bytes
+    if args.burst:
+        replay_bytes=sum(meta["bytes"] for frame in report["frames"] for name,meta in frame["files"].items()
+                         if "_replay_" in name)
+        if summary["replay_frames_written"]!=count or summary["replay_bytes_written"]!=replay_bytes:
+            raise ValueError("writer totals differ from verified replay files")
+
+
 def capture(args, out):
     serial = args.serial
     def shell(cmd):
@@ -159,20 +311,26 @@ def capture(args, out):
         return shell("su -c " + shlex.quote(cmd))
     label = "mc_replay_" + str(time.time_ns())
     base = f"/data/data/{PACKAGE}/files/{label}"
-    heights = (909,) if args.compare_source else HEIGHTS
+    heights = (909,) if args.compare_source else args.heights
+    atts = tuple({"depth":0, "hdr":1}[c] for c in args.channels)
     ctrl = str(out / "control")
-    props = {"framedump": "1", "framedump_dir": base, "framedump_n": "5",
-             "framedump_slots": "2", "framedump_go": "",
-             "framedump_replay_ref": str(int(args.compare_source)), "framedump_replay": SIG, "framedump_replay_heights": ",".join(map(str, heights)),
-             "framedump_replay_atts": "0,1", "framedump_replay_probe": "0",
+    props = {"framedump": "1", "framedump_dir": base, "framedump_n": str(args.baseline_presents or 5),
+             "framedump_slots": "8" if args.baseline_presents else "2", "framedump_go": "",
+             "framedump_replay_ref": str(int(args.compare_source)), "framedump_replay": "" if args.baseline_presents else SIG, "framedump_replay_heights": ",".join(map(str, heights)),
+             "framedump_replay_atts": ",".join(map(str,atts)), "framedump_replay_probe": "0",
              "framedump_replay_beauty": "0", "framedump_att": ""}
+    if args.burst or args.baseline_presents:
+        props.update(framedump_replay_burst=str(args.burst), framedump_idle_times="1",
+                     framedump_burst_present=str(int(args.present_reference)))
     props = {"debug.knobs." + k: v for k, v in props.items()}
     originals = {k: shell("getprop " + k) for k in props}
     def apply(values):
         shell(" && ".join(f"setprop {k} {shlex.quote(v)}" for k, v in values.items()))
     refs = json.loads(Path(args.references).read_text())
     report = {"package": PACKAGE, "frames": [], "pass_signature": SIG, "source_size": [2000,909],
-              "height_tiers": heights, "samples": 4, "outputs": {"a0":"D24_UNORM","a1":"B10G11R11_UFLOAT"}}
+              "height_tiers": heights, "samples": 4, "channels":args.channels,
+              "burst": args.burst, "baseline_presents":args.baseline_presents,
+              "outputs": {"a"+str(a): ("B10G11R11_UFLOAT" if a==1 else "D24_UNORM") for a in atts}}
     proc = None
     created = False
     try:
@@ -195,7 +353,13 @@ def capture(args, out):
         pid = shell("pidof " + PACKAGE)
         if not pid: raise RuntimeError("no flight process")
         report["pid"] = pid
-        for i in range(args.frames):
+        sequence = args.burst or args.baseline_presents
+        if sequence:
+            def stop_rendering():
+                proc.send_signal(signal.SIGINT)
+                proc.wait(timeout=125)
+            capture_burst(args,out,base,root,shell,report,heights,atts,stop_rendering)
+        for i in range(0 if sequence else args.frames):
             if shell("pidof " + PACKAGE) != pid: raise RuntimeError("flight process changed")
             movement = []
             if i:
@@ -220,7 +384,7 @@ def capture(args, out):
             names = []
             for h in heights:
                 w = ((h*2000 + 909//2)//909 + 1) & ~1
-                names.extend(f"f{frame:010d}_replay_a{a}_{w}x{h}.raw" for a in (0, 1))
+                names.extend(f"f{frame:010d}_replay_a{a}_{w}x{h}.raw" for a in atts)
             if args.compare_source:
                 names.append(f"f{frame:010d}_replay_s_a1_2000x909.raw")
             if not manifest["fence_ok"] or sorted(manifest["files"]) != sorted(names):
@@ -252,7 +416,7 @@ def capture(args, out):
             report["frames"].append(entry)
             print("captured", segment, frame, flush=True)
             root(f"rm -r {shlex.quote(path)}")
-        if shell("pidof " + PACKAGE) != pid: raise RuntimeError("process changed at capture end")
+        if not sequence and shell("pidof " + PACKAGE) != pid: raise RuntimeError("process changed at capture end")
     except Exception as error:
         report["error"] = str(error)
     finally:
@@ -284,7 +448,7 @@ def capture(args, out):
                 and (report.get("recovery") or {}).get("status") == "reported_complete")
             (out/"report.json").write_text(json.dumps(report, indent=2))
     print(json.dumps({k:v for k,v in report.items() if k not in ("recovery","frames")}), flush=True)
-    return 0 if report.get("restored") and not report.get("error") and len(report["frames"])==args.frames else 1
+    return 0 if report.get("restored") and not report.get("error") and len(report["frames"])==(args.burst or args.baseline_presents or args.frames) else 1
 
 
 def main():
@@ -297,8 +461,22 @@ def main():
     ap.add_argument("--interval", type=float, default=3)
     ap.add_argument("--navigate", action="store_true", help="Move or turn the ship between captures in the same flight")
     ap.add_argument("--session-seconds", type=int, default=560, help="Maximum managed session duration")
+    modes=ap.add_mutually_exclusive_group()
+    modes.add_argument("--burst", type=int, default=0, help="Consecutive native replay frames in one flight")
+    modes.add_argument("--baseline-presents", type=int, default=0, help="Capture displayed frames with replay disabled")
+    ap.add_argument("--heights",default="540,720,1080,1440",help="Comma-separated target heights; widths preserve the flight aspect ratio")
+    ap.add_argument("--channels",default="depth,hdr",help="Comma-separated depth,hdr selection")
+    ap.add_argument("--present-reference",action="store_true",help="Also save the displayed frame during replay for motion comparison")
     args=ap.parse_args()
-    if args.session_seconds < 1: ap.error("session duration must be positive")
+    try: args.heights=tuple(int(h) for h in args.heights.split(","))
+    except ValueError: ap.error("invalid height list")
+    args.channels=tuple(args.channels.split(","))
+    if not 1<=len(args.heights)<=8 or len(set(args.heights))!=len(args.heights) or any(not 64<=h<=8192 for h in args.heights): ap.error("invalid heights")
+    if not set(args.channels)<={"hdr","depth"} or len(set(args.channels))!=len(args.channels): ap.error("invalid channels")
+    if any(n and not 2<=n<=36000 for n in (args.baseline_presents,)) or not 0<=args.burst<=36000: ap.error("invalid sequence length")
+    if args.present_reference and not args.burst: ap.error("--present-reference requires --burst")
+    if args.compare_source and (args.burst or args.baseline_presents or "hdr" not in args.channels): ap.error("source comparison requires single-frame HDR")
+    if not 1 <= args.session_seconds <= 3600: ap.error("managed session duration must be between 1 and 3600 seconds")
     if args.frames < 1 or args.interval < 0: ap.error("invalid capture count or interval")
     if not replay.lock_fds():
         os.execv(replay.PF,[replay.PF,"lease","--serial",args.serial,"--",sys.executable,"-I",str(Path(__file__).resolve()),*sys.argv[1:]])
