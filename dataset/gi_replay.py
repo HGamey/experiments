@@ -359,7 +359,8 @@ def run_burst(a, dev, out, base, step, rec):
     角色站着不动, 采集期间镜头慢慢水平转 (单指慢拖, 不用变速器)。整段在手机上写完再打包拉回, 逐帧核对字节数,
     写连拍清单 burst_manifest.json: 每帧的文件 (sha256)、present 时间、native_history (光照读到上一帧原生历史的帧照收、标出来)。"""
     from beauty_batch import native_history, unreplayed_draws
-    bur = {"planned": a.burst, "heights": a.heights, "read": a.burst_read, "pan_frac": a.burst_pan, "pan_s": a.burst_pan_s}
+    bur = {"planned": a.burst, "heights": a.heights, "read": a.burst_read, "pan_frac": a.burst_pan, "pan_s": a.burst_pan_s,
+           "pan_lead_s": a.burst_pan_lead, "nav_seed": a.nav_seed}
     rec["burst"] = bur
     battery = ab.batt_temp_c(dev)
     if battery is None or battery > a.max_battery_c:
@@ -369,6 +370,9 @@ def run_burst(a, dev, out, base, step, rec):
     if battery is None or battery > a.max_battery_c:
         step(f"电池 {battery} °C，不采连拍")
         return 1
+    if a.nav_seed:   # 换个机位 (每局都从同一个出生点开始)
+        navigate_varied(a.serial, LAND, random.Random(a.nav_seed), a.nav_run_prob)
+        time.sleep(1.5)
     pid = dev.shell(f"pidof {a.pkg}").strip()
     label = "burst"
     seg = f"{base}/{label}"
@@ -377,7 +381,7 @@ def run_burst(a, dev, out, base, step, rec):
     pan = subprocess.Popen(["adb", "-s", a.serial, "shell",
                             f"input swipe {cx} {cy} {cx + int(a.burst_pan * w_)} {cy} {int(a.burst_pan_s * 1000)}"],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=lock_fds())
-    time.sleep(0.5)   # 镜头先转起来, 连拍里每一帧都有镜头运动
+    time.sleep(a.burst_pan_lead)   # 镜头先转起来 (adb 起手有延迟), 连拍里每一帧都有镜头运动
     dev.shell(f"setprop debug.knobs.framedump_go {label}")
     started = time.monotonic()
     names = []
@@ -660,6 +664,7 @@ def main():
     ap.add_argument("--burst-read", default="tone,depth,mv", help="连拍读回的通道 (层 framedump_beauty_read: albedo,depth,light,tone,mv)")
     ap.add_argument("--burst-pan", type=float, default=0.12, help="连拍时镜头水平拖动的距离 (屏宽的比例, 约 800°/屏宽)")
     ap.add_argument("--burst-pan-s", type=float, default=10, help="连拍时拖镜头用的秒数")
+    ap.add_argument("--burst-pan-lead", type=float, default=1.5, help="开始拖镜头后等多少秒再开始连拍")
     ap.add_argument("--sessions", type=int, default=0, help="单帧/会话 × N: 每次冷启动游戏→进世界→采前导航→抓 1 帧→强停 (规避多段 stall, 用已验证单帧路径)")
     ap.add_argument("--pre-nav", type=int, default=0, help="采前导航步数 (每步=净转镜头+偶尔短前冲, 变机位做跨帧覆盖)")
     ap.add_argument("--nav-seed", type=int, default=0, help="采前导航的随机种子基数 (不同会话给不同机位); 批量时非 0 = 段间按此种子随机变机位")

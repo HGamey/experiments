@@ -8,7 +8,8 @@
 
 1. 变形检验: 每档用第 t 帧的运动矢量把第 t−1 帧的成品变形到第 t 帧 (双线性), 和第 t 帧比平均绝对误差;
    基线是不变形 (第 t−1 帧原样) 的误差。遮挡掩掉: 同样变形过去的深度和第 t 帧的深度相对差超过 5% 的像素, 以及出界的像素。
-   运动矢量的方向 (x/y 哪个分量、正负) 在第一对帧的最高档上试 8 种取误差最小的, 之后各档各帧都用它。
+   运动矢量的方向 (x/y 哪个分量、正负) 在镜头动得最大的那一对帧的最高档上试 8 种取误差最小的, 之后各档各帧都用它;
+   运动矢量中位数不到半个像素的帧对 (镜头还没转起来) 算静止, 不计入比值。
 2. 跨档一致: 最高档的运动矢量按整数倍块平均缩到最低档, 和最低档比 (单位: 最低档像素)。
 3. 原生比值: 和其他通道一样, 最高档对最低档双三次放大的 Laplacian 方差比 (运动矢量取模长)。
 """
@@ -27,6 +28,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from beauty_batch import decode_depth, decode_rgba8, lap_var  # noqa: E402
 
 OCCLUSION_REL = 0.05
+MOVING_PX = 0.5   # 这一档运动矢量中位数不到半个像素的帧对算静止, 变形检验不计
 
 
 def decode_mv(raw, w, h):
@@ -114,29 +116,50 @@ def main():
     lo, hi = tiers[0], tiers[-1]
     result = {"frames": len(numbers), "tiers": [f"{w}x{h}" for w, h in tiers], "pairs": [], "cross_tier": [], "native": []}
 
-    convention = None
-    for prev, cur in zip(numbers, numbers[1:]):
-        if cur != prev + 1:
-            continue
+    pairs = [(prev, cur) for prev, cur in zip(numbers, numbers[1:]) if cur == prev + 1]
+
+    def load_pair(prev, cur, w, h):
+        p, c = frames[prev].get((w, h), {}), frames[cur].get((w, h), {})
+        if not all(k in p for k in ("tone", "depth")) or not all(k in c for k in ("tone", "depth", "mv")):
+            return None
+        return (decode(p["tone"], "tone", w, h), decode(c["tone"], "tone", w, h),
+                decode(p["depth"], "depth", w, h), decode(c["depth"], "depth", w, h), decode(c["mv"], "mv", w, h))
+
+    def median_px(mv, w, h):
+        return float(np.median(np.hypot(mv[..., 0] * w, mv[..., 1] * h)))
+
+    # 方向在镜头动得最大的那一对帧上定 (镜头还没动的帧对, 8 种取法误差一样, 定不出来)
+    motion = {}
+    for prev, cur in pairs:
+        if "mv" in frames[cur].get(hi, {}):
+            motion[cur] = median_px(decode(frames[cur][hi]["mv"], "mv", *hi), *hi)
+    if not motion:
+        sys.exit("没有带运动矢量的连续帧")
+    pick = max(motion, key=motion.get)
+    data = load_pair(pick - 1, pick, *hi)
+    trials = {conv: warp_errors(*data, conv)[0] for conv in itertools.product((False, True), (1, -1), (1, -1))}
+    convention = min(trials, key=lambda k: trials[k] if trials[k] == trials[k] else 1e9)
+    result["convention"] = {"frame": pick, "swap_xy": convention[0], "sign_x": convention[1], "sign_y": convention[2],
+                            "trial_errors": {str(k): round(v, 3) for k, v in trials.items()}}
+
+    for prev, cur in pairs:
         row = {"frame": cur}
         for (w, h) in tiers:
-            p, c = frames[prev].get((w, h), {}), frames[cur].get((w, h), {})
-            if not all(k in p for k in ("tone", "depth")) or not all(k in c for k in ("tone", "depth", "mv")):
+            data = load_pair(prev, cur, w, h)
+            if data is None:
                 continue
-            prev_rgb, cur_rgb = decode(p["tone"], "tone", w, h), decode(c["tone"], "tone", w, h)
-            prev_d, cur_d = decode(p["depth"], "depth", w, h), decode(c["depth"], "depth", w, h)
-            mv = decode(c["mv"], "mv", w, h)
-            if convention is None:
-                trials = {conv: warp_errors(prev_rgb, cur_rgb, prev_d, cur_d, mv, conv)[0]
-                          for conv in itertools.product((False, True), (1, -1), (1, -1))}
-                convention = min(trials, key=lambda k: trials[k] if trials[k] == trials[k] else 1e9)
-                result["convention"] = {"swap_xy": convention[0], "sign_x": convention[1], "sign_y": convention[2],
-                                        "trial_errors": {str(k): round(v, 3) for k, v in trials.items()}}
-            err, base, frac = warp_errors(prev_rgb, cur_rgb, prev_d, cur_d, mv, convention)
-            mag = np.hypot(mv[..., 0] * w, mv[..., 1] * h)
+            err, base, frac = warp_errors(*data, convention)
+            moving = median_px(data[4], w, h)
             row[f"{w}x{h}"] = {"warped": round(err, 3), "unwarped": round(base, 3), "ratio": round(err / base, 3) if base else None,
-                               "valid": round(frac, 3), "mv_px_median": round(float(np.median(mag)), 2)}
+                               "valid": round(frac, 3), "mv_px_median": round(moving, 2), "moving": moving >= MOVING_PX}
         result["pairs"].append(row)
+    summary = {}
+    for (w, h) in tiers:
+        ratios = [r[f"{w}x{h}"]["ratio"] for r in result["pairs"] if r.get(f"{w}x{h}", {}).get("moving")]
+        if ratios:
+            summary[f"{w}x{h}"] = {"moving_pairs": len(ratios), "ratio_median": round(float(np.median(ratios)), 3),
+                                   "ratio_max": round(float(max(ratios)), 3)}
+    result["warp_summary"] = summary
 
     k = hi[1] // lo[1]
     for n in numbers:
