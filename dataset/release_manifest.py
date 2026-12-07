@@ -45,10 +45,12 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence):
         if not match:  # e.g. the optional native-size source comparison
             continue
         number, stage, att, width, height = match.groups()
-        channel = ROLES.get((stage or "") + att)
+        key = (stage or "") + att
+        roles = ROLES if beauty_pass else {"0": "depth", "1": "lit_hdr", "t1": "tonemapped"}
+        channel = roles.get(key)
         w, h = int(width), int(height)
         tier = f"{w}x{h}"
-        if channel not in channels or bool(stage) != beauty_pass or int(number) != replay["frame"]:
+        if channel not in channels or (beauty_pass and not stage) or int(number) != replay["frame"]:
             raise ValueError(f"{path}: unexpected attachment {name}")
         source = path.parent / name
         size = source.stat().st_size
@@ -61,6 +63,8 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence):
         if channel in members:
             raise ValueError(f"{path}: duplicate {tier}/{channel}")
         fmt = beauty.CHAN_FMT[channel]
+        if not beauty_pass and channel == "tonemapped":
+            fmt = "R8G8B8A8_SRGB(43)"
         if not beauty_pass and channel == "depth":
             fmt += ", sample 0"
         members[channel] = {
@@ -70,6 +74,9 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence):
             "bytes": size,
             "sha256": sha,
         }
+        if not beauty_pass and channel == "tonemapped":
+            # The final presentation pass has already flipped the offscreen camera image.
+            members[channel]["row_order"] = "top_first"
         paths.setdefault(channel, {})[w, h] = source
     sizes = sorted((tuple(next(iter(t.values()))["size"]) for t in tiers.values()), key=lambda s: s[1])
     if [h for w, h in sizes] != sorted(heights) or any(set(t) != set(channels) for t in tiers.values()):
@@ -147,7 +154,7 @@ def capture(root, game_id, scene_name, include_rejected):
         heights = report["height_tiers"]
         channels = [
             c
-            for c, k in [("lit_hdr", "hdr"), ("depth", "depth")]
+            for c, k in [("tonemapped", "tone"), ("lit_hdr", "hdr"), ("depth", "depth")]
             if k in report.get("channels", ["hdr", "depth"])
         ]
         render = {

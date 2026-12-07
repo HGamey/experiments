@@ -29,7 +29,7 @@ result 用 hgamey/harness-ops/node/node_results.py 的 manifest() 校验，再�
 上述本地子命令仅读写文件。publish 和 register 由操作者执行打印的命令。
 
 两种输入均按 replay.json 声明逐项核对四字节像素和档位。Megacity 前向附件 a1 为
-HDR、a0 为深度，连拍还核对报告及 index.csv 的呈现时间。beauty 的 t_a0/l_a0/
+HDR、a0 为深度、可选 t_a1 为无 HUD 的成品，连拍还核对报告及 index.csv 的呈现时间。beauty 的 t_a0/l_a0/
 g_a1/g_a3 对应成品、光照、本色、深度。后者把逐帧图像 QC 与 replay.json 的
 unreplayed、native_history、tone_check、rebind 保存在 release-qc.json，默认只收通过帧。
 预览保留同位置原像素细节和整幅原尺寸 PNG。HDR 用固定 Reinhard+sRGB，深度用该帧
