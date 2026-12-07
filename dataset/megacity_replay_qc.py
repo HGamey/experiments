@@ -9,7 +9,7 @@ import numpy as np
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from beauty_batch import align, decode_lit, decode_rgba8, sharp, tonemap_png
+from beauty_batch import align, decode_lit, sharp, tonemap_png
 
 
 def central_half(image):
@@ -74,10 +74,10 @@ def measure_tone(directory, manifest):
     for name in manifest["files"]:
         if name.startswith(prefix + "_replay_t_a1_"):
             w, h = map(int, Path(name).stem.rsplit("_", 1)[1].split("x"))
-            rgb = decode_rgba8((directory / name).read_bytes(), w, h)
-            if rgb is None:
+            data = np.fromfile(directory / name, np.uint8)
+            if data.size != w * h * 4:
                 raise ValueError(f"{name}: incorrect byte count")
-            tiers[w, h] = rgb
+            tiers[w, h] = data.reshape(h, w, 4)[:, :, :3]
     if not tiers:
         raise ValueError(f"{prefix}: no tone channel")
     smallest = min(tiers, key=lambda size: size[1])

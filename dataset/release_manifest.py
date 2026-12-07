@@ -74,6 +74,9 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence):
             "bytes": size,
             "sha256": sha,
         }
+        if not beauty_pass and channel == "tonemapped":
+            # The final presentation pass has already flipped the offscreen camera image.
+            members[channel]["row_order"] = "top_first"
         paths.setdefault(channel, {})[w, h] = source
     sizes = sorted((tuple(next(iter(t.values()))["size"]) for t in tiers.values()), key=lambda s: s[1])
     if [h for w, h in sizes] != sorted(heights) or any(set(t) != set(channels) for t in tiers.values()):

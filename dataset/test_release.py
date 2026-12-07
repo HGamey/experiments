@@ -84,14 +84,18 @@ class ReleaseTests(unittest.TestCase):
             "source_size": [32, 16], "frames": [{"frame": 42}],
         })
         names = [f"f0000000042_replay_{role}_a1_32x16.raw" for role in ("t", "u")]
+        rgba = bytes([8, 16, 32, 255]) * 32 + bytes(32 * 15 * 4)
         for name in names:
-            (directory / name).write_bytes(bytes(32 * 16 * 4))
+            (directory / name).write_bytes(rgba)
         save(directory / "replay.json", {"frame": 42, "files": names, "fence_ok": True})
         frames, *_ = capture(root, "com.unity.megacity.metro", "flight", False)
         tier = frames[0]["tiers"]["32x16"]
         self.assertEqual(list(tier), ["tonemapped"])
         self.assertEqual(tier["tonemapped"]["format"], "R8G8B8A8_SRGB(43)")
         self.assertTrue(tier["tonemapped"]["path"].endswith(names[0]))
+        from release_images import pictures
+        images = pictures(frames[0], {root.name: root})
+        self.assertEqual(images["32x16"]["tonemapped"].getpixel((0, 0)), (8, 16, 32))
 
     def test_part_jobs_reference_the_right_images_in_index_order(self):
         source = self.work / "publish"

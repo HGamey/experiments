@@ -59,6 +59,8 @@ def pictures(frame, roots):
                 depths[tier] = np.frombuffer(data, "<u4").reshape(h, w)[::-1] & 0xFFFFFF
             elif channel == "lit_hdr":
                 decoded[tier][channel] = Image.fromarray(tonemap_png(decode_lit(data, w, h)))
+            elif artifact.get("row_order") == "top_first":
+                decoded[tier][channel] = Image.frombytes("RGBA", (w, h), data).convert("RGB")
             else:
                 decoded[tier][channel] = Image.fromarray(decode_rgba8(data, w, h))
     if depths:
