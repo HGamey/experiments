@@ -405,6 +405,8 @@ def capture(args, out):
             names = list(replay_outputs(frame, heights, args.channels))
             if args.compare_source:
                 names.append(f"f{frame:010d}_replay_s_a1_2000x909.raw")
+                if "tone" in args.channels:
+                    names.extend(f"f{frame:010d}_replay_r_a{a}_2000x909.raw" for a in atts)
             if not manifest["fence_ok"] or sorted(manifest["files"]) != sorted(names):
                 raise RuntimeError(f"{segment}: incomplete manifest {manifest}")
             swap_name = f"f{frame:010d}.raw"
@@ -415,6 +417,10 @@ def capture(args, out):
             for name in names:
                 w, h = map(int, name.split("_")[-1].split(".")[0].split("x"))
                 check_raw(local/name, w*h)
+                if "_replay_r_" in name or "_replay_s_" in name:
+                    original = name.replace("_replay_r_", "_replay_").replace("_replay_s_", "_replay_")
+                    if (local/name).read_bytes() != (local/original).read_bytes():
+                        raise ValueError(f"{segment}: opaque reference mismatch for {name}")
             if any(r["frame"] >= frame for r in report["frames"]): raise RuntimeError("frame did not advance")
             entry = {"frame": frame, "pid": pid, "path": segment, "files": names,
                      "navigation_swipes": movement, "trigger_monotonic": trigger}
@@ -491,7 +497,7 @@ def main():
     if not set(args.channels)<={"hdr","depth","tone"} or len(set(args.channels))!=len(args.channels): ap.error("invalid channels")
     if any(n and not 2<=n<=36000 for n in (args.baseline_presents,)) or not 0<=args.burst<=36000: ap.error("invalid sequence length")
     if args.present_reference and not args.burst: ap.error("--present-reference requires --burst")
-    if args.compare_source and ("tone" in args.channels or args.burst or args.baseline_presents or "hdr" not in args.channels): ap.error("source comparison requires single-frame HDR")
+    if args.compare_source and (args.burst or args.baseline_presents or "hdr" not in args.channels): ap.error("source comparison requires single-frame HDR")
     if not 1 <= args.session_seconds <= 3600: ap.error("managed session duration must be between 1 and 3600 seconds")
     if args.frames < 1 or args.interval < 0: ap.error("invalid capture count or interval")
     if not replay.lock_fds():

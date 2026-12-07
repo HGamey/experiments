@@ -63,6 +63,8 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence):
         if channel in members:
             raise ValueError(f"{path}: duplicate {tier}/{channel}")
         fmt = beauty.CHAN_FMT[channel]
+        if not beauty_pass and channel == "tonemapped":
+            fmt = "R8G8B8A8_SRGB(43)"
         if not beauty_pass and channel == "depth":
             fmt += ", sample 0"
         members[channel] = {
