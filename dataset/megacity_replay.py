@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture the opaque forward pass of a single Megacity Metro flight with a leased device."""
+"""Capture forward-rendered channels of a single Megacity Metro flight with a leased device."""
 import argparse
 from array import array
 import csv
@@ -145,7 +145,10 @@ def check_raw(path, pixels):
         words.fromfile(raw, pixels)
     if sys.byteorder != "little":
         words.byteswap()
-    if "_a0_" in path.name:
+    if "_replay_t_" in path.name or "_replay_u_" in path.name:
+        if min(words) == max(words):
+            raise ValueError(f"{path.name}: constant RGBA8")
+    elif "_a0_" in path.name:
         depth = (v & 0xffffff for v in words)
         first = next(depth)
         if all(v == first for v in depth):
@@ -186,7 +189,7 @@ def preview_grid(path, width, height, channel):
                 pos=4*(row+(2*i+1)*width//256)
                 pixel=struct.unpack_from("<I",data,pos)[0]
                 if channel=="depth": values.append((pixel&0xffffff)/0xffffff)
-                elif channel=="present": values.extend(data[pos:pos+3])
+                elif channel in ("tone", "with_ui", "present"): values.extend(data[pos:pos+3])
                 else:
                     values.extend((display(pixel&2047,6),display((pixel>>11)&2047,6),display(pixel>>22,5)))
     return values
@@ -206,6 +209,20 @@ def best_grid_offset(reference, observed, channel):
         shift = offset[1]*stride+offset[0]
         return sum(abs(a[pos]-b[pos+shift]) for pos in interior)
     return min(offsets, key=error)
+
+
+def replay_outputs(frame, heights, channels):
+    entries = {}
+    for h in heights:
+        w = ((h*2000 + 909//2)//909+1)&~1
+        suffix = f"_{w}x{h}.raw"
+        prefix = f"f{frame:010d}_replay_"
+        for channel in channels:
+            key = {"depth": "a0", "hdr": "a1", "tone": "t_a1"}[channel]
+            entries[prefix + key + suffix] = (w, h, channel)
+        if "tone" in channels and h == 909:
+            entries[prefix + "u_a1" + suffix] = (w, h, "with_ui")
+    return entries
 
 
 def capture_burst(args, out, base, root, shell, report, heights, atts, stop_rendering):
@@ -256,10 +273,7 @@ def capture_burst(args, out, base, root, shell, report, heights, atts, stop_rend
         entries={}
         if args.burst:
             manifest=json.loads((local/(prefix+".replay.json")).read_text())
-            for h in heights:
-                w=((h*2000+909//2)//909+1)&~1
-                for att in atts:
-                    entries[f"{prefix}_replay_a{att}_{w}x{h}.raw"]=(w,h,"hdr" if att==1 else "depth")
+            entries = replay_outputs(frame, heights, args.channels)
             if (not manifest["fence_ok"] or manifest["frame"]!=frame or manifest["present_ns"]!=timestamp
                 or manifest["interval_ns"]!=delta or sorted(manifest["files"])!=sorted(entries)):
                 raise ValueError(f"invalid replay manifest for {frame}")
@@ -282,7 +296,7 @@ def capture_burst(args, out, base, root, shell, report, heights, atts, stop_rend
             raw_bytes+=w*h*4
         differences={}; alignment={}; offsets={}
         for (h,c),g in grids.items():
-            if h!=min(heights) and c!="present":
+            if h!=min(heights) and c not in ("present", "with_ui"):
                 ref=grids[min(heights),c]
                 mse=statistics.mean((a-b)**2 for a,b in zip(ref,g))
                 peak=1 if c=="depth" else 255
@@ -312,13 +326,15 @@ def capture(args, out):
     label = "mc_replay_" + str(time.time_ns())
     base = f"/data/data/{PACKAGE}/files/{label}"
     heights = (909,) if args.compare_source else args.heights
-    atts = tuple({"depth":0, "hdr":1}[c] for c in args.channels)
+    atts = tuple({"depth":0, "hdr":1}[c] for c in args.channels if c != "tone")
     ctrl = str(out / "control")
     props = {"framedump": "1", "framedump_dir": base, "framedump_n": str(args.baseline_presents or 5),
              "framedump_slots": "8" if args.baseline_presents else "2", "framedump_go": "",
              "framedump_replay_ref": str(int(args.compare_source)), "framedump_replay": "" if args.baseline_presents else SIG, "framedump_replay_heights": ",".join(map(str, heights)),
              "framedump_replay_atts": ",".join(map(str,atts)), "framedump_replay_probe": "0",
              "framedump_replay_beauty": "0", "framedump_att": ""}
+    if "tone" in args.channels:
+        props["framedump_forward_tone"] = "1"
     if args.burst or args.baseline_presents:
         props.update(framedump_replay_burst=str(args.burst), framedump_idle_times="1",
                      framedump_burst_present=str(int(args.present_reference)))
@@ -331,6 +347,8 @@ def capture(args, out):
               "height_tiers": heights, "samples": 4, "channels":args.channels,
               "burst": args.burst, "baseline_presents":args.baseline_presents,
               "outputs": {"a"+str(a): ("B10G11R11_UFLOAT" if a==1 else "D24_UNORM") for a in atts}}
+    if "tone" in args.channels:
+        report["outputs"]["t_a1"] = "R8G8B8A8_SRGB, before HUD"
     proc = None
     created = False
     try:
@@ -375,24 +393,22 @@ def capture(args, out):
                 files = root(f"ls {path} 2>/dev/null || true").split()
                 if "summary.json" in files and "replay.json" in files: break
                 if "summary.json" in files and not any("replay" in f for f in files):
-                    raise RuntimeError(f"{segment}: finalized without a replay")
+                    raise RuntimeError(f"{segment}: finalized without a replay: " + root(f"cat {path}/summary.json"))
                 if shell("pidof " + PACKAGE) != pid: raise RuntimeError("process exited during capture")
                 time.sleep(1)
             else: raise RuntimeError(f"{segment}: timed out; files={files}")
-            manifest = json.loads(root(f"cat {path}/replay.json"))
+            local = out / segment
+            local.mkdir()
+            pull_frame(serial, path, local, ["replay.json"])
+            manifest = json.loads((local / "replay.json").read_text())
             frame = manifest["frame"]
-            names = []
-            for h in heights:
-                w = ((h*2000 + 909//2)//909 + 1) & ~1
-                names.extend(f"f{frame:010d}_replay_a{a}_{w}x{h}.raw" for a in atts)
+            names = list(replay_outputs(frame, heights, args.channels))
             if args.compare_source:
                 names.append(f"f{frame:010d}_replay_s_a1_2000x909.raw")
             if not manifest["fence_ok"] or sorted(manifest["files"]) != sorted(names):
                 raise RuntimeError(f"{segment}: incomplete manifest {manifest}")
-            local = out / segment
-            local.mkdir()
             swap_name = f"f{frame:010d}.raw"
-            members = [*names, "index.csv", "summary.json", "replay.json"]
+            members = [*names, "index.csv", "summary.json"]
             if swap_name in files:
                 members.append(swap_name)
             pull_frame(serial, path, local, members)
@@ -465,17 +481,17 @@ def main():
     modes.add_argument("--burst", type=int, default=0, help="Consecutive native replay frames in one flight")
     modes.add_argument("--baseline-presents", type=int, default=0, help="Capture displayed frames with replay disabled")
     ap.add_argument("--heights",default="540,720,1080,1440",help="Comma-separated target heights; widths preserve the flight aspect ratio")
-    ap.add_argument("--channels",default="depth,hdr",help="Comma-separated depth,hdr selection")
+    ap.add_argument("--channels",default="depth,hdr",help="Comma-separated depth,hdr,tone selection (tone excludes HUD)")
     ap.add_argument("--present-reference",action="store_true",help="Also save the displayed frame during replay for motion comparison")
     args=ap.parse_args()
     try: args.heights=tuple(int(h) for h in args.heights.split(","))
     except ValueError: ap.error("invalid height list")
     args.channels=tuple(args.channels.split(","))
     if not 1<=len(args.heights)<=8 or len(set(args.heights))!=len(args.heights) or any(not 64<=h<=8192 for h in args.heights): ap.error("invalid heights")
-    if not set(args.channels)<={"hdr","depth"} or len(set(args.channels))!=len(args.channels): ap.error("invalid channels")
+    if not set(args.channels)<={"hdr","depth","tone"} or len(set(args.channels))!=len(args.channels): ap.error("invalid channels")
     if any(n and not 2<=n<=36000 for n in (args.baseline_presents,)) or not 0<=args.burst<=36000: ap.error("invalid sequence length")
     if args.present_reference and not args.burst: ap.error("--present-reference requires --burst")
-    if args.compare_source and (args.burst or args.baseline_presents or "hdr" not in args.channels): ap.error("source comparison requires single-frame HDR")
+    if args.compare_source and ("tone" in args.channels or args.burst or args.baseline_presents or "hdr" not in args.channels): ap.error("source comparison requires single-frame HDR")
     if not 1 <= args.session_seconds <= 3600: ap.error("managed session duration must be between 1 and 3600 seconds")
     if args.frames < 1 or args.interval < 0: ap.error("invalid capture count or interval")
     if not replay.lock_fds():
