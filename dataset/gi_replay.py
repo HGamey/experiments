@@ -16,6 +16,7 @@
 退出码: 0 采完且(探针: 录到命令 / 重放: 出了 replay.json), 1 没采完/没命中, 2 收尾没通过。
 """
 import argparse
+import glob
 import json
 import math
 import os
@@ -353,6 +354,101 @@ def capture_play_segment(a, dev, out, base, label, deadline, cancelled, seen):
         dev.su(f"rm -rf {seg}")
 
 
+def run_burst(a, dev, out, base, step, rec):
+    """原神连拍: 一段连续 a.burst 帧, 每帧都按档重画 (beauty 链 + 运动矢量 pass), 读回 a.burst_read 里的通道。
+    角色站着不动, 采集期间镜头慢慢水平转 (单指慢拖, 不用变速器)。整段在手机上写完再打包拉回, 逐帧核对字节数,
+    写连拍清单 burst_manifest.json: 每帧的文件 (sha256)、present 时间、native_history (光照读到上一帧原生历史的帧照收、标出来)。"""
+    from beauty_batch import native_history, unreplayed_draws
+    bur = {"planned": a.burst, "heights": a.heights, "read": a.burst_read, "pan_frac": a.burst_pan, "pan_s": a.burst_pan_s,
+           "pan_lead_s": a.burst_pan_lead, "nav_seed": a.nav_seed}
+    rec["burst"] = bur
+    battery = ab.batt_temp_c(dev)
+    if battery is None or battery > a.max_battery_c:
+        step(f"电池 {battery} °C，超过 {a.max_battery_c:g} °C，等降温 (最多 {BATCH_COOL_S} 秒)")
+        battery = ab.wait_batt_temp(dev, a.max_battery_c, rising=False, max_s=BATCH_COOL_S)
+    bur["battery_c_before"] = battery
+    if battery is None or battery > a.max_battery_c:
+        step(f"电池 {battery} °C，不采连拍")
+        return 1
+    if a.nav_seed:   # 换个机位 (每局都从同一个出生点开始)
+        navigate_varied(a.serial, LAND, random.Random(a.nav_seed), a.nav_run_prob)
+        time.sleep(1.5)
+    pid = dev.shell(f"pidof {a.pkg}").strip()
+    label = "burst"
+    seg = f"{base}/{label}"
+    w_, h_ = LAND
+    cx, cy = int(sum(CAM_X) / 2 * w_), int(sum(CAM_Y) / 2 * h_)
+    pan = subprocess.Popen(["adb", "-s", a.serial, "shell",
+                            f"input swipe {cx} {cy} {cx + int(a.burst_pan * w_)} {cy} {int(a.burst_pan_s * 1000)}"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=lock_fds())
+    time.sleep(a.burst_pan_lead)   # 镜头先转起来 (adb 起手有延迟), 连拍里每一帧都有镜头运动
+    dev.shell(f"setprop debug.knobs.framedump_go {label}")
+    started = time.monotonic()
+    names = []
+    while time.monotonic() - started < max(120, 4 * a.burst):
+        names = dev.su(f"ls {seg} 2>/dev/null").split()
+        if "summary.json" in names or "refused.json" in names:
+            break
+        time.sleep(0.5)
+    pan.wait(timeout=a.burst_pan_s + 30)
+    bur["seconds"] = round(time.monotonic() - started, 1)
+    if "refused.json" in names:
+        bur["refused"] = pull_bytes(a.serial, f"{seg}/refused.json").decode("utf-8", "replace")
+        step(f"层拒绝连拍: {bur['refused']}")
+        return 1
+    if "summary.json" not in names:
+        step(f"连拍 {bur['seconds']} 秒内没收尾")
+        return 1
+    summary = json.loads(pull_bytes(a.serial, f"{seg}/summary.json"))
+    bur["summary"] = summary
+    bur["pid_changed"] = dev.shell(f"pidof {a.pkg}").strip() != pid
+    local = os.path.join(out, "burst")
+    os.makedirs(local)
+    archive = f"cd {shlex.quote(seg)} && tar -cf - ."
+    with subprocess.Popen(["adb", "-s", a.serial, "exec-out", f"su -c {shlex.quote(archive)}"],
+                          stdout=subprocess.PIPE, pass_fds=lock_fds()) as proc:
+        subprocess.run(["tar", "-C", local, "-xf", "-"], stdin=proc.stdout, check=True, timeout=3600)
+        if proc.wait(timeout=120):
+            raise RuntimeError("设备归档失败")
+    dev.su(f"rm -rf {seg}")
+    frames, problems = [], []
+    for path in sorted(glob.glob(os.path.join(local, "f*.replay.json"))):
+        with open(path) as f:
+            manifest = json.loads(f.readline())
+        entry = {"frame": manifest["frame"], "present_ns": manifest.get("present_ns"), "interval_ns": manifest.get("interval_ns"),
+                 "fence_ok": manifest.get("fence_ok"), "err": manifest.get("err"), "files": {},
+                 "native_history": native_history(manifest), "unreplayed": unreplayed_draws(manifest)}
+        for name in manifest.get("files", []):
+            m = re.search(r"_(\d+)x(\d+)\.raw$", name)
+            p = os.path.join(local, name)
+            size = os.path.getsize(p) if os.path.exists(p) else -1
+            if not m or size != int(m.group(1)) * int(m.group(2)) * 4:
+                problems.append(f"{name} 字节数 {size}")
+                continue
+            entry["files"][name] = {"bytes": size, "sha256": ab_sha256(p)}
+        if not entry["fence_ok"] or entry["err"] or entry["unreplayed"]:
+            problems.append(f"f{entry['frame']}: fence_ok={entry['fence_ok']} err={entry['err']} unreplayed={entry['unreplayed']}")
+        frames.append(entry)
+    numbers = [e["frame"] for e in frames]
+    if numbers != list(range(summary.get("first_frame", 0), summary.get("last_frame", -1) + 1)):
+        problems.append(f"帧号不连续: {numbers[:3]}…{numbers[-3:]}")
+    bur.update(captured=len(frames), problems=problems[:20], native_history_frames=sum(bool(e["native_history"]) for e in frames))
+    with open(os.path.join(local, "burst_manifest.json"), "w") as f:
+        json.dump({"schema": "hgamey/gi-burst@1", "heights": a.heights, "read": a.burst_read, "frames": frames,
+                   "summary": summary}, f, ensure_ascii=False, indent=1)
+    step(f"连拍: {len(frames)}/{a.burst} 帧 (帧 {numbers[0] if numbers else '-'}–{numbers[-1] if numbers else '-'}), "
+         f"err={summary.get('err')!r}, 带时域历史 {bur['native_history_frames']} 帧, 问题 {len(problems)} 条")
+    return 0 if len(frames) == a.burst and not problems and not summary.get("err") and not bur["pid_changed"] else 1
+
+
+def ab_sha256(path):
+    h = __import__("hashlib").sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def run_human_play(a, dev, out, base, step, rec, cancelled):
     directory = os.path.join(out, "replay")
     os.makedirs(directory)
@@ -564,6 +660,11 @@ def main():
     ap.add_argument("--tone-check", type=int, default=0,
                     help="批量: 前 N 段是诊断段 (层加游戏渲染尺寸那一档, 那一档的 tonemap 读游戏自己的 TAA 输出), 段后在设备上比"
                          "我们的成品和游戏的成品, 不是逐字节相同就停批; 这几段质检不收")
+    ap.add_argument("--burst", type=int, default=0, help="连拍: 一段连续 N 帧, 每帧按档重画 (要 --beauty); 采集期间镜头慢慢水平转")
+    ap.add_argument("--burst-read", default="tone,depth,mv", help="连拍读回的通道 (层 framedump_beauty_read: albedo,depth,light,tone,mv)")
+    ap.add_argument("--burst-pan", type=float, default=0.12, help="连拍时镜头水平拖动的距离 (屏宽的比例, 约 800°/屏宽)")
+    ap.add_argument("--burst-pan-s", type=float, default=10, help="连拍时拖镜头用的秒数")
+    ap.add_argument("--burst-pan-lead", type=float, default=1.5, help="开始拖镜头后等多少秒再开始连拍")
     ap.add_argument("--sessions", type=int, default=0, help="单帧/会话 × N: 每次冷启动游戏→进世界→采前导航→抓 1 帧→强停 (规避多段 stall, 用已验证单帧路径)")
     ap.add_argument("--pre-nav", type=int, default=0, help="采前导航步数 (每步=净转镜头+偶尔短前冲, 变机位做跨帧覆盖)")
     ap.add_argument("--nav-seed", type=int, default=0, help="采前导航的随机种子基数 (不同会话给不同机位); 批量时非 0 = 段间按此种子随机变机位")
@@ -584,6 +685,8 @@ def main():
     ap.add_argument("--interval", type=float, default=12, help="真人游玩采集间隔秒数（默认 12）")
     ap.add_argument("--max-battery-c", type=float, default=40, help="超过此电池温度暂停采集（默认 40 °C）")
     a = ap.parse_args()
+    if a.burst and (not a.beauty or a.batch != 1 or a.sessions or a.human_play or a.probe):
+        ap.error("--burst 要 --beauty, 与批量、多会话、真人游玩和探针互斥")
     if a.att_rule is None:
         a.att_rule = "" if a.human_play else "noui=ac24d328:0"
     if a.human_play:
@@ -643,6 +746,9 @@ def main():
         if a.beauty:
             props["debug.knobs.framedump_replay_beauty"] = "1"
             props["debug.knobs.framedump_beauty_stage"] = a.beauty_stage
+        if a.burst:
+            props["debug.knobs.framedump_replay_burst"] = str(a.burst)
+            props["debug.knobs.framedump_beauty_read"] = a.burst_read
         else:
             props["debug.knobs.framedump_replay"] = a.sig
         if a.probe:
@@ -721,6 +827,9 @@ def main():
         gi_enter.save_png(a.serial, os.path.join(out, "shot.png"))
         if a.batch > 1:
             result = run_batch(a, dev, out, base, step, rec)
+            raise _BatchDone(result)
+        if a.burst:
+            result = run_burst(a, dev, out, base, step, rec)
             raise _BatchDone(result)
         # 采前导航 (单帧/会话跨会话场景覆盖): 本会话新鲜进世界后移到不同机位再抓; 位置跨会话持久 → 累积覆盖
         if a.pre_nav > 0 and not a.probe:
