@@ -225,7 +225,7 @@ def replay_outputs(frame, heights, channels):
     return entries
 
 
-def capture_burst(args, out, base, root, shell, report, heights, atts, stop_rendering):
+def capture_burst(args, out, base, root, shell, report, heights, stop_rendering):
     count = args.burst or args.baseline_presents
     label = "burst" if args.burst else "baseline"
     directory = base+"/"+label
@@ -333,8 +333,7 @@ def capture(args, out):
              "framedump_replay_ref": str(int(args.compare_source)), "framedump_replay": "" if args.baseline_presents else SIG, "framedump_replay_heights": ",".join(map(str, heights)),
              "framedump_replay_atts": ",".join(map(str,atts)), "framedump_replay_probe": "0",
              "framedump_replay_beauty": "0", "framedump_att": ""}
-    if "tone" in args.channels:
-        props["framedump_forward_tone"] = "1"
+    props["framedump_forward_tone"] = str(int("tone" in args.channels))
     if args.burst or args.baseline_presents:
         props.update(framedump_replay_burst=str(args.burst), framedump_idle_times="1",
                      framedump_burst_present=str(int(args.present_reference)))
@@ -376,7 +375,7 @@ def capture(args, out):
             def stop_rendering():
                 proc.send_signal(signal.SIGINT)
                 proc.wait(timeout=125)
-            capture_burst(args,out,base,root,shell,report,heights,atts,stop_rendering)
+            capture_burst(args,out,base,root,shell,report,heights,stop_rendering)
         for i in range(0 if sequence else args.frames):
             if shell("pidof " + PACKAGE) != pid: raise RuntimeError("flight process changed")
             movement = []
@@ -435,6 +434,8 @@ def capture(args, out):
                     entry["source_present"] = filename
                 else:
                     swap.unlink()
+            if args.compare_source and "tone" in args.channels and "source_present" not in entry:
+                raise ValueError(f"{segment}: same-frame presentation reference missing")
             report["frames"].append(entry)
             print("captured", segment, frame, flush=True)
             root(f"rm -r {shlex.quote(path)}")

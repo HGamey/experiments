@@ -9,7 +9,7 @@ import numpy as np
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from beauty_batch import align, decode_lit, sharp, tonemap_png
+from beauty_batch import align, decode_lit, decode_rgba8, sharp, tonemap_png
 
 
 def central_half(image):
@@ -65,17 +65,72 @@ def measure(directory, preview):
             "native_sharper": bool(lap[0]>lap[1] and hf[0]>hf[1]), "alignment":comparison}
 
 
+def measure_tone(directory, manifest):
+    """Measure the scene before HUD and compare the separate full replay with the present."""
+    prefix = f'f{manifest["frame"]:010d}'
+    tiers = {}
+    if not manifest["fence_ok"]:
+        raise ValueError("replay fence incomplete")
+    for name in manifest["files"]:
+        if name.startswith(prefix + "_replay_t_a1_"):
+            w, h = map(int, Path(name).stem.rsplit("_", 1)[1].split("x"))
+            rgb = decode_rgba8((directory / name).read_bytes(), w, h)
+            if rgb is None:
+                raise ValueError(f"{name}: incorrect byte count")
+            tiers[w, h] = rgb
+    if not tiers:
+        raise ValueError(f"{prefix}: no tone channel")
+    smallest = min(tiers, key=lambda size: size[1])
+    reference = Image.fromarray(tiers[smallest])
+    detail = {}
+    for (w, h), rgb in tiers.items():
+        bicubic = central_half(np.asarray(reference.resize((w, h), Image.Resampling.BICUBIC)))
+        native = central_half(rgb)
+        denom = sharp(bicubic)
+        detail[f"{w}x{h}"] = {
+            "laplacian_ratio": sharp(native) / denom if denom else None,
+            "native_hf": high_frequency(native), "bicubic_hf": high_frequency(bicubic),
+        }
+    result = {"frame": manifest["frame"], "reference_size": smallest, "tone_detail": detail}
+    full_name = prefix + "_replay_u_a1_2000x909.raw"
+    if full_name in manifest["files"]:
+        present = directory / (prefix + "_present_2000x909.rgba8")
+        if not present.exists():
+            present = directory / (prefix + ".raw")
+        if present.exists():
+            original = np.fromfile(present, np.uint8).reshape(909, 2000, 4)
+            full = np.fromfile(directory / full_name, np.uint8).reshape(original.shape)
+            delta = np.abs(original.astype(np.int16) - full)
+            result["with_ui_vs_present"] = {
+                "bytes": int(delta.size), "different_bytes": int(np.count_nonzero(delta)),
+                "different_pixels": int(np.count_nonzero(delta.any(axis=2))),
+                "mae_rgba": delta.mean(axis=(0, 1)).tolist(), "max": int(delta.max()),
+                "histogram": np.bincount(delta.ravel(), minlength=256).tolist(),
+            }
+    return result
+
+
 if __name__ == "__main__":
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument("directories",type=Path,nargs="+")
     ap.add_argument("--out",type=Path,required=True)
+    ap.add_argument("--tone", action="store_true", help="Measure pre-HUD tone detail and the available same-frame present")
     args=ap.parse_args()
     args.out.mkdir(exist_ok=True,parents=True)
     results=[]
     for directory in args.directories:
+        if args.tone:
+            files = sorted(directory.glob("*replay.json"))
+            if not files:
+                raise ValueError(f"{directory}: missing replay manifest")
+            results.extend(measure_tone(directory, json.loads(p.read_text())) for p in files)
+            continue
         label=directory.parent.name+"-"+directory.name
         frame=json.loads((directory/"replay.json").read_text())["frame"]
         results.append(measure(directory,args.out/f"{label}-f{frame}-hdr.png"))
     (args.out/"qc.json").write_text(json.dumps(results,indent=2))
     for row in results:
-        print(row["frame"],row["native_up_lap"],row["native_up_hf"],row["alignment"])
+        if args.tone:
+            print(row["frame"], row["tone_detail"])
+        else:
+            print(row["frame"],row["native_up_lap"],row["native_up_hf"],row["alignment"])

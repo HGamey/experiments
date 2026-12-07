@@ -73,6 +73,26 @@ class ReleaseTests(unittest.TestCase):
         self.assertFalse(audit[0]["qc"]["keep"])
         self.assertEqual(list(audit[0]["tiers"]["32x16"]), ["tonemapped", "lit_hdr", "depth", "albedo"])
 
+    def test_forward_tone_manifest_uses_scene_image_and_srgb_format(self):
+        root = self.work / "123456abcdef"
+        base = root / "megacity"
+        directory = base / "flight_1"
+        directory.mkdir(parents=True)
+        save(base / "report.json", {
+            "package": "com.unity.megacity.metro", "height_tiers": [16],
+            "channels": ["tone"], "pass_signature": "main", "samples": 4,
+            "source_size": [32, 16], "frames": [{"frame": 42}],
+        })
+        names = [f"f0000000042_replay_{role}_a1_32x16.raw" for role in ("t", "u")]
+        for name in names:
+            (directory / name).write_bytes(bytes(32 * 16 * 4))
+        save(directory / "replay.json", {"frame": 42, "files": names, "fence_ok": True})
+        frames, *_ = capture(root, "com.unity.megacity.metro", "flight", False)
+        tier = frames[0]["tiers"]["32x16"]
+        self.assertEqual(list(tier), ["tonemapped"])
+        self.assertEqual(tier["tonemapped"]["format"], "R8G8B8A8_SRGB(43)")
+        self.assertTrue(tier["tonemapped"]["path"].endswith(names[0]))
+
     def test_part_jobs_reference_the_right_images_in_index_order(self):
         source = self.work / "publish"
         manifest = source / "dataset-manifest.json"
