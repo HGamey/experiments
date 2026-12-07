@@ -1,0 +1,102 @@
+"""File-only regression cases for burst timing, beauty batch misses and partitioned previews."""
+
+import csv
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from release import link, plan
+from release_manifest import burst_times, capture, read, save
+
+
+class ReleaseTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.work = Path(work.name)
+
+    def test_burst_matches_present_order_and_measured_deltas(self):
+        burst = self.work / "burst"
+        burst.mkdir()
+        index = burst / "index.csv"
+
+        def write(second_interval):
+            with index.open("w") as f:
+                writer = csv.writer(f)
+                writer.writerow(["frame", "t_ns", "dt_ns", "gap_before"])
+                writer.writerows([(41, 107, second_interval, 0), (40, 100, 13, 0)])
+
+        write(7)
+        _, times = burst_times(self.work, {40: {}, 41: {}}, 2)
+        self.assertEqual(times, {40: (100, 13), 41: (107, 7)})
+        write(6)
+        with self.assertRaisesRegex(ValueError, "discontinuity"):
+            burst_times(self.work, {40: {}, 41: {}}, 2)
+
+    def test_missed_batch_segment_and_rejected_replay(self):
+        root = self.work / "123456abcdef"
+        base = root / "gi_replay_sample"
+        replay = base / "replay"
+        replay.mkdir(parents=True)
+        save(
+            base / "report.json",
+            {
+                "pkg": "sample",
+                "heights": "16",
+                "batch": {
+                    "scene": "sample",
+                    "frames": [{"frame": "0000000040"}, {"frame": None, "nfiles": 0}],
+                },
+            },
+        )
+        names = []
+        for key in ("t_a0", "l_a0", "g_a3", "g_a1"):
+            name = f"f0000000040_replay_{key}_32x16.raw"
+            (replay / name).write_bytes(bytes(32 * 16 * 4))
+            names.append(name)
+        source = {
+            "frame": 40,
+            "files": names,
+            "fence_ok": True,
+            "passes": {"gbuffer": [{"w": 32, "h": 16}]},
+            "reads": [{"light": [{"replayed": False, "reads": [{"kind": "native", "w": 32, "h": 16}]}]}],
+        }
+        save(replay / "b0_replay.json", source)
+        with patch("release_manifest.beauty.qc_frame", side_effect=lambda *args: (True, {"reasons": []}, {})):
+            kept, qc, *_ = capture(root, "sample", None, False)
+            audit, *_ = capture(root, "sample", None, True)
+        self.assertEqual(kept, [])
+        self.assertEqual(qc[0]["native_history"], [(32, 16, "native")])
+        self.assertEqual(qc[0]["unreplayed"], 1)
+        self.assertFalse(audit[0]["qc"]["keep"])
+        self.assertEqual(list(audit[0]["tiers"]["32x16"]), ["tonemapped", "lit_hdr", "depth", "albedo"])
+
+    def test_part_jobs_reference_the_right_images_in_index_order(self):
+        source = self.work / "publish"
+        manifest = source / "dataset-manifest.json"
+        save(manifest, {})
+        folder = source / "frames" / "frame1"
+        folder.mkdir(parents=True)
+        names = []
+        for suffix in (".png", ".detail.png", ".original.png"):
+            p = folder / f"32x16.depth{suffix}"
+            p.write_bytes(bytes(400_000))
+            names.append(p.relative_to(source).as_posix())
+        save(source / "previews.json", {"files": names})
+        stage = self.work / "upload"
+        with patch("release.publish_command", return_value="publish"):
+            plan(SimpleNamespace(manifest=manifest, stage=stage, extra=[], part_mib=1))
+            jobs = ["123456789abc", "abcdef012345"]
+            link(SimpleNamespace(stage=stage, part_jobs=jobs))
+        entries = read(stage / "index/previews.json")["files"]
+        self.assertEqual(entries, [f"job:{j}:{n}" for j, n in zip([jobs[0], jobs[0], jobs[1]], names)])
+        for entry in entries:
+            _, job, rel = entry.split(":", 2)
+            part = stage / f"part-{jobs.index(job) + 1:04d}"
+            self.assertEqual((part / rel).read_bytes(), (source / rel).read_bytes())
+
+
+if __name__ == "__main__":
+    unittest.main()

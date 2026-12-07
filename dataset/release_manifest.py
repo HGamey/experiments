@@ -1,0 +1,260 @@
+"""Inventory the files declared by completed replays under downloaded job/out roots."""
+
+import csv
+import json
+import re
+import tempfile
+from collections import Counter
+from pathlib import Path
+
+import beauty_batch as beauty
+
+RAW = re.compile(r"f(\d+)_replay_(?:(g|l|t)_)?a(\d+)_(\d+)x(\d+)\.raw")
+ROLES = {"t0": "tonemapped", "l0": "lit_hdr", "g3": "depth", "g1": "albedo", "1": "lit_hdr", "0": "depth"}
+CHANNELS = ("tonemapped", "lit_hdr", "depth", "albedo")
+
+
+def read(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def save(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as f:
+        f.write(payload)
+    Path(f.name).replace(path)
+
+
+def job_roots(paths):
+    roots = {}
+    for path in paths:
+        root = Path(path)
+        if not re.fullmatch(r"[0-9a-f]{12}", root.name) or not root.is_dir():
+            raise ValueError(f"expected a downloaded job directory named by its 12-digit hex ID: {root}")
+        if root.name in roots:
+            raise ValueError(f"duplicate job {root.name}")
+        roots[root.name] = root
+    return roots
+
+
+def inventory(root, path, replay, channels, heights, beauty_pass, evidence):
+    tiers, paths = {}, {}
+    for name in replay["files"]:
+        match = RAW.fullmatch(name)
+        if not match:  # e.g. the optional native-size source comparison
+            continue
+        number, stage, att, width, height = match.groups()
+        channel = ROLES.get((stage or "") + att)
+        w, h = int(width), int(height)
+        tier = f"{w}x{h}"
+        if channel not in channels or bool(stage) != beauty_pass or int(number) != replay["frame"]:
+            raise ValueError(f"{path}: unexpected attachment {name}")
+        source = path.parent / name
+        size = source.stat().st_size
+        sha = beauty.sha256_of(source)
+        if size != w * h * 4 or (
+            evidence is not None and evidence.get(name) != {"bytes": size, "sha256": sha}
+        ):
+            raise ValueError(f"{source}: raw size or capture digest mismatch")
+        members = tiers.setdefault(tier, {})
+        if channel in members:
+            raise ValueError(f"{path}: duplicate {tier}/{channel}")
+        fmt = beauty.CHAN_FMT[channel]
+        if not beauty_pass and channel == "depth":
+            fmt += ", sample 0"
+        members[channel] = {
+            "path": f"job:{root.name}:{source.relative_to(root).as_posix()}",
+            "size": [w, h],
+            "format": fmt,
+            "bytes": size,
+            "sha256": sha,
+        }
+        paths.setdefault(channel, {})[w, h] = source
+    sizes = sorted((tuple(next(iter(t.values()))["size"]) for t in tiers.values()), key=lambda s: s[1])
+    if [h for w, h in sizes] != sorted(heights) or any(set(t) != set(channels) for t in tiers.values()):
+        raise ValueError(f"{path}: expected heights {heights} and channels {channels}")
+    return {f"{w}x{h}": {c: tiers[f"{w}x{h}"][c] for c in channels} for w, h in sizes}, paths
+
+
+def beauty_qc(path, replay, paths, heights):
+    keep, stats, _ = beauty.qc_frame(str(replay["frame"]), paths, len(heights))
+    skipped = beauty.unreplayed_draws(replay)
+    history = beauty.native_history(replay)
+    diagnostic = bool((replay.get("passes") or {}).get("tone_check"))
+    if skipped:
+        stats["reasons"].append(f"{skipped} unreplayed lighting draw(s)")
+    if history:
+        stats["reasons"].append("native_history")
+    if diagnostic:
+        stats["reasons"].append("tone_check diagnostic")
+    return {
+        **stats,
+        "keep": keep and not stats["reasons"],
+        "fence_ok": replay["fence_ok"],
+        "unreplayed": skipped,
+        "native_history": history,
+        "tone_check": diagnostic,
+        "rebind": replay.get("rebind"),
+        "source": path,
+    }
+
+
+def burst_times(base, captured, count):
+    csv_path = base / "burst" / "index.csv"
+    with csv_path.open() as f:
+        rows = sorted(csv.DictReader(f), key=lambda row: int(row["frame"]))
+    numbers = [int(r["frame"]) for r in rows]
+    if not rows or numbers != list(captured) or len(rows) != count:
+        raise ValueError(f"{csv_path}: incomplete burst")
+    times = {}
+    for i, (number, row) in enumerate(zip(numbers, rows)):
+        ts, dt = int(row["t_ns"]), int(row["dt_ns"])
+        if int(row["gap_before"]) or (
+            i and (number != numbers[i - 1] + 1 or dt <= 0 or ts - times[numbers[i - 1]][0] != dt)
+        ):
+            raise ValueError(f"{csv_path}: discontinuity at {number}")
+        times[number] = (ts, dt)
+    return csv_path, times
+
+
+def capture(root, game_id, scene_name, include_rejected):
+    job = root.name
+    reports = []
+    for path in root.glob("*/report.json"):
+        report = read(path)
+        if {"height_tiers", "package"} <= report.keys() or {"heights", "pkg"} <= report.keys():
+            reports.append((path, report))
+    if len(reports) != 1:
+        raise ValueError(f"{root}: expected one replay capture report, found {len(reports)}")
+    ((report_file, report),) = reports
+    base = report_file.parent
+    is_beauty = "pkg" in report
+    package = report["pkg" if is_beauty else "package"]
+    # Platform game IDs can also be logical catalog slugs, distinct from the Android package.
+    if "." in game_id and package != game_id:
+        raise ValueError(f"{report_file}: package {package} differs from template game_id")
+    scene = scene_name or report.get("batch", {}).get("scene")
+    if not scene:
+        raise ValueError(f"{report_file}: pass --scene for captures without a scene label")
+    render = None
+    if is_beauty:
+        if not beauty.HAVE_NP:
+            raise ValueError("beauty QC requires NumPy and Pillow")
+        heights = [int(h) for h in str(report["heights"]).split(",")]
+        channels = CHANNELS
+    else:
+        heights = report["height_tiers"]
+        channels = [
+            c
+            for c, k in [("lit_hdr", "hdr"), ("depth", "depth")]
+            if k in report.get("channels", ["hdr", "depth"])
+        ]
+        render = {
+            "signature": report["pass_signature"],
+            "samples": report["samples"],
+            "source_size": report["source_size"],
+        }
+    captured = report.get("frames", report.get("batch", {}).get("frames", []))
+    # A missed batch segment has a null frame and no replay sidecar.
+    reported = {int(f["frame"]): f for f in captured if f.get("frame") is not None}
+    clock, times = None, {}
+    if report.get("burst"):
+        csv_path, times = burst_times(base, reported, report["burst"])
+        clock = f"job:{job}:{csv_path.relative_to(root).as_posix()}"
+        first = next(iter(times.values()))[0]
+    records = sorted(((read(p), p) for p in base.rglob("*replay.json")), key=lambda item: item[0]["frame"])
+    ids = [r["frame"] for r, p in records]
+    if not records or len(set(ids)) != len(ids) or (captured and set(ids) != set(reported)):
+        raise ValueError(f"{base}: replay records missing, duplicated or inconsistent with report")
+    frames, decisions = [], []
+    for replay, path in records:
+        number = replay["frame"]
+        if replay.get("fence_ok") is not True:
+            raise ValueError(f"{path}: failed readback fence")
+        entry = reported.get(number, {})
+        evidence = entry.get("files")
+        tiers, paths = inventory(
+            root, path, replay, channels, heights, is_beauty, evidence if isinstance(evidence, dict) else None
+        )
+        segment = (
+            path.name.removesuffix("_replay.json") if path.name.endswith("_replay.json") else path.parent.name
+        )
+        frame = {"job": job, "frame": number, "scene": scene, "segment": segment, "tiers": tiers}
+        if times:
+            ts, dt = times[number]
+            if any((obj["present_ns"], obj["interval_ns"]) != (ts, dt) for obj in (replay, entry)):
+                raise ValueError(f"{path}: present time differs from report or index.csv")
+            frame.update(present_ns=ts, interval_ns=dt, elapsed_ns=ts - first)
+        if is_beauty:
+            decision = beauty_qc(f"job:{job}:{path.relative_to(root).as_posix()}", replay, paths, heights)
+            decisions.append({**decision, "job": job, "frame": number})
+            if not decision["keep"] and not include_rejected:
+                continue
+            frame["qc"] = decision
+        frames.append(frame)
+    return frames, decisions, render, clock, package
+
+
+def make_manifest(args):
+    template = read(args.template)
+    dataset = template["dataset"]
+    frames, qc, sizes, formats, renderers, clocks = [], [], {}, {}, {}, []
+    roots = job_roots(args.job)
+    packages = set()
+    for job, root in roots.items():
+        group, decisions, render, clock, package = capture(
+            root, template["labels"]["game_id"], args.scene, args.include_rejected
+        )
+        packages.add(package)
+        if len(packages) != 1:
+            raise ValueError(f"capture jobs contain different packages: {sorted(packages)}")
+        frames.extend(group)
+        qc.extend(decisions)
+        if render:
+            renderers[job] = render
+        if clock:
+            clocks.append(clock)
+    for frame in frames:
+        for tier, members in frame["tiers"].items():
+            sizes[tier] = next(iter(members.values()))["size"]
+            formats.update({c: a["format"] for c, a in members.items()})
+    if qc:
+        save(args.out.parent / "release-qc.json", {"frames": qc, "kept": sum(r["keep"] for r in qc)})
+    if not frames:
+        raise ValueError("no eligible frames (see release-qc.json for beauty QC decisions)")
+    counts = Counter(f["scene"] for f in frames)
+    doc = {
+        "schema": "hgamey/dataset-manifest@1",
+        "dataset": dataset["name"],
+        "version": dataset["version"],
+        "game_id": template["labels"]["game_id"],
+        "source_kind": "native_rerender",
+        "pairing": "real",
+        "scenes": list(counts),
+        "scene_frame_counts": counts,
+        "jobs": list(dict.fromkeys(f["job"] for f in frames)),
+        "channels": {c: formats[c] for c in CHANNELS if c in formats},
+        "tiers": dict(sorted(sizes.items(), key=lambda kv: kv[1][1])),
+        "limitations": template.get("limitations", []),
+        "frames": frames,
+        "size_bytes": sum(a["bytes"] for f in frames for t in f["tiers"].values() for a in t.values()),
+    }
+    if renderers:
+        if all(v == next(iter(renderers.values())) for v in renderers.values()):
+            render = dict(next(iter(renderers.values())))
+        else:
+            render = {"by_job": renderers}
+        if args.render_description:
+            render["description"] = args.render_description
+        doc["render"] = {**render, "raw_layout": "4 字节/像素，小端紧密打包，预览时垂直翻正。"}
+    if clocks:
+        doc["timing"] = {
+            "unit": "ns",
+            "present_ns": "设备单调时钟上的 vkQueuePresentKHR 调用时间",
+            "interval_ns": "距上一次呈现的时间，首帧参照连拍前的最后一次呈现",
+            "elapsed_ns": "从本段首帧开始的时间",
+            "source": clocks[0] if len(clocks) == 1 else clocks,
+        }
+    save(args.out, doc)
+    print(f"{args.out}: {len(frames)} frames, {doc['size_bytes']} raw bytes")
