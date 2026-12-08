@@ -366,9 +366,8 @@ def run_sessions(a, dev, out, base, step, rec):
     return 0 if captured else 1
 
 
-def pull_replay_segment(serial, seg, frame, directory, timeout=1800, present=False, manifest="replay.json", warmup=()):
+def pull_replay_segment(serial, seg, frame, directory, timeout=1800, present=False, manifest="replay.json"):
     extra = f" f{frame}.raw" if present else ""
-    extra += "".join(f" f{early}_replay_*.raw f{early}.replay.json" for early in warmup)
     archive = f"cd {shlex.quote(seg)} && tar -cf - f{frame}_replay_*.raw{extra} {manifest} summary.json index.csv"
     with subprocess.Popen(["adb", "-s", serial, "exec-out", f"su -c {shlex.quote(archive)}"],
                           stdout=subprocess.PIPE, pass_fds=lock_fds()) as proc:
@@ -853,7 +852,7 @@ def run_batch(a, dev, out, base, step, rec):
         if not pid or pid != bat["pid_start"] or pid != rec["session_pid"]:
             step(f"{label}: 游戏进程发生变化")
             break
-        captured.append((label, frame, manifest, segment[:-1]))
+        captured.append((label, frame, manifest))
         step(f"{label}: 帧 {frame}, {len(rf)} 个读回文件, 段已收尾 ({ready_s}s)")
         if tone_check:
             same = tone_check_identical(dev, seg, rf)
@@ -868,13 +867,12 @@ def run_batch(a, dev, out, base, step, rec):
                      f" (差 {check.get('diff_bytes')} / {check.get('bytes')} 字节)")
     sdir_out = os.path.join(out, "replay")
     os.makedirs(sdir_out, exist_ok=True)
-    for label, frame, manifest, warmup in captured:
+    for label, frame, manifest in captured:
         seg = f"{base}/{label}"
         checked = next((r for r in bat["frames"] if r["label"] == label and r.get("ui_present", {}).get("ui")), None)
-        # 每段连拍时前面的帧 (攒历史用, 不收) 也拉回留在作业里, 清单改名 b<i>_w<k>_replay.json, 发布时标出不收
-        pull_replay_segment(serial, seg, frame, sdir_out, present=bool(checked), manifest=manifest, warmup=warmup)
+        # 每段连拍时前面的帧只给本档攒时域历史, 不拉回 (帧号记在 report 的 segment 里)
+        pull_replay_segment(serial, seg, frame, sdir_out, present=bool(checked), manifest=manifest)
         names = [(manifest, "replay.json"), ("summary.json", "summary.json"), ("index.csv", "index.csv")]
-        names += [(f"f{early}.replay.json", f"w{k}_replay.json") for k, early in enumerate(warmup, 1)]
         for name, kept in names:
             os.rename(os.path.join(sdir_out, name), os.path.join(sdir_out, f"{label}_{kept}"))
     pulled = [f for f in os.listdir(sdir_out) if "_replay_" in f and f.endswith(".raw")]
