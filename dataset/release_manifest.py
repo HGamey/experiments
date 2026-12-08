@@ -101,7 +101,7 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence):
     return {f"{w}x{h}": {c: tiers[f"{w}x{h}"][c] for c in channels} for w, h in sizes}, paths
 
 
-def beauty_qc(path, replay, paths, heights, burst=False):
+def beauty_qc(path, replay, paths, heights, burst=False, warmup=False):
     keep, stats, _ = beauty.qc_frame(str(replay["frame"]), paths, len(heights))
     skipped = beauty.unreplayed_draws(replay)
     history = beauty.native_history(replay)
@@ -112,6 +112,8 @@ def beauty_qc(path, replay, paths, heights, burst=False):
         stats["reasons"].append("native_history")
     if diagnostic:
         stats["reasons"].append("tone_check diagnostic")
+    if warmup:   # --segment-frames: 段里前面的帧只给本档攒时域历史
+        stats["reasons"].append("segment warm-up")
     return {
         **stats,
         "keep": keep and not stats["reasons"],
@@ -162,7 +164,8 @@ def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst
         frame.update(present_ns=ts, interval_ns=dt, elapsed_ns=ts - first)
     decision = None
     if is_beauty:
-        frame["qc"] = beauty_qc(f"job:{job}:{path.relative_to(root).as_posix()}", replay, paths, heights, burst)
+        frame["qc"] = beauty_qc(f"job:{job}:{path.relative_to(root).as_posix()}", replay, paths, heights, burst,
+                                "warmup_of" in entry)
         decision = {**frame["qc"], "job": job, "frame": number}
     return frame, decision
 
@@ -214,6 +217,10 @@ def capture(root, game_id, scene_name, include_rejected, workers=1):
         captured = report.get("frames", report.get("batch", {}).get("frames", []))
     # A missed batch segment has a null frame and no replay sidecar.
     reported = {int(f["frame"]): f for f in captured if f.get("frame") is not None}
+    # gi_replay --segment-frames: 段里前面的帧也拉回来了 (清单 b<i>_w<k>_replay.json), 质检标成 segment warm-up 不收
+    for entry in [f for f in captured if f.get("segment")]:
+        for early in entry["segment"][:-1]:
+            reported[int(early)] = {"warmup_of": entry["label"]}
     clock, times, first = None, {}, None
     if report.get("burst"):
         csv_path, times = burst_times(base, reported, report["burst"])

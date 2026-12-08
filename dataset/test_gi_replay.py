@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from gi_replay import batch_frame_means, native_checks, segment_frame
+from gi_replay import batch_frame_means, native_checks, revive_page, segment_frame
 
 
 class NativeChecksTests(unittest.TestCase):
@@ -76,3 +76,20 @@ class SegmentFrameTests(unittest.TestCase):
     def test_unfinished_or_empty_segment(self):
         self.assertIsNone(segment_frame(["f0000000040_replay_t_a0_32x16.raw", "f0000000040.replay.json"]))
         self.assertIsNone(segment_frame(["summary.json", "replay.json"]))
+
+
+class RevivePageTests(unittest.TestCase):
+    def shot(self, revive):
+        w, h = 200, 100
+        data = bytearray(bytes([40, 120, 50, 255]) * (w * h))   # grass
+        for y in range(h):
+            for x in range(w):
+                red = 0.28 <= x / w <= 0.72 and 0.25 <= y / h <= 0.70
+                button = 0.40 <= x / w <= 0.60 and 0.86 <= y / h <= 0.93
+                if revive and (red or button):
+                    data[(y * w + x) * 4:(y * w + x) * 4 + 3] = bytes([90, 20, 25] if red else [236, 229, 216])
+        return w, h, memoryview(bytes(data))
+
+    def test_revive_page_is_recognised_and_the_world_is_not(self):
+        self.assertTrue(revive_page(self.shot(True)))
+        self.assertFalse(revive_page(self.shot(False)))

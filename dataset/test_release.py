@@ -74,6 +74,26 @@ class ReleaseTests(unittest.TestCase):
         self.assertFalse(audit[0]["qc"]["keep"])
         self.assertEqual(list(audit[0]["tiers"]["32x16"]), ["tonemapped", "lit_hdr", "depth", "albedo"])
 
+    def test_genshin_segment_warmup_frame_is_kept_in_the_job_and_rejected(self):
+        root = self.work / "123456abcdef"
+        replay = root / "gi_replay_sample" / "replay"
+        replay.mkdir(parents=True)
+        save(replay.parent / "report.json", {"pkg": "com.miHoYo.Yuanshen", "heights": "16", "props": {},
+                                             "batch": {"scene": "s", "frames": [
+                                                 {"label": "b0", "frame": "0000000041", "segment": ["0000000040", "0000000041"]}]}})
+        for number, name in ((40, "b0_w1_replay.json"), (41, "b0_replay.json")):
+            names = []
+            for key in ("t_a0", "l_a0", "g_a3", "g_a1"):
+                raw = f"f{number:010d}_replay_{key}_32x16.raw"
+                (replay / raw).write_bytes(bytes(32 * 16 * 4))
+                names.append(raw)
+            save(replay / name, {"frame": number, "files": names, "fence_ok": True})
+        with patch("release_manifest.beauty.qc_frame", side_effect=lambda *args: (True, {"reasons": []}, {})):
+            frames, qc, *_ = capture(root, "com.miHoYo.Yuanshen", None, True)
+        self.assertEqual([(d["frame"], d["keep"], d["reasons"]) for d in qc],
+                         [(40, False, ["segment warm-up"]), (41, True, [])])
+        self.assertEqual([f["segment"] for f in frames], ["b0_w1", "b0"])
+
     def test_genshin_dedupe_keeps_the_earliest_of_near_identical_views(self):
         root = self.work / "123456abcdef"
         replay = root / "gi_replay_sample" / "replay"

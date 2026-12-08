@@ -44,9 +44,10 @@ if __name__ == "__main__" and not os.environ.get("PF_LOCK_FDS") and not {"-h", "
 sys.path[:0] = [HERE, os.path.join(os.path.dirname(HERE), "selfsr")]
 import selfsr_ab as ab  # noqa: E402
 import gi_enter  # noqa: E402
-from cruise import CAM_X, CAM_Y, STICK, lock_fds  # noqa: E402
+from cruise import BUTTON_POINTS, CAM_X, CAM_Y, RED_POINTS, REVIVE_TAP, STICK, lock_fds  # noqa: E402
 from framedump_probe import game_layer  # noqa: E402
 from fd_att_probe import Mover, pull_bytes  # noqa: E402
+from gi_nav import JUMP  # noqa: E402
 
 LAND = (2688, 1216)   # 红魔横屏物理尺寸 (批量不改 wm size, 送显原生; 导航输入按此比例坐标注入)
 
@@ -98,6 +99,45 @@ def navigate_varied(serial, size, rng, run_prob=0.4):
         with Mover(serial, "run", size, rng.randrange(360)):
             time.sleep(rng.uniform(0.6, 1.4))
     time.sleep(0.6)
+
+
+def navigate_roam(serial, size, rng):
+    """段间人物真的走动: 1–3 程, 每程先把镜头转到一个随机朝向, 再按住摇杆跑 3–8 s (Mover 每 3 s 在正前、左前、右前
+    之间换, 撞墙会绕开), 三成的程末跳一下。走完再转镜头、调俯仰取景。返回 {"legs", "run_s", "jumps"}。
+    跑进水里或爬上墙都不管, 卡住了下一程换个朝向; 摔死或淹死的复苏页由批量循环处理。"""
+    w_, h_ = size
+    done = {"legs": 0, "run_s": 0.0, "jumps": 0}
+    for _ in range(rng.randint(1, 3)):
+        cam_turn(serial, size, rng.choice((-1, 1)) * rng.uniform(0.05, 0.40))
+        seconds = rng.uniform(3, 8)
+        with Mover(serial, "run", size, rng.uniform(-40, 40)):
+            time.sleep(seconds)
+        done["legs"] += 1
+        done["run_s"] = round(done["run_s"] + seconds, 1)
+        if rng.random() < 0.3:
+            subprocess.run(["adb", "-s", serial, "shell", f"input tap {int(JUMP[0] * w_)} {int(JUMP[1] * h_)}"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, pass_fds=lock_fds())
+            done["jumps"] += 1
+            time.sleep(1.0)
+    cam_turn(serial, size, rng.choice((-1, 1)) * rng.uniform(0.04, 0.30))
+    cam_pitch(serial, size, rng.uniform(-0.18, 0.18))
+    time.sleep(0.6)
+    return done
+
+
+def revive_page(shot):
+    """摔死 / 淹死 / 全队倒下后的复苏页 (同 cruise.revive_dialog): 中央暗红遮罩 + 底部浅奶油色复苏按钮。"""
+    button = sum(min(p) >= 175 and max(p) - min(p) <= 55 for p in (gi_enter.pixel(shot, x, y) for x, y in BUTTON_POINTS))
+    red = sum(r > 30 and r > 1.25 * g and r > 1.15 * b and g < 120
+              for r, g, b in (gi_enter.pixel(shot, x, y) for x, y in RED_POINTS))
+    return button >= 9 and red >= 8
+
+
+def save_shot(shot, path):
+    """raw_shot 的 (w, h, rgba) 存成 PNG, 给人看停下来时屏幕上是什么。"""
+    from PIL import Image
+    w, h, data = shot
+    Image.frombytes("RGBA", (w, h), bytes(data)).convert("RGB").save(path)
 
 
 TOUCH_EVENT = struct.Struct("<qqHHi")   # arm64 input_event: timeval (内核写入时忽略), type, code, value
@@ -271,8 +311,9 @@ def run_sessions(a, dev, out, base, step, rec):
     return 0 if captured else 1
 
 
-def pull_replay_segment(serial, seg, frame, directory, timeout=1800, present=False, manifest="replay.json"):
+def pull_replay_segment(serial, seg, frame, directory, timeout=1800, present=False, manifest="replay.json", warmup=()):
     extra = f" f{frame}.raw" if present else ""
+    extra += "".join(f" f{early}_replay_*.raw f{early}.replay.json" for early in warmup)
     archive = f"cd {shlex.quote(seg)} && tar -cf - f{frame}_replay_*.raw{extra} {manifest} summary.json index.csv"
     with subprocess.Popen(["adb", "-s", serial, "exec-out", f"su -c {shlex.quote(archive)}"],
                           stdout=subprocess.PIPE, pass_fds=lock_fds()) as proc:
@@ -639,6 +680,23 @@ def segment_frame(names):
     return frame, manifest, [x for x in raws if x.startswith(f"f{frame}_replay_")], frames
 
 
+def revive(serial, step, where):
+    """复苏页上点「复苏」, 等回到世界 (血条和小地图箭头都认得出来, 最多 60 秒)。返回 (ok, hp, arrow)。"""
+    w_, h_ = LAND
+    deadline, hp, ap = time.monotonic() + 60, 0, 0.0
+    while time.monotonic() < deadline:
+        shot = gi_enter.raw_shot(serial)
+        if shot and revive_page(shot):   # 只在认得出复苏页时点, 别的画面不点
+            subprocess.run(["adb", "-s", serial, "shell", f"input tap {int(REVIVE_TAP[0] * w_)} {int(REVIVE_TAP[1] * h_)}"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, pass_fds=lock_fds())
+        time.sleep(4)
+        _, hp, ap = lenient_in_world(serial)
+        if hp >= 2 and ap >= 15:
+            step(f"{where}: 复苏后回到世界 (hp={hp} arrow={ap})")
+            return True, hp, ap
+    return False, hp, ap
+
+
 BATCH_COOL_S = 300   # 批量里电池超过 --max-battery-c 时原地等降温的最长秒数, 等不下来就停批
 
 
@@ -652,7 +710,8 @@ def run_batch(a, dev, out, base, step, rec):
     serial = a.serial
     rng = random.Random(a.nav_seed) if a.nav_seed else None
     bat = {"planned": a.batch, "gap_s": a.batch_gap, "scene": a.scene, "n": a.n,
-           "nav": f"varied(seed={a.nav_seed})" if rng else "cam_turn(0.10)+short_run", "frames": []}
+           "nav": (f"roam(seed={a.nav_seed})" if a.roam else f"varied(seed={a.nav_seed})") if rng else "cam_turn(0.10)+short_run",
+           "frames": [], "roam": {"legs": 0, "run_s": 0.0, "jumps": 0}, "revives": 0}
     rec["batch"] = bat
     try:
         bat["temps_before"] = temps(dev, "before")
@@ -677,14 +736,29 @@ def run_batch(a, dev, out, base, step, rec):
             break
         if i > 0 or rng:   # 随机走位从第一段前就走: 每局出生点相同, 原地第一帧各局都一样
             try:
-                navigate_varied(serial, LAND, rng, a.nav_run_prob) if rng else navigate_between(serial, LAND, i)
+                if a.roam and rng:
+                    moved = navigate_roam(serial, LAND, rng)
+                    bat["roam"] = {k: round(bat["roam"][k] + moved[k], 1) for k in moved}
+                else:
+                    navigate_varied(serial, LAND, rng, a.nav_run_prob) if rng else navigate_between(serial, LAND, i)
             except Exception as e:
                 step(f"nav b{i} 异常: {e}")
         time.sleep(1.5)
         ok, hp, ap = lenient_in_world(serial)
         if not ok:
-            step(f"b{i}: 不在世界 (hp={hp} arrow={ap}), 停止批量 (已采 {len(captured)})")
-            bat["stopped"] = f"not_in_world@b{i} hp={hp} arrow={ap}"
+            shot = gi_enter.raw_shot(serial)
+            dead = bool(shot) and revive_page(shot)
+            if dead and a.revive:
+                ok, hp, ap = revive(serial, step, f"b{i}")
+                bat["revives"] += 1
+        if not ok:
+            # 复苏页 (没开 --revive) 或别的画面 (弹窗、过场): 截图留给人看, 不点, 停批
+            if shot:
+                save_shot(shot, os.path.join(out, f"stopped_b{i}.png"))
+            why = "revive_page" if dead and not a.revive else "not_in_world"
+            step(f"b{i}: {'复苏页' if why == 'revive_page' else '不在世界'} (hp={hp} arrow={ap}), 截图 stopped_b{i}.png, "
+                 f"停止批量 (已采 {len(captured)})")
+            bat["stopped"] = f"{why}@b{i} hp={hp} arrow={ap}"
             break
         label = f"b{i}"
         seg = f"{base}/{label}"
@@ -724,7 +798,7 @@ def run_batch(a, dev, out, base, step, rec):
         if not pid or pid != bat["pid_start"] or pid != rec["session_pid"]:
             step(f"{label}: 游戏进程发生变化")
             break
-        captured.append((label, frame, manifest))
+        captured.append((label, frame, manifest, segment[:-1]))
         step(f"{label}: 帧 {frame}, {len(rf)} 个读回文件, 段已收尾 ({ready_s}s)")
         if tone_check:
             same = tone_check_identical(dev, seg, rf)
@@ -739,11 +813,14 @@ def run_batch(a, dev, out, base, step, rec):
                      f" (差 {check.get('diff_bytes')} / {check.get('bytes')} 字节)")
     sdir_out = os.path.join(out, "replay")
     os.makedirs(sdir_out, exist_ok=True)
-    for label, frame, manifest in captured:
+    for label, frame, manifest, warmup in captured:
         seg = f"{base}/{label}"
         checked = next((r for r in bat["frames"] if r["label"] == label and r.get("ui_present", {}).get("ui")), None)
-        pull_replay_segment(serial, seg, frame, sdir_out, present=bool(checked), manifest=manifest)
-        for name, kept in ((manifest, "replay.json"), ("summary.json", "summary.json"), ("index.csv", "index.csv")):
+        # 每段连拍时前面的帧 (攒历史用, 不收) 也拉回留在作业里, 清单改名 b<i>_w<k>_replay.json, 发布时标出不收
+        pull_replay_segment(serial, seg, frame, sdir_out, present=bool(checked), manifest=manifest, warmup=warmup)
+        names = [(manifest, "replay.json"), ("summary.json", "summary.json"), ("index.csv", "index.csv")]
+        names += [(f"f{early}.replay.json", f"w{k}_replay.json") for k, early in enumerate(warmup, 1)]
+        for name, kept in names:
             os.rename(os.path.join(sdir_out, name), os.path.join(sdir_out, f"{label}_{kept}"))
     pulled = [f for f in os.listdir(sdir_out) if "_replay_" in f and f.endswith(".raw")]
     bytes_total = sum(os.path.getsize(os.path.join(sdir_out, f)) for f in pulled)
@@ -795,6 +872,10 @@ def main():
     ap.add_argument("--enter-timeout", type=int, default=900, help="进世界超时秒数")
     ap.add_argument("--batch", type=int, default=1, help="一次会话抓多少帧 (每帧一个 framedump_go 段, 段间导航变机位; 1=原单帧)")
     ap.add_argument("--batch-gap", type=float, default=8.0, help="两次捕获之间的等待秒数 (让上一段写完 + 降温)")
+    ap.add_argument("--roam", action="store_true",
+                    help="批量段间人物真的走动: 每次 1–3 程, 每程转到随机朝向跑 3–8 s, 有时跳; 和 --nav-seed 一起用")
+    ap.add_argument("--revive", action="store_true",
+                    help="段间碰到摔死/淹死的复苏页就点「复苏」, 回到世界接着采 (不开时截图停批, 给人先看清是什么画面)")
     ap.add_argument("--segment-frames", type=int, default=1,
                     help="批量每段连拍几帧, 只收最后一帧 (2: 第一帧给本档攒时域历史, 第二帧就不读游戏原生的上一帧)")
     ap.add_argument("--ui", action="store_true",
