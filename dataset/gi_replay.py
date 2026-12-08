@@ -488,6 +488,10 @@ def run_burst(a, dev, out, base, step, rec):
     def roam_loop():
         burst_roam(a, dev, bur, stop_pan, label, out)
 
+    if a.burst_roam and drop_off_wall(a.serial, LAND):   # 开拍前在爬墙就先落下 (12-08 试跑 58feaa6913e0 整段贴在墙上)
+        bur["dropped_before"] = True
+        time.sleep(1.0)
+
     pan = threading.Thread(target=roam_loop if a.burst_roam else pan_loop, daemon=True)
     pan.start()
     time.sleep(a.burst_pan_lead)   # 镜头先转起来 / 人先跑起来 (adb 起手有延迟), 连拍里每一帧都在动
@@ -532,8 +536,8 @@ def run_burst(a, dev, out, base, step, rec):
 def burst_roam(a, dev, bur, stop, label, out):
     """--burst-roam: 连拍期间人物一路跑着穿过场景, 只用摇杆不拖镜头: 每程按住摇杆往一个随机方向 (相对镜头左右 100° 以内)
     跑 3–5 s, 游戏的跟随镜头自己慢慢转过去; 三成的程末跳一下。快速拖镜头时游戏的后处理链会变 (连拍第一帧就认不出
-    tonemap, 12-08 试跑 8c899da82fa9), 所以连拍里不拖镜头。每两程截一次图 (截图少, 不拖慢连拍): 在爬墙就点「落下」、
-    下一程往回跑; 是复苏页就让层提前收尾 (连拍里不要死亡和复苏的画面), 不点。"""
+    tonemap, 12-08 试跑 8c899da82fa9), 所以连拍里不拖镜头。开拍前和每程跑完各截一次图 (约 4 s 一次, 不拖慢连拍):
+    在爬墙就点「落下」、下一程往回跑; 是复苏页就让层提前收尾 (连拍里不要死亡和复苏的画面), 不点。"""
     w_, h_ = LAND
     rng = random.Random(a.nav_seed)
     roam = bur["roam"] = {"legs": 0, "run_s": 0.0, "jumps": 0, "drops": 0}
@@ -549,19 +553,19 @@ def burst_roam(a, dev, bur, stop, label, out):
         roam["run_s"] = round(roam["run_s"] + seconds, 1)
         if stop.is_set():
             return
-        if roam["legs"] % 2 == 0:
-            shot = gi_enter.raw_shot(a.serial)
-            if shot and revive_page(shot):
-                dev.shell(f"setprop debug.knobs.framedump_stop {label}")
-                bur["stopped_dead"] = roam["legs"]
-                save_shot(shot, os.path.join(out, "stopped_burst.png"))
-                return
-            if shot and climbing(shot) and lenient_in_world(a.serial)[0]:
-                tap(ATTACK)
-                roam["drops"] += 1
-                stop.wait(1.5)
-                back = True   # 下一程背对墙跑
-                continue
+        # 每程跑完截一次图 (约 4 s 一次)
+        shot = gi_enter.raw_shot(a.serial)
+        if shot and revive_page(shot):
+            dev.shell(f"setprop debug.knobs.framedump_stop {label}")
+            bur["stopped_dead"] = roam["legs"]
+            save_shot(shot, os.path.join(out, "stopped_burst.png"))
+            return
+        if shot and climbing(shot) and lenient_in_world(a.serial)[0]:
+            tap(ATTACK)
+            roam["drops"] += 1
+            stop.wait(1.5)
+            back = True   # 下一程背对墙跑
+            continue
         if rng.random() < 0.3:
             tap(JUMP)
             roam["jumps"] += 1
