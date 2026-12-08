@@ -97,6 +97,28 @@ class ReleaseTests(unittest.TestCase):
         images = pictures(frames[0], {root.name: root})
         self.assertEqual(images["32x16"]["tonemapped"].getpixel((0, 0)), (8, 16, 32))
 
+        report = read(base / "report.json")
+        report["channels"] = ["tone", "ui"]
+        save(base / "report.json", report)
+        (directory / names[1]).write_bytes(bytes([99, 44, 11, 255]) * (32 * 16))
+        frames, *_ = capture(root, "com.unity.megacity.metro", "flight", False)
+        tier = frames[0]["tiers"]["32x16"]
+        self.assertEqual(set(tier), {"tonemapped", "ui"})
+        self.assertEqual(tier["ui"]["format"], "R8G8B8A8_SRGB(43)")
+        images = pictures(frames[0], {root.name: root})["32x16"]
+        self.assertEqual(images["ui"].getpixel((0, 0)), (99, 44, 11))
+        self.assertEqual(images["tonemapped"].getpixel((0, 0)), (8, 16, 32))
+
+    def test_megacity_selects_hud_readbacks_by_channel_and_height(self):
+        from megacity_replay import replay_outputs
+        native = replay_outputs(42, [909], ["tone", "ui"])
+        self.assertEqual(sorted(v[2] for v in native.values()), ["tone", "ui"])
+        legacy = replay_outputs(42, [909], ["tone"])
+        self.assertEqual(sorted(v[2] for v in legacy.values()), ["tone", "with_ui"])
+        hud = replay_outputs(42, [540, 720], ["ui"])
+        self.assertEqual(list(hud.values()), [(1188, 540, "ui"), (1584, 720, "ui")])
+        self.assertTrue(all("_replay_u_a1_" in name for name in hud))
+
     def test_part_jobs_reference_the_right_images_in_index_order(self):
         source = self.work / "publish"
         manifest = source / "dataset-manifest.json"

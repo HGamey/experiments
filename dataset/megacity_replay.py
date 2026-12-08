@@ -189,7 +189,7 @@ def preview_grid(path, width, height, channel):
                 pos=4*(row+(2*i+1)*width//256)
                 pixel=struct.unpack_from("<I",data,pos)[0]
                 if channel=="depth": values.append((pixel&0xffffff)/0xffffff)
-                elif channel in ("tone", "with_ui", "present"): values.extend(data[pos:pos+3])
+                elif channel in ("tone", "ui", "with_ui", "present"): values.extend(data[pos:pos+3])
                 else:
                     values.extend((display(pixel&2047,6),display((pixel>>11)&2047,6),display(pixel>>22,5)))
     return values
@@ -218,9 +218,9 @@ def replay_outputs(frame, heights, channels):
         suffix = f"_{w}x{h}.raw"
         prefix = f"f{frame:010d}_replay_"
         for channel in channels:
-            key = {"depth": "a0", "hdr": "a1", "tone": "t_a1"}[channel]
+            key = {"depth": "a0", "hdr": "a1", "tone": "t_a1", "ui": "u_a1"}[channel]
             entries[prefix + key + suffix] = (w, h, channel)
-        if "tone" in channels and h == 909:
+        if "tone" in channels and "ui" not in channels and h == 909:
             entries[prefix + "u_a1" + suffix] = (w, h, "with_ui")
     return entries
 
@@ -326,14 +326,17 @@ def capture(args, out):
     label = "mc_replay_" + str(time.time_ns())
     base = f"/data/data/{PACKAGE}/files/{label}"
     heights = (909,) if args.compare_source else args.heights
-    atts = tuple({"depth":0, "hdr":1}[c] for c in args.channels if c != "tone")
+    atts = tuple({"depth":0, "hdr":1}[c] for c in args.channels if c in ("depth", "hdr"))
     ctrl = str(out / "control")
     props = {"framedump": "1", "framedump_dir": base, "framedump_n": str(args.baseline_presents or 5),
              "framedump_slots": "8" if args.baseline_presents else "2", "framedump_go": "",
              "framedump_replay_ref": str(int(args.compare_source)), "framedump_replay": "" if args.baseline_presents else SIG, "framedump_replay_heights": ",".join(map(str, heights)),
              "framedump_replay_atts": ",".join(map(str,atts)), "framedump_replay_probe": "0",
              "framedump_replay_beauty": "0", "framedump_att": ""}
-    props["framedump_forward_tone"] = str(int("tone" in args.channels))
+    if "ui" in args.channels:
+        props["framedump_forward_tone"] = "tone,ui" if "tone" in args.channels else "ui"
+    else:
+        props["framedump_forward_tone"] = str(int("tone" in args.channels))
     if args.burst or args.baseline_presents:
         props.update(framedump_replay_burst=str(args.burst), framedump_idle_times="1",
                      framedump_burst_present=str(int(args.present_reference)))
@@ -348,6 +351,8 @@ def capture(args, out):
               "outputs": {"a"+str(a): ("B10G11R11_UFLOAT" if a==1 else "D24_UNORM") for a in atts}}
     if "tone" in args.channels:
         report["outputs"]["t_a1"] = "R8G8B8A8_SRGB, before HUD"
+    if "ui" in args.channels:
+        report["outputs"]["u_a1"] = "R8G8B8A8_SRGB, with HUD"
     proc = None
     created = False
     try:
@@ -404,7 +409,7 @@ def capture(args, out):
             names = list(replay_outputs(frame, heights, args.channels))
             if args.compare_source:
                 names.append(f"f{frame:010d}_replay_s_a1_2000x909.raw")
-                if "tone" in args.channels:
+                if {"tone", "ui"}.intersection(args.channels):
                     names.extend(f"f{frame:010d}_replay_r_a{a}_2000x909.raw" for a in atts)
             if not manifest["fence_ok"] or sorted(manifest["files"]) != sorted(names):
                 raise RuntimeError(f"{segment}: incomplete manifest {manifest}")
@@ -434,8 +439,12 @@ def capture(args, out):
                     entry["source_present"] = filename
                 else:
                     swap.unlink()
-            if args.compare_source and "tone" in args.channels and "source_present" not in entry:
+            if args.compare_source and {"tone", "ui"}.intersection(args.channels) and "source_present" not in entry:
                 raise ValueError(f"{segment}: same-frame presentation reference missing")
+            if args.compare_source and "ui" in args.channels:
+                ui = local / f"f{frame:010d}_replay_u_a1_2000x909.raw"
+                if ui.read_bytes() != (local / entry["source_present"]).read_bytes():
+                    raise ValueError(f"{segment}: native HUD differs from same-frame present")
             report["frames"].append(entry)
             print("captured", segment, frame, flush=True)
             root(f"rm -r {shlex.quote(path)}")
@@ -488,14 +497,14 @@ def main():
     modes.add_argument("--burst", type=int, default=0, help="Consecutive native replay frames in one flight")
     modes.add_argument("--baseline-presents", type=int, default=0, help="Capture displayed frames with replay disabled")
     ap.add_argument("--heights",default="540,720,1080,1440",help="Comma-separated target heights; widths preserve the flight aspect ratio")
-    ap.add_argument("--channels",default="depth,hdr",help="Comma-separated depth,hdr,tone selection (tone excludes HUD)")
+    ap.add_argument("--channels",default="depth,hdr",help="Comma-separated depth,hdr,tone,ui selection (tone excludes HUD, ui includes HUD)")
     ap.add_argument("--present-reference",action="store_true",help="Also save the displayed frame during replay for motion comparison")
     args=ap.parse_args()
     try: args.heights=tuple(int(h) for h in args.heights.split(","))
     except ValueError: ap.error("invalid height list")
     args.channels=tuple(args.channels.split(","))
     if not 1<=len(args.heights)<=8 or len(set(args.heights))!=len(args.heights) or any(not 64<=h<=8192 for h in args.heights): ap.error("invalid heights")
-    if not set(args.channels)<={"hdr","depth","tone"} or len(set(args.channels))!=len(args.channels): ap.error("invalid channels")
+    if not set(args.channels)<={"hdr","depth","tone","ui"} or len(set(args.channels))!=len(args.channels): ap.error("invalid channels")
     if any(n and not 2<=n<=36000 for n in (args.baseline_presents,)) or not 0<=args.burst<=36000: ap.error("invalid sequence length")
     if args.present_reference and not args.burst: ap.error("--present-reference requires --burst")
     if args.compare_source and (args.burst or args.baseline_presents or "hdr" not in args.channels): ap.error("source comparison requires single-frame HDR")
