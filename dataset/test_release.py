@@ -93,6 +93,11 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual([(d["frame"], d["keep"], d["reasons"]) for d in qc],
                          [(40, False, ["segment warm-up"]), (41, True, [])])
         self.assertEqual([f["segment"] for f in frames], ["b0_w1", "b0"])
+        # An earlier version pulled only the last frame of each segment; its report still lists the whole segment.
+        (replay / "b0_w1_replay.json").unlink()
+        with patch("release_manifest.beauty.qc_frame", side_effect=lambda *args: (True, {"reasons": []}, {})):
+            frames, qc, *_ = capture(root, "com.miHoYo.Yuanshen", None, True)
+        self.assertEqual([(d["frame"], d["keep"]) for d in qc], [(41, True)])
 
     def test_genshin_dedupe_keeps_the_earliest_of_near_identical_views(self):
         root = self.work / "123456abcdef"
