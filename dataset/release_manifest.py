@@ -217,16 +217,18 @@ def capture(root, game_id, scene_name, include_rejected, workers=1):
         captured = report.get("frames", report.get("batch", {}).get("frames", []))
     # A missed batch segment has a null frame and no replay sidecar.
     reported = {int(f["frame"]): f for f in captured if f.get("frame") is not None}
-    # gi_replay --segment-frames: 段里前面的帧也拉回来了 (清单 b<i>_w<k>_replay.json), 质检标成 segment warm-up 不收
-    for entry in [f for f in captured if f.get("segment")]:
-        for early in entry["segment"][:-1]:
-            reported[int(early)] = {"warmup_of": entry["label"]}
     clock, times, first = None, {}, None
     if report.get("burst"):
         csv_path, times = burst_times(base, reported, report["burst"])
         clock = f"job:{job}:{csv_path.relative_to(root).as_posix()}"
         first = next(iter(times.values()))[0]
     records = sorted(((read(p), p) for p in base.rglob("*replay.json")), key=lambda item: item[0]["frame"])
+    # gi_replay --segment-frames 拉回的段里前面的帧 (攒历史用): 清单 b<i>_w<k>_replay.json, 质检标 segment warm-up 不收。
+    # 按拉回的文件认, 不按 report 的 segment: 12-08 第 4 局那一版只拉了每段最后一帧
+    for replay, path in records:
+        warm = re.fullmatch(r"(b\d+)_w\d+_replay\.json", path.name)
+        if warm:
+            reported[replay["frame"]] = {"warmup_of": warm.group(1)}
     ids = [r["frame"] for r, p in records]
     if not records or len(set(ids)) != len(ids) or (captured and set(ids) != set(reported)):
         raise ValueError(f"{base}: replay records missing, duplicated or inconsistent with report")
