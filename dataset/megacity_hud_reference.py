@@ -40,7 +40,20 @@ def enter_resized_flight(serial, refs, out, logical):
         av=sum((v-am)**2 for v in actual)
         pv=sum((v-pm)**2 for v in pattern)
         if av==0 or pv==0 or not .56 <= math.sqrt(av/pv) <= 1.7: return 0
-        return sum((a-am)*(p-pm) for a,p in zip(actual,pattern))/math.sqrt(av*pv)
+        high=sum((a-am)*(p-pm) for a,p in zip(actual,pattern))/math.sqrt(av*pv)
+        # Window relayout changes wrapping and rasterization in the dashboard text.
+        # Compare the local arrangement as well as the original detailed patch.
+        cols=len(range(x0,x1,ref["step"]))
+        rows=len(actual)//cols
+        tile=4
+        def coarse(vals):
+            return [sum(sum(vals[(j+k)*cols+i:(j+k)*cols+i+tile]) for k in range(tile))
+                    for j in range(0,rows-tile+1,tile) for i in range(0,cols-tile+1,tile)]
+        v,e=coarse(actual),coarse(pattern)
+        vm,em=sum(v)/len(v),sum(e)/len(e)
+        numerator=sum((a-vm)*(b-em) for a,b in zip(v,e))
+        denom=math.sqrt(sum((a-vm)**2 for a in v)*sum((b-em)**2 for b in e))
+        return max(high,numerator/denom if denom else 0)
     while time.monotonic()<deadline:
         shot=mc.raw_shot(serial)
         if not shot or shot[0]<shot[1]:
