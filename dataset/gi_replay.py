@@ -452,7 +452,8 @@ def capture_play_segment(a, dev, out, base, label, deadline, cancelled, seen):
 
 def run_burst(a, dev, out, base, step, rec):
     """原神连拍: 一段连续 a.burst 帧, 每帧都按档重画 (beauty 链 + 运动矢量 pass), 读回 a.burst_read 里的通道。
-    角色站着不动, 采集期间镜头慢慢水平来回转 (单指慢拖, 不用变速器)。整段在手机上写完; 灰层会话结束、游戏关掉之后再
+    角色站着不动, 采集期间镜头慢慢水平来回转 (单指慢拖, 不用变速器); --burst-roam 时改成人物一路跑着穿过场景 (burst_roam)。
+    整段在手机上写完; 灰层会话结束、游戏关掉之后再
     打包拉回 (burst_pull, 拉回的时长不占会话的 3600 秒上限), 设备还原之后逐帧核对字节数、写连拍清单 (burst_finish)。"""
     bur = {"planned": a.burst, "heights": a.heights, "read": a.burst_read, "pan_frac": a.burst_pan, "pan_s": a.burst_pan_s,
            "pan_lead_s": a.burst_pan_lead, "nav_seed": a.nav_seed}
@@ -484,9 +485,12 @@ def run_burst(a, dev, out, base, step, rec):
             x, way = x + way * dist, -way
             bur["pans"] = bur.get("pans", 0) + 1
 
-    pan = threading.Thread(target=pan_loop, daemon=True)
+    def roam_loop():
+        burst_roam(a, dev, bur, stop_pan, label, out)
+
+    pan = threading.Thread(target=roam_loop if a.burst_roam else pan_loop, daemon=True)
     pan.start()
-    time.sleep(a.burst_pan_lead)   # 镜头先转起来 (adb 起手有延迟), 连拍里每一帧都有镜头运动
+    time.sleep(a.burst_pan_lead)   # 镜头先转起来 / 人先跑起来 (adb 起手有延迟), 连拍里每一帧都在动
     dev.shell(f"setprop debug.knobs.framedump_go {label}")
     started = time.monotonic()
     names, samples = [], []
@@ -507,6 +511,8 @@ def run_burst(a, dev, out, base, step, rec):
     stop_pan.set()
     pan.join(timeout=a.burst_pan_s + 30)
     bur["samples"] = samples
+    if bur.get("stopped_dead"):
+        step("连拍中人物死了 (复苏页), 截图 stopped_burst.png, 层已提前收尾")
     if "refused.json" in names:
         bur["refused"] = pull_bytes(a.serial, f"{seg}/refused.json").decode("utf-8", "replace")
         step(f"层拒绝连拍: {bur['refused']}")
@@ -521,6 +527,43 @@ def run_burst(a, dev, out, base, step, rec):
     step(f"连拍采完: {bur['summary'].get('captured')}/{a.burst} 帧, {bur['seconds']} 秒, "
          f"写了 {bur['summary'].get('replay_bytes_written', 0) / 1e9:.2f} GB, err={bur['summary'].get('err')!r}; 收尾后拉回")
     return 0
+
+
+def burst_roam(a, dev, bur, stop, label, out):
+    """--burst-roam: 连拍期间人物一路跑着穿过场景。一程 = 镜头小转一下 (约 25°–120°) + 按住摇杆跑 3–5 s (Mover 每 3 s
+    在正前和左右前 30° 之间换), 三成的程末跳一下。input 只有一个指针, 转镜头和跳都在两程之间。每两程截一次图
+    (截图少, 不拖慢连拍): 在爬墙就点「落下」、转身 180°; 是复苏页就让层提前收尾 (连拍里不要死亡和复苏的画面), 不点。"""
+    w_, h_ = LAND
+    rng = random.Random(a.nav_seed)
+    roam = bur["roam"] = {"legs": 0, "run_s": 0.0, "jumps": 0, "drops": 0}
+    tap = lambda xy: subprocess.run(["adb", "-s", a.serial, "shell", f"input tap {int(xy[0] * w_)} {int(xy[1] * h_)}"],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, pass_fds=lock_fds())
+    while not stop.is_set():
+        cam_turn(a.serial, LAND, rng.choice((-1, 1)) * rng.uniform(0.03, 0.15))
+        seconds = rng.uniform(3, 5)
+        with Mover(a.serial, "run", LAND, rng.uniform(-30, 30)):
+            stop.wait(seconds)
+        roam["legs"] += 1
+        roam["run_s"] = round(roam["run_s"] + seconds, 1)
+        if stop.is_set():
+            return
+        if roam["legs"] % 2 == 0:
+            shot = gi_enter.raw_shot(a.serial)
+            if shot and revive_page(shot):
+                dev.shell(f"setprop debug.knobs.framedump_stop {label}")
+                bur["stopped_dead"] = roam["legs"]
+                save_shot(shot, os.path.join(out, "stopped_burst.png"))
+                return
+            if shot and climbing(shot) and lenient_in_world(a.serial)[0]:
+                tap(ATTACK)
+                roam["drops"] += 1
+                stop.wait(1.5)
+                cam_turn(a.serial, LAND, 0.225)   # 约 180°: 背对墙
+                continue
+        if rng.random() < 0.3:
+            tap(JUMP)
+            roam["jumps"] += 1
+            stop.wait(1.0)
 
 
 def burst_pull(a, dev, out, bur, step):
@@ -943,6 +986,7 @@ def main():
     ap.add_argument("--burst-pan-s", type=float, default=10, help="连拍时拖镜头用的秒数")
     ap.add_argument("--burst-check", type=int, default=0, metavar="K",
                     help="连拍: 收尾后在节点上跑 gi_mv_check, 每 K 对相邻帧查一对 (长序列用; 0=不跑)")
+    ap.add_argument("--burst-roam", action="store_true", help="连拍期间人物一路跑着穿过场景 (代替原地来回转镜头)")
     ap.add_argument("--burst-pan-lead", type=float, default=1.5, help="开始拖镜头后等多少秒再开始连拍")
     ap.add_argument("--sessions", type=int, default=0, help="单帧/会话 × N: 每次冷启动游戏→进世界→采前导航→抓 1 帧→强停 (规避多段 stall, 用已验证单帧路径)")
     ap.add_argument("--pre-nav", type=int, default=0, help="采前导航步数 (每步=净转镜头+偶尔短前冲, 变机位做跨帧覆盖)")
