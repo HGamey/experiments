@@ -103,17 +103,36 @@ class RoamTests(unittest.TestCase):
         rng = __import__("random").Random(3)
         with patch.object(gi_replay, "Mover"), patch.object(gi_replay, "cam_turn"), patch.object(gi_replay, "cam_pitch"), \
                 patch.object(gi_replay.time, "sleep"), patch.object(gi_replay.gi_enter, "raw_shot", return_value=(1, 1, b"")), \
-                patch.object(gi_replay, "hud", return_value={"state": state}), patch.object(gi_replay, "revive_page", return_value=False), \
+                patch.object(gi_replay, "climbing", return_value=state == "climbing"), patch.object(gi_replay, "revive_page", return_value=False), \
                 patch.object(gi_replay, "lenient_in_world", return_value=(in_world, 3, 40.0)), \
                 patch.object(gi_replay.subprocess, "run", side_effect=lambda cmd, **kw: taps.append(cmd[-1])):
             done = gi_replay.navigate_roam("serial", (2688, 1216), rng)
         return done, taps
 
     def test_climbing_drops_off_the_wall_and_other_screens_are_not_touched(self):
-        done, taps = self.roam("other", True)   # after every leg, and once more before the frame is captured
+        done, taps = self.roam("climbing", True)   # after every leg, and once more before the frame is captured
         self.assertEqual(done["drops"], done["legs"] + 1)
         self.assertEqual(taps, [f"input tap {int(gi_replay.ATTACK[0] * 2688)} {int(gi_replay.ATTACK[1] * 1216)}"] * (done["legs"] + 1))
-        done, taps = self.roam("other", False)   # HUD gone: a dialog or a page, never tapped
+        done, taps = self.roam("climbing", False)   # HUD gone: a dialog or a page, never tapped
         self.assertEqual((done["drops"], [t for t in taps if "ATTACK" in t or str(int(gi_replay.ATTACK[0] * 2688)) in t]), (0, []))
         done, _ = self.roam("normal", True)
         self.assertEqual(done["drops"], 0)
+
+
+class ClimbingTests(unittest.TestCase):
+    def shot(self, template):
+        """A landscape screen whose attack-button box shows the template's cells as a light icon on a dark background."""
+        w, h = 1344, 608
+        data = bytearray(bytes([60, 80, 100, 255]) * (w * h))
+        x0, y0, x1, y1 = (int(v * s) for v, s in zip(gi_replay.ICON_BOX, (w, h, w, h)))
+        for y in range(y0, y1):
+            for x in range(x0, x1):
+                cell = (y - y0) * 24 // (y1 - y0) * 24 + (x - x0) * 24 // (x1 - x0)
+                if template >> (575 - cell) & 1:
+                    data[(y * w + x) * 4:(y * w + x) * 4 + 3] = bytes([235, 235, 235])
+        return w, h, memoryview(bytes(data))
+
+    def test_the_drop_button_is_climbing_and_the_sword_is_not(self):
+        self.assertTrue(gi_replay.climbing(self.shot(gi_replay.TPL_DROP)))
+        self.assertFalse(gi_replay.climbing(self.shot(gi_replay.TPL_SWORD)))
+        self.assertFalse(gi_replay.climbing(self.shot(0)))
