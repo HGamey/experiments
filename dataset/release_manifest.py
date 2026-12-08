@@ -185,11 +185,11 @@ def capture(root, game_id, scene_name, include_rejected, workers=1):
         if not beauty.HAVE_NP:
             raise ValueError("beauty QC requires NumPy and Pillow")
         heights = [int(h) for h in str(report["heights"]).split(",")]
-        channels = (*BEAUTY_CHANNELS, "ui") if report.get("ui") else BEAUTY_CHANNELS
-    burst = is_beauty and isinstance(report.get("burst"), dict)
-    if burst:   # 原神连拍: 通道是 --burst-read 选的那几个, 每帧的文件和 sha 在 burst_manifest.json
-        read_channels = {BURST_READ[c] for c in report["burst"]["read"].split(",")}
-        channels = tuple(c for c in CHANNELS if c in read_channels)
+        # 层按 framedump_beauty_read 读回的通道: 连拍是 --burst-read, 批量带 --ui 时是六个全读; 没设就是默认四个
+        layer_read = report["props"].get("debug.knobs.framedump_beauty_read")
+        channels = (tuple(c for c in CHANNELS if c in {BURST_READ[r] for r in layer_read.split(",")}) if layer_read
+                    else BEAUTY_CHANNELS)
+    burst = is_beauty and isinstance(report.get("burst"), dict)   # 原神连拍: 每帧的文件和 sha 在 burst_manifest.json
     if not is_beauty:
         heights = report["height_tiers"]
         channels = [
