@@ -401,6 +401,11 @@ def run_burst(a, dev, out, base, step, rec):
         names = sample.pop("done")
         if "summary.json" in names or "refused.json" in names:
             break
+        if "stopped_hot_c" not in bur and (sample.get("battery_c") or 0) >= a.max_battery_c:
+            # 电池到了上限: 层在下一帧收尾 (已采的帧照常写完、拉回), 这一局算没采满
+            dev.shell(f"setprop debug.knobs.framedump_stop {label}")
+            bur["stopped_hot_c"] = sample["battery_c"]
+            step(f"电池 {sample['battery_c']} °C 到了上限 {a.max_battery_c:g} °C，连拍提前收尾")
         time.sleep(0.5)
     bur["seconds"] = round(time.monotonic() - started, 1)
     stop_pan.set()
