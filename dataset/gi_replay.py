@@ -446,6 +446,24 @@ def burst_pull(a, dev, out, bur, step):
     step(f"连拍拉回: {bur['pull_bytes'] / 1e9:.2f} GB, {bur['pull_s']} 秒")
 
 
+def native_checks(local, manifest, files):
+    """连拍里游戏渲染尺寸那一档的对照 (有就比): tone-check 帧里我们的成品 (t) 和游戏的成品 (T) sha 相同;
+    界面画成送显尺寸的那一张 (u) 和同一帧的送显原图 (framedump_burst_present=1 时有) 逐字节相同。"""
+    out = {}
+    game = next((n for n in files if "_replay_T_a0_" in n), None)
+    if game and (manifest.get("passes") or {}).get("tone_check"):
+        ours = files.get(game.replace("_replay_T_a0_", "_replay_t_a0_"))
+        out["tone_identical"] = bool(ours) and ours["sha256"] == files[game]["sha256"]
+    present = os.path.join(local, f"f{manifest['frame']:010d}.raw")
+    if os.path.exists(present):
+        size = os.path.getsize(present)
+        ui = next((n for n in files if "_replay_u_a0_" in n and files[n]["bytes"] == size), None)
+        if ui:
+            with open(present, "rb") as f, open(os.path.join(local, ui), "rb") as g:
+                out["ui_present_identical"] = f.read() == g.read()
+    return out
+
+
 def burst_finish(a, out, bur, step):
     """拉回的连拍段: 逐帧核对字节数, 写连拍清单 burst_manifest.json: 每帧的文件 (sha256)、present 时间、
     native_history (光照读到上一帧原生历史的帧照收、标出来)。"""
@@ -468,6 +486,7 @@ def burst_finish(a, out, bur, step):
                 problems.append(f"{name} 字节数 {size}")
                 continue
             entry["files"][name] = {"bytes": size, "sha256": ab_sha256(p)}
+        entry.update(native_checks(local, manifest, entry["files"]))
         if not entry["fence_ok"] or entry["err"] or entry["unreplayed"]:
             problems.append(f"f{entry['frame']}: fence_ok={entry['fence_ok']} err={entry['err']} unreplayed={entry['unreplayed']}")
         frames.append(entry)
@@ -485,6 +504,11 @@ def burst_finish(a, out, bur, step):
     bur["manifest_s"] = round(time.monotonic() - started, 1)
     bur.update(captured=len(frames), problems=problems[:20], native_history_frames=sum(bool(e["native_history"]) for e in frames),
                native_history_list=[e["frame"] for e in frames if e["native_history"]][:20])
+    for key in ("tone_identical", "ui_present_identical"):
+        checked = [e[key] for e in frames if key in e]
+        if checked:
+            bur[key] = f"{sum(checked)}/{len(checked)}"
+            step(f"原生档 {key}: {bur[key]} 帧")
     with open(os.path.join(local, "burst_manifest.json"), "w") as f:
         json.dump({"schema": "hgamey/gi-burst@1", "heights": a.heights, "read": a.burst_read, "frames": frames,
                    "summary": summary}, f, ensure_ascii=False, indent=1)
