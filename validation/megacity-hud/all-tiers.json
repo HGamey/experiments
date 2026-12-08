@@ -1,0 +1,484 @@
+{
+  "application": "Megacity Metro 1.5.0",
+  "scene": "flight HUD",
+  "layer_commit": "86526cb508d1c74173f1915d5b754af6723f05d4",
+  "layer_sha256": "d42a42fb980cbd698efead60e7407cfe0787fcd312ea040d361ecb11047e9748",
+  "tier_job": "4203a1d750f1",
+  "tier_frame": 611,
+  "native_same_frame": {
+    "job": "d3ac50ca48de",
+    "frame": 621,
+    "bytes": 7272000,
+    "different_rgba_bytes": 0,
+    "sha256": {
+      "present": "591b24037f4927cafb4fa801ca8f4f6e735b2eadc10da8b699f7882c3432b53c",
+      "ui": "591b24037f4927cafb4fa801ca8f4f6e735b2eadc10da8b699f7882c3432b53c",
+      "tone": "406526ac3cfec7833b0eb9303bf19f08d58a5c944376b87c41f55f4cde8a6fda"
+    }
+  },
+  "method": "The tier job and native-window jobs are separate flights. Each uses its own pre-HUD scene as a background reference. Estimate HUD ink coverage in linear light, then compare the bounds and symmetric boundary distances of five stationary landmarks at native pixel scale.",
+  "tiers": [
+    {
+      "w": 1188,
+      "h": 540,
+      "reference_job": "b52c3d501f03",
+      "reference_frame": 461,
+      "landmarks": {
+        "gear": {
+          "replay_bbox": [
+            33,
+            33,
+            64,
+            65
+          ],
+          "native_bbox": [
+            34,
+            33,
+            64,
+            65
+          ],
+          "bbox_max_delta_px": 1,
+          "edge_distance_p95_px": 1.0,
+          "coverage_correlation": 0.9548169803350761,
+          "mask_iou": 0.8358662613981763
+        },
+        "up": {
+          "replay_bbox": [
+            1108,
+            309,
+            1126,
+            318
+          ],
+          "native_bbox": [
+            1109,
+            309,
+            1125,
+            318
+          ],
+          "bbox_max_delta_px": 1,
+          "edge_distance_p95_px": 1.0,
+          "coverage_correlation": 0.9785754367992416,
+          "mask_iou": 0.7931034482758621
+        },
+        "speed_box": {
+          "replay_bbox": [
+            1075,
+            377,
+            1159,
+            423
+          ],
+          "native_bbox": [
+            1075,
+            377,
+            1159,
+            423
+          ],
+          "bbox_max_delta_px": 0,
+          "edge_distance_p95_px": 0.0,
+          "coverage_correlation": 0.9963559160764687,
+          "mask_iou": 0.9994786235662148
+        },
+        "digit": {
+          "replay_bbox": [
+            1113,
+            396,
+            1119,
+            406
+          ],
+          "native_bbox": [
+            1113,
+            397,
+            1119,
+            406
+          ],
+          "bbox_max_delta_px": 1,
+          "edge_distance_p95_px": 1.0,
+          "coverage_correlation": 0.9297422295818857,
+          "mask_iou": 0.6842105263157895,
+          "interior_holes": [
+            1,
+            1
+          ]
+        },
+        "down": {
+          "replay_bbox": [
+            1108,
+            482,
+            1126,
+            491
+          ],
+          "native_bbox": [
+            1109,
+            482,
+            1125,
+            491
+          ],
+          "bbox_max_delta_px": 1,
+          "edge_distance_p95_px": 1.0,
+          "coverage_correlation": 0.9071405570048087,
+          "mask_iou": 0.6825396825396826
+        }
+      }
+    },
+    {
+      "w": 1584,
+      "h": 720,
+      "reference_job": "9f93590cdc41",
+      "reference_frame": 901,
+      "landmarks": {
+        "gear": {
+          "replay_bbox": [
+            44,
+            44,
+            86,
+            87
+          ],
+          "native_bbox": [
+            44,
+            43,
+            86,
+            87
+          ],
+          "bbox_max_delta_px": 1,
+          "edge_distance_p95_px": 1.0,
+          "coverage_correlation": 0.9547670974593396,
+          "mask_iou": 0.847682119205298
+        },
+        "up": {
+          "replay_bbox": [
+            1478,
+            412,
+            1501,
+            424
+          ],
+          "native_bbox": [
+            1478,
+            412,
+            1500,
+            424
+          ],
+          "bbox_max_delta_px": 1,
+          "edge_distance_p95_px": 1.0,
+          "coverage_correlation": 0.9675553070558426,
+          "mask_iou": 0.8085106382978723
+        },
+        "speed_box": {
+          "replay_bbox": [
+            1433,
+            503,
+            1545,
+            564
+          ],
+          "native_bbox": [
+            1433,
+            503,
+            1545,
+            564
+          ],
+          "bbox_max_delta_px": 0,
+          "edge_distance_p95_px": 0.0,
+          "coverage_correlation": 0.9908000926674185,
+          "mask_iou": 0.9983785377358491
+        },
+        "digit": {
+          "replay_bbox": [
+            1483,
+            528,
+            1492,
+            541
+          ],
+          "native_bbox": [
+            1484,
+            528,
+            1493,
+            541
+          ],
+          "bbox_max_delta_px": 1,
+          "edge_distance_p95_px": 1.0,
+          "coverage_correlation": 0.9408689215244899,
+          "mask_iou": 0.7916666666666666,
+          "interior_holes": [
+            1,
+            1
+          ]
+        },
+        "down": {
+          "replay_bbox": [
+            1478,
+            643,
+            1501,
+            655
+          ],
+          "native_bbox": [
+            1478,
+            643,
+            1500,
+            655
+          ],
+          "bbox_max_delta_px": 1,
+          "edge_distance_p95_px": 1.0,
+          "coverage_correlation": 0.9539606181306673,
+          "mask_iou": 0.8315789473684211
+        }
+      }
+    },
+    {
+      "w": 2376,
+      "h": 1080,
+      "reference_job": "65a9d1b47227",
+      "reference_frame": 971,
+      "landmarks": {
+        "gear": {
+          "replay_bbox": [
+            67,
+            65,
+            129,
+            130
+          ],
+          "native_bbox": [
+            67,
+            66,
+            129,
+            130
+          ],
+          "bbox_max_delta_px": 1,
+          "edge_distance_p95_px": 1.0,
+          "coverage_correlation": 0.9709157401223847,
+          "mask_iou": 0.8607198748043818
+        },
+        "up": {
+          "replay_bbox": [
+            2217,
+            618,
+            2251,
+            636
+          ],
+          "native_bbox": [
+            2217,
+            618,
+            2251,
+            636
+          ],
+          "bbox_max_delta_px": 0,
+          "edge_distance_p95_px": 1.0,
+          "coverage_correlation": 0.9930172694370144,
+          "mask_iou": 0.8883495145631068
+        },
+        "speed_box": {
+          "replay_bbox": [
+            2150,
+            755,
+            2318,
+            846
+          ],
+          "native_bbox": [
+            2150,
+            756,
+            2318,
+            845
+          ],
+          "bbox_max_delta_px": 1,
+          "edge_distance_p95_px": 1.0,
+          "coverage_correlation": 0.9646314783589461,
+          "mask_iou": 0.9794963080168776
+        },
+        "digit": {
+          "replay_bbox": [
+            2225,
+            792,
+            2239,
+            812
+          ],
+          "native_bbox": [
+            2226,
+            792,
+            2240,
+            812
+          ],
+          "bbox_max_delta_px": 1,
+          "edge_distance_p95_px": 1.0,
+          "coverage_correlation": 0.775828615041581,
+          "mask_iou": 0.644808743169399,
+          "interior_holes": [
+            1,
+            1
+          ]
+        },
+        "down": {
+          "replay_bbox": [
+            2217,
+            965,
+            2251,
+            983
+          ],
+          "native_bbox": [
+            2217,
+            965,
+            2251,
+            983
+          ],
+          "bbox_max_delta_px": 0,
+          "edge_distance_p95_px": 1.0,
+          "coverage_correlation": 0.9926325692226413,
+          "mask_iou": 0.8888888888888888
+        }
+      }
+    },
+    {
+      "w": 3168,
+      "h": 1440,
+      "reference_job": "660baded8611",
+      "reference_frame": 1021,
+      "landmarks": {
+        "gear": {
+          "replay_bbox": [
+            89,
+            87,
+            172,
+            174
+          ],
+          "native_bbox": [
+            91,
+            89,
+            172,
+            174
+          ],
+          "bbox_max_delta_px": 2,
+          "edge_distance_p95_px": 2.23606797749979,
+          "coverage_correlation": 0.8397395530170312,
+          "mask_iou": 0.6705271565495208
+        },
+        "up": {
+          "replay_bbox": [
+            2956,
+            825,
+            3002,
+            848
+          ],
+          "native_bbox": [
+            2956,
+            824,
+            3001,
+            848
+          ],
+          "bbox_max_delta_px": 1,
+          "edge_distance_p95_px": 1.0,
+          "coverage_correlation": 0.9816193582846023,
+          "mask_iou": 0.8991097922848664
+        },
+        "speed_box": {
+          "replay_bbox": [
+            2867,
+            1007,
+            3091,
+            1127
+          ],
+          "native_bbox": [
+            2867,
+            1007,
+            3090,
+            1127
+          ],
+          "bbox_max_delta_px": 1,
+          "edge_distance_p95_px": 1.0,
+          "coverage_correlation": 0.9823309516423818,
+          "mask_iou": 0.9947563579160268
+        },
+        "digit": {
+          "replay_bbox": [
+            2967,
+            1056,
+            2985,
+            1082
+          ],
+          "native_bbox": [
+            2966,
+            1056,
+            2984,
+            1081
+          ],
+          "bbox_max_delta_px": 1,
+          "edge_distance_p95_px": 1.0,
+          "coverage_correlation": 0.9441826358295322,
+          "mask_iou": 0.8105263157894737,
+          "interior_holes": [
+            1,
+            1
+          ]
+        },
+        "down": {
+          "replay_bbox": [
+            2956,
+            1286,
+            3002,
+            1310
+          ],
+          "native_bbox": [
+            2956,
+            1287,
+            3001,
+            1310
+          ],
+          "bbox_max_delta_px": 1,
+          "edge_distance_p95_px": 1.0,
+          "coverage_correlation": 0.9903034871414966,
+          "mask_iou": 0.9335347432024169
+        }
+      }
+    }
+  ],
+  "burst": {
+    "tone": {
+      "job": "11226c344cbe",
+      "frames": [
+        691,
+        720
+      ],
+      "count": 30,
+      "raw_files": 60,
+      "bytes": 384912000,
+      "fps": 9.81867925598851,
+      "timing": {
+        "frames": 30,
+        "fps": 9.81867925598851,
+        "p50_ms": 103.344115,
+        "p95_ms": 110.346792,
+        "max_ms": 110.868594
+      },
+      "idle": {
+        "frames": 61,
+        "fps": 25.667606213278553,
+        "p50_ms": 38.838072499999996,
+        "p95_ms": 40.7716115,
+        "max_ms": 65.390052
+      },
+      "restored": true
+    },
+    "tone,ui": {
+      "job": "c2d4c663794d",
+      "frames": [
+        721,
+        750
+      ],
+      "count": 30,
+      "raw_files": 120,
+      "bytes": 769824000,
+      "fps": 9.52775970795256,
+      "timing": {
+        "frames": 30,
+        "fps": 9.52775970795256,
+        "p50_ms": 106.407448,
+        "p95_ms": 120.2715936,
+        "max_ms": 123.963229
+      },
+      "idle": {
+        "frames": 61,
+        "fps": 25.47519814827782,
+        "p50_ms": 39.186770499999994,
+        "p95_ms": 40.3881384,
+        "max_ms": 86.08849
+      },
+      "restored": true
+    }
+  }
+}
