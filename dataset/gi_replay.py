@@ -47,7 +47,7 @@ import gi_enter  # noqa: E402
 from cruise import BUTTON_POINTS, CAM_X, CAM_Y, RED_POINTS, REVIVE_TAP, STICK, lock_fds  # noqa: E402
 from framedump_probe import game_layer  # noqa: E402
 from fd_att_probe import Mover, pull_bytes  # noqa: E402
-from gi_nav import JUMP  # noqa: E402
+from gi_nav import ATTACK, JUMP, hud  # noqa: E402
 
 LAND = (2688, 1216)   # 红魔横屏物理尺寸 (批量不改 wm size, 送显原生; 导航输入按此比例坐标注入)
 
@@ -103,10 +103,12 @@ def navigate_varied(serial, size, rng, run_prob=0.4):
 
 def navigate_roam(serial, size, rng):
     """段间人物真的走动: 1–3 程, 每程先把镜头转到一个随机朝向, 再按住摇杆跑 3–8 s (Mover 每 3 s 在正前、左前、右前
-    之间换, 撞墙会绕开), 三成的程末跳一下。走完再转镜头、调俯仰取景。返回 {"legs", "run_s", "jumps"}。
-    跑进水里或爬上墙都不管, 卡住了下一程换个朝向; 摔死或淹死的复苏页由批量循环处理。"""
+    之间换, 撞墙会绕开), 三成的程末跳一下。走完再转镜头、调俯仰取景。返回 {"legs", "run_s", "jumps", "drops"}。
+    新手区四周是崖壁, 随机方向常跑上墙: 每程跑完看一眼, 攻击键不是剑 (也不是游泳) 而血条和小地图都在, 就是在爬墙,
+    点「落下」再转身 180° (gi_nav 一样的做法), 取完景采帧前再看一次; 复苏页和别的画面不点。游泳不管, 下一程换个朝向;
+    摔死或淹死的复苏页由批量循环处理。"""
     w_, h_ = size
-    done = {"legs": 0, "run_s": 0.0, "jumps": 0}
+    done = {"legs": 0, "run_s": 0.0, "jumps": 0, "drops": 0}
     for _ in range(rng.randint(1, 3)):
         cam_turn(serial, size, rng.choice((-1, 1)) * rng.uniform(0.05, 0.40))
         seconds = rng.uniform(3, 8)
@@ -114,6 +116,10 @@ def navigate_roam(serial, size, rng):
             time.sleep(seconds)
         done["legs"] += 1
         done["run_s"] = round(done["run_s"] + seconds, 1)
+        if drop_off_wall(serial, size):
+            done["drops"] += 1
+            cam_turn(serial, size, 0.225)   # 约 180°: 背对墙
+            continue
         if rng.random() < 0.3:
             subprocess.run(["adb", "-s", serial, "shell", f"input tap {int(JUMP[0] * w_)} {int(JUMP[1] * h_)}"],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, pass_fds=lock_fds())
@@ -122,7 +128,21 @@ def navigate_roam(serial, size, rng):
     cam_turn(serial, size, rng.choice((-1, 1)) * rng.uniform(0.04, 0.30))
     cam_pitch(serial, size, rng.uniform(-0.18, 0.18))
     time.sleep(0.6)
+    if drop_off_wall(serial, size):   # 采帧前再看一眼: 还在爬就先落下, 别让爬墙帧占多数
+        done["drops"] += 1
     return done
+
+
+def drop_off_wall(serial, size):
+    """攻击键不是剑 (也不是游泳)、血条和小地图都在、也不是复苏页 = 在爬墙: 点「落下」, 等落地。复苏页和别的画面不点。"""
+    shot = gi_enter.raw_shot(serial)
+    if not (shot and hud(shot)["state"] == "other" and not revive_page(shot) and lenient_in_world(serial)[0]):
+        return False
+    w_, h_ = size
+    subprocess.run(["adb", "-s", serial, "shell", f"input tap {int(ATTACK[0] * w_)} {int(ATTACK[1] * h_)}"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, pass_fds=lock_fds())
+    time.sleep(1.5)
+    return True
 
 
 def revive_page(shot):
@@ -711,7 +731,7 @@ def run_batch(a, dev, out, base, step, rec):
     rng = random.Random(a.nav_seed) if a.nav_seed else None
     bat = {"planned": a.batch, "gap_s": a.batch_gap, "scene": a.scene, "n": a.n,
            "nav": (f"roam(seed={a.nav_seed})" if a.roam else f"varied(seed={a.nav_seed})") if rng else "cam_turn(0.10)+short_run",
-           "frames": [], "roam": {"legs": 0, "run_s": 0.0, "jumps": 0}, "revives": 0}
+           "frames": [], "roam": {"legs": 0, "run_s": 0.0, "jumps": 0, "drops": 0}, "revives": 0}
     rec["batch"] = bat
     try:
         bat["temps_before"] = temps(dev, "before")
