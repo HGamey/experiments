@@ -271,8 +271,9 @@ def run_sessions(a, dev, out, base, step, rec):
     return 0 if captured else 1
 
 
-def pull_replay_segment(serial, seg, frame, directory, timeout=1800):
-    archive = f"cd {shlex.quote(seg)} && tar -cf - f{frame}_replay_*.raw replay.json summary.json index.csv"
+def pull_replay_segment(serial, seg, frame, directory, timeout=1800, present=False):
+    extra = f" f{frame}.raw" if present else ""
+    archive = f"cd {shlex.quote(seg)} && tar -cf - f{frame}_replay_*.raw{extra} replay.json summary.json index.csv"
     with subprocess.Popen(["adb", "-s", serial, "exec-out", f"su -c {shlex.quote(archive)}"],
                           stdout=subprocess.PIPE, pass_fds=lock_fds()) as proc:
         try:
@@ -445,6 +446,24 @@ def burst_pull(a, dev, out, bur, step):
     step(f"连拍拉回: {bur['pull_bytes'] / 1e9:.2f} GB, {bur['pull_s']} 秒")
 
 
+def native_checks(local, manifest, files):
+    """连拍里游戏渲染尺寸那一档的对照 (有就比): tone-check 帧里我们的成品 (t) 和游戏的成品 (T) sha 相同;
+    界面画成送显尺寸的那一张 (u) 和同一帧的送显原图 (framedump_burst_present=1 时有) 逐字节相同。"""
+    out = {}
+    game = next((n for n in files if "_replay_T_a0_" in n), None)
+    if game and (manifest.get("passes") or {}).get("tone_check"):
+        ours = files.get(game.replace("_replay_T_a0_", "_replay_t_a0_"))
+        out["tone_identical"] = bool(ours) and ours["sha256"] == files[game]["sha256"]
+    present = os.path.join(local, f"f{manifest['frame']:010d}.raw")
+    if os.path.exists(present):
+        size = os.path.getsize(present)
+        ui = next((n for n in files if "_replay_u_a0_" in n and files[n]["bytes"] == size), None)
+        if ui:
+            with open(present, "rb") as f, open(os.path.join(local, ui), "rb") as g:
+                out["ui_present_identical"] = f.read() == g.read()
+    return out
+
+
 def burst_finish(a, out, bur, step):
     """拉回的连拍段: 逐帧核对字节数, 写连拍清单 burst_manifest.json: 每帧的文件 (sha256)、present 时间、
     native_history (光照读到上一帧原生历史的帧照收、标出来)。"""
@@ -467,6 +486,7 @@ def burst_finish(a, out, bur, step):
                 problems.append(f"{name} 字节数 {size}")
                 continue
             entry["files"][name] = {"bytes": size, "sha256": ab_sha256(p)}
+        entry.update(native_checks(local, manifest, entry["files"]))
         if not entry["fence_ok"] or entry["err"] or entry["unreplayed"]:
             problems.append(f"f{entry['frame']}: fence_ok={entry['fence_ok']} err={entry['err']} unreplayed={entry['unreplayed']}")
         frames.append(entry)
@@ -484,6 +504,11 @@ def burst_finish(a, out, bur, step):
     bur["manifest_s"] = round(time.monotonic() - started, 1)
     bur.update(captured=len(frames), problems=problems[:20], native_history_frames=sum(bool(e["native_history"]) for e in frames),
                native_history_list=[e["frame"] for e in frames if e["native_history"]][:20])
+    for key in ("tone_identical", "ui_present_identical"):
+        checked = [e[key] for e in frames if key in e]
+        if checked:
+            bur[key] = f"{sum(checked)}/{len(checked)}"
+            step(f"原生档 {key}: {bur[key]} 帧")
     with open(os.path.join(local, "burst_manifest.json"), "w") as f:
         json.dump({"schema": "hgamey/gi-burst@1", "heights": a.heights, "read": a.burst_read, "frames": frames,
                    "summary": summary}, f, ensure_ascii=False, indent=1)
@@ -585,6 +610,20 @@ def tone_check_identical(dev, seg, raws):
     return ours in sums and sums.get(game) == sums[ours]
 
 
+def ui_present_check(dev, seg, raws, frame):
+    """诊断段: 原生档按送显尺寸重画的界面 (u) 和同一帧游戏的送显在设备上比字节。"""
+    session = json.loads(dev.su(f"cat {seg}/session.json"))
+    ui = next((x for x in raws if x.endswith(f"_replay_u_a0_{session['w']}x{session['h']}.raw")), None)
+    present = f"f{frame}.raw"
+    if not ui:
+        return {"ui": None, "present": present, "identical": False}
+    out = dev.su(f"cd {seg} && md5sum {ui} {present} && echo diff $(cmp -l {ui} {present} | wc -l)")
+    sums = dict(reversed(line.split()) for line in out.splitlines() if line.strip() and not line.startswith("diff"))
+    diff = re.search(r"^diff (\d+)", out, re.M)
+    return {"ui": ui, "present": present, "identical": present in sums and sums.get(ui) == sums[present],
+            "diff_bytes": int(diff.group(1)) if diff else None, "bytes": session["w"] * session["h"] * 4}
+
+
 BATCH_COOL_S = 300   # 批量里电池超过 --max-battery-c 时原地等降温的最长秒数, 等不下来就停批
 
 
@@ -681,11 +720,16 @@ def run_batch(a, dev, out, base, step, rec):
             if not same:
                 bat["stopped"] = f"tone_check_differs@{label}"
                 break
+            if a.ui:
+                check = bat["frames"][-1]["ui_present"] = ui_present_check(dev, seg, rf, frame)
+                step(f"{label}: 原生档界面 {check['ui']} 和同帧送显{'逐字节相同' if check['identical'] else '不一致'}"
+                     f" (差 {check.get('diff_bytes')} / {check.get('bytes')} 字节)")
     sdir_out = os.path.join(out, "replay")
     os.makedirs(sdir_out, exist_ok=True)
     for label, frame in captured:
         seg = f"{base}/{label}"
-        pull_replay_segment(serial, seg, frame, sdir_out)
+        checked = next((r for r in bat["frames"] if r["label"] == label and r.get("ui_present", {}).get("ui")), None)
+        pull_replay_segment(serial, seg, frame, sdir_out, present=bool(checked))
         for name in ("replay.json", "summary.json", "index.csv"):
             os.rename(os.path.join(sdir_out, name), os.path.join(sdir_out, f"{label}_{name}"))
     pulled = [f for f in os.listdir(sdir_out) if "_replay_" in f and f.endswith(".raw")]
@@ -731,6 +775,9 @@ def main():
     ap.add_argument("--enter-timeout", type=int, default=900, help="进世界超时秒数")
     ap.add_argument("--batch", type=int, default=1, help="一次会话抓多少帧 (每帧一个 framedump_go 段, 段间导航变机位; 1=原单帧)")
     ap.add_argument("--batch-gap", type=float, default=8.0, help="两次捕获之间的等待秒数 (让上一段写完 + 降温)")
+    ap.add_argument("--ui", action="store_true",
+                    help="beauty 批量和连拍加 ui 通道: 层把 tonemap 之后画 HUD 的送显 pass 按档重画, 读回 u (成品铺本档 tonemap); "
+                         "--tone-check 诊断段的原生档画成送显尺寸, 和同一帧送显比字节")
     ap.add_argument("--tone-check", type=int, default=0,
                     help="批量: 前 N 段是诊断段 (层加游戏渲染尺寸那一档, 那一档的 tonemap 读游戏自己的 TAA 输出), 段后在设备上比"
                          "我们的成品和游戏的成品, 不是逐字节相同就停批; 这几段质检不收")
@@ -763,6 +810,10 @@ def main():
     a = ap.parse_args()
     if a.burst and (not a.beauty or a.batch != 1 or a.sessions or a.human_play or a.probe):
         ap.error("--burst 要 --beauty, 与批量、多会话、真人游玩和探针互斥")
+    if a.ui and (not a.beauty or a.beauty_stage != "full" or a.probe):
+        ap.error("--ui 要 --beauty (full), 不和探针一起用")
+    if a.ui and a.burst and "ui" not in a.burst_read.split(","):
+        a.burst_read += ",ui"
     if a.att_rule is None:
         a.att_rule = "" if a.human_play else "noui=ac24d328:0"
     if a.human_play:
@@ -780,7 +831,7 @@ def main():
     out = os.path.join(os.environ.get("PF_JOB_OUT") or os.path.join(ROOT, "_runs"), f"gi_replay_{time.strftime('%Y%m%d-%H%M%S')}")
     os.makedirs(out)
     dev = ab.Dev(a.serial)
-    rec = {"pkg": a.pkg, "sig": a.sig, "heights": a.heights, "probe": a.probe,
+    rec = {"pkg": a.pkg, "sig": a.sig, "heights": a.heights, "probe": a.probe, "ui": a.ui,
            "experiment_commit": os.environ.get("PF_EXPERIMENT_COMMIT"),
            "so_sha256": __import__("hashlib").sha256(open(a.so, "rb").read()).hexdigest(), "steps": []}
 
@@ -825,6 +876,8 @@ def main():
         if a.burst:
             props["debug.knobs.framedump_replay_burst"] = str(a.burst)
             props["debug.knobs.framedump_beauty_read"] = a.burst_read
+        elif a.ui:
+            props["debug.knobs.framedump_beauty_read"] = "albedo,depth,light,tone,mv,ui"
         else:
             props["debug.knobs.framedump_replay"] = a.sig
         if a.probe:

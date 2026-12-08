@@ -73,6 +73,35 @@ class ReleaseTests(unittest.TestCase):
         self.assertFalse(audit[0]["qc"]["keep"])
         self.assertEqual(list(audit[0]["tiers"]["32x16"]), ["tonemapped", "lit_hdr", "depth", "albedo"])
 
+    def test_genshin_batch_ui_is_the_presented_image_per_tier(self):
+        root = self.work / "123456abcdef"
+        replay = root / "gi_replay_sample" / "replay"
+        replay.mkdir(parents=True)
+        report = {"pkg": "com.miHoYo.Yuanshen", "heights": "16", "ui": True,
+                  "batch": {"scene": "sample", "frames": [{"frame": "0000000040"}]}}
+        save(replay.parent / "report.json", report)
+        bottom_first = bytes(32 * 15 * 4) + bytes([8, 16, 32, 255]) * 32
+        top_first = bytes([99, 44, 11, 255]) * 32 + bytes(32 * 15 * 4)
+        names = []
+        for key in ("t_a0", "l_a0", "g_a3", "g_a1", "u_a0"):
+            name = f"f0000000040_replay_{key}_32x16.raw"
+            (replay / name).write_bytes(top_first if key == "u_a0" else bottom_first)
+            names.append(name)
+        save(replay / "b0_replay.json", {"frame": 40, "files": names, "fence_ok": True})
+        with patch("release_manifest.beauty.qc_frame", side_effect=lambda *args: (True, {"reasons": []}, {})):
+            frames, *_ = capture(root, "com.miHoYo.Yuanshen", None, False)
+            tier = frames[0]["tiers"]["32x16"]
+            self.assertEqual(list(tier), ["tonemapped", "lit_hdr", "depth", "albedo", "ui"])
+            self.assertEqual(tier["ui"]["format"], "R8G8B8A8_UNORM(37)")
+            from release_images import pictures
+            images = pictures(frames[0], {root.name: root})["32x16"]
+            self.assertEqual(images["ui"].getpixel((0, 0)), (99, 44, 11))
+            self.assertEqual(images["tonemapped"].getpixel((0, 0)), (8, 16, 32))
+            report["ui"] = False   # without the channel the presented readback is not part of the release
+            save(replay.parent / "report.json", report)
+            frames, *_ = capture(root, "com.miHoYo.Yuanshen", None, False)
+            self.assertEqual(list(frames[0]["tiers"]["32x16"]), ["tonemapped", "lit_hdr", "depth", "albedo"])
+
     def test_forward_tone_manifest_uses_scene_image_and_srgb_format(self):
         root = self.work / "123456abcdef"
         base = root / "megacity"
