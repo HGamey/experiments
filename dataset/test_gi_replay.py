@@ -110,9 +110,9 @@ class RoamTests(unittest.TestCase):
         return done, taps
 
     def test_climbing_drops_off_the_wall_and_other_screens_are_not_touched(self):
-        done, taps = self.roam("other", True)
-        self.assertEqual(done["drops"], done["legs"])
-        self.assertEqual(taps, [f"input tap {int(gi_replay.ATTACK[0] * 2688)} {int(gi_replay.ATTACK[1] * 1216)}"] * done["legs"])
+        done, taps = self.roam("other", True)   # after every leg, and once more before the frame is captured
+        self.assertEqual(done["drops"], done["legs"] + 1)
+        self.assertEqual(taps, [f"input tap {int(gi_replay.ATTACK[0] * 2688)} {int(gi_replay.ATTACK[1] * 1216)}"] * (done["legs"] + 1))
         done, taps = self.roam("other", False)   # HUD gone: a dialog or a page, never tapped
         self.assertEqual((done["drops"], [t for t in taps if "ATTACK" in t or str(int(gi_replay.ATTACK[0] * 2688)) in t]), (0, []))
         done, _ = self.roam("normal", True)
