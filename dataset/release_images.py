@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 from beauty_batch import decode_lit, decode_rgba8, tonemap_png
-from gi_mv_check import decode_mv
+from gi_mv_check import mv_pixels
 from PIL import Image, ImageDraw
 from release_manifest import CHANNELS, job_roots, read, save
 
@@ -17,8 +17,8 @@ ACCOUNT_ID_BOX = {"com.miHoYo.Yuanshen": (0.845, 0.955, 0.955, 1.0)}
 
 def motion_png(raw, w, h):
     """运动矢量预览: 色相是运动方向, 亮度是位移 (折成 1080p 像素, MOTION_FULL_PX 及以上最亮), 不动的地方是黑的。"""
-    v = decode_mv(raw, w, h)
-    dx, dy = v[..., 0] * w, -v[..., 1] * h   # 翻正后的屏幕坐标, y 向下
+    v = mv_pixels(raw, w, h)
+    dx, dy = v[..., 0], v[..., 1]   # 翻正后的屏幕坐标, y 向下
     value = np.clip(np.hypot(dx, dy) * 1080 / h / MOTION_FULL_PX, 0, 1)
     hue = np.arctan2(dy, dx) / (2 * np.pi) % 1
     hsv = np.stack([hue * 255, np.full_like(value, 255), value * 255], -1).astype(np.uint8)
@@ -56,21 +56,33 @@ def detail_box(low, reference):
 
 
 def pictures(frame, roots, hide=None):
+    def read(tier, channel):
+        artifact = frame["tiers"][tier][channel]
+        kind, job, rel = artifact["path"].split(":", 2)
+        w, h = artifact["size"]
+        if kind != "job" or job != frame["job"] or channel not in CHANNELS or tier != f"{w}x{h}":
+            raise ValueError(f"invalid {tier}/{channel} artifact: {artifact['path']}")
+        path = (roots[job] / rel).resolve()
+        if not path.is_relative_to(roots[job].resolve()):
+            raise ValueError(f"raw path outside job output: {rel}")
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != artifact["sha256"]:
+            raise ValueError(f"{path}: SHA-256 differs from manifest")
+        return data
+
+    return display(frame["tiers"], read, hide)
+
+
+def display(tiers, read, hide=None):
+    """一帧的显示图 {档: {通道: PIL 图}}。tiers 是清单里这一帧的 tiers, read(档, 通道) 返回那个 raw 的字节。
+    read_frame.py --png 也用它, 出的图和平台预览一样。"""
     decoded = {}
     depths = {}
-    for tier, members in frame["tiers"].items():
+    for tier, members in tiers.items():
         decoded[tier] = {}
         for channel, artifact in members.items():
-            kind, job, rel = artifact["path"].split(":", 2)
             w, h = artifact["size"]
-            if kind != "job" or job != frame["job"] or channel not in CHANNELS or tier != f"{w}x{h}":
-                raise ValueError(f"invalid {tier}/{channel} artifact: {artifact['path']}")
-            path = (roots[job] / rel).resolve()
-            if not path.is_relative_to(roots[job].resolve()):
-                raise ValueError(f"raw path outside job output: {rel}")
-            data = path.read_bytes()
-            if hashlib.sha256(data).hexdigest() != artifact["sha256"]:
-                raise ValueError(f"{path}: SHA-256 differs from manifest")
+            data = read(tier, channel)
             if channel == "depth":
                 depths[tier] = np.frombuffer(data, "<u4").reshape(h, w)[::-1] & 0xFFFFFF
             elif channel == "lit_hdr":

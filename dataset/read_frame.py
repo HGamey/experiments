@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""把平台「数据集」页下载的帧读成数组或图片 (要 numpy 和 Pillow)。
+
+    python3 -I dataset/read_frame.py <帧目录或 tar> [--png 目录] [--npy 目录] [--check] [--native]
+
+输入可以是「下载这一帧」得到的 tar 或解开后的目录 (frame.json 加 <W>x<H>/<通道>.raw), 也可以是「下载全部」的整版
+tar 或解开后的目录 (每帧一个子目录), 逐帧处理。不带选项时打印每档每个通道的数组形状和取值范围。
+  --check   逐个文件核对字节数和 sha256 是否和 frame.json 一致, 不一致时报错, 退出码 1
+  --png     出可看的图 <目录>/<帧名>/<档>.<通道>.png, 和平台预览是同一套变换 (release_images.display):
+            光照 HDR 做 x/(1+x) 再转 sRGB; 深度按接近 1080 那档的 1%–99.5% 分位拉伸; 运动矢量的色相是方向,
+            亮度是位移 (折成 1080p 16 像素及以上最亮)
+  --npy     把 load_frame 的数组存成 <目录>/<帧名>/<档>.<通道>.npy
+  --native  原生自检: 每档是不是按本档分辨率画的, 口径和合格线都和平台质检相同 (见 native_report)
+
+作为库:
+    from read_frame import load_frame, frames
+    tiers = load_frame("<帧目录或 tar>")            # {"1194x540": {"tonemapped": ndarray, ...}, ...}
+    for meta, tiers in frames("<整版 tar>"): ...    # meta 是这一帧的 frame.json
+
+数组都是从上往下的行序, 也就是屏幕坐标: 第 0 行在画面最上面, x 向右, y 向下。
+  tonemapped / albedo / ui  uint8 (H, W, 3) RGB, 去掉 alpha (和平台预览一样)。albedo 的值是 sRGB 编码。
+  lit_hdr                   float32 (H, W, 3) 线性 RGB, B10G11R11_UFLOAT 的原值, 没有 tonemap。
+  depth                     float32 (H, W), D24 的低 24 位除以 2^24−1, 0–1。reverse-Z: 越近越大, 0 是远平面 (天空)。
+  motion_vectors            float32 (H, W, 2), 单位是本档像素, 屏幕坐标: 像素 (x, y) 上的这一点在上一帧的位置是
+                            (x − mv[y, x, 0], y − mv[y, x, 1])。和文件里 UV 编码的换算见 gi_mv_check.mv_pixels。
+raw 文件里的行序: frame.json 标了 "row_order": "top_first" 的 (带界面的 ui, Megacity 的成品) 从上往下存, 其余都是
+从下往上存 (第 0 行在画面最下面)。读出时统一成从上往下, 和平台预览 (release_images) 的处理一致。
+"""
+import argparse
+import json
+import re
+import sys
+import tarfile
+import tempfile
+from pathlib import Path, PurePosixPath
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import numpy as np  # noqa: E402
+from beauty_batch import (NATIVE_SHARE, decode_depth, decode_lit, decode_rgba8, native_ratios,  # noqa: E402
+                          native_shortfall, sha256_of)
+from gi_mv_check import mv_pixels  # noqa: E402
+from release_images import display  # noqa: E402
+
+# 每个通道的 raw 格式 (frame.json 的 format 以它开头), 每像素 4 字节
+FORMATS = {"tonemapped": "R8G8B8A8_", "albedo": "R8G8B8A8_", "ui": "R8G8B8A8_", "lit_hdr": "B10G11R11_UFLOAT",
+           "depth": "D24_UNORM_S8_UINT", "motion_vectors": "A2R10G10B10_UNORM"}
+
+
+def decode(channel, item, data):
+    """一个 raw 文件的字节 -> 数组 (见模块说明)。item 是 frame.json 里这个文件的条目 (size, format, row_order)。"""
+    w, h = item["size"]
+    fmt = item.get("format", "")
+    if not fmt.startswith(FORMATS.get(channel, "\0")):
+        raise ValueError(f"不认识的通道或格式: {channel} {fmt!r}")
+    if len(data) != w * h * 4:
+        raise ValueError(f"{channel}: {len(data)} 字节, {w}x{h} 应是 {w * h * 4}")
+    if channel == "depth":
+        return decode_depth(data, w, h).astype(np.float32)
+    if channel == "lit_hdr":
+        return decode_lit(data, w, h)[::-1].astype(np.float32)
+    if channel == "motion_vectors":
+        return mv_pixels(data, w, h).astype(np.float32)
+    if item.get("row_order") == "top_first":
+        return np.frombuffer(data, np.uint8).reshape(h, w, 4)[..., :3].copy()
+    return decode_rgba8(data, w, h)
+
+
+def _relative(file):
+    rel = PurePosixPath(file)
+    if rel.is_absolute() or not rel.parts or ".." in rel.parts:
+        raise ValueError(f"frame.json 里的文件位置不对: {file!r}")
+    return rel
+
+
+def _listing(path):
+    """-> (tar 或 None, 帧目录列表)。tar 里的帧目录是成员名前缀 ("" 是根), 否则是本地目录。"""
+    path = Path(path)
+    if path.is_dir():
+        if (path / "frame.json").is_file():
+            return None, [path]
+        return None, sorted(p.parent for p in path.glob("*/frame.json"))
+    if path.name == "frame.json":
+        return None, [path.parent]
+    if path.is_file() and tarfile.is_tarfile(path):
+        tar = tarfile.open(path)
+        names = [m.name for m in tar.getmembers() if m.isfile()]
+        return tar, [n[: -len("frame.json")].rstrip("/") for n in names if n == "frame.json" or n.endswith("/frame.json")]
+    raise ValueError(f"{path}: 不是帧目录、frame.json 或 tar")
+
+
+def _walk(path, single=False):
+    """逐帧产出 (meta, locate): locate(file) 是 frame.json 里那个文件在本地的路径, 只在这一帧产出期间有效
+    (tar 里的帧解到临时目录, 一次只解一帧)。"""
+    tar, folders = _listing(path)
+    try:
+        if not folders or (single and len(folders) != 1):
+            raise ValueError(f"{path}: 有 {len(folders)} 帧" + ("; 多帧用 frames()" if folders else ", 没有 frame.json"))
+        for folder in folders:
+            if tar is None:
+                meta = json.loads((folder / "frame.json").read_text(encoding="utf-8"))
+                yield meta, lambda file, folder=folder: folder / _relative(file)
+                continue
+            prefix = f"{folder}/" if folder else ""
+            meta = json.load(tar.extractfile(prefix + "frame.json"))
+            with tempfile.TemporaryDirectory(prefix="read_frame-") as tmp:
+                def locate(file, prefix=prefix, tmp=Path(tmp)):
+                    rel = _relative(file)
+                    target = tmp / rel
+                    if not target.exists():
+                        try:
+                            member = tar.getmember(prefix + rel.as_posix())
+                        except KeyError:
+                            raise FileNotFoundError(f"tar 里没有 {prefix}{rel}") from None
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        with tar.extractfile(member) as src, open(target, "wb") as dst:
+                            while chunk := src.read(1 << 20):
+                                dst.write(chunk)
+                    return target
+                yield meta, locate
+    finally:
+        if tar is not None:
+            tar.close()
+
+
+def _items(meta):
+    for tier, members in meta["tiers"].items():
+        for channel, item in members.items():
+            yield tier, channel, item
+
+
+def verify(meta, locate):
+    """逐个文件核对字节数和 sha256, 返回不一致的说明 (全对时是空列表)。"""
+    problems = []
+    for tier, channel, item in _items(meta):
+        try:
+            path = locate(item["file"])
+            size = path.stat().st_size
+        except OSError as e:
+            problems.append(f"{tier}/{channel}: 缺文件 ({e})")
+            continue
+        if size != item["bytes"]:
+            problems.append(f"{tier}/{channel}: {size} 字节, frame.json 写的是 {item['bytes']}")
+        elif sha256_of(path) != item["sha256"]:
+            problems.append(f"{tier}/{channel}: sha256 和 frame.json 不一致")
+    return problems
+
+
+def read_tiers(meta, locate, check=False):
+    if check:
+        problems = verify(meta, locate)
+        if problems:
+            raise ValueError(f"{meta.get('name', '?')}: " + "; ".join(problems))
+    return {tier: {channel: decode(channel, item, locate(item["file"]).read_bytes()) for channel, item in members.items()}
+            for tier, members in meta["tiers"].items()}
+
+
+def frames(path, check=False):
+    """逐帧产出 (meta, tiers): meta 是 frame.json 的内容, tiers 和 load_frame 的一样。check=True 时先核对 sha256。"""
+    for meta, locate in _walk(path):
+        yield meta, read_tiers(meta, locate, check)
+
+
+def load_frame(path, check=False):
+    """一帧 -> {"<W>x<H>": {通道: ndarray}}, 档按高度从低到高。path 是帧目录、它的 frame.json 或「下载这一帧」的 tar;
+    多帧的输入 (整版) 用 frames()。数组的类型、行序和含义见模块说明。check=True 时 sha256 对不上就抛 ValueError。"""
+    for meta, locate in _walk(path, single=True):
+        return read_tiers(meta, locate, check)
+
+
+def native_report(meta, locate):
+    """原生自检, 和平台质检同一个函数、同一条合格线 (beauty_batch.native_ratios / native_shortfall):
+    每个通道把最低档双三次放大到最高档的尺寸, 算最高档的拉普拉斯方差 (细节有多少) 除以放大图的拉普拉斯方差。
+    真按本档分辨率画的通道比值大 (原神 1440 对 540 约 11–19); 高档其实是从更低的分辨率放大来的, 比值只有 1–3。
+    合格线以物体本色 (albedo, 一定按档原生画) 为参照: 光照和成品的比值都要至少是它的 NATIVE_SHARE 倍。
+    只覆盖物体本色、光照和成品三个通道; 没有物体本色的数据 (例如连拍) 没有参照, 判定是 None。
+    这个比值查的是「高档是不是放大出来的」, 查不出「低档是高档缩小出来的」(缩小得到的低档放大回去照样缺细节)。"""
+    sizes = sorted({tuple(item["size"]) for _, _, item in _items(meta)}, key=lambda wh: wh[0] * wh[1])
+    report = {"from": "%dx%d" % sizes[0], "at": "%dx%d" % sizes[-1], "share": NATIVE_SHARE, "ratios": {}, "short": None}
+    if len(sizes) < 2:
+        return report
+    lo, hi = sizes[0], sizes[-1]
+    chans = {}
+    for _, channel, item in _items(meta):
+        if tuple(item["size"]) in (lo, hi) and channel in ("albedo", "lit_hdr", "tonemapped"):
+            chans.setdefault(channel, {})[tuple(item["size"])] = str(locate(item["file"]))
+    report["ratios"] = native_ratios(chans, lo, hi)
+    report["short"] = native_shortfall(report["ratios"])
+    return report
+
+
+def _name(meta, fallback):
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", str(meta.get("name") or fallback))[:64]
+
+
+def _describe(array):
+    if array.dtype == np.uint8:
+        return f"{str(array.dtype):8} {str(array.shape):17} {int(array.min())}–{int(array.max())}"
+    return f"{str(array.dtype):8} {str(array.shape):17} {float(array.min()):.4g}–{float(array.max()):.4g}"
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="把平台数据集页下载的帧读成数组或图片")
+    ap.add_argument("path", help="帧目录、frame.json、「下载这一帧」或「下载全部」的 tar")
+    ap.add_argument("--png", type=Path, metavar="目录", help="出可看的图 (和平台预览同一套变换)")
+    ap.add_argument("--npy", type=Path, metavar="目录", help="存 load_frame 的数组")
+    ap.add_argument("--check", action="store_true", help="核对每个文件的字节数和 sha256")
+    ap.add_argument("--native", action="store_true", help="原生自检 (和平台质检同一口径)")
+    a = ap.parse_args(argv)
+    failed = 0
+    for number, (meta, locate) in enumerate(_walk(a.path), 1):
+        name = _name(meta, f"frame-{number:04d}")
+        print(f"{name}: {len(meta['tiers'])} 档 {', '.join(meta['tiers'])}")
+        if a.check:
+            problems = verify(meta, locate)
+            for line in problems:
+                print(f"  不一致 {line}")
+            if problems:
+                failed += 1
+                continue
+            print(f"  sha256 核对通过: {sum(1 for _ in _items(meta))} 个文件")
+        if a.npy or not (a.png or a.check or a.native):
+            tiers = read_tiers(meta, locate)
+            for tier, arrays in tiers.items():
+                for channel, array in arrays.items():
+                    if a.npy:
+                        (a.npy / name).mkdir(parents=True, exist_ok=True)
+                        np.save(a.npy / name / f"{tier}.{channel}.npy", array)
+                    else:
+                        print(f"  {tier:10} {channel:15} {_describe(array)}")
+            del tiers
+        if a.png:
+            (a.png / name).mkdir(parents=True, exist_ok=True)
+            images = display(meta["tiers"], lambda tier, channel: locate(meta["tiers"][tier][channel]["file"]).read_bytes())
+            for tier, channels in images.items():
+                for channel, image in channels.items():
+                    image.save(a.png / name / f"{tier}.{channel}.png")
+        if a.native:
+            r = native_report(meta, locate)
+            ratios = "  ".join(f"{c} {v:g}" for c, v in r["ratios"].items()) or "无"
+            print(f"  原生自检 ({r['at']} 对 {r['from']} 放大, 拉普拉斯方差比): {ratios}")
+            if r["short"] is None:
+                print("  无法判定: 合格线以物体本色 (albedo) 为参照, 这一帧没有它, 或者没有光照/成品, 或者只有一档")
+            elif r["short"]:
+                failed += 1
+                line = r["share"] * r["ratios"]["albedo"]
+                print(f"  不通过: {', '.join(r['short'])} 低于物体本色的 {r['share']:g} 倍 ({line:.2f})")
+            else:
+                print(f"  通过: 光照/成品都不低于物体本色的 {r['share']:g} 倍 ({r['share'] * r['ratios']['albedo']:.2f})")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (ValueError, OSError) as e:
+        sys.exit(f"read_frame: {e}")

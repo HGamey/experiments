@@ -42,6 +42,17 @@ def decode_mv(raw, w, h):
     return out
 
 
+
+def mv_pixels(raw, w, h):
+    """A2R10G10B10 -> (h, w, 2) 本档像素的位移, 屏幕坐标 (行从上往下, x 向右, y 向下): 上一帧位置 = 当前位置 − 它。
+
+    decode_mv 给的是 UV 单位, 行已翻成从上往下, 分量的方向还是 UV 的 (y 向上)。手册 (HGamey/docs 的
+    guide/11-data-collection.md 4.4b) 的约定按文件原样的行序 (第 0 行在最下面, y 向上): 上一帧 = 当前 − (vx·W, vy·H)。
+    行翻成从上往下后 y' = H − y, 上一帧的 y' = H − (y − vy·H) = y' + vy·H, x 不变, 所以屏幕坐标里的位移是
+    (vx·W, −vy·H)。变形检验在实拍连拍上试 8 种取法, 误差最小的就是这一种 (swap_xy=False, sign_x=+1, sign_y=−1)。"""
+    v = decode_mv(raw, w, h)
+    return np.stack([v[..., 0] * w, -v[..., 1] * h], -1)
+
 def bilinear(img, x, y):
     h, w = img.shape[:2]
     x0 = np.clip(np.floor(x).astype(int), 0, w - 2); y0 = np.clip(np.floor(y).astype(int), 0, h - 2)
