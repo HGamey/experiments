@@ -271,9 +271,9 @@ def run_sessions(a, dev, out, base, step, rec):
     return 0 if captured else 1
 
 
-def pull_replay_segment(serial, seg, frame, directory, timeout=1800, present=False):
+def pull_replay_segment(serial, seg, frame, directory, timeout=1800, present=False, manifest="replay.json"):
     extra = f" f{frame}.raw" if present else ""
-    archive = f"cd {shlex.quote(seg)} && tar -cf - f{frame}_replay_*.raw{extra} replay.json summary.json index.csv"
+    archive = f"cd {shlex.quote(seg)} && tar -cf - f{frame}_replay_*.raw{extra} {manifest} summary.json index.csv"
     with subprocess.Popen(["adb", "-s", serial, "exec-out", f"su -c {shlex.quote(archive)}"],
                           stdout=subprocess.PIPE, pass_fds=lock_fds()) as proc:
         try:
@@ -624,6 +624,21 @@ def ui_present_check(dev, seg, raws, frame):
             "diff_bytes": int(diff.group(1)) if diff else None, "bytes": session["w"] * session["h"] * 4}
 
 
+def segment_frame(names):
+    """一段收尾后的文件名 → (收的帧号, 它的重画清单名, 它的 raw, 这一段的各帧); 没出文件返回 None。
+    批量每段一帧时清单是 replay.json。--segment-frames N 时这一段是 N 帧的连拍, 清单是 f<帧>.replay.json, 只收最后一帧:
+    层在一段之内拿本档上一帧的重画当时域历史, 第一帧没有, 读的是游戏原生的上一帧 (native_history)。"""
+    raws = sorted(x for x in names if "_replay_" in x and x.endswith(".raw"))
+    frames = sorted({re.fullmatch(r"f(\d+)_replay_.*", x).group(1) for x in raws})
+    if "summary.json" not in names or not frames:
+        return None
+    frame = frames[-1]
+    manifest = "replay.json" if "replay.json" in names else f"f{frame}.replay.json"
+    if manifest not in names:
+        return None
+    return frame, manifest, [x for x in raws if x.startswith(f"f{frame}_replay_")], frames
+
+
 BATCH_COOL_S = 300   # 批量里电池超过 --max-battery-c 时原地等降温的最长秒数, 等不下来就停批
 
 
@@ -681,15 +696,12 @@ def run_batch(a, dev, out, base, step, rec):
         names = []
         while time.monotonic() - triggered < max(60, a.batch_gap + 50):
             names = dev.su(f"ls {seg} 2>/dev/null").split()
-            if ("summary.json" in names and "replay.json" in names) or "refused.json" in names:
+            if ("summary.json" in names and any(n.endswith("replay.json") for n in names)) or "refused.json" in names:
                 break
             time.sleep(0.25)
         ready_s = round(time.monotonic() - triggered, 3)
-        rf = sorted(x for x in names if "_replay_" in x and x.endswith(".raw"))
-        frame = None
-        if "replay.json" in names and "summary.json" in names and rf:
-            frame = re.fullmatch(r"f(\d+)_replay_.*", rf[0]).group(1)
-        if frame is None:
+        picked = segment_frame(names)
+        if picked is None:
             # 诊断: 拉本段同步写的小文件 (session.json=段已开, summary.json=已 finalize, refused.json=拒抓) —— 不信 marker
             diag = {}
             for fn in ("session.json", "summary.json", "refused.json"):
@@ -705,13 +717,14 @@ def run_batch(a, dev, out, base, step, rec):
                                   "diag": diag})
             bat["missed"].append(label)
             continue
+        frame, manifest, rf, segment = picked
         pid = game_pid()
         bat["frames"].append({"label": label, "frame": frame, "nfiles": len(rf), "battery_c": battery,
-                              "pid": pid, "ready_s": ready_s})
+                              "pid": pid, "ready_s": ready_s, **({"segment": segment} if len(segment) > 1 else {})})
         if not pid or pid != bat["pid_start"] or pid != rec["session_pid"]:
             step(f"{label}: 游戏进程发生变化")
             break
-        captured.append((label, frame))
+        captured.append((label, frame, manifest))
         step(f"{label}: 帧 {frame}, {len(rf)} 个读回文件, 段已收尾 ({ready_s}s)")
         if tone_check:
             same = tone_check_identical(dev, seg, rf)
@@ -726,12 +739,12 @@ def run_batch(a, dev, out, base, step, rec):
                      f" (差 {check.get('diff_bytes')} / {check.get('bytes')} 字节)")
     sdir_out = os.path.join(out, "replay")
     os.makedirs(sdir_out, exist_ok=True)
-    for label, frame in captured:
+    for label, frame, manifest in captured:
         seg = f"{base}/{label}"
         checked = next((r for r in bat["frames"] if r["label"] == label and r.get("ui_present", {}).get("ui")), None)
-        pull_replay_segment(serial, seg, frame, sdir_out, present=bool(checked))
-        for name in ("replay.json", "summary.json", "index.csv"):
-            os.rename(os.path.join(sdir_out, name), os.path.join(sdir_out, f"{label}_{name}"))
+        pull_replay_segment(serial, seg, frame, sdir_out, present=bool(checked), manifest=manifest)
+        for name, kept in ((manifest, "replay.json"), ("summary.json", "summary.json"), ("index.csv", "index.csv")):
+            os.rename(os.path.join(sdir_out, name), os.path.join(sdir_out, f"{label}_{kept}"))
     pulled = [f for f in os.listdir(sdir_out) if "_replay_" in f and f.endswith(".raw")]
     bytes_total = sum(os.path.getsize(os.path.join(sdir_out, f)) for f in pulled)
     bat.update({"captured": len(captured), "pulled_raw": len(pulled), "bytes": bytes_total, "replay_dir": sdir_out})
@@ -742,7 +755,7 @@ def run_batch(a, dev, out, base, step, rec):
     step(f"批量: 采 {len(captured)} 帧, 拉 {len(pulled)} raw, {bytes_total / 1e6:.0f} MB, 未命中 {bat['missed']}")
     bat["pid_end"] = game_pid()
     if a.beauty and a.beauty_stage == "full" and not a.probe:
-        if not batch_frame_means(bat["frames"], {label for label, _ in captured}, sdir_out,
+        if not batch_frame_means(bat["frames"], {label for label, *_ in captured}, sdir_out,
                                  sorted(map(int, a.heights.split(","))), step):
             return 1
     return 0 if captured else 1
@@ -782,6 +795,8 @@ def main():
     ap.add_argument("--enter-timeout", type=int, default=900, help="进世界超时秒数")
     ap.add_argument("--batch", type=int, default=1, help="一次会话抓多少帧 (每帧一个 framedump_go 段, 段间导航变机位; 1=原单帧)")
     ap.add_argument("--batch-gap", type=float, default=8.0, help="两次捕获之间的等待秒数 (让上一段写完 + 降温)")
+    ap.add_argument("--segment-frames", type=int, default=1,
+                    help="批量每段连拍几帧, 只收最后一帧 (2: 第一帧给本档攒时域历史, 第二帧就不读游戏原生的上一帧)")
     ap.add_argument("--ui", action="store_true",
                     help="beauty 批量和连拍加 ui 通道: 层把 tonemap 之后画 HUD 的送显 pass 按档重画, 读回 u (成品铺本档 tonemap); "
                          "--tone-check 诊断段的原生档画成送显尺寸, 和同一帧送显比字节")
@@ -819,6 +834,8 @@ def main():
         ap.error("--burst 要 --beauty, 与批量、多会话、真人游玩和探针互斥")
     if a.ui and (not a.beauty or a.beauty_stage != "full" or a.probe):
         ap.error("--ui 要 --beauty (full), 不和探针一起用")
+    if a.segment_frames < 1 or (a.segment_frames > 1 and (a.batch == 1 or a.burst or not a.beauty)):
+        ap.error("--segment-frames 只用于原神 beauty 批量 (--batch K)")
     if a.ui and a.burst and "ui" not in a.burst_read.split(","):
         a.burst_read += ",ui"
     if a.att_rule is None:
@@ -887,6 +904,10 @@ def main():
             props["debug.knobs.framedump_beauty_read"] = "albedo,depth,light,tone,mv,ui"
         else:
             props["debug.knobs.framedump_replay"] = a.sig
+        if a.segment_frames > 1:   # 层的连拍在每段里按 N 帧走; 诊断段要和送显比界面时每帧读回送显
+            props["debug.knobs.framedump_replay_burst"] = str(a.segment_frames)
+            if a.ui and a.tone_check:
+                props["debug.knobs.framedump_burst_present"] = "1"
         if a.probe:
             props["debug.knobs.framedump_replay_probe"] = "1"
         if a.atts:

@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from gi_replay import batch_frame_means, native_checks
+from gi_replay import batch_frame_means, native_checks, segment_frame
 
 
 class NativeChecksTests(unittest.TestCase):
@@ -57,3 +57,22 @@ class BatchFrameMeansTests(unittest.TestCase):
             self.assertNotIn("rgb_mean", records[0])
             Path(work, "f0000000002_replay_t_a0_24x12.raw").write_bytes(bytes(24 * 12 * 4))   # a data frame with a stray tier
             self.assertFalse(batch_frame_means(records, {"b0", "b1"}, work, [8, 16], steps.append))
+
+
+class SegmentFrameTests(unittest.TestCase):
+    def test_single_frame_segment(self):
+        names = ["session.json", "f0000000040_replay_t_a0_32x16.raw", "f0000000040.raw", "replay.json", "summary.json",
+                 "index.csv"]
+        self.assertEqual(segment_frame(names), ("0000000040", "replay.json", ["f0000000040_replay_t_a0_32x16.raw"],
+                                                ["0000000040"]))
+
+    def test_two_frame_segment_keeps_the_second(self):
+        names = ["summary.json", "index.csv", "f0000000040.replay.json", "f0000000041.replay.json"] + [
+            f"f00000000{n}_replay_{k}_32x16.raw" for n in (40, 41) for k in ("t_a0", "g_a3")]
+        self.assertEqual(segment_frame(names), ("0000000041", "f0000000041.replay.json",
+                                                ["f0000000041_replay_g_a3_32x16.raw", "f0000000041_replay_t_a0_32x16.raw"],
+                                                ["0000000040", "0000000041"]))
+
+    def test_unfinished_or_empty_segment(self):
+        self.assertIsNone(segment_frame(["f0000000040_replay_t_a0_32x16.raw", "f0000000040.replay.json"]))
+        self.assertIsNone(segment_frame(["summary.json", "replay.json"]))
