@@ -105,13 +105,15 @@ class ReleaseTests(unittest.TestCase):
         root = self.work / "123456abcdef"
         replay = root / "gi_replay_sample" / "replay"
         replay.mkdir(parents=True)
-        save(replay.parent / "report.json", {"pkg": "com.miHoYo.Yuanshen", "heights": "16", "props": {},
+        save(replay.parent / "report.json", {"pkg": "com.miHoYo.Yuanshen", "heights": "16",
+                                             "props": {"debug.knobs.framedump_beauty_read": "albedo,depth,light,tone,ui"},
                                              "batch": {"scene": "s", "frames": [{"frame": "0000000040"}, {"frame": "0000000041"}]}})
         for number, extra in ((40, True), (41, False)):
             names = []
-            # A tone-check segment also redraws the game's own render size (24x12) next to the game's own T.
-            for key, size in [(k, "32x16") for k in ("t_a0", "l_a0", "g_a3", "g_a1")] + (
-                    [(k, "24x12") for k in ("t_a0", "l_a0", "g_a3", "g_a1", "T_a0")] if extra else []):
+            # A tone-check segment also redraws the game's own render size (24x12) next to the game's own T, and the
+            # UI at the presented size (25x13) to compare with the presented image.
+            for key, size in [(k, "32x16") for k in ("t_a0", "l_a0", "g_a3", "g_a1", "u_a0")] + (
+                    [(k, "24x12") for k in ("t_a0", "l_a0", "g_a3", "g_a1", "T_a0")] + [("u_a0", "25x13")] if extra else []):
                 w, h = map(int, size.split("x"))
                 name = f"f{number:010d}_replay_{key}_{size}.raw"
                 (replay / name).write_bytes(bytes(w * h * 4))
