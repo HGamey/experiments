@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """原神连拍的运动矢量检验 (gi_replay --burst 拉回的 burst/ 目录, 本地跑, 要 numpy/PIL)。
 
-    python3 dataset/gi_mv_check.py <burst 目录> [--json 输出]
+    python3 dataset/gi_mv_check.py <burst 目录> [--json 输出] [--stride K]
 
 每帧每档读三个通道: 成品 (t_a0, RGBA8)、深度 (g_a3, D24S8 的深度, reverse-Z)、运动矢量 (v_a0, A2R10G10B10)。
 运动矢量编码: R、G 两个 10 位分量 c, v = sign(c−509)·((c−509)/511.5)², 单位是 UV。
@@ -10,8 +10,9 @@
    基线是不变形 (第 t−1 帧原样) 的误差。遮挡掩掉: 同样变形过去的深度和第 t 帧的深度相对差超过 5% 的像素, 以及出界的像素。
    运动矢量的方向 (x/y 哪个分量、正负) 在镜头动得最大的那一对帧的最高档上试 8 种取误差最小的, 之后各档各帧都用它;
    运动矢量中位数不到半个像素的帧对 (镜头还没转起来) 算静止, 不计入比值。
-2. 跨档一致: 最高档的运动矢量按整数倍块平均缩到最低档, 和最低档比 (单位: 最低档像素)。
+2. 跨档一致: 是最低档整数倍的最高一档 (四档时是 1080) 的运动矢量按整数倍块平均缩到最低档, 和最低档比 (单位: 最低档像素)。
 3. 原生比值: 和其他通道一样, 最高档对最低档双三次放大的 Laplacian 方差比 (运动矢量取模长)。
+长序列用 --stride K: 每 K 对相邻帧查一对, 跨档每 K 帧查一帧, 均匀覆盖整段。
 """
 import argparse
 import glob
@@ -109,14 +110,16 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("directory")
     ap.add_argument("--json")
+    ap.add_argument("--stride", type=int, default=1, help="每 K 对相邻帧查一对 (长序列)")
     a = ap.parse_args()
     frames = load_frames(a.directory)
     numbers = sorted(frames)
     tiers = sorted({wh for f in frames.values() for wh in f}, key=lambda wh: wh[1])
     lo, hi = tiers[0], tiers[-1]
-    result = {"frames": len(numbers), "tiers": [f"{w}x{h}" for w, h in tiers], "pairs": [], "cross_tier": [], "native": []}
+    result = {"frames": len(numbers), "tiers": [f"{w}x{h}" for w, h in tiers], "stride": a.stride,
+              "pairs": [], "cross_tier": [], "native": []}
 
-    pairs = [(prev, cur) for prev, cur in zip(numbers, numbers[1:]) if cur == prev + 1]
+    pairs = [(prev, cur) for prev, cur in zip(numbers, numbers[1:]) if cur == prev + 1][::a.stride]
 
     def load_pair(prev, cur, w, h):
         p, c = frames[prev].get((w, h), {}), frames[cur].get((w, h), {})
@@ -161,12 +164,15 @@ def main():
                                    "ratio_max": round(float(max(ratios)), 3)}
     result["warp_summary"] = summary
 
-    k = hi[1] // lo[1]
-    for n in numbers:
+    multiples = [t for t in tiers if t != lo and t[1] % lo[1] == 0 and t[0] == lo[0] * (t[1] // lo[1])]
+    up = max(multiples, key=lambda t: t[1], default=None)
+    result["cross_tier_tiers"] = [f"{w}x{h}" for w, h in (lo, up)] if up else None
+    k = up[1] // lo[1] if up else 0
+    for n in numbers[::a.stride] if up else []:
         f = frames[n]
-        if "mv" in f.get(lo, {}) and "mv" in f.get(hi, {}) and hi[0] == lo[0] * k and hi[1] == lo[1] * k:
+        if "mv" in f.get(lo, {}) and "mv" in f.get(up, {}):
             low = decode(f[lo]["mv"], "mv", *lo)
-            top = decode(f[hi]["mv"], "mv", *hi)
+            top = decode(f[up]["mv"], "mv", *up)
             blocks = top.reshape(lo[1], k, lo[0], k, 2)
             down = blocks.mean((1, 3))
             spread = (blocks.std((1, 3)) * np.array([lo[0], lo[1]])).max(-1)   # 块内运动矢量的差 (最低档像素)

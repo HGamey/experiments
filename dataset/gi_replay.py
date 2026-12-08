@@ -356,9 +356,8 @@ def capture_play_segment(a, dev, out, base, label, deadline, cancelled, seen):
 
 def run_burst(a, dev, out, base, step, rec):
     """原神连拍: 一段连续 a.burst 帧, 每帧都按档重画 (beauty 链 + 运动矢量 pass), 读回 a.burst_read 里的通道。
-    角色站着不动, 采集期间镜头慢慢水平转 (单指慢拖, 不用变速器)。整段在手机上写完再打包拉回, 逐帧核对字节数,
-    写连拍清单 burst_manifest.json: 每帧的文件 (sha256)、present 时间、native_history (光照读到上一帧原生历史的帧照收、标出来)。"""
-    from beauty_batch import native_history, unreplayed_draws
+    角色站着不动, 采集期间镜头慢慢水平来回转 (单指慢拖, 不用变速器)。整段在手机上写完; 灰层会话结束、游戏关掉之后再
+    打包拉回 (burst_pull, 拉回的时长不占会话的 3600 秒上限), 设备还原之后逐帧核对字节数、写连拍清单 (burst_finish)。"""
     bur = {"planned": a.burst, "heights": a.heights, "read": a.burst_read, "pan_frac": a.burst_pan, "pan_s": a.burst_pan_s,
            "pan_lead_s": a.burst_pan_lead, "nav_seed": a.nav_seed}
     rec["burst"] = bur
@@ -376,22 +375,42 @@ def run_burst(a, dev, out, base, step, rec):
     pid = dev.shell(f"pidof {a.pkg}").strip()
     label = "burst"
     seg = f"{base}/{label}"
+    bur["data_free_before"] = burst_sample(dev, seg, pid)["data_free"]
     w_, h_ = LAND
     cx, cy = int(sum(CAM_X) / 2 * w_), int(sum(CAM_Y) / 2 * h_)
-    pan = subprocess.Popen(["adb", "-s", a.serial, "shell",
-                            f"input swipe {cx} {cy} {cx + int(a.burst_pan * w_)} {cy} {int(a.burst_pan_s * 1000)}"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=lock_fds())
+    stop_pan = threading.Event()
+
+    def pan_loop():   # 一次拖 a.burst_pan 屏宽、用 a.burst_pan_s 秒, 来回拖到采完
+        x, way, dist = cx, 1, int(a.burst_pan * w_)
+        while not stop_pan.is_set():
+            subprocess.run(["adb", "-s", a.serial, "shell", f"input swipe {x} {cy} {x + way * dist} {cy} {int(a.burst_pan_s * 1000)}"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=lock_fds(), timeout=a.burst_pan_s + 30)
+            x, way = x + way * dist, -way
+            bur["pans"] = bur.get("pans", 0) + 1
+
+    pan = threading.Thread(target=pan_loop, daemon=True)
+    pan.start()
     time.sleep(a.burst_pan_lead)   # 镜头先转起来 (adb 起手有延迟), 连拍里每一帧都有镜头运动
     dev.shell(f"setprop debug.knobs.framedump_go {label}")
     started = time.monotonic()
-    names = []
+    names, samples = [], []
     while time.monotonic() - started < max(120, 4 * a.burst):
-        names = dev.su(f"ls {seg} 2>/dev/null").split()
+        sample = burst_sample(dev, seg, pid)
+        sample["t"] = round(time.monotonic() - started, 1)
+        samples.append(sample)
+        names = sample.pop("done")
         if "summary.json" in names or "refused.json" in names:
             break
+        if "stopped_hot_c" not in bur and (sample.get("battery_c") or 0) >= a.max_battery_c:
+            # 电池到了上限: 层在下一帧收尾 (已采的帧照常写完、拉回), 这一局算没采满
+            dev.shell(f"setprop debug.knobs.framedump_stop {label}")
+            bur["stopped_hot_c"] = sample["battery_c"]
+            step(f"电池 {sample['battery_c']} °C 到了上限 {a.max_battery_c:g} °C，连拍提前收尾")
         time.sleep(0.5)
-    pan.wait(timeout=a.burst_pan_s + 30)
     bur["seconds"] = round(time.monotonic() - started, 1)
+    stop_pan.set()
+    pan.join(timeout=a.burst_pan_s + 30)
+    bur["samples"] = samples
     if "refused.json" in names:
         bur["refused"] = pull_bytes(a.serial, f"{seg}/refused.json").decode("utf-8", "replace")
         step(f"层拒绝连拍: {bur['refused']}")
@@ -399,18 +418,40 @@ def run_burst(a, dev, out, base, step, rec):
     if "summary.json" not in names:
         step(f"连拍 {bur['seconds']} 秒内没收尾")
         return 1
-    summary = json.loads(pull_bytes(a.serial, f"{seg}/summary.json"))
-    bur["summary"] = summary
+    bur["summary"] = json.loads(pull_bytes(a.serial, f"{seg}/summary.json"))
     bur["pid_changed"] = dev.shell(f"pidof {a.pkg}").strip() != pid
+    bur["data_free_after"] = burst_sample(dev, seg, pid)["data_free"]
+    bur["seg"] = seg
+    step(f"连拍采完: {bur['summary'].get('captured')}/{a.burst} 帧, {bur['seconds']} 秒, "
+         f"写了 {bur['summary'].get('replay_bytes_written', 0) / 1e9:.2f} GB, err={bur['summary'].get('err')!r}; 收尾后拉回")
+    return 0
+
+
+def burst_pull(a, dev, out, bur, step):
+    """灰层会话结束、游戏关掉之后, 把手机上的连拍段打包拉回 out/burst 并删掉手机上的。"""
     local = os.path.join(out, "burst")
     os.makedirs(local)
-    archive = f"cd {shlex.quote(seg)} && tar -cf - ."
+    started = time.monotonic()
+    archive = f"cd {shlex.quote(bur['seg'])} && tar -cf - ."
     with subprocess.Popen(["adb", "-s", a.serial, "exec-out", f"su -c {shlex.quote(archive)}"],
                           stdout=subprocess.PIPE, pass_fds=lock_fds()) as proc:
-        subprocess.run(["tar", "-C", local, "-xf", "-"], stdin=proc.stdout, check=True, timeout=3600)
+        written = bur["summary"].get("replay_bytes_written") or 0
+        subprocess.run(["tar", "-C", local, "-xf", "-"], stdin=proc.stdout, check=True, timeout=max(3600, written / 5e6))
         if proc.wait(timeout=120):
             raise RuntimeError("设备归档失败")
-    dev.su(f"rm -rf {seg}")
+    bur["pull_s"] = round(time.monotonic() - started, 1)
+    bur["pull_bytes"] = sum(os.path.getsize(os.path.join(local, f)) for f in os.listdir(local))
+    dev.su(f"rm -rf {bur['seg']}")
+    step(f"连拍拉回: {bur['pull_bytes'] / 1e9:.2f} GB, {bur['pull_s']} 秒")
+
+
+def burst_finish(a, out, bur, step):
+    """拉回的连拍段: 逐帧核对字节数, 写连拍清单 burst_manifest.json: 每帧的文件 (sha256)、present 时间、
+    native_history (光照读到上一帧原生历史的帧照收、标出来)。"""
+    from beauty_batch import native_history, unreplayed_draws
+    local = os.path.join(out, "burst")
+    summary = bur["summary"]
+    started = time.monotonic()
     frames, problems = [], []
     for path in sorted(glob.glob(os.path.join(local, "f*.replay.json"))):
         with open(path) as f:
@@ -432,13 +473,46 @@ def run_burst(a, dev, out, base, step, rec):
     numbers = [e["frame"] for e in frames]
     if numbers != list(range(summary.get("first_frame", 0), summary.get("last_frame", -1) + 1)):
         problems.append(f"帧号不连续: {numbers[:3]}…{numbers[-3:]}")
-    bur.update(captured=len(frames), problems=problems[:20], native_history_frames=sum(bool(e["native_history"]) for e in frames))
+    if any(not e["present_ns"] for e in frames):
+        problems.append("有帧没有送显时间")
+    # 帧间隔: 连拍里每帧等读回槽位, 写盘跟不上时间隔变长 (第一帧的间隔是连拍开始前那一帧到它)
+    gaps = sorted(e["interval_ns"] / 1e6 for e in frames[1:] if e["interval_ns"])
+    if gaps:
+        bur["interval_ms"] = {"median": round(gaps[len(gaps) // 2], 1), "p95": round(gaps[int(len(gaps) * 0.95)], 1),
+                              "max": round(gaps[-1], 1)}
+        bur["fps"] = round(len(gaps) / sum(gaps) * 1000, 2)
+    bur["manifest_s"] = round(time.monotonic() - started, 1)
+    bur.update(captured=len(frames), problems=problems[:20], native_history_frames=sum(bool(e["native_history"]) for e in frames),
+               native_history_list=[e["frame"] for e in frames if e["native_history"]][:20])
     with open(os.path.join(local, "burst_manifest.json"), "w") as f:
         json.dump({"schema": "hgamey/gi-burst@1", "heights": a.heights, "read": a.burst_read, "frames": frames,
                    "summary": summary}, f, ensure_ascii=False, indent=1)
     step(f"连拍: {len(frames)}/{a.burst} 帧 (帧 {numbers[0] if numbers else '-'}–{numbers[-1] if numbers else '-'}), "
          f"err={summary.get('err')!r}, 带时域历史 {bur['native_history_frames']} 帧, 问题 {len(problems)} 条")
     return 0 if len(frames) == a.burst and not problems and not summary.get("err") and not bur["pid_changed"] else 1
+
+
+def burst_sample(dev, seg, pid):
+    """连拍进行中的一次采样: 段里已写好的读回文件数、/data 剩余字节、电池温度、游戏进程的常驻内存和 GPU 内存 (kgsl)。"""
+    out = dev.su(f"echo files $(ls {seg} 2>/dev/null | grep -c _replay_); ls {seg} 2>/dev/null | grep -E '^(summary|refused)[.]json$'; "
+                 f"echo df $(df -k /data | tail -1); echo battery $(cat /sys/class/power_supply/battery/temp); "
+                 f"grep VmRSS /proc/{pid}/status; for f in /sys/class/kgsl/kgsl/proc/{pid}/gpumem*; do echo kgsl $f $(cat $f); done")
+    sample = {"files": None, "data_free": None, "done": []}
+    for line in out.splitlines():
+        cols = line.split()
+        if line in ("summary.json", "refused.json"):
+            sample["done"].append(line)
+        elif cols[:1] == ["files"] and len(cols) == 2 and cols[1].isdigit():
+            sample["files"] = int(cols[1])
+        elif cols[:1] == ["df"] and len(cols) >= 5 and cols[4].isdigit():
+            sample["data_free"] = int(cols[4]) * 1024   # df -k: 文件系统 1K块 已用 可用 ...
+        elif cols[:1] == ["battery"] and len(cols) == 2 and cols[1].isdigit():
+            sample["battery_c"] = int(cols[1]) / 10
+        elif cols[:1] == ["VmRSS:"] and len(cols) >= 2:
+            sample["rss_mb"] = round(int(cols[1]) / 1024)
+        elif cols[:1] == ["kgsl"] and len(cols) == 3 and cols[2].isdigit():
+            sample[os.path.basename(cols[1]) + "_mb"] = round(int(cols[2]) / 2**20)
+    return sample
 
 
 def ab_sha256(path):
@@ -664,6 +738,8 @@ def main():
     ap.add_argument("--burst-read", default="tone,depth,mv", help="连拍读回的通道 (层 framedump_beauty_read: albedo,depth,light,tone,mv)")
     ap.add_argument("--burst-pan", type=float, default=0.12, help="连拍时镜头水平拖动的距离 (屏宽的比例, 约 800°/屏宽)")
     ap.add_argument("--burst-pan-s", type=float, default=10, help="连拍时拖镜头用的秒数")
+    ap.add_argument("--burst-check", type=int, default=0, metavar="K",
+                    help="连拍: 收尾后在节点上跑 gi_mv_check, 每 K 对相邻帧查一对 (长序列用; 0=不跑)")
     ap.add_argument("--burst-pan-lead", type=float, default=1.5, help="开始拖镜头后等多少秒再开始连拍")
     ap.add_argument("--sessions", type=int, default=0, help="单帧/会话 × N: 每次冷启动游戏→进世界→采前导航→抓 1 帧→强停 (规避多段 stall, 用已验证单帧路径)")
     ap.add_argument("--pre-nav", type=int, default=0, help="采前导航步数 (每步=净转镜头+偶尔短前冲, 变机位做跨帧覆盖)")
@@ -959,6 +1035,12 @@ def main():
                 proc.terminate()
                 proc.wait(timeout=60)
         dev.shell(f"am force-stop {a.pkg}")
+        if rec.get("burst", {}).get("seg"):   # 连拍段在会话结束、游戏关掉之后才拉回
+            try:
+                burst_pull(a, dev, out, rec["burst"], step)
+            except Exception as e:
+                rec["burst"]["pull_error"] = f"{type(e).__name__}: {e}"
+                step(f"连拍拉回失败: {rec['burst']['pull_error']}")
         dev.su(f"rm -rf {base}")
         active_knobs = re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M)
         if active_knobs:
@@ -990,6 +1072,19 @@ def main():
                                  and (not a.fan or rec["restore"]["fan"] == rec["before"]["fan"]))
     step("收尾完成")
     print(json.dumps(rec["restore"], ensure_ascii=False))
+    burst_dir = os.path.join(out, "burst")
+    if a.burst and rec.get("burst", {}).get("seg"):   # 设备已还原, 只读本地文件
+        finished = burst_finish(a, out, rec["burst"], step) if rec["burst"].get("pull_s") is not None else 1
+        result = result or finished
+    if a.burst and a.burst_check and os.path.isfile(os.path.join(burst_dir, "burst_manifest.json")):
+        started = time.monotonic()
+        check = os.path.join(burst_dir, "mv_check.json")
+        done = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "gi_mv_check.py"),
+                               burst_dir, "--stride", str(a.burst_check), "--json", check],
+                              capture_output=True, text=True, timeout=3600)
+        rec["burst_check"] = {"stride": a.burst_check, "seconds": round(time.monotonic() - started, 1), "exit": done.returncode,
+                              "summary": done.stdout.splitlines()[0] if done.stdout else done.stderr[-400:]}
+        step(f"连拍检验 (每 {a.burst_check} 对查一对, {rec['burst_check']['seconds']} 秒): {rec['burst_check']['summary']}")
     # 批量/多会话/单帧: 设备已还原后, 在节点上逐帧 QC + 生成登记清单 (仅本地文件, 不碰设备)
     _rdir = rec.get("sessions", {}).get("replay_dir") or rec.get("batch", {}).get("replay_dir")
     if not _rdir:
