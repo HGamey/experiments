@@ -546,15 +546,17 @@ def burst_roam(a, dev, bur, stop, label, out):
     back = False
     while not stop.is_set():
         seconds = rng.uniform(3, 5)
-        with Mover(a.serial, "run", LAND, 180.0 if back else rng.uniform(-100, 100)):
+        blind_back = not a.burst_roam_look and roam["legs"] % 3 == 2   # 不截图时每三程往回跑一程, 别一直顶着崖壁
+        angle = 180.0 + rng.uniform(-30, 30) if blind_back else 180.0 if back else rng.uniform(-100, 100)
+        with Mover(a.serial, "run", LAND, angle):
             stop.wait(seconds)
         back = False
         roam["legs"] += 1
         roam["run_s"] = round(roam["run_s"] + seconds, 1)
         if stop.is_set():
             return
-        # 每程跑完截一次图 (约 4 s 一次)
-        shot = gi_enter.raw_shot(a.serial)
+        # 每 --burst-roam-look 程跑完截一次图 (截图时游戏卡约 1 s, 12-08 d5e0914ef2b3 每程都截, 62 处约 1 s 的帧间隔)
+        shot = gi_enter.raw_shot(a.serial) if a.burst_roam_look and roam["legs"] % a.burst_roam_look == 0 else None
         if shot and revive_page(shot):
             dev.shell(f"setprop debug.knobs.framedump_stop {label}")
             bur["stopped_dead"] = roam["legs"]
@@ -993,6 +995,8 @@ def main():
     ap.add_argument("--burst-check", type=int, default=0, metavar="K",
                     help="连拍: 收尾后在节点上跑 gi_mv_check, 每 K 对相邻帧查一对 (长序列用; 0=不跑)")
     ap.add_argument("--burst-roam", action="store_true", help="连拍期间人物一路跑着穿过场景 (只用摇杆, 代替原地来回转镜头)")
+    ap.add_argument("--burst-roam-look", type=int, default=1, metavar="N",
+                    help="--burst-roam 每 N 程截一次图看爬墙和复苏页 (截图时游戏卡约 1 s; 0 = 不截图, 每三程往回跑一程)")
     ap.add_argument("--burst-pan-lead", type=float, default=1.5, help="开始拖镜头后等多少秒再开始连拍")
     ap.add_argument("--sessions", type=int, default=0, help="单帧/会话 × N: 每次冷启动游戏→进世界→采前导航→抓 1 帧→强停 (规避多段 stall, 用已验证单帧路径)")
     ap.add_argument("--pre-nav", type=int, default=0, help="采前导航步数 (每步=净转镜头+偶尔短前冲, 变机位做跨帧覆盖)")
