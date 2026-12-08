@@ -241,6 +241,28 @@ def capture(root, game_id, scene_name, include_rejected, workers=1):
     return frames, decisions, render, clock, package
 
 
+def near_duplicates(frames, roots, threshold):
+    """原神批量每局都从同一出生点起步, 机位会撞。按清单顺序贪心去重: 和已收的每一帧比最低档成品色 (半分辨率) 的
+    平均绝对差 (0–255), 最近的一帧也不到阈值就不收, 每组近乎重复的机位留最早的一帧。返回 {(作业, 帧): (作业, 帧, 差)}。"""
+    import numpy as np
+
+    kept, small, dropped = [], [], {}
+    for frame in frames:
+        tone = min((t["tonemapped"] for t in frame["tiers"].values()), key=lambda a: a["size"][1])
+        _, job, rel = tone["path"].split(":", 2)
+        w, h = tone["size"]
+        image = np.fromfile(roots[job] / rel, np.uint8).reshape(h, w, 4)[::2, ::2, :3].astype(np.float32)
+        if small:
+            diffs = [float(np.abs(image - other).mean()) for other in small]
+            nearest = min(range(len(diffs)), key=diffs.__getitem__)
+            if diffs[nearest] < threshold:
+                dropped[frame["job"], frame["frame"]] = (kept[nearest]["job"], kept[nearest]["frame"], round(diffs[nearest], 2))
+                continue
+        kept.append(frame)
+        small.append(image)
+    return dropped
+
+
 def make_manifest(args):
     template = read(args.template)
     dataset = template["dataset"]
@@ -260,6 +282,14 @@ def make_manifest(args):
             renderers[job] = render
         if clock:
             clocks.append(clock)
+    if args.dedupe:
+        dropped = near_duplicates([f for f in frames if f["qc"]["keep"]], roots, args.dedupe)
+        for item, key in [(f["qc"], (f["job"], f["frame"])) for f in frames] + [(d, (d["job"], d["frame"])) for d in qc]:
+            if key in dropped:
+                job, number, diff = dropped[key]
+                item["keep"] = False
+                item["reasons"] = [*item["reasons"], f"near_duplicate of {job} f{number}: mean diff {diff} < {args.dedupe:g}"]
+        frames = [f for f in frames if f["qc"]["keep"] or args.include_rejected]
     for frame in frames:
         for tier, members in frame["tiers"].items():
             sizes[tier] = next(iter(members.values()))["size"]
