@@ -5,14 +5,19 @@ import json
 import re
 import tempfile
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import beauty_batch as beauty
 
-RAW = re.compile(r"f(\d+)_replay_(?:(g|l|t|u)_)?a(\d+)_(\d+)x(\d+)\.raw")
-ROLES = {"t0": "tonemapped", "l0": "lit_hdr", "g3": "depth", "g1": "albedo", "u0": "ui", "1": "lit_hdr", "0": "depth"}
+RAW = re.compile(r"f(\d+)_replay_(?:(g|l|t|u|v)_)?a(\d+)_(\d+)x(\d+)\.raw")
+ROLES = {"t0": "tonemapped", "l0": "lit_hdr", "g3": "depth", "g1": "albedo", "u0": "ui", "v0": "motion_vectors",
+         "1": "lit_hdr", "0": "depth"}
 BEAUTY_CHANNELS = ("tonemapped", "lit_hdr", "depth", "albedo")
-CHANNELS = (*BEAUTY_CHANNELS, "ui")
+CHANNELS = (*BEAUTY_CHANNELS, "ui", "motion_vectors")
+# gi_replay 连拍的 --burst-read 通道名
+BURST_READ = {"tone": "tonemapped", "light": "lit_hdr", "depth": "depth", "albedo": "albedo", "mv": "motion_vectors",
+              "ui": "ui"}
 
 
 def read(path):
@@ -90,14 +95,14 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence):
     return {f"{w}x{h}": {c: tiers[f"{w}x{h}"][c] for c in channels} for w, h in sizes}, paths
 
 
-def beauty_qc(path, replay, paths, heights):
+def beauty_qc(path, replay, paths, heights, burst=False):
     keep, stats, _ = beauty.qc_frame(str(replay["frame"]), paths, len(heights))
     skipped = beauty.unreplayed_draws(replay)
     history = beauty.native_history(replay)
     diagnostic = bool((replay.get("passes") or {}).get("tone_check"))
     if skipped:
         stats["reasons"].append(f"{skipped} unreplayed lighting draw(s)")
-    if history:
+    if history and not burst:   # 连拍里只有段首帧会这样, 保留并标出
         stats["reasons"].append("native_history")
     if diagnostic:
         stats["reasons"].append("tone_check diagnostic")
@@ -114,6 +119,8 @@ def beauty_qc(path, replay, paths, heights):
 
 
 def burst_times(base, captured, count):
+    if isinstance(count, dict):   # 原神连拍的报告: burst 是汇总
+        count = count["captured"]
     csv_path = base / "burst" / "index.csv"
     with csv_path.open() as f:
         rows = sorted(csv.DictReader(f), key=lambda row: int(row["frame"]))
@@ -131,7 +138,30 @@ def burst_times(base, captured, count):
     return csv_path, times
 
 
-def capture(root, game_id, scene_name, include_rejected):
+def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst, scene, times, first):
+    """One replay record: inventory (sizes and digests) and, for beauty, the per-frame QC decision."""
+    job, number = root.name, replay["frame"]
+    if replay.get("fence_ok") is not True:
+        raise ValueError(f"{path}: failed readback fence")
+    evidence = entry.get("files")
+    tiers, paths = inventory(
+        root, path, replay, channels, heights, is_beauty, evidence if isinstance(evidence, dict) else None
+    )
+    segment = path.name.removesuffix("_replay.json") if path.name.endswith("_replay.json") else path.parent.name
+    frame = {"job": job, "frame": number, "scene": scene, "segment": segment, "tiers": tiers}
+    if times:
+        ts, dt = times[number]
+        if any((obj["present_ns"], obj["interval_ns"]) != (ts, dt) for obj in (replay, entry)):
+            raise ValueError(f"{path}: present time differs from report or index.csv")
+        frame.update(present_ns=ts, interval_ns=dt, elapsed_ns=ts - first)
+    decision = None
+    if is_beauty:
+        frame["qc"] = beauty_qc(f"job:{job}:{path.relative_to(root).as_posix()}", replay, paths, heights, burst)
+        decision = {**frame["qc"], "job": job, "frame": number}
+    return frame, decision
+
+
+def capture(root, game_id, scene_name, include_rejected, workers=1):
     job = root.name
     reports = []
     for path in root.glob("*/report.json"):
@@ -155,8 +185,12 @@ def capture(root, game_id, scene_name, include_rejected):
         if not beauty.HAVE_NP:
             raise ValueError("beauty QC requires NumPy and Pillow")
         heights = [int(h) for h in str(report["heights"]).split(",")]
-        channels = (*BEAUTY_CHANNELS, "ui") if report.get("ui") else BEAUTY_CHANNELS
-    else:
+        # 层按 framedump_beauty_read 读回的通道: 连拍是 --burst-read, 批量带 --ui 时是六个全读; 没设就是默认四个
+        layer_read = report["props"].get("debug.knobs.framedump_beauty_read")
+        channels = (tuple(c for c in CHANNELS if c in {BURST_READ[r] for r in layer_read.split(",")}) if layer_read
+                    else BEAUTY_CHANNELS)
+    burst = is_beauty and isinstance(report.get("burst"), dict)   # 原神连拍: 每帧的文件和 sha 在 burst_manifest.json
+    if not is_beauty:
         heights = report["height_tiers"]
         channels = [
             c
@@ -168,10 +202,13 @@ def capture(root, game_id, scene_name, include_rejected):
             "samples": report["samples"],
             "source_size": report["source_size"],
         }
-    captured = report.get("frames", report.get("batch", {}).get("frames", []))
+    if burst:
+        captured = read(base / "burst" / "burst_manifest.json")["frames"]
+    else:
+        captured = report.get("frames", report.get("batch", {}).get("frames", []))
     # A missed batch segment has a null frame and no replay sidecar.
     reported = {int(f["frame"]): f for f in captured if f.get("frame") is not None}
-    clock, times = None, {}
+    clock, times, first = None, {}, None
     if report.get("burst"):
         csv_path, times = burst_times(base, reported, report["burst"])
         clock = f"job:{job}:{csv_path.relative_to(root).as_posix()}"
@@ -180,31 +217,21 @@ def capture(root, game_id, scene_name, include_rejected):
     ids = [r["frame"] for r, p in records]
     if not records or len(set(ids)) != len(ids) or (captured and set(ids) != set(reported)):
         raise ValueError(f"{base}: replay records missing, duplicated or inconsistent with report")
+    work = [
+        (root, path, replay, reported.get(replay["frame"], {}), channels, heights, is_beauty, burst, scene, times, first)
+        for replay, path in records
+    ]
+    if workers > 1:   # 长连拍上千帧: 逐帧核对 sha 和 QC 分到多个进程, 结果按帧号顺序
+        with ProcessPoolExecutor(workers) as pool:
+            results = list(pool.map(capture_frame, *zip(*work), chunksize=4))
+    else:
+        results = [capture_frame(*item) for item in work]
     frames, decisions = [], []
-    for replay, path in records:
-        number = replay["frame"]
-        if replay.get("fence_ok") is not True:
-            raise ValueError(f"{path}: failed readback fence")
-        entry = reported.get(number, {})
-        evidence = entry.get("files")
-        tiers, paths = inventory(
-            root, path, replay, channels, heights, is_beauty, evidence if isinstance(evidence, dict) else None
-        )
-        segment = (
-            path.name.removesuffix("_replay.json") if path.name.endswith("_replay.json") else path.parent.name
-        )
-        frame = {"job": job, "frame": number, "scene": scene, "segment": segment, "tiers": tiers}
-        if times:
-            ts, dt = times[number]
-            if any((obj["present_ns"], obj["interval_ns"]) != (ts, dt) for obj in (replay, entry)):
-                raise ValueError(f"{path}: present time differs from report or index.csv")
-            frame.update(present_ns=ts, interval_ns=dt, elapsed_ns=ts - first)
-        if is_beauty:
-            decision = beauty_qc(f"job:{job}:{path.relative_to(root).as_posix()}", replay, paths, heights)
-            decisions.append({**decision, "job": job, "frame": number})
+    for frame, decision in results:
+        if decision is not None:
+            decisions.append(decision)
             if not decision["keep"] and not include_rejected:
                 continue
-            frame["qc"] = decision
         frames.append(frame)
     return frames, decisions, render, clock, package
 
@@ -217,7 +244,7 @@ def make_manifest(args):
     packages = set()
     for job, root in roots.items():
         group, decisions, render, clock, package = capture(
-            root, template["labels"]["game_id"], args.scene, args.include_rejected
+            root, template["labels"]["game_id"], args.scene, args.include_rejected, args.workers
         )
         packages.add(package)
         if len(packages) != 1:

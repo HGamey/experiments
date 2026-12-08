@@ -45,6 +45,7 @@ class ReleaseTests(unittest.TestCase):
             {
                 "pkg": "sample",
                 "heights": "16",
+                "props": {},
                 "batch": {
                     "scene": "sample",
                     "frames": [{"frame": "0000000040"}, {"frame": None, "nfiles": 0}],
@@ -77,13 +78,14 @@ class ReleaseTests(unittest.TestCase):
         root = self.work / "123456abcdef"
         replay = root / "gi_replay_sample" / "replay"
         replay.mkdir(parents=True)
-        report = {"pkg": "com.miHoYo.Yuanshen", "heights": "16", "ui": True,
+        layer_read = "debug.knobs.framedump_beauty_read"
+        report = {"pkg": "com.miHoYo.Yuanshen", "heights": "16", "ui": True, "props": {layer_read: "albedo,depth,light,tone,mv,ui"},
                   "batch": {"scene": "sample", "frames": [{"frame": "0000000040"}]}}
         save(replay.parent / "report.json", report)
         bottom_first = bytes(32 * 15 * 4) + bytes([8, 16, 32, 255]) * 32
         top_first = bytes([99, 44, 11, 255]) * 32 + bytes(32 * 15 * 4)
         names = []
-        for key in ("t_a0", "l_a0", "g_a3", "g_a1", "u_a0"):
+        for key in ("t_a0", "l_a0", "g_a3", "g_a1", "u_a0", "v_a0"):
             name = f"f0000000040_replay_{key}_32x16.raw"
             (replay / name).write_bytes(top_first if key == "u_a0" else bottom_first)
             names.append(name)
@@ -91,16 +93,76 @@ class ReleaseTests(unittest.TestCase):
         with patch("release_manifest.beauty.qc_frame", side_effect=lambda *args: (True, {"reasons": []}, {})):
             frames, *_ = capture(root, "com.miHoYo.Yuanshen", None, False)
             tier = frames[0]["tiers"]["32x16"]
-            self.assertEqual(list(tier), ["tonemapped", "lit_hdr", "depth", "albedo", "ui"])
+            self.assertEqual(list(tier), ["tonemapped", "lit_hdr", "depth", "albedo", "ui", "motion_vectors"])
             self.assertEqual(tier["ui"]["format"], "R8G8B8A8_UNORM(37)")
             from release_images import pictures
             images = pictures(frames[0], {root.name: root})["32x16"]
             self.assertEqual(images["ui"].getpixel((0, 0)), (99, 44, 11))
             self.assertEqual(images["tonemapped"].getpixel((0, 0)), (8, 16, 32))
-            report["ui"] = False   # without the channel the presented readback is not part of the release
+            # The account UID in the bottom-right corner is covered in the previews; the raw files stay as they are.
+            from PIL import Image
+            from release_images import make_previews
+            doc = {"dataset": "d", "version": "v", "game_id": "com.miHoYo.Yuanshen", "tiers": {"32x16": [32, 16]},
+                   "channels": {c: "" for c in tier}, "frames": frames}
+            save(self.work / "previews/dataset-manifest.json", doc)
+            make_previews(SimpleNamespace(manifest=self.work / "previews/dataset-manifest.json", job=[str(root)],
+                                          whole_format="png", legacy_previews=False, workers=1))
+            index = read(self.work / "previews/previews.json")
+            self.assertEqual(index["hidden"]["ui"]["box"], [0.845, 0.955, 0.955, 1.0])
+            with Image.open(self.work / "previews/frames/123456ab-40/32x16.ui.original.png") as shown:
+                self.assertEqual(shown.getpixel((28, 15))[:3], (32, 32, 32))
+                self.assertEqual(shown.getpixel((0, 0))[:3], (99, 44, 11))
+            self.assertEqual((replay / "f0000000040_replay_u_a0_32x16.raw").read_bytes(), top_first)
+            report["props"][layer_read] = "albedo,depth,light,tone,mv"   # without ui read, the presented readback is a sidecar
             save(replay.parent / "report.json", report)
             frames, *_ = capture(root, "com.miHoYo.Yuanshen", None, False)
-            self.assertEqual(list(frames[0]["tiers"]["32x16"]), ["tonemapped", "lit_hdr", "depth", "albedo"])
+            self.assertEqual(list(frames[0]["tiers"]["32x16"]), ["tonemapped", "lit_hdr", "depth", "albedo", "motion_vectors"])
+
+    def test_genshin_burst_channels_history_and_motion_preview(self):
+        import hashlib
+        import struct
+        root = self.work / "123456abcdef"
+        base = root / "gi_replay_sample"
+        burst = base / "burst"
+        burst.mkdir(parents=True)
+        save(base / "report.json", {"pkg": "com.miHoYo.Yuanshen", "heights": "8,16",
+                                    "props": {"debug.knobs.framedump_beauty_read": "tone,depth,mv"},
+                                    "burst": {"read": "tone,depth,mv", "captured": 2}})
+        # Motion vectors: x code 509 + 511.5 * 0.1 (+0.01 UV, i.e. moving right), y at rest.
+        word = (int(509 + 51.15 + 0.5) << 20) | (509 << 10)
+        frames, rows = [], [["frame", "t_ns", "dt_ns", "gap_before"]]
+        for i, number in enumerate((40, 41)):
+            files = {}
+            for key, (w, h) in [(k, s) for k in ("t_a0", "g_a3", "v_a0") for s in ((16, 8), (32, 16))]:
+                name = f"f{number:010d}_replay_{key}_{w}x{h}.raw"
+                # Tone: a checkerboard of 4x2 cells, the same picture at every tier, so the real QC finds the tiers aligned.
+                cells = [bytes([220, 200, 180, 255] if (x * 4 // w + y * 2 // h) % 2 else [40, 60, 80, 255])
+                         for y in range(h) for x in range(w)]
+                data = struct.pack("<I", word) * (w * h) if key == "v_a0" else b"".join(cells)
+                (burst / name).write_bytes(data)
+                files[name] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+            history = [{"light": [{"reads": [{"kind": "native", "w": 32, "h": 16}]}]}] if i == 0 else []
+            save(burst / f"f{number:010d}.replay.json", {"frame": number, "fence_ok": True, "files": list(files),
+                                                       "present_ns": 100 + 7 * i, "interval_ns": 13 if i == 0 else 7,
+                                                       "passes": {"gbuffer": [{"w": 32, "h": 16}]}, "reads": history})
+            frames.append({"frame": number, "present_ns": 100 + 7 * i, "interval_ns": 13 if i == 0 else 7, "files": files})
+            rows.append([number, 100 + 7 * i, 13 if i == 0 else 7, 0])
+        save(burst / "burst_manifest.json", {"frames": frames})
+        with (burst / "index.csv").open("w") as f:
+            csv.writer(f).writerows(rows)
+        serial, qc, *_ = capture(root, "com.miHoYo.Yuanshen", "start", False)
+        parallel, *_ = capture(root, "com.miHoYo.Yuanshen", "start", False, 2)
+        self.assertEqual([f["frame"] for f in serial], [40, 41])   # the segment's first frame is kept and flagged
+        self.assertEqual(qc[0]["native_history"], [(32, 16, "native")])
+        self.assertTrue(serial[0]["qc"]["keep"])
+        tier = serial[0]["tiers"]["32x16"]
+        self.assertEqual(list(tier), ["tonemapped", "depth", "motion_vectors"])
+        self.assertEqual(tier["motion_vectors"]["format"], "A2R10G10B10_UNORM_PACK32(58)")
+        self.assertEqual((serial[1]["present_ns"], serial[1]["interval_ns"], serial[1]["elapsed_ns"]), (107, 7, 7))
+        self.assertEqual([f["tiers"] for f in parallel], [f["tiers"] for f in serial])
+        from release_images import pictures
+        r, g, b = pictures(serial[0], {root.name: root})["32x16"]["motion_vectors"].getpixel((5, 5))
+        self.assertTrue(r > 200 and g < 30 and b < 30)   # moving right: red, 0.32 px at 32 wide is dim but red
 
     def test_forward_tone_manifest_uses_scene_image_and_srgb_format(self):
         root = self.work / "123456abcdef"
