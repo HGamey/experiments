@@ -240,6 +240,11 @@ def main():
         "--out", type=Path, required=True, help="输出清单，通常为独立目录内的 dataset-manifest.json"
     )
     m.add_argument("--workers", type=int, default=1, help="逐帧核对和 QC 的进程数（长连拍上千帧时用）")
+    m.add_argument(
+        "--dedupe",
+        type=float,
+        help="原神批量去掉近乎重复的机位：最低档成品色半分辨率的平均差（0–255）小于这个值就只留最早的一帧，旧版用 16",
+    )
     m.set_defaults(run=make_manifest)
     p = sub.add_parser(
         "previews", help="在清单旁生成每帧、档位和通道的整图、细节、原尺寸 PNG 及 previews.json"

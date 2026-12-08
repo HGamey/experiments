@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from release import link, plan
-from release_manifest import burst_times, capture, read, save
+from release_manifest import burst_times, capture, make_manifest, read, save
 
 
 class ReleaseTests(unittest.TestCase):
@@ -73,6 +73,33 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(qc[0]["unreplayed"], 1)
         self.assertFalse(audit[0]["qc"]["keep"])
         self.assertEqual(list(audit[0]["tiers"]["32x16"]), ["tonemapped", "lit_hdr", "depth", "albedo"])
+
+    def test_genshin_dedupe_keeps_the_earliest_of_near_identical_views(self):
+        root = self.work / "123456abcdef"
+        replay = root / "gi_replay_sample" / "replay"
+        replay.mkdir(parents=True)
+        save(replay.parent / "report.json", {"pkg": "com.miHoYo.Yuanshen", "heights": "16", "props": {},
+                                             "batch": {"scene": "s", "frames": [{"frame": f"00000000{n}"} for n in (40, 41, 42)]}})
+        left = bytes([200, 200, 200, 255] * 16 + [20, 20, 20, 255] * 16) * 16   # bright left half, dark right half
+        pictures = {40: left, 41: bytes(min(b + 3, 255) for b in left), 42: left[::-1]}   # 41 is 40 a little brighter
+        for number, tone in pictures.items():
+            names = []
+            for key in ("t_a0", "l_a0", "g_a3", "g_a1"):
+                name = f"f{number:010d}_replay_{key}_32x16.raw"
+                (replay / name).write_bytes(tone if key == "t_a0" else bytes(32 * 16 * 4))
+                names.append(name)
+            save(replay / f"b{number - 40}_replay.json", {"frame": number, "files": names, "fence_ok": True})
+        template = self.work / "template.json"
+        save(template, {"labels": {"game_id": "com.miHoYo.Yuanshen"}, "dataset": {"name": "d", "version": "v"}})
+        out = self.work / "publish/dataset-manifest.json"
+        with patch("release_manifest.beauty.qc_frame", side_effect=lambda *args: (True, {"reasons": []}, {})):
+            make_manifest(SimpleNamespace(template=template, job=[str(root)], scene=None, include_rejected=False,
+                                          workers=1, out=out, render_description=None, dedupe=16))
+        self.assertEqual([f["frame"] for f in read(out)["frames"]], [40, 42])
+        qc = read(out.parent / "release-qc.json")
+        self.assertEqual(qc["kept"], 2)
+        self.assertEqual([(d["frame"], d["keep"]) for d in qc["frames"]], [(40, True), (41, False), (42, True)])
+        self.assertEqual(qc["frames"][1]["reasons"], ["near_duplicate of 123456abcdef f40: mean diff 3.0 < 16"])
 
     def test_genshin_tone_check_segment_keeps_requested_tiers_and_is_rejected(self):
         root = self.work / "123456abcdef"
