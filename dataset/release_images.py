@@ -1,12 +1,26 @@
 """Paired display images. The lossless full-size PNG uses the same transform as the viewer."""
 
 import hashlib
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
 from beauty_batch import decode_lit, decode_rgba8, tonemap_png
+from gi_mv_check import decode_mv
 from PIL import Image
 from release_manifest import CHANNELS, job_roots, read, save
+
+MOTION_FULL_PX = 16   # 运动矢量预览: 折成 1080p 的位移达到这么多像素时最亮
+
+
+def motion_png(raw, w, h):
+    """运动矢量预览: 色相是运动方向, 亮度是位移 (折成 1080p 像素, MOTION_FULL_PX 及以上最亮), 不动的地方是黑的。"""
+    v = decode_mv(raw, w, h)
+    dx, dy = v[..., 0] * w, -v[..., 1] * h   # 翻正后的屏幕坐标, y 向下
+    value = np.clip(np.hypot(dx, dy) * 1080 / h / MOTION_FULL_PX, 0, 1)
+    hue = np.arctan2(dy, dx) / (2 * np.pi) % 1
+    hsv = np.stack([hue * 255, np.full_like(value, 255), value * 255], -1).astype(np.uint8)
+    return np.asarray(Image.fromarray(hsv, "HSV").convert("RGB"))
 
 
 def laplacian(image):
@@ -59,6 +73,8 @@ def pictures(frame, roots):
                 depths[tier] = np.frombuffer(data, "<u4").reshape(h, w)[::-1] & 0xFFFFFF
             elif channel == "lit_hdr":
                 decoded[tier][channel] = Image.fromarray(tonemap_png(decode_lit(data, w, h)))
+            elif channel == "motion_vectors":
+                decoded[tier][channel] = Image.fromarray(motion_png(data, w, h))
             elif artifact.get("row_order") == "top_first":
                 decoded[tier][channel] = Image.frombytes("RGBA", (w, h), data).convert("RGB")
             else:
@@ -74,13 +90,47 @@ def pictures(frame, roots):
     return decoded
 
 
+def frame_previews(frame, roots, out, channels, whole_format, legacy):
+    """One frame's pictures: per tier and channel a 960-wide whole image, the detail crop and (unless legacy) the
+    full-size PNG. Returns the detail box and the written files relative to out."""
+    folder = out / "frames" / f"{frame['job'][:8]}-{frame['frame']}"
+    folder.mkdir(parents=True, exist_ok=True)
+    images = pictures(frame, roots)
+    channel = next(c for c in channels if c in next(iter(images.values())))
+    ordered = sorted(images, key=lambda t: images[t][channel].height)
+    native = min(ordered, key=lambda t: abs(images[t][channel].height - 1080))
+    box = detail_box(images[ordered[0]][channel], images[native][channel])
+    files = []
+    for tier in ordered:
+        for channel in frame["tiers"][tier]:
+            im = images[tier][channel]
+            prefix = folder / f"{tier}.{channel}"
+            w, h = im.size
+            thumb = im.resize((960, round(960 * h / w)), Image.Resampling.LANCZOS)
+            if whole_format == "jpeg":
+                whole = Path(str(prefix) + ".jpg")
+                thumb.convert("RGB").save(whole, quality=85, optimize=True, progressive=True)
+            else:
+                whole = Path(str(prefix) + ".png")
+                thumb.save(whole)
+            crop = tuple(round(v * s) for v, s in zip(box, (w, h, w, h)))
+            detail = Path(str(prefix) + ".detail.png")
+            im.crop(crop).save(detail, optimize=True)
+            paths = [whole, detail]
+            if not legacy:
+                original = Path(str(prefix) + ".original.png")
+                im.save(original)
+                paths.append(original)
+            files.extend(p.relative_to(out).as_posix() for p in paths)
+    return box, files
+
+
 def make_previews(args):
     doc = read(args.manifest)
     out = args.manifest.parent
     if (out / "previews.json").exists():
         raise ValueError(f"{out}: generate previews in a fresh directory to avoid mixing versions")
     roots = job_roots(args.job)
-    indices, files, sequence = [], [], {}
     keys = set()
     for frame in doc["frames"]:
         job, number = frame["job"], frame["frame"]
@@ -90,34 +140,16 @@ def make_previews(args):
         if key in keys:
             raise ValueError(f"duplicate dashboard frame key: {key}")
         keys.add(key)
-        folder = out / "frames" / key
-        folder.mkdir(parents=True, exist_ok=True)
-        images = pictures(frame, roots)
-        channel = next(c for c in doc["channels"] if c in next(iter(images.values())))
-        ordered = sorted(images, key=lambda t: images[t][channel].height)
-        native = min(ordered, key=lambda t: abs(images[t][channel].height - 1080))
-        box = detail_box(images[ordered[0]][channel], images[native][channel])
-        for tier in ordered:
-            for channel in frame["tiers"][tier]:
-                im = images[tier][channel]
-                prefix = folder / f"{tier}.{channel}"
-                w, h = im.size
-                thumb = im.resize((960, round(960 * h / w)), Image.Resampling.LANCZOS)
-                if args.whole_format == "jpeg":
-                    whole = Path(str(prefix) + ".jpg")
-                    thumb.convert("RGB").save(whole, quality=85, optimize=True, progressive=True)
-                else:
-                    whole = Path(str(prefix) + ".png")
-                    thumb.save(whole)
-                crop = tuple(round(v * s) for v, s in zip(box, (w, h, w, h)))
-                detail = Path(str(prefix) + ".detail.png")
-                im.crop(crop).save(detail, optimize=True)
-                paths = [whole, detail]
-                if not args.legacy_previews:
-                    original = Path(str(prefix) + ".original.png")
-                    im.save(original)
-                    paths.append(original)
-                files.extend(p.relative_to(out).as_posix() for p in paths)
+    work = [(frame, roots, out, doc["channels"], args.whole_format, args.legacy_previews) for frame in doc["frames"]]
+    if args.workers > 1:   # 长连拍上千帧: 逐帧出图分到多个进程, 索引按清单顺序
+        with ProcessPoolExecutor(args.workers) as pool:
+            results = list(pool.map(frame_previews, *zip(*work), chunksize=2))
+    else:
+        results = [frame_previews(*item) for item in work]
+    indices, files, sequence = [], [], {}
+    for frame, (box, written) in zip(doc["frames"], results):
+        job, number = frame["job"], frame["frame"]
+        files.extend(written)
         index = {
             k: frame[k]
             for k in ("frame", "job", "scene", "present_ns", "interval_ns", "elapsed_ns")
@@ -127,7 +159,7 @@ def make_previews(args):
         if "elapsed_ns" in frame:
             seq = sequence[job] = sequence.get(job, 0) + 1
             label = f"连拍 {seq:02d} · f{number} · +{frame['elapsed_ns'] / 1e9:.3f} s"
-        indices.append({**index, "key": key, "label": label, "detail": [round(v, 6) for v in box]})
+        indices.append({**index, "key": f"{job[:8]}-{number}", "label": label, "detail": [round(v, 6) for v in box]})
     full = {"width": 960, "format": args.whole_format}
     if args.whole_format == "jpeg":
         full["quality"] = 85

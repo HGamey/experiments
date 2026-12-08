@@ -176,7 +176,8 @@ def group_frames(replay_dir):
     return frames
 
 
-CHAN_FMT = {"tonemapped": TONE_FMT, "depth": DEPTH_FMT, "lit_hdr": LIT_FMT, "albedo": ALBEDO_FMT}
+MV_FMT = "A2R10G10B10_UNORM_PACK32(58)"   # 原神连拍的运动矢量: R、G 两个 10 位分量, 解码见 gi_mv_check.decode_mv
+CHAN_FMT = {"tonemapped": TONE_FMT, "depth": DEPTH_FMT, "lit_hdr": LIT_FMT, "albedo": ALBEDO_FMT, "motion_vectors": MV_FMT}
 EXPECT_BYTES = {"tonemapped": 4, "depth": 4, "lit_hdr": 4, "albedo": 4}   # 每像素字节
 
 

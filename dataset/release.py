@@ -239,6 +239,7 @@ def main():
     m.add_argument(
         "--out", type=Path, required=True, help="输出清单，通常为独立目录内的 dataset-manifest.json"
     )
+    m.add_argument("--workers", type=int, default=1, help="逐帧核对和 QC 的进程数（长连拍上千帧时用）")
     m.set_defaults(run=make_manifest)
     p = sub.add_parser(
         "previews", help="在清单旁生成每帧、档位和通道的整图、细节、原尺寸 PNG 及 previews.json"
@@ -256,6 +257,7 @@ def main():
         action="store_true",
         help="复现旧版整图与细节索引（省略原尺寸 PNG），配合 --whole-format jpeg",
     )
+    p.add_argument("--workers", type=int, default=1, help="逐帧生成图片的进程数")
     p.set_defaults(run=previews)
     s = sub.add_parser("plan", help="生成发布命令，按需将图片分包")
     s.add_argument("--manifest", type=Path, required=True, help="与 previews.json 同目录的清单")

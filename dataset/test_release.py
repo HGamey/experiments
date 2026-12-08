@@ -102,6 +102,51 @@ class ReleaseTests(unittest.TestCase):
             frames, *_ = capture(root, "com.miHoYo.Yuanshen", None, False)
             self.assertEqual(list(frames[0]["tiers"]["32x16"]), ["tonemapped", "lit_hdr", "depth", "albedo"])
 
+    def test_genshin_burst_channels_history_and_motion_preview(self):
+        import hashlib
+        import struct
+        root = self.work / "123456abcdef"
+        base = root / "gi_replay_sample"
+        burst = base / "burst"
+        burst.mkdir(parents=True)
+        save(base / "report.json", {"pkg": "com.miHoYo.Yuanshen", "heights": "8,16",
+                                    "burst": {"read": "tone,depth,mv", "captured": 2}})
+        # Motion vectors: x code 509 + 511.5 * 0.1 (+0.01 UV, i.e. moving right), y at rest.
+        word = (int(509 + 51.15 + 0.5) << 20) | (509 << 10)
+        frames, rows = [], [["frame", "t_ns", "dt_ns", "gap_before"]]
+        for i, number in enumerate((40, 41)):
+            files = {}
+            for key, (w, h) in [(k, s) for k in ("t_a0", "g_a3", "v_a0") for s in ((16, 8), (32, 16))]:
+                name = f"f{number:010d}_replay_{key}_{w}x{h}.raw"
+                # Tone: a checkerboard of 4x2 cells, the same picture at every tier, so the real QC finds the tiers aligned.
+                cells = [bytes([220, 200, 180, 255] if (x * 4 // w + y * 2 // h) % 2 else [40, 60, 80, 255])
+                         for y in range(h) for x in range(w)]
+                data = struct.pack("<I", word) * (w * h) if key == "v_a0" else b"".join(cells)
+                (burst / name).write_bytes(data)
+                files[name] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+            history = [{"light": [{"reads": [{"kind": "native", "w": 32, "h": 16}]}]}] if i == 0 else []
+            save(burst / f"f{number:010d}.replay.json", {"frame": number, "fence_ok": True, "files": list(files),
+                                                       "present_ns": 100 + 7 * i, "interval_ns": 13 if i == 0 else 7,
+                                                       "passes": {"gbuffer": [{"w": 32, "h": 16}]}, "reads": history})
+            frames.append({"frame": number, "present_ns": 100 + 7 * i, "interval_ns": 13 if i == 0 else 7, "files": files})
+            rows.append([number, 100 + 7 * i, 13 if i == 0 else 7, 0])
+        save(burst / "burst_manifest.json", {"frames": frames})
+        with (burst / "index.csv").open("w") as f:
+            csv.writer(f).writerows(rows)
+        serial, qc, *_ = capture(root, "com.miHoYo.Yuanshen", "start", False)
+        parallel, *_ = capture(root, "com.miHoYo.Yuanshen", "start", False, 2)
+        self.assertEqual([f["frame"] for f in serial], [40, 41])   # the segment's first frame is kept and flagged
+        self.assertEqual(qc[0]["native_history"], [(32, 16, "native")])
+        self.assertTrue(serial[0]["qc"]["keep"])
+        tier = serial[0]["tiers"]["32x16"]
+        self.assertEqual(list(tier), ["tonemapped", "depth", "motion_vectors"])
+        self.assertEqual(tier["motion_vectors"]["format"], "A2R10G10B10_UNORM_PACK32(58)")
+        self.assertEqual((serial[1]["present_ns"], serial[1]["interval_ns"], serial[1]["elapsed_ns"]), (107, 7, 7))
+        self.assertEqual([f["tiers"] for f in parallel], [f["tiers"] for f in serial])
+        from release_images import pictures
+        r, g, b = pictures(serial[0], {root.name: root})["32x16"]["motion_vectors"].getpixel((5, 5))
+        self.assertTrue(r > 200 and g < 30 and b < 30)   # moving right: red, 0.32 px at 32 wide is dim but red
+
     def test_forward_tone_manifest_uses_scene_image_and_srgb_format(self):
         root = self.work / "123456abcdef"
         base = root / "megacity"
