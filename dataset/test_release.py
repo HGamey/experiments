@@ -109,6 +109,16 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(images["ui"].getpixel((0, 0)), (99, 44, 11))
         self.assertEqual(images["tonemapped"].getpixel((0, 0)), (8, 16, 32))
 
+    def test_megacity_selects_hud_readbacks_by_channel_and_height(self):
+        from megacity_replay import replay_outputs
+        native = replay_outputs(42, [909], ["tone", "ui"])
+        self.assertEqual(sorted(v[2] for v in native.values()), ["tone", "ui"])
+        legacy = replay_outputs(42, [909], ["tone"])
+        self.assertEqual(sorted(v[2] for v in legacy.values()), ["tone", "with_ui"])
+        hud = replay_outputs(42, [540, 720], ["ui"])
+        self.assertEqual(list(hud.values()), [(1188, 540, "ui"), (1584, 720, "ui")])
+        self.assertTrue(all("_replay_u_a1_" in name for name in hud))
+
     def test_part_jobs_reference_the_right_images_in_index_order(self):
         source = self.work / "publish"
         manifest = source / "dataset-manifest.json"
