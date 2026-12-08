@@ -204,6 +204,15 @@ def native_ratios(chans, lo, hi):
     return ratios
 
 
+def native_shortfall(ratios):
+    """平台质检的原生判据 (ratios 是 native_ratios 的结果): 光照和成品的比值都要至少是物体本色的 NATIVE_SHARE 倍。
+    返回没达到的通道; 没有物体本色, 或者光照、成品都没有时无从比较, 返回 None。"""
+    shaded = [c for c in ("lit_hdr", "tonemapped") if c in ratios]
+    if "albedo" not in ratios or not shaded:
+        return None
+    return [c for c in shaded if ratios[c] < NATIVE_SHARE * ratios["albedo"]]
+
+
 def qc_frame(fr, chans, expect_tiers):
     """单帧 QC。返回 (keep: bool, info: dict, tone_tiers: {(w,h)->rgb} 用于跨帧比较/抽检)。"""
     info = {"frame": f"f{fr}", "reasons": []}
@@ -259,8 +268,7 @@ def qc_frame(fr, chans, expect_tiers):
             info["reasons"].append(f"对齐差 {a['to']} psnr={a['psnr_db']} edge={a['edge_corr']}")
     # 4) 逐通道原生性 (旧的「原生比 540 放大更锐」查不出从游戏原生分辨率重采样的光照)
     ratios = info["native_lap_ratio"] = native_ratios(chans, tiers[0], tiers[-1])
-    shaded = [ratios[c] for c in ("lit_hdr", "tonemapped") if c in ratios]
-    if "albedo" in ratios and shaded and min(shaded) < NATIVE_SHARE * ratios["albedo"]:
+    if native_shortfall(ratios):
         info["reasons"].append(f"光照/成品不是按档原生 (Laplacian 方差比 {ratios}, 低于物体本色的 {NATIVE_SHARE:g})")
     keep = not info["reasons"]
     return keep, info, tone_rgb
