@@ -9,9 +9,10 @@ from pathlib import Path
 
 import beauty_batch as beauty
 
-RAW = re.compile(r"f(\d+)_replay_(?:(g|l|t)_)?a(\d+)_(\d+)x(\d+)\.raw")
+RAW = re.compile(r"f(\d+)_replay_(?:(g|l|t|u)_)?a(\d+)_(\d+)x(\d+)\.raw")
 ROLES = {"t0": "tonemapped", "l0": "lit_hdr", "g3": "depth", "g1": "albedo", "1": "lit_hdr", "0": "depth"}
-CHANNELS = ("tonemapped", "lit_hdr", "depth", "albedo")
+BEAUTY_CHANNELS = ("tonemapped", "lit_hdr", "depth", "albedo")
+CHANNELS = (*BEAUTY_CHANNELS, "ui")
 
 
 def read(path):
@@ -46,7 +47,10 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence):
             continue
         number, stage, att, width, height = match.groups()
         key = (stage or "") + att
-        roles = ROLES if beauty_pass else {"0": "depth", "1": "lit_hdr", "t1": "tonemapped"}
+        roles = ROLES if beauty_pass else {"0": "depth", "1": "lit_hdr", "t1": "tonemapped", "u1": "ui"}
+        if stage == "u" and "ui" not in channels:
+            # Older forward captures include the native presentation check as a sidecar.
+            continue
         channel = roles.get(key)
         w, h = int(width), int(height)
         tier = f"{w}x{h}"
@@ -62,9 +66,8 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence):
         members = tiers.setdefault(tier, {})
         if channel in members:
             raise ValueError(f"{path}: duplicate {tier}/{channel}")
-        fmt = beauty.CHAN_FMT[channel]
-        if not beauty_pass and channel == "tonemapped":
-            fmt = "R8G8B8A8_SRGB(43)"
+        display_color = not beauty_pass and channel in ("ui", "tonemapped")
+        fmt = "R8G8B8A8_SRGB(43)" if display_color else beauty.CHAN_FMT[channel]
         if not beauty_pass and channel == "depth":
             fmt += ", sample 0"
         members[channel] = {
@@ -74,7 +77,7 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence):
             "bytes": size,
             "sha256": sha,
         }
-        if not beauty_pass and channel == "tonemapped":
+        if display_color:
             # The final presentation pass has already flipped the offscreen camera image.
             members[channel]["row_order"] = "top_first"
         paths.setdefault(channel, {})[w, h] = source
@@ -149,12 +152,12 @@ def capture(root, game_id, scene_name, include_rejected):
         if not beauty.HAVE_NP:
             raise ValueError("beauty QC requires NumPy and Pillow")
         heights = [int(h) for h in str(report["heights"]).split(",")]
-        channels = CHANNELS
+        channels = BEAUTY_CHANNELS
     else:
         heights = report["height_tiers"]
         channels = [
             c
-            for c, k in [("tonemapped", "tone"), ("lit_hdr", "hdr"), ("depth", "depth")]
+            for c, k in [("tonemapped", "tone"), ("ui", "ui"), ("lit_hdr", "hdr"), ("depth", "depth")]
             if k in report.get("channels", ["hdr", "depth"])
         ]
         render = {
