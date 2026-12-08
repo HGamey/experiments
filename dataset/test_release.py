@@ -78,8 +78,8 @@ class ReleaseTests(unittest.TestCase):
         root = self.work / "123456abcdef"
         replay = root / "gi_replay_sample" / "replay"
         replay.mkdir(parents=True)
-        read = "debug.knobs.framedump_beauty_read"
-        report = {"pkg": "com.miHoYo.Yuanshen", "heights": "16", "ui": True, "props": {read: "albedo,depth,light,tone,mv,ui"},
+        layer_read = "debug.knobs.framedump_beauty_read"
+        report = {"pkg": "com.miHoYo.Yuanshen", "heights": "16", "ui": True, "props": {layer_read: "albedo,depth,light,tone,mv,ui"},
                   "batch": {"scene": "sample", "frames": [{"frame": "0000000040"}]}}
         save(replay.parent / "report.json", report)
         bottom_first = bytes(32 * 15 * 4) + bytes([8, 16, 32, 255]) * 32
@@ -99,7 +99,21 @@ class ReleaseTests(unittest.TestCase):
             images = pictures(frames[0], {root.name: root})["32x16"]
             self.assertEqual(images["ui"].getpixel((0, 0)), (99, 44, 11))
             self.assertEqual(images["tonemapped"].getpixel((0, 0)), (8, 16, 32))
-            report["props"][read] = "albedo,depth,light,tone,mv"   # without ui read, the presented readback is a sidecar
+            # The account UID in the bottom-right corner is covered in the previews; the raw files stay as they are.
+            from PIL import Image
+            from release_images import make_previews
+            doc = {"dataset": "d", "version": "v", "game_id": "com.miHoYo.Yuanshen", "tiers": {"32x16": [32, 16]},
+                   "channels": {c: "" for c in tier}, "frames": frames}
+            save(self.work / "previews/dataset-manifest.json", doc)
+            make_previews(SimpleNamespace(manifest=self.work / "previews/dataset-manifest.json", job=[str(root)],
+                                          whole_format="png", legacy_previews=False, workers=1))
+            index = read(self.work / "previews/previews.json")
+            self.assertEqual(index["hidden"]["ui"]["box"], [0.845, 0.955, 0.955, 1.0])
+            with Image.open(self.work / "previews/frames/123456ab-40/32x16.ui.original.png") as shown:
+                self.assertEqual(shown.getpixel((28, 15))[:3], (32, 32, 32))
+                self.assertEqual(shown.getpixel((0, 0))[:3], (99, 44, 11))
+            self.assertEqual((replay / "f0000000040_replay_u_a0_32x16.raw").read_bytes(), top_first)
+            report["props"][layer_read] = "albedo,depth,light,tone,mv"   # without ui read, the presented readback is a sidecar
             save(replay.parent / "report.json", report)
             frames, *_ = capture(root, "com.miHoYo.Yuanshen", None, False)
             self.assertEqual(list(frames[0]["tiers"]["32x16"]), ["tonemapped", "lit_hdr", "depth", "albedo", "motion_vectors"])

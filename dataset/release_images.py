@@ -7,10 +7,12 @@ from pathlib import Path
 import numpy as np
 from beauty_batch import decode_lit, decode_rgba8, tonemap_png
 from gi_mv_check import decode_mv
-from PIL import Image
+from PIL import Image, ImageDraw
 from release_manifest import CHANNELS, job_roots, read, save
 
 MOTION_FULL_PX = 16   # 运动矢量预览: 折成 1080p 的位移达到这么多像素时最亮
+# 带界面的画面里显示游戏账号的位置 (相对宽高的 x0, y0, x1, y1): 预览里盖掉, raw 不动。原神是右下角的 UID。
+ACCOUNT_ID_BOX = {"com.miHoYo.Yuanshen": (0.845, 0.955, 0.955, 1.0)}
 
 
 def motion_png(raw, w, h):
@@ -53,7 +55,7 @@ def detail_box(low, reference):
     return (left / w, top / h, (left + width) / w, (top + height) / h)
 
 
-def pictures(frame, roots):
+def pictures(frame, roots, hide=None):
     decoded = {}
     depths = {}
     for tier, members in frame["tiers"].items():
@@ -77,6 +79,10 @@ def pictures(frame, roots):
                 decoded[tier][channel] = Image.fromarray(motion_png(data, w, h))
             elif artifact.get("row_order") == "top_first":
                 decoded[tier][channel] = Image.frombytes("RGBA", (w, h), data).convert("RGB")
+                if channel == "ui" and hide:
+                    x0, y0, x1, y1 = hide
+                    ImageDraw.Draw(decoded[tier][channel]).rectangle(
+                        (round(x0 * w), round(y0 * h), round(x1 * w) - 1, round(y1 * h) - 1), fill=(32, 32, 32))
             else:
                 decoded[tier][channel] = Image.fromarray(decode_rgba8(data, w, h))
     if depths:
@@ -90,12 +96,12 @@ def pictures(frame, roots):
     return decoded
 
 
-def frame_previews(frame, roots, out, channels, whole_format, legacy):
+def frame_previews(frame, roots, out, channels, whole_format, legacy, hide=None):
     """One frame's pictures: per tier and channel a 960-wide whole image, the detail crop and (unless legacy) the
     full-size PNG. Returns the detail box and the written files relative to out."""
     folder = out / "frames" / f"{frame['job'][:8]}-{frame['frame']}"
     folder.mkdir(parents=True, exist_ok=True)
-    images = pictures(frame, roots)
+    images = pictures(frame, roots, hide)
     channel = next(c for c in channels if c in next(iter(images.values())))
     ordered = sorted(images, key=lambda t: images[t][channel].height)
     native = min(ordered, key=lambda t: abs(images[t][channel].height - 1080))
@@ -140,7 +146,8 @@ def make_previews(args):
         if key in keys:
             raise ValueError(f"duplicate dashboard frame key: {key}")
         keys.add(key)
-    work = [(frame, roots, out, doc["channels"], args.whole_format, args.legacy_previews) for frame in doc["frames"]]
+    hide = ACCOUNT_ID_BOX.get(doc["game_id"]) if "ui" in doc["channels"] else None
+    work = [(frame, roots, out, doc["channels"], args.whole_format, args.legacy_previews, hide) for frame in doc["frames"]]
     if args.workers > 1:   # 长连拍上千帧: 逐帧出图分到多个进程, 索引按清单顺序
         with ProcessPoolExecutor(args.workers) as pool:
             results = list(pool.map(frame_previews, *zip(*work), chunksize=2))
@@ -173,6 +180,7 @@ def make_previews(args):
             "channels": list(doc["channels"]),
             "full": full,
             "detail": {"format": "png", "pixels": "native tier pixels from the same rectangle"},
+            **({"hidden": {"ui": {"box": list(hide), "reason": "game account ID; the raw files are unchanged"}}} if hide else {}),
             "frames": indices,
             "files": files,
         },
