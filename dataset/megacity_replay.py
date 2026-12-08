@@ -326,7 +326,7 @@ def capture(args, out):
     label = "mc_replay_" + str(time.time_ns())
     base = f"/data/data/{PACKAGE}/files/{label}"
     heights = (909,) if args.compare_source else args.heights
-    atts = tuple({"depth":0, "hdr":1}[c] for c in args.channels if c != "tone")
+    atts = tuple({"depth":0, "hdr":1}[c] for c in args.channels if c in ("depth", "hdr"))
     ctrl = str(out / "control")
     props = {"framedump": "1", "framedump_dir": base, "framedump_n": str(args.baseline_presents or 5),
              "framedump_slots": "8" if args.baseline_presents else "2", "framedump_go": "",
