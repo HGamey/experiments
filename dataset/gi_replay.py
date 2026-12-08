@@ -47,7 +47,6 @@ import gi_enter  # noqa: E402
 from cruise import BUTTON_POINTS, CAM_X, CAM_Y, RED_POINTS, REVIVE_TAP, STICK, lock_fds  # noqa: E402
 from framedump_probe import game_layer  # noqa: E402
 from fd_att_probe import Mover, pull_bytes  # noqa: E402
-from gi_nav import ATTACK, JUMP, hud  # noqa: E402
 
 LAND = (2688, 1216)   # 红魔横屏物理尺寸 (批量不改 wm size, 送显原生; 导航输入按此比例坐标注入)
 
@@ -101,10 +100,46 @@ def navigate_varied(serial, size, rng, run_prob=0.4):
     time.sleep(0.6)
 
 
+# 红魔 (2688×1216) 上量的右下按键 (gi_nav 的坐标是别的机型的: 它的跳跃键在这台上点空, 剑的模板也对不上这个号的图标)
+ATTACK = (0.800, 0.765)                 # 攻击键; 攀爬时变成「落下」
+JUMP = (0.873, 0.655)                   # 跳跃键
+ICON_BOX = (0.765, 0.69, 0.835, 0.84)   # 攻击键图标所在的一块
+# button_bits 在这台上的模板: 站在地上是剑压菱形, 攀爬时是「落下」(向下的箭头和小人)。12-08 重采第 5 局的画面取的
+TPL_SWORD = 0x800081c180e3e380ffff807fff007e3e007e7e007ffe00ffff01e7f783e7e7c1ffff80ffff007ffe007f7e007f7e007ffe00ffff01c3e18181c08000000000000
+TPL_DROP = 0x10700010f80005f8000cf8001ce0003fe0003fc0003de0003de0007ce0007c6001ffe000fef0007c78007c18003c180018300000300000200000000000000
+
+
+def button_bits(shot, n=24):
+    """攻击键那块 (ICON_BOX) 按 n×n 网格二值化: 比这块中位亮度亮 50 以上、低饱和的像素占一格三成以上记 1。
+    用相对亮度, 亮背景 (岩壁、天空) 上半透明的图标也认得出。"""
+    w, h, _ = shot
+    W, H = max(w, h), min(w, h)
+    x0, y0, x1, y1 = (int(v * s) for v, s in zip(ICON_BOX, (W, H, W, H)))
+    step = max(1, H // 540)
+    rows = [[gi_enter.pixel(shot, x / (W - 1), y / (H - 1)) for x in range(x0, x1, step)] for y in range(y0, y1, step)]
+    lum = sorted(sum(p) / 3 for row in rows for p in row)
+    cut = lum[len(lum) // 2] + 50
+    on = [[sum(p) / 3 > cut and max(p) - min(p) < 50 for p in row] for row in rows]
+    rh, rw = len(on), len(on[0])
+    bits = 0
+    for j in range(n):
+        for i in range(n):
+            cell = [v for row in on[j * rh // n:(j + 1) * rh // n] for v in row[i * rw // n:(i + 1) * rw // n]]
+            bits = (bits << 1) | (1 if cell and sum(cell) / len(cell) >= 0.3 else 0)
+    return bits
+
+
+def climbing(shot):
+    """攻击键是「落下」: 和落下的模板重合 55% 以上, 且比和剑的重合多。"""
+    bits = button_bits(shot)
+    drop, sword = (bin(bits & t).count("1") / max(1, bin(bits | t).count("1")) for t in (TPL_DROP, TPL_SWORD))
+    return drop >= 0.55 and drop > sword
+
+
 def navigate_roam(serial, size, rng):
     """段间人物真的走动: 1–3 程, 每程先把镜头转到一个随机朝向, 再按住摇杆跑 3–8 s (Mover 每 3 s 在正前、左前、右前
     之间换, 撞墙会绕开), 三成的程末跳一下。走完再转镜头、调俯仰取景。返回 {"legs", "run_s", "jumps", "drops"}。
-    新手区四周是崖壁, 随机方向常跑上墙: 每程跑完看一眼, 攻击键不是剑 (也不是游泳) 而血条和小地图都在, 就是在爬墙,
+    新手区四周是崖壁, 随机方向常跑上墙: 每程跑完看一眼, 攻击键成了「落下」而血条和小地图都在, 就是在爬墙,
     点「落下」再转身 180° (gi_nav 一样的做法), 取完景采帧前再看一次; 复苏页和别的画面不点。游泳不管, 下一程换个朝向;
     摔死或淹死的复苏页由批量循环处理。"""
     w_, h_ = size
@@ -134,9 +169,9 @@ def navigate_roam(serial, size, rng):
 
 
 def drop_off_wall(serial, size):
-    """攻击键不是剑 (也不是游泳)、血条和小地图都在、也不是复苏页 = 在爬墙: 点「落下」, 等落地。复苏页和别的画面不点。"""
+    """攻击键是「落下」、血条和小地图都在、也不是复苏页 = 在爬墙: 点「落下」, 等落地。复苏页和别的画面不点。"""
     shot = gi_enter.raw_shot(serial)
-    if not (shot and hud(shot)["state"] == "other" and not revive_page(shot) and lenient_in_world(serial)[0]):
+    if not (shot and climbing(shot) and not revive_page(shot) and lenient_in_world(serial)[0]):
         return False
     w_, h_ = size
     subprocess.run(["adb", "-s", serial, "shell", f"input tap {int(ATTACK[0] * w_)} {int(ATTACK[1] * h_)}"],
