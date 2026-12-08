@@ -2,8 +2,10 @@
 
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
+import gi_replay
 from gi_replay import batch_frame_means, native_checks, revive_page, segment_frame
 
 
@@ -93,3 +95,25 @@ class RevivePageTests(unittest.TestCase):
     def test_revive_page_is_recognised_and_the_world_is_not(self):
         self.assertTrue(revive_page(self.shot(True)))
         self.assertFalse(revive_page(self.shot(False)))
+
+
+class RoamTests(unittest.TestCase):
+    def roam(self, state, in_world):
+        taps = []
+        rng = __import__("random").Random(3)
+        with patch.object(gi_replay, "Mover"), patch.object(gi_replay, "cam_turn"), patch.object(gi_replay, "cam_pitch"), \
+                patch.object(gi_replay.time, "sleep"), patch.object(gi_replay.gi_enter, "raw_shot", return_value=(1, 1, b"")), \
+                patch.object(gi_replay, "hud", return_value={"state": state}), patch.object(gi_replay, "revive_page", return_value=False), \
+                patch.object(gi_replay, "lenient_in_world", return_value=(in_world, 3, 40.0)), \
+                patch.object(gi_replay.subprocess, "run", side_effect=lambda cmd, **kw: taps.append(cmd[-1])):
+            done = gi_replay.navigate_roam("serial", (2688, 1216), rng)
+        return done, taps
+
+    def test_climbing_drops_off_the_wall_and_other_screens_are_not_touched(self):
+        done, taps = self.roam("other", True)
+        self.assertEqual(done["drops"], done["legs"])
+        self.assertEqual(taps, [f"input tap {int(gi_replay.ATTACK[0] * 2688)} {int(gi_replay.ATTACK[1] * 1216)}"] * done["legs"])
+        done, taps = self.roam("other", False)   # HUD gone: a dialog or a page, never tapped
+        self.assertEqual((done["drops"], [t for t in taps if "ATTACK" in t or str(int(gi_replay.ATTACK[0] * 2688)) in t]), (0, []))
+        done, _ = self.roam("normal", True)
+        self.assertEqual(done["drops"], 0)
