@@ -11,7 +11,7 @@ from pathlib import Path
 import beauty_batch as beauty
 
 RAW = re.compile(r"f(\d+)_replay_(?:(g|l|t|u|v)_)?a(\d+)_(\d+)x(\d+)\.raw")
-GAME_TONE = re.compile(r"f\d+_replay_T_a0_(\d+)x(\d+)\.raw")   # tone-check: 游戏自己的成品, 在游戏渲染尺寸
+GAME_TONE = re.compile(r"f\d+_replay_T_a0_\d+x\d+\.raw")   # tone-check: 游戏自己的成品, 在游戏渲染尺寸
 ROLES = {"t0": "tonemapped", "l0": "lit_hdr", "g3": "depth", "g1": "albedo", "u0": "ui", "v0": "motion_vectors",
          "1": "lit_hdr", "0": "depth"}
 BEAUTY_CHANNELS = ("tonemapped", "lit_hdr", "depth", "albedo")
@@ -47,14 +47,15 @@ def job_roots(paths):
 
 def inventory(root, path, replay, channels, heights, beauty_pass, evidence):
     tiers, paths = {}, {}
-    # 原神 tone-check 诊断段在游戏渲染尺寸多画一档, 和游戏的成品 T 比字节; 这一档没要的话不算进档位
-    check = {f"{w}x{h}" for w, h in (GAME_TONE.fullmatch(n).groups() for n in replay["files"] if GAME_TONE.fullmatch(n))}
+    # 原神 tone-check 诊断段在游戏渲染尺寸多画一档, 和游戏的成品 T 比字节 (带 ui 时界面按送显尺寸画, 和送显比);
+    # 这几个尺寸没要的话不算进档位
+    check = any(GAME_TONE.fullmatch(n) for n in replay["files"])
     for name in replay["files"]:
         match = RAW.fullmatch(name)
         if not match:  # e.g. the optional native-size source comparison
             continue
         number, stage, att, width, height = match.groups()
-        if f"{width}x{height}" in check and int(height) not in heights:
+        if check and int(height) not in heights:
             continue
         key = (stage or "") + att
         roles = ROLES if beauty_pass else {"0": "depth", "1": "lit_hdr", "t1": "tonemapped", "u1": "ui"}
