@@ -742,17 +742,24 @@ def run_batch(a, dev, out, base, step, rec):
     step(f"批量: 采 {len(captured)} 帧, 拉 {len(pulled)} raw, {bytes_total / 1e6:.0f} MB, 未命中 {bat['missed']}")
     bat["pid_end"] = game_pid()
     if a.beauty and a.beauty_stage == "full" and not a.probe:
-        from beauty_batch import group_frames
-        frames = group_frames(sdir_out)
-        heights = sorted(map(int, a.heights.split(",")))
-        kept = {label for label, _ in captured}
-        for record in (r for r in bat["frames"] if r["label"] in kept):
-            try:
-                record["rgb_mean"] = beauty_frame_means(frames.get(record["frame"], {}), heights)
-            except ValueError as exc:
-                step(f"{record['label']}: {exc}")
-                return 1
+        if not batch_frame_means(bat["frames"], {label for label, _ in captured}, sdir_out,
+                                 sorted(map(int, a.heights.split(","))), step):
+            return 1
     return 0 if captured else 1
+
+
+def batch_frame_means(records, kept, replay_dir, heights, step):
+    """批量拉回后逐帧核档位、字节数和成品色均值 (写进 record["rgb_mean"]); 有一帧不对就返回 False。
+    诊断段 (tone-check) 多画了游戏渲染尺寸那一档, 已经和游戏成品比过字节, 不在这里核。"""
+    from beauty_batch import group_frames
+    frames = group_frames(replay_dir)
+    for record in (r for r in records if r["label"] in kept and "tone_check" not in r):
+        try:
+            record["rgb_mean"] = beauty_frame_means(frames.get(record["frame"], {}), heights)
+        except ValueError as exc:
+            step(f"{record['label']}: {exc}")
+            return False
+    return True
 
 
 def main():
