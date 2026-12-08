@@ -10,7 +10,7 @@ from pathlib import Path
 import beauty_batch as beauty
 
 RAW = re.compile(r"f(\d+)_replay_(?:(g|l|t|u)_)?a(\d+)_(\d+)x(\d+)\.raw")
-ROLES = {"t0": "tonemapped", "l0": "lit_hdr", "g3": "depth", "g1": "albedo", "1": "lit_hdr", "0": "depth"}
+ROLES = {"t0": "tonemapped", "l0": "lit_hdr", "g3": "depth", "g1": "albedo", "u0": "ui", "1": "lit_hdr", "0": "depth"}
 BEAUTY_CHANNELS = ("tonemapped", "lit_hdr", "depth", "albedo")
 CHANNELS = (*BEAUTY_CHANNELS, "ui")
 
@@ -66,8 +66,11 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence):
         members = tiers.setdefault(tier, {})
         if channel in members:
             raise ValueError(f"{path}: duplicate {tier}/{channel}")
-        display_color = not beauty_pass and channel in ("ui", "tonemapped")
-        fmt = "R8G8B8A8_SRGB(43)" if display_color else beauty.CHAN_FMT[channel]
+        display_color = channel == "ui" or (not beauty_pass and channel == "tonemapped")
+        if beauty_pass and channel == "ui":
+            fmt = beauty.TONE_FMT  # Genshin presents the tonemapped RGBA8 UNORM image
+        else:
+            fmt = "R8G8B8A8_SRGB(43)" if display_color else beauty.CHAN_FMT[channel]
         if not beauty_pass and channel == "depth":
             fmt += ", sample 0"
         members[channel] = {
@@ -152,7 +155,7 @@ def capture(root, game_id, scene_name, include_rejected):
         if not beauty.HAVE_NP:
             raise ValueError("beauty QC requires NumPy and Pillow")
         heights = [int(h) for h in str(report["heights"]).split(",")]
-        channels = BEAUTY_CHANNELS
+        channels = (*BEAUTY_CHANNELS, "ui") if report.get("ui") else BEAUTY_CHANNELS
     else:
         heights = report["height_tiers"]
         channels = [
