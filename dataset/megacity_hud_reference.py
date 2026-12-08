@@ -2,6 +2,7 @@
 import argparse
 import csv
 import io
+import math
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,52 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import megacity_replay as mc
+
+def enter_resized_flight(serial, refs, out, logical):
+    # A window configuration change can recreate Unity's activity and return it to the menu.
+    # Sample each verified reference in normalized display coordinates, then tap in Android's
+    # logical coordinates. The two coordinate systems can differ on a scaled display.
+    order = [*mc.TAPS, "flight"]
+    next_screen = 0
+    deadline = time.monotonic() + 100
+    last = {}
+    def similarity(shot, ref, ox, oy):
+        width,height,pixels = shot
+        x0,y0,x1,y1 = ref["rect"]
+        actual=[]
+        for y in range(y0,y1,ref["step"]):
+            base=width*min(height-1,max(0,round((y+oy)*height/1272)))
+            for x in range(x0,x1,ref["step"]):
+                off=4*(base+min(width-1,max(0,round((x+ox)*width/2800))))
+                r,g,b=pixels[off:off+3]
+                actual.append((r+2*g+b)//4)
+        pattern=ref["luma"]
+        am=sum(actual)/len(actual)
+        pm=sum(pattern)/len(pattern)
+        av=sum((v-am)**2 for v in actual)
+        pv=sum((v-pm)**2 for v in pattern)
+        if av==0 or pv==0 or not .56 <= math.sqrt(av/pv) <= 1.7: return 0
+        return sum((a-am)*(p-pm) for a,p in zip(actual,pattern))/math.sqrt(av*pv)
+    while time.monotonic()<deadline:
+        shot=mc.raw_shot(serial)
+        if not shot or shot[0]<shot[1]:
+            time.sleep(1)
+            continue
+        last={name:max(similarity(shot,refs[name],ox,oy) for ox in (-3,0,3) for oy in (-3,0,3))
+              for name in order[next_screen:]}
+        name=max(last,key=last.get)
+        if last[name]>.73:
+            print("resized window",shot[:2],"recognized",name,round(last[name],3),flush=True)
+            if name=="flight": return
+            x,y=mc.TAPS[name]
+            mc.adb(serial,"shell",f"input tap {round(x*logical[0]/2800)} {round(y*logical[1]/1272)}")
+            next_screen=order.index(name)+1
+            deadline=time.monotonic()+65
+            time.sleep(2)
+        else:
+            time.sleep(1)
+    (out/"unrecognized.png").write_bytes(mc.adb(serial,"exec-out","screencap -p",binary=True))
+    raise RuntimeError(f"resized window not recognized: {last}")
 
 def run(a, out):
     def shell(command):
@@ -95,6 +142,8 @@ def run(a, out):
             changed=True
             shell('wm size %dx%d'%setting)
             time.sleep(6)
+            enter_resized_flight(a.serial,json.loads(Path(a.references).read_text()),out,logical)
+            time.sleep(2)
             actual=sample('reference_'+str(i))
             report['attempts'][-1]['wm_size']=setting
             if actual==(a.width,a.height): break
