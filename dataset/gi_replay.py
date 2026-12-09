@@ -799,11 +799,12 @@ def tone_check_identical(dev, seg, raws):
 
 def light_check(replay_dir, frame):
     """诊断段 (拉回后): 原生档我们的光照 (l) 和游戏画完近处水面、运动矢量之后的光照 (M) 逐像素比, 返回不同的像素数和占比 (%)。"""
-    import numpy as np
     (game,) = glob.glob(os.path.join(replay_dir, f"f{int(frame):010d}_replay_M_a0_*.raw"))
-    ours = np.fromfile(game.replace("_replay_M_a0_", "_replay_l_a0_"), "<u4")
-    n = int((ours != np.fromfile(game, "<u4")).sum())
-    return {"diff_px": n, "pct": round(100 * n / ours.size, 4)}
+    with open(game, "rb") as f, open(game.replace("_replay_M_a0_", "_replay_l_a0_"), "rb") as g:
+        theirs, ours = f.read(), g.read()
+    pixels = len(ours) // 4   # 4 字节一个像素 (B10G11R11); 作业环境没有 numpy
+    n = 0 if ours == theirs else sum(x != y for x, y in zip(memoryview(ours).cast("I"), memoryview(theirs).cast("I")))
+    return {"diff_px": n, "pct": round(100 * n / pixels, 4)}
 
 
 def ui_present_check(dev, seg, raws, frame):
