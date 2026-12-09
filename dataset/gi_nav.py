@@ -808,8 +808,7 @@ class Navigator:
 DIALOG_BTNS = ((0.0458, 0.0551), (0.1333, 0.0551), (0.1818, 0.0551), (0.2302, 0.0551))   # 对话界面左上: 自动 / 记录 / 隐藏 / 语音
 TRACK_BOX = (0.055, 0.375, 0.109, 0.405)   # 左侧任务栏「点击追踪」(橙字): 任务没在追踪, 小地图上就没有任务标记
 TRACK_TAP = (0.082, 0.39)
-QUEST_ICON = (0.038, 0.237)                # 小地图下方白色「!」: 任务栏收起时点它展开 (才看得见「点击追踪」)
-STORY_NEAR = 0.06                          # 离任务标记不到这么多个小地图半径就算到了
+STORY_NEAR = 0.03                          # 离任务标记不到这么多个小地图半径就算到了 (「跟随派蒙」时派蒙就是标记, 4 m 远她还在等人靠近)
 
 
 def dialog_page(shot):
@@ -828,10 +827,10 @@ def dialog_page(shot):
 
 
 def untracked(shot):
-    """左侧任务栏有橙色的「点击追踪」。"""
+    """左侧任务栏有橙色的「点击追踪」(字芯 255,204,50)。11-17 和 12-09 的 --story 截图: 有这行字的 18 张命中 35–39 点, 其余 304 张 0–1 点。"""
     x0, y0, x1, y1 = TRACK_BOX
     pts = [(x0 + (x1 - x0) * i / 23, y0 + (y1 - y0) * j / 5) for i in range(24) for j in range(6)]
-    return sum(r > 200 and 120 < g < 200 and b < 80 for r, g, b in (gi_enter.pixel(shot, x, y) for x, y in pts)) >= 6
+    return sum(r > 220 and 150 < g < 225 and b < 100 for r, g, b in (gi_enter.pixel(shot, x, y) for x, y in pts)) >= 15
 
 
 def dark(shot):
@@ -844,7 +843,7 @@ def story(a):
       - 对话 (左上四个米白圆钮): 点对话区翻页, 有选项时这一点落在选项列表上;
       - 复苏页 (摔死 / 淹死): 点「复苏」;
       - 世界里: 有「返回任务点」就点它; 在爬墙就点「落下」; 任务没在追踪 (任务栏橙字「点击追踪」) 就点它;
-        没标记时每 20 秒点一次「!」展开任务栏; 小地图有任务标记且没到 (先开追踪): 按住摇杆朝它跑 —— 不拖镜头, 摇杆角度 (相对镜头) 按小地图箭头朝向和标记方位的差修正, 不跳 (跳会摔下崖);
+        小地图有任务标记且没到 (先开追踪; 「!」打开的是全屏任务界面, 不点): 按住摇杆朝它跑 —— 不拖镜头, 摇杆角度 (相对镜头) 按小地图箭头朝向和标记方位的差修正, 不跳 (跳会摔下崖);
         到了: 站住点交互, 20 秒没进展再点攻击;
       - 黑屏: 等。
     别的画面 (教程弹窗、协议、检测或警告提示等) 一律不点: 连着 3 次 (约 3.6 秒) 认不出就截图存 stop.png, 停下 (返回 3), 人看过再说。
@@ -881,7 +880,7 @@ def story(a):
         with Runner(touch, w / h, sweep_every=0, sprint_on=a.sprint_on) as run:
             run.pause()
             t0 = time.time()
-            t_end, stick, running, near_since, last_png, k, odd, last_icon = t0 + a.story, 0.0, False, None, 0.0, 0, 0, t0
+            t_end, stick, running, near_since, last_png, k, odd = t0 + a.story, 0.0, False, None, 0.0, 0, 0
             while time.time() < t_end:
                 t1 = time.time()
                 shot = gi_enter.raw_shot(s)
@@ -927,11 +926,6 @@ def story(a):
                         e["act"] = f"run {stick:+.0f}"
                         if t1 - last_png > 6:
                             png = "w"
-                    elif mm["quest_bearing"] is None and t1 - last_icon > 20:   # 没标记、任务栏收着: 展开它
-                        run.pause()
-                        touch.tap(SLOT_TAP, *QUEST_ICON)
-                        e["act"], png, last_icon = "quest_icon", "q", t1
-                        time.sleep(1.5)
                     else:
                         run.pause()
                         near_since = near_since or t1
