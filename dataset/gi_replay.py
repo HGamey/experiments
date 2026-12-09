@@ -16,6 +16,7 @@
 退出码: 0 采完且(探针: 录到命令 / 重放: 出了 replay.json), 1 没采完/没命中, 2 收尾没通过。
 """
 import argparse
+import contextlib
 import glob
 import json
 import math
@@ -903,14 +904,20 @@ def run_batch(a, dev, out, base, step, rec):
         tone_check = i < a.tone_check
         if a.tone_check:   # 层每段开始时读这个开关
             dev.shell(f"setprop debug.knobs.framedump_beauty_tone_check {int(tone_check)}")
-        dev.shell(f"setprop debug.knobs.framedump_go {label}")
-        triggered = time.monotonic()
-        names = []
-        while time.monotonic() - triggered < max(60, a.batch_gap + 50):
-            names = dev.su(f"ls {seg} 2>/dev/null").split()
-            if ("summary.json" in names and any(n.endswith("replay.json") for n in names)) or "refused.json" in names:
-                break
-            time.sleep(0.25)
+        # --segment-run: 采帧时人物在跑 (先跑 1 s 再开段, 段收尾才松手), 段里相邻两帧之间人和跟随镜头都在动, 运动矢量不是 0。
+        # 只按摇杆: input 只有一个指针, 同时拖镜头会把摇杆顶掉; 快速拖镜头游戏的后处理链也会变 (认不出 tonemap)
+        angle = (rng or random).uniform(-40, 40) if a.segment_run else 0.0
+        with Mover(serial, "run", LAND, angle) if a.segment_run else contextlib.nullcontext() as running:
+            if running:
+                time.sleep(1.0)
+            dev.shell(f"setprop debug.knobs.framedump_go {label}")
+            triggered = time.monotonic()
+            names = []
+            while time.monotonic() - triggered < max(60, a.batch_gap + 50):
+                names = dev.su(f"ls {seg} 2>/dev/null").split()
+                if ("summary.json" in names and any(n.endswith("replay.json") for n in names)) or "refused.json" in names:
+                    break
+                time.sleep(0.25)
         ready_s = round(time.monotonic() - triggered, 3)
         picked = segment_frame(names)
         if picked is None:
@@ -1013,6 +1020,8 @@ def main():
                     help="批量段间人物真的走动: 每次 1–3 程, 每程转到随机朝向跑 3–8 s, 有时跳; 和 --nav-seed 一起用")
     ap.add_argument("--revive", action="store_true",
                     help="段间碰到摔死/淹死的复苏页就点「复苏」, 回到世界接着采 (不开时截图停批, 给人先看清是什么画面)")
+    ap.add_argument("--segment-run", action="store_true",
+                    help="批量: 采每段时按住摇杆跑 (段里相邻帧之间有真实位移, 运动矢量不是 0)")
     ap.add_argument("--segment-frames", type=int, default=1,
                     help="批量每段连拍几帧, 只收最后一帧 (2: 第一帧给本档攒时域历史, 第二帧就不读游戏原生的上一帧)")
     ap.add_argument("--ui", action="store_true",
