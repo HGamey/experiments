@@ -892,6 +892,7 @@ def run_batch(a, dev, out, base, step, rec):
     bat["pid_start"] = game_pid()
     bat["missed"] = []
     captured = []
+    t_batch = time.monotonic()   # 进世界后批量开始的时刻; --seg-at 和每段的 t_s 都从这里算
     for i in range(a.batch):
         if i > 0:
             time.sleep(a.batch_gap)
@@ -903,6 +904,17 @@ def run_batch(a, dev, out, base, step, rec):
             step(f"b{i}: 电池 {battery} °C，停止批量 (已采 {len(captured)})")
             bat["stopped"] = f"battery@b{i} {battery}"
             break
+        # --seg-at: 不到这一段的时刻就接着走动 (游戏时间约现实 1 分钟 = 1 小时: 进世界白天, 8–9 分钟日落, 10 分钟起夜里;
+        # 12-09 dab1d5e565d2 站着量的), 边等边走到别处去; 最后一程留给下面正常的走动取景
+        while a.seg_at and rng and a.roam and time.monotonic() - t_batch < a.seg_at[i] - 40:
+            moved = navigate_roam(serial, LAND, rng, far)
+            bat["roam"] = {k: round(bat["roam"][k] + moved[k], 1) for k in moved}
+            if not lenient_in_world(serial)[0]:
+                shot = gi_enter.raw_shot(serial)
+                if not (shot and revive_page(shot) and a.revive):
+                    break   # 别的画面交给下面原有的处理 (等回到世界 / 截图停批)
+                revive(serial, step, f"b{i}")
+                bat["revives"] += 1
         if i > 0 or rng:   # 随机走位从第一段前就走: 每局出生点相同, 原地第一帧各局都一样
             try:
                 if a.roam and rng:
@@ -944,8 +956,8 @@ def run_batch(a, dev, out, base, step, rec):
             break
         label = f"b{i}"
         seg = f"{base}/{label}"
-        tone_check = i < a.tone_check
-        if a.tone_check:   # 层每段开始时读这个开关
+        tone_check = i in a.tone_check_at if a.tone_check_at else i < a.tone_check
+        if a.tone_check or a.tone_check_at:   # 层每段开始时读这个开关
             dev.shell(f"setprop debug.knobs.framedump_beauty_tone_check {int(tone_check)}")
         # --segment-run: 采帧时人物在跑 (先跑 1 s 再开段, 段收尾才松手), 段里相邻两帧之间人和跟随镜头都在动, 运动矢量不是 0。
         # 只按摇杆: input 只有一个指针, 同时拖镜头会把摇杆顶掉; 快速拖镜头游戏的后处理链也会变 (认不出 tonemap)
@@ -975,13 +987,13 @@ def run_batch(a, dev, out, base, step, rec):
                         diag[fn] = b.decode("utf-8", "replace")[:300]
             ls = dev.su(f"ls {seg} 2>/dev/null").split()
             step(f"b{i}: 未命中/未读回 ({seg}); 段文件={ls[:8]} diag_keys={list(diag)}, 接着采下一段")
-            bat["frames"].append({"label": label, "frame": None, "nfiles": 0, "battery_c": battery, "seg_ls": ls[:12],
+            bat["frames"].append({"label": label, "frame": None, "nfiles": 0, "battery_c": battery, "t_s": round(time.monotonic() - t_batch, 1), "seg_ls": ls[:12],
                                   "diag": diag})
             bat["missed"].append(label)
             continue
         frame, manifest, rf, segment = picked
         pid = game_pid()
-        bat["frames"].append({"label": label, "frame": frame, "nfiles": len(rf), "battery_c": battery,
+        bat["frames"].append({"label": label, "frame": frame, "nfiles": len(rf), "battery_c": battery, "t_s": round(time.monotonic() - t_batch, 1),
                               "pid": pid, "ready_s": ready_s, **({"segment": segment} if len(segment) > 1 else {})})
         if not pid or pid != bat["pid_start"] or pid != rec["session_pid"]:
             step(f"{label}: 游戏进程发生变化")
@@ -1075,6 +1087,10 @@ def main():
     ap.add_argument("--ui", action="store_true",
                     help="beauty 批量和连拍加 ui 通道: 层把 tonemap 之后画 HUD 的送显 pass 按档重画, 读回 u (成品铺本档 tonemap); "
                          "--tone-check 诊断段的原生档画成送显尺寸, 和同一帧送显比字节")
+    ap.add_argument("--tone-check-at", type=lambda v: {int(x) for x in v.split(",") if x}, default=set(), metavar="I,J,...",
+                    help="批量: 这几段 (从 0 数) 是诊断段 (代替 --tone-check N 的前 N 段; 每个时段的第一段诊断用)")
+    ap.add_argument("--seg-at", type=lambda v: [float(x) for x in v.split(",")], default=None, metavar="S0,S1,...",
+                    help="批量 + --roam: 第 i 段最早在批量开始后第 Si 秒采, 不到就接着走动 (按游戏时间采早晨/黄昏/夜里)")
     ap.add_argument("--tone-check", type=int, default=0,
                     help="批量: 前 N 段是诊断段 (层加游戏渲染尺寸那一档, 那一档的 tonemap 读游戏自己的 TAA 输出), 段后在设备上比"
                          "我们的成品和游戏的成品, 不是逐字节相同就停批; 这几段质检不收")
@@ -1184,7 +1200,7 @@ def main():
             props["debug.knobs.framedump_replay"] = a.sig
         if a.segment_frames > 1:   # 层的连拍在每段里按 N 帧走; 诊断段要和送显比界面时每帧读回送显
             props["debug.knobs.framedump_replay_burst"] = str(a.segment_frames)
-            if a.ui and a.tone_check:
+            if a.ui and (a.tone_check or a.tone_check_at):
                 props["debug.knobs.framedump_burst_present"] = "1"
         if a.probe:
             props["debug.knobs.framedump_replay_probe"] = "1"
