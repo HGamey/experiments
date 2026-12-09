@@ -805,9 +805,50 @@ class Navigator:
         return round(sum(abs(g(a, x, y) - g(b, x, y)) for x, y in pts) / len(pts), 1)
 
 
+DIALOG_BTNS = ((0.0458, 0.0551), (0.1333, 0.0551), (0.1818, 0.0551), (0.2302, 0.0551))   # 对话界面左上: 自动 / 记录 / 隐藏 / 语音
+TRACK_BOX = (0.055, 0.375, 0.109, 0.405)   # 左侧任务栏「点击追踪」(橙字): 任务没在追踪, 小地图上就没有任务标记
+TRACK_TAP = (0.082, 0.39)
+STORY_NEAR = 0.06                          # 离任务标记不到这么多个小地图半径就算到了
+
+
+def dialog_page(shot):
+    """对话界面: 左上四个米白圆钮, 每个外圈 8 点里至少 6 点是米白。11-17 的 --story 截图: 对话 37 张全认出, 世界和返回任务点 103 张 0 误认。"""
+    w, h, _ = shot
+    k = min(w, h) / max(w, h)
+    ok = 0
+    for cx, cy in DIALOG_BTNS:
+        n = 0
+        for i in range(8):
+            t = math.radians(45 * i)
+            r, g, b = gi_enter.pixel(shot, cx + 20 / 1080 * k * math.cos(t), cy + 20 / 1080 * math.sin(t))
+            n += r > 200 and g > 190 and b > 160 and r - b > 12
+        ok += n >= 6
+    return ok == 4
+
+
+def untracked(shot):
+    """左侧任务栏有橙色的「点击追踪」。"""
+    x0, y0, x1, y1 = TRACK_BOX
+    pts = [(x0 + (x1 - x0) * i / 23, y0 + (y1 - y0) * j / 5) for i in range(24) for j in range(6)]
+    return sum(r > 200 and 120 < g < 200 and b < 80 for r, g, b in (gi_enter.pixel(shot, x, y) for x, y in pts)) >= 6
+
+
+def dark(shot):
+    """读图 / 转场的黑屏。"""
+    return max(max(gi_enter.pixel(shot, (i + 0.5) / 8, (j + 0.5) / 8)) for i in range(8) for j in range(8)) < 25
+
+
 def story(a):
-    """推进开场剧情: 在世界里就朝小地图任务标记跑 (到了先点交互, 再连点攻击打怪), 不在世界里 (对话 / 过场) 就松手点对话区。
-    每 3–6 秒存一张截图到 $PF_JOB_OUT/nav_story_<时间>/, story.json 记每一步。跑 --story 秒为止。"""
+    """推进开场剧情 (用户 12-09 同意; 到派蒙菜单解锁为止)。只在认得的画面上点:
+      - 对话 (左上四个米白圆钮): 点对话区翻页, 有选项时这一点落在选项列表上;
+      - 复苏页 (摔死 / 淹死): 点「复苏」;
+      - 世界里: 有「返回任务点」就点它; 在爬墙就点「落下」; 任务没在追踪 (任务栏橙字「点击追踪」) 就点它;
+        小地图有任务标记且没到: 按住摇杆朝它跑 —— 不拖镜头, 摇杆角度 (相对镜头) 按小地图箭头朝向和标记方位的差修正, 不跳 (跳会摔下崖);
+        到了: 站住点交互, 20 秒没进展再点攻击;
+      - 黑屏: 等。
+    别的画面 (教程弹窗、协议、检测或警告提示等) 一律不点: 连着 3 次 (约 3.6 秒) 认不出就截图存 stop.png, 停下 (返回 3), 人看过再说。
+    在世界里每 6 秒、对话每 3 秒存一张截图到 $PF_JOB_OUT/nav_story_<时间>/, story.json 记每一步。跑 --story 秒为止。"""
+    from gi_replay import climbing, revive_page
     out = os.path.join(os.environ.get("PF_JOB_OUT") or ".", f"nav_story_{time.strftime('%Y%m%d-%H%M%S')}")
     os.makedirs(out)
     rec = {"steps": [], "log": [], "args": vars(a)}
@@ -822,7 +863,7 @@ def story(a):
     if "Override" in rec["before"]["wm_size"]:
         step(f"手机上已有 wm size 覆盖, 不动: {rec['before']}")
         return 2
-    touch = None
+    touch, code = None, 0
     try:
         sh(s, "input keyevent KEYCODE_WAKEUP")
         w, h = 16, 9
@@ -835,88 +876,96 @@ def story(a):
             raise RuntimeError("没进世界")
         time.sleep(3)
         touch = Touch(s)
-        nav = Navigator(s, touch, w / h, log=step, heading=0, min_luma=0, sprint_on=a.sprint_on)
-        with nav:
-            nav.runner.pause()
-            t_end, last_png, near_since, odd_since, k, last_jump = time.time() + a.story, 0.0, None, None, 0, 0.0
+        gi_enter.save_png(s, os.path.join(out, "start.png"))
+        with Runner(touch, w / h, sweep_every=0, sprint_on=a.sprint_on) as run:
+            run.pause()
+            t0 = time.time()
+            t_end, stick, running, near_since, last_png, k, odd = t0 + a.story, 0.0, False, None, 0.0, 0, 0
             while time.time() < t_end:
                 t1 = time.time()
                 shot = gi_enter.raw_shot(s)
-                world = bool(shot) and gi_enter.in_world(shot)
-                e = {"t": round(t1 - nav.t0, 1), "world": world}
-                if world:
-                    if nav.cal is None:
-                        nav.runner.resume()
-                        nav.calibrate()
-                    nav.runner.resume()
-                    mm, hd = minimap(shot), hud(shot)
-                    e.update(heading=mm["heading"], quest=[mm["quest_bearing"], mm["quest_dist"]], state=hd["state"])
-                    gain = nav.gain or 700.0
+                if not shot:
+                    time.sleep(1)
+                    continue
+                e, png = {"t": round(t1 - t0, 1)}, None
+                if dialog_page(shot):
+                    run.pause()
+                    touch.tap(SLOT_TAP, *DIALOG_TAP)
+                    e["act"], png = "dialog", "d" if t1 - last_png > 3 else None
+                elif revive_page(shot):
+                    run.pause()
+                    touch.tap(SLOT_TAP, *REVIVE)
+                    e["act"], png = "revive", "v"
+                    time.sleep(3)
+                elif in_world(shot):
+                    if not running and t1 - last_png > 6:
+                        png = "w"
+                    mm = minimap(shot)
+                    e.update(heading=mm["heading"], quest=[mm["quest_bearing"], mm["quest_dist"]])
                     if return_button(shot):
-                        nav.runner.pause()
-                        nav.tap(RETURN_BTN)
-                        e["act"] = "return_to_quest"
+                        run.pause()
+                        touch.tap(SLOT_TAP, *RETURN_BTN)
+                        e["act"], png = "return_to_quest", "r"
+                        time.sleep(5)
+                    elif climbing(shot):
+                        run.pause()
+                        touch.tap(SLOT_TAP, *ATTACK)
+                        e["act"] = "drop"
+                        time.sleep(1.5)
+                    elif mm["quest_bearing"] is None and untracked(shot):
+                        run.pause()
+                        touch.tap(SLOT_TAP, *TRACK_TAP)
+                        e["act"], png = "track", "t"
+                        time.sleep(1.5)
+                    elif mm["quest_bearing"] is not None and (mm["quest_dist"] or 0) > STORY_NEAR:
                         near_since = None
-                        rec["log"].append(e)
-                        time.sleep(4)
-                        gi_enter.save_png(s, os.path.join(out, f"s{k:03d}_r.png"))
-                        last_png, k = time.time(), k + 1
-                        continue
-                    if hd["state"] != "normal" and hd["state"] != "other_still":
-                        odd_since = odd_since or t1
-                        if t1 - odd_since > (15 if hd["state"] == "swim" else 8) and t1 >= nav.quiet_until:
-                            nav.recover(hd["state"], mm["heading"])
-                            e["act"] = "recover_" + hd["state"]
-                            odd_since = None
+                        if running and mm["heading"] is not None:   # 跑起来后箭头朝向 = 镜头朝向 + 摇杆角度
+                            stick = (stick + 0.8 * ang_diff(mm["quest_bearing"], mm["heading"]) + 180) % 360 - 180
+                        run.angle = stick
+                        run.resume()
+                        e["act"] = f"run {stick:+.0f}"
+                        if t1 - last_png > 6:
+                            png = "w"
                     else:
-                        odd_since = None
-                    if "act" not in e and mm["quest_bearing"] is not None and (mm["quest_dist"] or 0) > 0.06:
-                        near_since = None
-                        nav.runner.resume()
-                        nav.target = mm["quest_bearing"]
-                        if t1 - last_jump > 1.5:     # 跑向任务点时隔一会儿点跳跃: 地上就是跳一下, 空中 (跳崖) 会展开风之翼
-                            nav.tap(JUMP)
-                            last_jump = t1
-                        if mm["heading"] is not None:
-                            err = ang_diff(nav.target, mm["heading"])
-                            if abs(err) > 15 and not nav.runner.busy() and t1 - nav.runner.last_end > 0.9:
-                                nav.runner.turn(0.7 * err / gain)
-                                e["act"] = f"steer {err:+.0f}"
-                    elif "act" not in e:
-                        # 到了任务点 (标记不见了或就在脚下): 站着别动 (任务点常在崖边), 先点交互 / 对话; 20 秒没进展再试攻击
-                        nav.runner.pause()
+                        run.pause()
                         near_since = near_since or t1
                         dt = t1 - near_since
                         if int(dt) % 2 == 0:
-                            nav.tap(INTERACT)
+                            touch.tap(SLOT_TAP, *INTERACT)
                             e["act"] = "interact"
                         if dt > 20:
                             for _ in range(4):
-                                nav.tap(ATTACK)
+                                touch.tap(SLOT_TAP, *ATTACK)
                                 time.sleep(0.35)
                             e["act"] = "attack"
                         if dt > 40:
                             near_since = None
-                    if t1 - last_png > 6:
-                        gi_enter.save_png(s, os.path.join(out, f"s{k:03d}_w.png"))
-                        last_png, k = time.time(), k + 1
+                elif dark(shot):
+                    run.pause()
+                    e["act"] = "wait_dark"
+                elif odd < 2:   # 过渡中的半帧: 不点, 再看两眼
+                    run.pause()
+                    e["act"] = "unknown_wait"
                 else:
-                    nav.runner.pause()
-                    near_since = None
-                    if t1 - last_png > 3:
-                        gi_enter.save_png(s, os.path.join(out, f"s{k:03d}_d.png"))
-                        last_png, k = time.time(), k + 1
-                    tap_pt = DIALOG_TAP if len(rec["log"]) % 2 == 0 else REVIVE
-                    nav.tap(tap_pt)
-                    e["act"] = "dialog_tap" if tap_pt is DIALOG_TAP else "revive_tap"
+                    run.pause()
+                    from gi_replay import save_shot
+                    save_shot(shot, os.path.join(out, "stop.png"))
+                    rec["stopped"] = "unknown_screen"
+                    step("不认得的画面 (不是世界 / 对话 / 复苏页 / 黑屏): 不点, 截图 stop.png, 停下")
+                    code = 3
+                    break
+                running = e.get("act", "").startswith("run")
+                odd = odd + 1 if e.get("act") == "unknown_wait" else 0
+                if png:
+                    gi_enter.save_png(s, os.path.join(out, f"s{k:03d}_{png}.png"))
+                    last_png, k = time.time(), k + 1
                 rec["log"].append(e)
                 if len(rec["log"]) % 10 == 0:
                     json.dump(rec, open(os.path.join(out, "story.json"), "w"), ensure_ascii=False, indent=1)
                 time.sleep(max(0.0, 1.2 - (time.time() - t1)))
-            rec["cal"] = nav.cal
         gi_enter.save_png(s, os.path.join(out, "end.png"))
         step("story 结束")
-        return 0
+        return code
     except Exception as e:
         step(f"出错: {type(e).__name__}: {e}")
         return 1
