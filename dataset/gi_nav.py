@@ -995,6 +995,53 @@ def story(a):
         step(f"收尾: {rec['restore']}")
 
 
+def idle(a):
+    """进世界后站着不动 --idle 秒, 每 30 秒存一张截图 (量游戏里的时间怎么走: 进世界时几点、多久到黄昏 / 夜里)。只在复苏页点复苏。"""
+    from gi_replay import revive_page
+    out = os.path.join(os.environ.get("PF_JOB_OUT") or ".", f"nav_idle_{time.strftime('%Y%m%d-%H%M%S')}")
+    os.makedirs(out)
+    rec = {"steps": [], "shots": [], "args": vars(a)}
+
+    def step(msg):
+        rec["steps"].append({"t": round(time.time(), 1), "msg": msg})
+        print(msg, flush=True)
+        json.dump(rec, open(os.path.join(out, "idle.json"), "w"), ensure_ascii=False, indent=1)
+
+    s = a.serial
+    touch = None
+    try:
+        sh(s, "input keyevent KEYCODE_WAKEUP")
+        w, h = (int(x) for x in a.tier.split("x"))
+        sh(s, f"wm size {h}x{w}")
+        ok, secs, taps = gi_enter.enter_world(s, a.pkg, cold=True, timeout=600, log=step, fail_png=os.path.join(out, "enter_fail.png"))
+        if not ok:
+            raise RuntimeError("没进世界")
+        touch = Touch(s)
+        t0 = time.time()
+        k = 0
+        while time.time() - t0 < a.idle:
+            shot = gi_enter.raw_shot(s)
+            if shot and revive_page(shot):
+                touch.tap(SLOT_TAP, *REVIVE)
+            gi_enter.save_png(s, os.path.join(out, f"i{k:03d}.png"))
+            rec["shots"].append({"k": k, "t": round(time.time() - t0, 1), "world": bool(shot) and in_world(shot), "luma": luma(shot) if shot else None})
+            step(f"i{k:03d} t={rec['shots'][-1]['t']} world={rec['shots'][-1]['world']} luma={rec['shots'][-1]['luma']}")
+            k += 1
+            time.sleep(max(0.0, 30 - (time.time() - t0 - 30 * (k - 1))))
+        return 0
+    except Exception as e:
+        step(f"出错: {type(e).__name__}: {e}")
+        return 1
+    finally:
+        if touch:
+            touch.close()
+        sh(s, f"am force-stop {a.pkg}")
+        sh(s, "wm size reset")
+        sh(s, "input keyevent KEYCODE_HOME")
+        rec["restore"] = {"wm_size": sh(s, "wm size").strip(), "game_running": bool(sh(s, f"pidof {a.pkg}").strip())}
+        step(f"收尾: {rec['restore']}")
+
+
 def selftest(a):
     out = os.path.join(os.environ.get("PF_JOB_OUT") or ".", f"nav_selftest_{time.strftime('%Y%m%d-%H%M%S')}")
     os.makedirs(out)
@@ -1262,6 +1309,7 @@ if __name__ == "__main__":
     ap.add_argument("--seg-s", type=float, default=6)
     ap.add_argument("--min-luma", type=float, default=0, help="画面中央平均灰度低于它就停下等天亮 (0 不等)")
     ap.add_argument("--inland", type=float, help="沿海岸跑: 陆地那侧的方位 (游泳往这边转, 爬墙往反方向转)")
+    ap.add_argument("--idle", type=float, default=0, help="进世界后站着不动这么多秒, 每 30 秒截图 (量游戏时间怎么走)")
     ap.add_argument("--story", type=float, default=0, help="推进开场剧情这么多秒 (朝任务标记跑、点对话、打怪)")
     ap.add_argument("--probe-return", action="store_true", help="看「返回任务点」传回去的地方: 转一圈截图、读朝向、直跑 6 秒")
     ap.add_argument("--sprint-on", type=float, default=0.0, help="story 时冲刺键每 5 秒按住几秒 (0 不冲刺, 省体力)")
@@ -1272,6 +1320,8 @@ if __name__ == "__main__":
         sys.exit(trial(a))
     if a.story > 0:
         sys.exit(story(a))
+    if a.idle > 0:
+        sys.exit(idle(a))
     if a.probe_return:
         sys.exit(probe_return(a))
     ap.error("给 --selftest 或 --trial; 采集里用 Touch / Runner / Navigator")
