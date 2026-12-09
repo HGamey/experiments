@@ -834,8 +834,9 @@ def untracked(shot):
 
 
 def dark(shot):
-    """读图 / 转场的黑屏。"""
-    return max(max(gi_enter.pixel(shot, (i + 0.5) / 8, (j + 0.5) / 8)) for i in range(8) for j in range(8)) < 25
+    """读图 / 转场的黑屏, 或白底读图页 (中间原神徽记、底下一行提示, 12-09 4082df166d2c 复苏后传送)。"""
+    px = [gi_enter.pixel(shot, (i + 0.5) / 8, (j + 0.5) / 8) for i in range(8) for j in range(8)]
+    return max(max(p) for p in px) < 25 or sum(min(p) > 225 for p in px) >= 58
 
 
 def story(a):
@@ -843,9 +844,10 @@ def story(a):
       - 对话 (左上四个米白圆钮): 点对话区翻页, 有选项时这一点落在选项列表上;
       - 复苏页 (摔死 / 淹死): 点「复苏」;
       - 世界里: 有「返回任务点」就点它; 在爬墙就点「落下」; 任务没在追踪 (任务栏橙字「点击追踪」) 就点它;
-        小地图有任务标记且没到 (先开追踪; 「!」打开的是全屏任务界面, 不点): 按住摇杆朝它跑 —— 不拖镜头, 摇杆角度 (相对镜头) 按小地图箭头朝向和标记方位的差修正, 不跳 (跳会摔下崖);
+        小地图有任务标记且没到 (先开追踪; 「!」打开的是全屏任务界面, 不点): 起跑前朝身后轻推一下摇杆量出镜头朝向
+        (12-09 第一下朝镜头正前方跑, 镜头正对崖外, 摔死了), 按住摇杆朝它跑 —— 不拖镜头, 摇杆角度 (相对镜头) 按小地图箭头朝向和标记方位的差修正, 不跳 (跳会摔下崖);
         到了: 站住点交互, 20 秒没进展再点攻击;
-      - 黑屏: 等。
+      - 黑屏、白底读图页: 等。
     别的画面 (教程弹窗、协议、检测或警告提示等) 一律不点: 连着 3 次 (约 3.6 秒) 认不出就截图存 stop.png, 停下 (返回 3), 人看过再说。
     在世界里每 6 秒、对话每 3 秒存一张截图到 $PF_JOB_OUT/nav_story_<时间>/, story.json 记每一步。跑 --story 秒为止。"""
     from gi_replay import climbing, revive_page
@@ -919,13 +921,27 @@ def story(a):
                         time.sleep(1.5)
                     elif mm["quest_bearing"] is not None and (mm["quest_dist"] or 0) > STORY_NEAR:
                         near_since = None
-                        if running and mm["heading"] is not None:   # 跑起来后箭头朝向 = 镜头朝向 + 摇杆角度
+                        if not running:   # 起跑前先知道镜头朝哪: 朝身后轻推一下 (转身背对崖边, 只挪一小步), 箭头朝向 - 180 = 镜头朝向
+                            run.angle = 180.0
+                            run.resume()
+                            time.sleep(0.3)
+                            run.pause()
+                            time.sleep(0.5)
+                            back = gi_enter.raw_shot(s)
+                            h2 = minimap(back)["heading"] if back else None
+                            if h2 is not None:
+                                stick = ang_diff(mm["quest_bearing"], h2 - 180.0)
+                                e["cal"] = round(h2, 1)
+                        elif mm["heading"] is not None:   # 跑起来后箭头朝向 = 镜头朝向 + 摇杆角度
                             stick = (stick + 0.8 * ang_diff(mm["quest_bearing"], mm["heading"]) + 180) % 360 - 180
-                        run.angle = stick
-                        run.resume()
-                        e["act"] = f"run {stick:+.0f}"
-                        if t1 - last_png > 6:
-                            png = "w"
+                        if running or "cal" in e:
+                            run.angle = stick
+                            run.resume()
+                            e["act"] = f"run {stick:+.0f}"
+                            if t1 - last_png > 6:
+                                png = "w"
+                        else:
+                            e["act"] = "cal_fail"   # 箭头没读到: 这一下不跑, 下一轮再量
                     else:
                         run.pause()
                         near_since = near_since or t1
