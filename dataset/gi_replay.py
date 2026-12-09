@@ -849,7 +849,7 @@ def run_batch(a, dev, out, base, step, rec):
     rng = random.Random(a.nav_seed) if a.nav_seed else None
     bat = {"planned": a.batch, "gap_s": a.batch_gap, "scene": a.scene, "n": a.n,
            "nav": (f"roam(seed={a.nav_seed})" if a.roam else f"varied(seed={a.nav_seed})") if rng else "cam_turn(0.10)+short_run",
-           "frames": [], "roam": {"legs": 0, "run_s": 0.0, "jumps": 0, "drops": 0}, "revives": 0}
+           "frames": [], "roam": {"legs": 0, "run_s": 0.0, "jumps": 0, "drops": 0, "swims": 0}, "revives": 0}
     rec["batch"] = bat
     try:
         bat["temps_before"] = temps(dev, "before")
