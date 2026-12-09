@@ -155,14 +155,15 @@ def leave_water(serial, size):
     return True
 
 
-def navigate_roam(serial, size, rng, far=None):
+def navigate_roam(serial, size, rng, far=None, probe=False):
     """段间人物真的走动: 1–3 程, 每程先把镜头转到一个随机朝向, 再按住摇杆跑 3–8 s (Mover 每 3 s 在正前、左前、右前
     之间换, 撞墙会绕开), 三成的程末跳一下。走完再转镜头、调俯仰取景。返回 {"legs", "run_s", "jumps", "drops"}。
     新手区四周是崖壁, 随机方向常跑上墙: 每程跑完看一眼, 攻击键成了「落下」而血条和小地图都在, 就是在爬墙,
     点「落下」再转身 180° (gi_nav 一样的做法), 取完景采帧前再看一次; 复苏页和别的画面不点。游泳不管, 下一程换个朝向;
     摔死或淹死的复苏页由批量循环处理。
     far (--roam-far, 一局里传同一个 dict): 一局大致保持一个朝向往远处走, 离开已经采过的附近 —— 先把上一段采帧前取景转的那一下
-    转回来, 2–3 程, 每程只偏 0.01–0.04 屏宽 (约 8–32°)、跑 5–10 s; 爬墙落下照样转身 180°, 之后朝反方向接着走。"""
+    转回来, 2–3 程, 每程只偏 0.01–0.04 屏宽 (约 8–32°)、跑 5–10 s; 爬墙落下照样转身 180°, 之后朝反方向接着走。
+    probe (--segment-run): 采帧时朝镜头前方跑, 前面是崖壁就会在采的两帧里爬墙 —— 取完景先朝前跑 1.5 s, 爬上墙就落下、转身 180°。"""
     w_, h_ = size
     done = {"legs": 0, "run_s": 0.0, "jumps": 0, "drops": 0, "swims": 0}
     if far and far.get("view"):
@@ -192,6 +193,14 @@ def navigate_roam(serial, size, rng, far=None):
         far["view"] = view
     cam_pitch(serial, size, rng.uniform(-0.18, 0.18))
     time.sleep(0.6)
+    if probe:
+        with Mover(serial, "run", size, 0.0):
+            time.sleep(1.5)
+        if drop_off_wall(serial, size):
+            done["drops"] += 1
+            cam_turn(serial, size, 0.225)
+            if far is not None:
+                far["view"] += 0.225
     if drop_off_wall(serial, size):   # 采帧前再看一眼: 还在爬就先落下, 别让爬墙帧占多数
         done["drops"] += 1
     if leave_water(serial, size):     # 在水里就先游回岸上
@@ -897,7 +906,7 @@ def run_batch(a, dev, out, base, step, rec):
         if i > 0 or rng:   # 随机走位从第一段前就走: 每局出生点相同, 原地第一帧各局都一样
             try:
                 if a.roam and rng:
-                    moved = navigate_roam(serial, LAND, rng, far)
+                    moved = navigate_roam(serial, LAND, rng, far, probe=a.segment_run)
                     bat["roam"] = {k: round(bat["roam"][k] + moved[k], 1) for k in moved}
                 else:
                     navigate_varied(serial, LAND, rng, a.nav_run_prob) if rng else navigate_between(serial, LAND, i)
