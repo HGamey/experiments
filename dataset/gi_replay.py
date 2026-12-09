@@ -155,17 +155,21 @@ def leave_water(serial, size):
     return True
 
 
-def navigate_roam(serial, size, rng):
+def navigate_roam(serial, size, rng, far=None):
     """段间人物真的走动: 1–3 程, 每程先把镜头转到一个随机朝向, 再按住摇杆跑 3–8 s (Mover 每 3 s 在正前、左前、右前
     之间换, 撞墙会绕开), 三成的程末跳一下。走完再转镜头、调俯仰取景。返回 {"legs", "run_s", "jumps", "drops"}。
     新手区四周是崖壁, 随机方向常跑上墙: 每程跑完看一眼, 攻击键成了「落下」而血条和小地图都在, 就是在爬墙,
     点「落下」再转身 180° (gi_nav 一样的做法), 取完景采帧前再看一次; 复苏页和别的画面不点。游泳不管, 下一程换个朝向;
-    摔死或淹死的复苏页由批量循环处理。"""
+    摔死或淹死的复苏页由批量循环处理。
+    far (--roam-far, 一局里传同一个 dict): 一局大致保持一个朝向往远处走, 离开已经采过的附近 —— 先把上一段采帧前取景转的那一下
+    转回来, 2–3 程, 每程只偏 0.01–0.04 屏宽 (约 8–32°)、跑 5–10 s; 爬墙落下照样转身 180°, 之后朝反方向接着走。"""
     w_, h_ = size
     done = {"legs": 0, "run_s": 0.0, "jumps": 0, "drops": 0, "swims": 0}
-    for _ in range(rng.randint(1, 3)):
-        cam_turn(serial, size, rng.choice((-1, 1)) * rng.uniform(0.05, 0.40))
-        seconds = rng.uniform(3, 8)
+    if far and far.get("view"):
+        cam_turn(serial, size, -far["view"])
+    for _ in range(rng.randint(2, 3) if far is not None else rng.randint(1, 3)):
+        cam_turn(serial, size, rng.choice((-1, 1)) * (rng.uniform(0.01, 0.04) if far is not None else rng.uniform(0.05, 0.40)))
+        seconds = rng.uniform(5, 10) if far is not None else rng.uniform(3, 8)
         with Mover(serial, "run", size, rng.uniform(-40, 40)):
             time.sleep(seconds)
         done["legs"] += 1
@@ -182,7 +186,10 @@ def navigate_roam(serial, size, rng):
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, pass_fds=lock_fds())
             done["jumps"] += 1
             time.sleep(1.0)
-    cam_turn(serial, size, rng.choice((-1, 1)) * rng.uniform(0.04, 0.30))
+    view = rng.choice((-1, 1)) * rng.uniform(0.04, 0.30)
+    cam_turn(serial, size, view)
+    if far is not None:
+        far["view"] = view
     cam_pitch(serial, size, rng.uniform(-0.18, 0.18))
     time.sleep(0.6)
     if drop_off_wall(serial, size):   # 采帧前再看一眼: 还在爬就先落下, 别让爬墙帧占多数
@@ -861,8 +868,9 @@ def run_batch(a, dev, out, base, step, rec):
     serial = a.serial
     rng = random.Random(a.nav_seed) if a.nav_seed else None
     bat = {"planned": a.batch, "gap_s": a.batch_gap, "scene": a.scene, "n": a.n,
-           "nav": (f"roam(seed={a.nav_seed})" if a.roam else f"varied(seed={a.nav_seed})") if rng else "cam_turn(0.10)+short_run",
+           "nav": (f"roam{'-far' if a.roam_far else ''}(seed={a.nav_seed})" if a.roam else f"varied(seed={a.nav_seed})") if rng else "cam_turn(0.10)+short_run",
            "frames": [], "roam": {"legs": 0, "run_s": 0.0, "jumps": 0, "drops": 0, "swims": 0}, "revives": 0}
+    far = {} if a.roam_far else None   # --roam-far: 段间走动在一局里保持大致朝向
     rec["batch"] = bat
     try:
         bat["temps_before"] = temps(dev, "before")
@@ -888,7 +896,7 @@ def run_batch(a, dev, out, base, step, rec):
         if i > 0 or rng:   # 随机走位从第一段前就走: 每局出生点相同, 原地第一帧各局都一样
             try:
                 if a.roam and rng:
-                    moved = navigate_roam(serial, LAND, rng)
+                    moved = navigate_roam(serial, LAND, rng, far)
                     bat["roam"] = {k: round(bat["roam"][k] + moved[k], 1) for k in moved}
                 else:
                     navigate_varied(serial, LAND, rng, a.nav_run_prob) if rng else navigate_between(serial, LAND, i)
@@ -1046,6 +1054,8 @@ def main():
     ap.add_argument("--batch-gap", type=float, default=8.0, help="两次捕获之间的等待秒数 (让上一段写完 + 降温)")
     ap.add_argument("--roam", action="store_true",
                     help="批量段间人物真的走动: 每次 1–3 程, 每程转到随机朝向跑 3–8 s, 有时跳; 和 --nav-seed 一起用")
+    ap.add_argument("--roam-far", action="store_true",
+                    help="和 --roam 一起: 一局大致保持一个朝向往远处走 (每程只偏 8–32°、跑 5–10 s, 先转回上一段取景转的角度)")
     ap.add_argument("--revive", action="store_true",
                     help="段间碰到摔死/淹死的复苏页就点「复苏」, 回到世界接着采 (不开时截图停批, 给人先看清是什么画面)")
     ap.add_argument("--segment-run", action="store_true",
