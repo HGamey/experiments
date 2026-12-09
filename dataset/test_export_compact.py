@@ -1,0 +1,301 @@
+"""export_compact.py on synthetic downloads: every channel round-trips bit for bit (checked against read_frame's arrays
+and by rebuilding the raw bytes from the PNG/EXR files), row order, alpha, tar inputs, resuming, and the failures that
+must stop the run instead of losing data."""
+
+import io
+import json
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+from PIL import Image
+
+import export_compact
+from export_compact import ExportError, main
+from read_frame import decode, load_frame
+from test_read_frame import write_frame, words
+
+try:
+    import OpenEXR
+except ImportError:
+    OpenEXR = None
+
+
+def run(*argv):
+    out = io.StringIO()
+    with redirect_stdout(out):
+        code = main([str(a) for a in argv])
+    return code, out.getvalue()
+
+
+def small_float(values, mantissa_bits):
+    """Non-negative floats -> the unsigned small-float codes (5-bit exponent, bias 15) of B10G11R11."""
+    v = values.astype(np.float64)
+    fraction, exponent = np.frexp(v)                 # v = fraction · 2^exponent, fraction in [0.5, 1)
+    exp = np.where(v >= 2.0 ** -14, exponent + 14, 0)
+    man = np.where(exp > 0, (2 * fraction - 1), v / 2.0 ** -14) * 2 ** mantissa_bits
+    assert (man == np.rint(man)).all() and (exp < 32).all(), "not a small-float value"
+    return (exp.astype(np.uint32) << mantissa_bits) | man.astype(np.uint32)
+
+
+def mv_codes(values, item, axis):
+    """Motion vector floats -> their 10-bit codes, by decoding every code with read_frame at this tier's size."""
+    w, h = item["size"]
+    raw = np.zeros(w * h, "<u4")
+    raw[:1024] = [(c << 20) | (c << 10) for c in range(1024)]
+    lut = decode("motion_vectors", item, raw.tobytes())[::-1].reshape(-1, 2)[:1024, axis]
+    code = {bits: c for c, bits in enumerate(lut.view(np.uint32).tolist())}
+    assert len(code) == 1024, "two codes decode to the same float"
+    return np.vectorize(code.__getitem__, otypes=[np.uint32])(values.view(np.uint32))
+
+
+def rebuild_raw(entry, folder):
+    """One exported file -> the raw bytes it came from. Equal bytes prove the export kept every bit."""
+    w, h = entry["size"]
+    path, raw = folder / entry["file"], entry["raw"]
+    bottom_first = raw.get("row_order") != "top_first"
+    if path.suffix == ".png":
+        with Image.open(path) as image:
+            px = np.asarray(image)
+        if px.shape[2] == 3:
+            px = np.dstack([px, np.full((h, w), 255, np.uint8)])
+        return (px[::-1] if bottom_first else px).tobytes()
+    with OpenEXR.File(str(path), separate_channels=True) as f:
+        ch = {name: c.pixels.astype(np.float32) for name, c in f.channels().items()}
+    if raw["format"].startswith("D24"):
+        word = np.rint(ch["Y"].astype(np.float64) * 0xFFFFFF).astype(np.uint32)
+    elif raw["format"].startswith("B10G11R11"):
+        word = small_float(ch["R"], 6) | (small_float(ch["G"], 6) << 11) | (small_float(ch["B"], 5) << 22)
+    else:
+        item = {"size": [w, h], "format": raw["format"]}
+        word = (mv_codes(ch["R"], item, 0) << 20) | (mv_codes(ch["G"], item, 1) << 10) | \
+            np.rint(ch["B"] * 1023).astype(np.uint32)
+    return np.ascontiguousarray(word[::-1].astype("<u4")).tobytes()
+
+
+def exported(out, name):
+    folder = out / name
+    return folder, json.loads((folder / "frame.json").read_text(encoding="utf-8"))
+
+
+@unittest.skipIf(OpenEXR is None, export_compact.NO_OPENEXR)
+class ExportTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.work = Path(work.name)
+        self.rng = np.random.default_rng(5)
+
+    def rgba(self, w, h, alpha=None):
+        px = self.rng.integers(0, 256, (h, w, 4), dtype=np.uint8)
+        px[..., 3] = 255 if alpha is None else alpha
+        return px
+
+    def full_frame(self, folder, name="123456ab-40"):
+        """Two tiers, all six channels, with every code of the float formats somewhere in the frame."""
+        tiers = {}
+        for w, h in ((64, 32), (96, 48)):
+            n = np.arange(w * h, dtype=np.uint32)
+            r11 = n % 1984                     # every 11-bit code but the all-ones exponent (Inf/NaN)
+            lit = r11 | (((1983 - r11) % 1984) << 11) | ((n % 992) << 22)
+            mv = ((n % 1024) << 20) | (((n * 7) % 1024) << 10) | ((n * 13) % 1024)
+            tiers[w, h] = {
+                "tonemapped": self.rgba(w, h).tobytes(),
+                "albedo": self.rgba(w, h, self.rng.integers(0, 114, (h, w))).tobytes(),
+                "ui": self.rgba(w, h, self.rng.choice([108, 200, 255], (h, w))).tobytes(),
+                "lit_hdr": lit.astype("<u4").tobytes(),
+                "depth": self.rng.integers(0, 1 << 24, w * h, dtype=np.uint32).astype("<u4").tobytes(),
+                "motion_vectors": mv.astype("<u4").tobytes()}
+        return write_frame(folder, tiers, name), tiers
+
+    def assert_lossless(self, source, out_folder, entry):
+        """The export equals read_frame's arrays and gives back every raw byte."""
+        arrays = load_frame(source)
+        for tier, channels in entry["tiers"].items():
+            for channel, item in channels.items():
+                self.assertEqual(item["row_order"], "top_first")
+                original = (source / tier / f"{channel}.raw").read_bytes()
+                self.assertEqual(rebuild_raw(item, out_folder), original, f"{tier}/{channel}")
+                path = out_folder / item["file"]
+                if path.suffix == ".png":
+                    with Image.open(path) as image:
+                        back = np.asarray(image)[..., :3]
+                elif channel == "depth":
+                    back = OpenEXR.File(str(path)).channels()["Y"].pixels
+                else:
+                    back = OpenEXR.File(str(path)).channels()["RGB"].pixels.astype(np.float32)
+                    back = back[..., :2] if channel == "motion_vectors" else back
+                want = arrays[tier][channel]
+                self.assertEqual((back.dtype, back.shape), (want.dtype, want.shape), f"{tier}/{channel}")
+                self.assertEqual(back.tobytes(), want.tobytes(), f"{tier}/{channel}")
+
+    def test_every_channel_round_trips_bit_for_bit(self):
+        frame, _ = self.full_frame(self.work / "in" / "ds-test-123456ab-40")
+        code, out = run(frame, "--out", self.work / "out", "--workers", 1)
+        self.assertEqual(code, 0, out)
+        folder, entry = exported(self.work / "out", "ds-test-123456ab-40")
+        self.assert_lossless(frame, folder, entry)
+        tier = entry["tiers"]["96x48"]
+        self.assertEqual({c: (i["file"], i["format"]) for c, i in tier.items()}, {
+            "tonemapped": ("96x48/tonemapped.png", "PNG 8 位 RGB"), "albedo": ("96x48/albedo.png", "PNG 8 位 RGBA"),
+            "ui": ("96x48/ui.png", "PNG 8 位 RGBA"), "lit_hdr": ("96x48/lit_hdr.exr", "OpenEXR ZIP, R G B half"),
+            "depth": ("96x48/depth.exr", "OpenEXR ZIP, Y float32"),
+            "motion_vectors": ("96x48/motion_vectors.exr", "OpenEXR ZIP, R G B float32")})
+        self.assertEqual(entry["name"], "123456ab-40")
+        self.assertEqual(tier["depth"]["size"], [96, 48])
+        self.assertIn("reverse-Z", tier["depth"]["meaning"])
+        self.assertIn("OPENCV_IO_ENABLE_OPENEXR", (self.work / "out" / "README.md").read_text(encoding="utf-8"))
+        with OpenEXR.File(str(folder / tier["lit_hdr"]["file"])) as f:
+            self.assertEqual(f.header()["compression"], OpenEXR.ZIP_COMPRESSION)
+            self.assertEqual(f.channels()["RGB"].pixels.dtype, np.float16)
+        self.assertIn("motion_vectors", out)
+
+    def test_every_depth_code_survives_float32(self):
+        """All 2^24 depth codes in one 4096×4096 tier: float32 of code / (2^24 − 1) tells every code apart."""
+        depth = np.arange(1 << 24, dtype=np.uint32).reshape(4096, 4096)
+        frame = write_frame(self.work / "in" / "d", {(4096, 4096): {"depth": words(depth, bottom_first=False)}})
+        self.assertEqual(run(frame, "--out", self.work / "out", "--workers", 1)[0], 0)
+        folder, entry = exported(self.work / "out", "d")
+        rebuilt = rebuild_raw(entry["tiers"]["4096x4096"]["depth"], folder)
+        self.assertEqual(rebuilt, (frame / "4096x4096" / "depth.raw").read_bytes())
+
+    def test_lit_hdr_codes_half_cannot_hold_are_stored_as_float32(self):
+        # read_frame decodes the all-ones exponent (Inf/NaN in the spec) as 65536–130048, past half's 65504.
+        lit = np.array([[(31 << 6) | 63, (30 << 6) | 63], [15 << 6, 1]], np.uint32)
+        frame = write_frame(self.work / "in" / "f", {(2, 2): {"lit_hdr": words(lit)}})
+        self.assertEqual(run(frame, "--out", self.work / "out", "--workers", 1)[0], 0)
+        folder, entry = exported(self.work / "out", "f")
+        item = entry["tiers"]["2x2"]["lit_hdr"]
+        self.assertEqual(item["format"], "OpenEXR ZIP, R G B float32 (有 half 表示不了的值)")
+        self.assertEqual(OpenEXR.File(str(folder / item["file"])).channels()["RGB"].pixels.dtype, np.float32)
+        self.assertEqual(rebuild_raw(item, folder), (frame / "2x2" / "lit_hdr.raw").read_bytes())
+        self.assertEqual(load_frame(frame)["2x2"]["lit_hdr"][0, 0, 0], 130048.0)
+
+    def test_outputs_are_top_row_first(self):
+        w, h = 6, 4
+        top = self.rgba(w, h)
+        top[0, :, :3] = (250, 0, 0)
+        depth = np.zeros((h, w), np.uint32)
+        depth[0] = 0xFFFFFF
+        lit = np.zeros((h, w), np.uint32)
+        lit[0] = 15 << 6                                # R = 1.0 on the top row only
+        mv = np.full((h, w), (509 << 20) | (509 << 10), np.uint32)
+        mv[0] = (600 << 20) | (509 << 10) | 1023        # the top row moves right and is flagged
+        frame = write_frame(self.work / "in" / "f", {(w, h): {
+            "tonemapped": top[::-1].tobytes(), "ui": top.tobytes(), "depth": words(depth), "lit_hdr": words(lit),
+            "motion_vectors": words(mv)}})            # ui is stored top row first, the rest bottom row first
+        self.assertEqual(run(frame, "--out", self.work / "out", "--workers", 1)[0], 0)
+        tier = self.work / "out" / "f" / f"{w}x{h}"
+        for name in ("tonemapped.png", "ui.png"):
+            with Image.open(tier / name) as image:
+                np.testing.assert_array_equal(np.asarray(image)[0], top[0, :, :3], err_msg=name)
+                self.assertFalse((np.asarray(image)[1:, :, 0] == 250).all())
+        self.assertEqual(OpenEXR.File(str(tier / "depth.exr")).channels()["Y"].pixels[:, 0].tolist(), [1, 0, 0, 0])
+        lit_red = OpenEXR.File(str(tier / "lit_hdr.exr")).channels()["RGB"].pixels[:, 0, 0]
+        self.assertEqual(lit_red.tolist(), [1, 0, 0, 0])
+        moves = OpenEXR.File(str(tier / "motion_vectors.exr")).channels()["RGB"].pixels[:, 0]
+        self.assertGreater(moves[0, 0], 0)            # right is +x, as read_frame says
+        self.assertEqual(moves[:, 2].tolist(), [1, 0, 0, 0])
+        self.assertEqual(moves[1:, :2].tolist(), [[0, 0]] * 3)
+
+    def test_tar_inputs_and_parallel_workers(self):
+        version = self.work / "ds-test"
+        for i in (0, 1):
+            self.full_frame(version / f"123456ab-{40 + i}", f"123456ab-{40 + i}")
+        whole = self.work / "ds-test.tar"
+        with tarfile.open(whole, "w") as tar:
+            tar.add(version, "ds-test")
+        one = self.work / "ds-test-123456ab-41.tar"
+        with tarfile.open(one, "w") as tar:
+            tar.add(version / "123456ab-41", "ds-test-123456ab-41")
+        code, out = run(whole, one, "--out", self.work / "out", "--workers", 2)
+        self.assertEqual(code, 0, out)
+        for name, source in (("ds-test/123456ab-40", version / "123456ab-40"),
+                             ("ds-test/123456ab-41", version / "123456ab-41"),
+                             ("ds-test-123456ab-41", version / "123456ab-41")):
+            self.assert_lossless(source, *exported(self.work / "out", name))
+        gz = self.work / "ds-test.tar.gz"
+        with tarfile.open(gz, "w:gz") as tar:
+            tar.add(version, "ds-test")
+        with self.assertRaisesRegex(ExportError, "压缩过的 tar"):
+            run(gz, "--out", self.work / "out2")
+
+    def test_resume_skips_finished_frames_and_redoes_partial_ones(self):
+        for i in (0, 1):
+            self.full_frame(self.work / "in" / f"f{i}", f"123456ab-{40 + i}")
+        out = self.work / "out"
+        self.assertEqual(run(self.work / "in", "--out", out, "--workers", 2)[0], 0)
+        done = (out / "f0" / "frame.json").stat().st_mtime_ns
+        # f1 was cut off half way: its finished folder is gone and a .partial one is left.
+        (out / "f1").rename(out / ".f1.partial")
+        (out / ".f1.partial" / "frame.json").unlink()
+        code, text = run(self.work / "in", "--out", out, "--workers", 2)
+        self.assertEqual(code, 0)
+        self.assertIn("2 帧: 1 帧已经转好, 跳过; 转 1 帧", text)
+        self.assertIn("[1/1] f1", text)
+        self.assertEqual((out / "f0" / "frame.json").stat().st_mtime_ns, done)
+        self.assertFalse((out / ".f1.partial").exists())
+        self.assert_lossless(self.work / "in" / "f1", *exported(out, "f1"))
+        self.assertIn("2 帧: 2 帧已经转好, 跳过; 转 0 帧", run(self.work / "in", "--out", out)[1])
+        # Different raw data under the same frame name is not taken as already done.
+        self.full_frame(self.work / "in" / "f0", "123456ab-40")
+        with self.assertRaisesRegex(ExportError, "不是同一份 raw"):
+            run(self.work / "in", "--out", out)
+
+    def test_a_readback_that_differs_stops_the_run(self):
+        frame, _ = self.full_frame(self.work / "in" / "f")
+        real = export_compact.OpenEXR.File
+
+        def tampered(*args, **kwargs):
+            f = real(*args, **kwargs)
+            if args and isinstance(args[0], str) and args[0].endswith("depth.exr"):
+                f.channels()["Y"].pixels[0, 0] += 1e-3
+            return f
+        with patch.object(export_compact.OpenEXR, "File", side_effect=tampered):
+            with self.assertRaisesRegex(ExportError, r"f: .*depth.exr: EXR 读回来和 raw 解码的数组不一致"):
+                run(frame, "--out", self.work / "out", "--workers", 1)
+        self.assertEqual(sorted(p.name for p in (self.work / "out").iterdir()), ["README.md"])   # no half frame
+        png = Image.Image.save
+
+        def lossy(image, path, *args, **kwargs):
+            png(image.point(lambda v: v // 2 * 2) if str(path).endswith("albedo.png") else image, path, *args, **kwargs)
+        with patch.object(Image.Image, "save", lossy):
+            with self.assertRaisesRegex(ExportError, "albedo.png: PNG 读回来和 raw 解码的数组不一致"):
+                run(frame, "--out", self.work / "out", "--workers", 1)
+
+    def test_bits_with_nowhere_to_go_and_bad_downloads_stop_the_run(self):
+        depth = np.array([[0x01000005, 5]], np.uint32)          # stencil 1 on one pixel
+        frame = write_frame(self.work / "in" / "s", {(2, 1): {"depth": words(depth)}})
+        with self.assertRaisesRegex(ExportError, "s: 2x1/depth.raw: stencil 不全是 0"):
+            run(frame, "--out", self.work / "out", "--workers", 2)   # an error in a worker process stops the run too
+        mv = np.array([[(1 << 30) | (509 << 20) | (509 << 10)]], np.uint32)
+        frame = write_frame(self.work / "in" / "m", {(1, 1): {"motion_vectors": words(mv)}})
+        with self.assertRaisesRegex(ExportError, "2 位 A 分量不全是 0"):
+            run(frame, "--out", self.work / "out")
+        script = Path(export_compact.__file__)
+        done = subprocess.run([sys.executable, "-I", script, frame, "--out", self.work / "out"],
+                              capture_output=True, text=True)
+        self.assertEqual((done.returncode, done.stderr.strip()),
+                         (1, "export_compact: m: 1x1/motion_vectors.raw: 2 位 A 分量不全是 0, 输出里没地方存, 不能无损"))
+        frame, _ = self.full_frame(self.work / "in" / "c")
+        raw = frame / "64x32" / "depth.raw"
+        raw.write_bytes(b"\x01" + raw.read_bytes()[1:])
+        with self.assertRaisesRegex(ExportError, "64x32/depth.raw: sha256 和 frame.json 不一致"):
+            run(frame, "--out", self.work / "out")
+        self.assertFalse(any(p.name.endswith(".partial") for p in (self.work / "out").iterdir()))
+
+    def test_missing_openexr_says_how_to_install_it(self):
+        frame, _ = self.full_frame(self.work / "in" / "f")
+        with patch.object(export_compact, "OpenEXR", None):
+            with self.assertRaisesRegex(ExportError, "pip install -i https://mirrors.aliyun.com/pypi/simple OpenEXR"):
+                run(frame, "--out", self.work / "out")
+
+
+if __name__ == "__main__":
+    unittest.main()
