@@ -837,6 +837,9 @@ def revive(serial, step, where):
 
 
 BATCH_COOL_S = 300   # 批量里电池超过 --max-battery-c 时原地等降温的最长秒数, 等不下来就停批
+# 段间不在世界、也不是复苏页时原地等它自己回来的最长秒数: 传送/复位的读图页和「重新连接服务器」都会自己过去
+# (12-08/09 第 47、52、67 局因此停批, 手机空着); 检测、警告、协议之类的弹窗不会自己消失, 等完还在就照旧截图停批
+BATCH_WAIT_WORLD_S = 90
 
 
 def run_batch(a, dev, out, base, step, rec):
@@ -890,8 +893,21 @@ def run_batch(a, dev, out, base, step, rec):
             if dead and a.revive:
                 ok, hp, ap = revive(serial, step, f"b{i}")
                 bat["revives"] += 1
+            elif not dead:   # 读图页、重连: 什么都不点, 等它回到世界; 那一刻的画面留图
+                if shot:
+                    save_shot(shot, os.path.join(out, f"waited_b{i}.png"))
+                waited = time.monotonic()
+                while not ok and time.monotonic() - waited < BATCH_WAIT_WORLD_S:
+                    time.sleep(3)
+                    ok, hp, ap = lenient_in_world(serial)
+                if ok:
+                    bat["world_waits"] = bat.get("world_waits", 0) + 1
+                    step(f"b{i}: 不在世界, 等 {time.monotonic() - waited:.0f} 秒回来了 (截图 waited_b{i}.png), 接着采")
+                else:
+                    shot = gi_enter.raw_shot(serial)
+                    dead = bool(shot) and revive_page(shot)
         if not ok:
-            # 复苏页 (没开 --revive) 或别的画面 (弹窗、过场): 截图留给人看, 不点, 停批
+            # 复苏页 (没开 --revive) 或别的画面 (弹窗、过场, 等了 BATCH_WAIT_WORLD_S 秒还在): 截图留给人看, 不点, 停批
             if shot:
                 save_shot(shot, os.path.join(out, f"stopped_b{i}.png"))
             why = "revive_page" if dead and not a.revive else "not_in_world"
