@@ -136,6 +136,24 @@ def climbing(shot):
     return drop >= 0.55 and drop > sword
 
 
+def swimming(shot):
+    """攻击键那块既不是剑也不是「落下」: 在水里游 (12-08 e90e602c22af 的界面: 攻击键没了, 冲刺键成了游泳图标; 剑 0.00 落下 0.00,
+    站着的帧剑 0.93)。"""
+    bits = button_bits(shot)
+    sword, drop = (bin(bits & t).count("1") / max(1, bin(bits | t).count("1")) for t in (TPL_SWORD, TPL_DROP))
+    return sword < 0.3 and drop < 0.3
+
+
+def leave_water(serial, size):
+    """在游泳 (血条和小地图都在, 不是复苏页): 摇杆往回 (朝镜头) 按 5 秒游回岸上。层还画不出近处和浅水的水面, 这样的帧不能用。"""
+    shot = gi_enter.raw_shot(serial)
+    if not (shot and swimming(shot) and not revive_page(shot) and lenient_in_world(serial)[0]):
+        return False
+    with Mover(serial, "run", size, 180.0):
+        time.sleep(5)
+    return True
+
+
 def navigate_roam(serial, size, rng):
     """段间人物真的走动: 1–3 程, 每程先把镜头转到一个随机朝向, 再按住摇杆跑 3–8 s (Mover 每 3 s 在正前、左前、右前
     之间换, 撞墙会绕开), 三成的程末跳一下。走完再转镜头、调俯仰取景。返回 {"legs", "run_s", "jumps", "drops"}。
@@ -143,7 +161,7 @@ def navigate_roam(serial, size, rng):
     点「落下」再转身 180° (gi_nav 一样的做法), 取完景采帧前再看一次; 复苏页和别的画面不点。游泳不管, 下一程换个朝向;
     摔死或淹死的复苏页由批量循环处理。"""
     w_, h_ = size
-    done = {"legs": 0, "run_s": 0.0, "jumps": 0, "drops": 0}
+    done = {"legs": 0, "run_s": 0.0, "jumps": 0, "drops": 0, "swims": 0}
     for _ in range(rng.randint(1, 3)):
         cam_turn(serial, size, rng.choice((-1, 1)) * rng.uniform(0.05, 0.40))
         seconds = rng.uniform(3, 8)
@@ -155,6 +173,9 @@ def navigate_roam(serial, size, rng):
             done["drops"] += 1
             cam_turn(serial, size, 0.225)   # 约 180°: 背对墙
             continue
+        if leave_water(serial, size):
+            done["swims"] += 1
+            continue
         if rng.random() < 0.3:
             subprocess.run(["adb", "-s", serial, "shell", f"input tap {int(JUMP[0] * w_)} {int(JUMP[1] * h_)}"],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, pass_fds=lock_fds())
@@ -165,6 +186,8 @@ def navigate_roam(serial, size, rng):
     time.sleep(0.6)
     if drop_off_wall(serial, size):   # 采帧前再看一眼: 还在爬就先落下, 别让爬墙帧占多数
         done["drops"] += 1
+    if leave_water(serial, size):     # 在水里就先游回岸上
+        done["swims"] += 1
     return done
 
 

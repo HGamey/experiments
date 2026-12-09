@@ -104,6 +104,7 @@ class RoamTests(unittest.TestCase):
         with patch.object(gi_replay, "Mover"), patch.object(gi_replay, "cam_turn"), patch.object(gi_replay, "cam_pitch"), \
                 patch.object(gi_replay.time, "sleep"), patch.object(gi_replay.gi_enter, "raw_shot", return_value=(1, 1, b"")), \
                 patch.object(gi_replay, "climbing", return_value=state == "climbing"), patch.object(gi_replay, "revive_page", return_value=False), \
+                patch.object(gi_replay, "swimming", return_value=state == "swimming"), \
                 patch.object(gi_replay, "lenient_in_world", return_value=(in_world, 3, 40.0)), \
                 patch.object(gi_replay.subprocess, "run", side_effect=lambda cmd, **kw: taps.append(cmd[-1])):
             done = gi_replay.navigate_roam("serial", (2688, 1216), rng)
@@ -116,7 +117,11 @@ class RoamTests(unittest.TestCase):
         done, taps = self.roam("climbing", False)   # HUD gone: a dialog or a page, never tapped
         self.assertEqual((done["drops"], [t for t in taps if "ATTACK" in t or str(int(gi_replay.ATTACK[0] * 2688)) in t]), (0, []))
         done, _ = self.roam("normal", True)
-        self.assertEqual(done["drops"], 0)
+        self.assertEqual((done["drops"], done["swims"]), (0, 0))
+
+    def test_swimming_heads_back_to_shore(self):
+        done, taps = self.roam("swimming", True)   # after every leg, and once more before the frame is captured
+        self.assertEqual((done["swims"], done["drops"], taps), (done["legs"] + 1, 0, []))
 
 
 class ClimbingTests(unittest.TestCase):
