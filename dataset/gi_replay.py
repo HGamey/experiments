@@ -790,6 +790,15 @@ def tone_check_identical(dev, seg, raws):
     return ours in sums and sums.get(game) == sums[ours]
 
 
+def light_check(replay_dir, frame):
+    """诊断段 (拉回后): 原生档我们的光照 (l) 和游戏画完近处水面、运动矢量之后的光照 (M) 逐像素比, 返回不同的像素数和占比 (%)。"""
+    import numpy as np
+    (game,) = glob.glob(os.path.join(replay_dir, f"f{int(frame):010d}_replay_M_a0_*.raw"))
+    ours = np.fromfile(game.replace("_replay_M_a0_", "_replay_l_a0_"), "<u4")
+    n = int((ours != np.fromfile(game, "<u4")).sum())
+    return {"diff_px": n, "pct": round(100 * n / ours.size, 4)}
+
+
 def ui_present_check(dev, seg, raws, frame):
     """诊断段: 原生档按送显尺寸重画的界面 (u) 和同一帧游戏的送显在设备上比字节。"""
     session = json.loads(dev.su(f"cat {seg}/session.json"))
@@ -985,6 +994,9 @@ def run_batch(a, dev, out, base, step, rec):
     pulled = [f for f in os.listdir(sdir_out) if "_replay_" in f and f.endswith(".raw")]
     bytes_total = sum(os.path.getsize(os.path.join(sdir_out, f)) for f in pulled)
     bat.update({"captured": len(captured), "pulled_raw": len(pulled), "bytes": bytes_total, "replay_dir": sdir_out})
+    for record in (r for r in bat["frames"] if "tone_check" in r):
+        record["light_check"] = light_check(sdir_out, record["frame"])
+        step(f"{record['label']}: 诊断段, 原生档光照和游戏的光照差 {record['light_check']['diff_px']} 像素 ({record['light_check']['pct']}%)")
     try:
         bat["temps_after"] = temps(dev, "after")
     except Exception as e:
