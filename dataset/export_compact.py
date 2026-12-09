@@ -13,7 +13,8 @@
                             OpenCV 读只有 Z 通道的 EXR 会读出全 0
   motion_vectors            EXR (ZIP) R G B float32: R G 是本档像素的位移, 定义同 read_frame (上一帧位置 = 当前 − mv);
                             B 是 raw 的 B 分量 / 1023 (实拍只有 0 和 1, 1 落在角色、怪物这类会动的物体上)
-read_frame 不读、这里也不存的位: 深度的 8 位 stencil、运动矢量的 2 位 A。它们不是全 0 时报错, 不静默丢掉。
+                          运动矢量 raw 的 2 位 A 不全是 0 时 (4K 数据集里有, 只有 0 和 3), 多存一个通道 A = A / 3
+read_frame 不读、这里也不存的位: 深度的 8 位 stencil。不是全 0 时报错, 不静默丢掉。
 
 无损校验: 每个文件写出后马上读回, 和 raw 解码出的数组逐位比较, 不同就报错; raw 的字节数、sha256 也先和 frame.json 核对。
 出错时停下 (退出码 1), 已经转完的帧留着。一帧先写进 .<帧>.partial, 全部通过后再改名, 所以有 frame.json 的帧都是完整的;
@@ -64,7 +65,7 @@ README = """\
 | ui.png | 带界面的画面，8 位 RGBA，A 是 raw 的 alpha 原样 |
 | lit_hdr.exr | 光照，线性 RGB，没有 tonemap；通道 R G B，half（个别帧是 float32，见 frame.json） |
 | depth.exr | 深度，通道 Y，float32，0–1，reverse-Z：越近越大，0 是远平面（天空） |
-| motion_vectors.exr | 通道 R G B，float32。R、G 是本档像素的位移：像素 (x, y) 在上一帧的位置是 (x − R, y − G)；B 实拍只有 0 和 1，1 落在角色、怪物这类会动的物体上 |
+| motion_vectors.exr | 通道 R G B，float32。R、G 是本档像素的位移：像素 (x, y) 在上一帧的位置是 (x − R, y − G)；B 实拍只有 0 和 1，1 落在角色、怪物这类会动的物体上。raw 的 2 位 A 不全是 0 的帧（4K 数据集）多一个通道 A（0 或 1，raw 的 A / 3），frame.json 的 format 会写明 |
 
 ## Python（numpy、Pillow、`pip install OpenEXR`）
 
@@ -182,13 +183,15 @@ def depth(item, data):
 def motion_vectors(item, data):
     w, h = item["size"]
     words = np.frombuffer(data, "<u4").reshape(h, w)[::-1]   # 和 gi_mv_check.decode_mv 一样: 运动矢量的 raw 从下往上存
-    if (words >> 30).any():
-        raise ExportError(f"{item['file']}: 2 位 A 分量不全是 0, 输出里没地方存, 不能无损")
     mv = decode("motion_vectors", item, data)
-    return ({"R": mv[..., 0], "G": mv[..., 1], "B": (words & 1023).astype(np.float32) / np.float32(1023)}, np.float32,
-            ("OpenEXR ZIP, R G B float32",
-             "运动矢量。R、G: 本档像素的位移, 屏幕坐标 (x 向右, y 向下), 像素 (x, y) 在上一帧的位置是 (x − R, y − G)。"
-             "B: raw 的 10 位 B 分量 / 1023 (实拍只有 0 和 1, 1 落在角色、怪物这类会动的物体上)"))
+    channels = {"R": mv[..., 0], "G": mv[..., 1], "B": (words & 1023).astype(np.float32) / np.float32(1023)}
+    meaning = ("运动矢量。R、G: 本档像素的位移, 屏幕坐标 (x 向右, y 向下), 像素 (x, y) 在上一帧的位置是 (x − R, y − G)。"
+               "B: raw 的 10 位 B 分量 / 1023 (实拍只有 0 和 1, 1 落在角色、怪物这类会动的物体上)")
+    alpha = words >> 30
+    if alpha.any():
+        channels["A"] = alpha.astype(np.float32) / np.float32(3)
+        meaning += "。A: raw 的 2 位 A 分量 / 3 (实拍只有 0 和 1)"
+    return (channels, np.float32, (f"OpenEXR ZIP, {' '.join(channels)} float32", meaning))
 
 
 EXR_CHANNELS = {"lit_hdr": lit_hdr, "depth": depth, "motion_vectors": motion_vectors}

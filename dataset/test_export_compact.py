@@ -274,21 +274,28 @@ class ExportTests(unittest.TestCase):
         frame = write_frame(self.work / "in" / "s", {(2, 1): {"depth": words(depth)}})
         with self.assertRaisesRegex(ExportError, "s: 2x1/depth.raw: stencil 不全是 0"):
             run(frame, "--out", self.work / "out", "--workers", 2)   # an error in a worker process stops the run too
-        mv = np.array([[(1 << 30) | (509 << 20) | (509 << 10)]], np.uint32)
-        frame = write_frame(self.work / "in" / "m", {(1, 1): {"motion_vectors": words(mv)}})
-        with self.assertRaisesRegex(ExportError, "2 位 A 分量不全是 0"):
-            run(frame, "--out", self.work / "out")
         script = Path(export_compact.__file__)
-        done = subprocess.run([sys.executable, "-I", script, frame, "--out", self.work / "out"],
+        done = subprocess.run([sys.executable, "-I", script, self.work / "in" / "s", "--out", self.work / "out"],
                               capture_output=True, text=True)
         self.assertEqual((done.returncode, done.stderr.strip()),
-                         (1, "export_compact: m: 1x1/motion_vectors.raw: 2 位 A 分量不全是 0, 输出里没地方存, 不能无损"))
+                         (1, "export_compact: s: 2x1/depth.raw: stencil 不全是 0 (1 个像素), 输出里没地方存, 不能无损"))
         frame, _ = self.full_frame(self.work / "in" / "c")
         raw = frame / "64x32" / "depth.raw"
         raw.write_bytes(b"\x01" + raw.read_bytes()[1:])
         with self.assertRaisesRegex(ExportError, "64x32/depth.raw: sha256 和 frame.json 不一致"):
             run(frame, "--out", self.work / "out")
         self.assertFalse(any(p.name.endswith(".partial") for p in (self.work / "out").iterdir()))
+
+    def test_motion_vector_alpha_bits_get_their_own_channel(self):
+        mv = np.array([[(3 << 30) | (509 << 20) | (509 << 10), (509 << 20) | (509 << 10) | 1023]], np.uint32)
+        frame = write_frame(self.work / "in" / "m", {(2, 1): {"motion_vectors": words(mv)}})
+        run(frame, "--out", self.work / "out")
+        entry = json.loads((self.work / "out" / "m" / "frame.json").read_text(encoding="utf-8"))
+        self.assertEqual(entry["tiers"]["2x1"]["motion_vectors"]["format"], "OpenEXR ZIP, R G B A float32")
+        channels = OpenEXR.File(str(self.work / "out" / "m" / "2x1" / "motion_vectors.exr"),
+                                separate_channels=True).channels()
+        self.assertEqual(channels["A"].pixels.tolist(), [[1.0, 0.0]])
+        self.assertEqual(channels["B"].pixels.tolist(), [[0.0, 1.0]])
 
     def test_missing_openexr_says_how_to_install_it(self):
         frame, _ = self.full_frame(self.work / "in" / "f")
