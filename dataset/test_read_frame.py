@@ -1,5 +1,6 @@
 """read_frame.py on synthetic downloads: each format's decoding, row order, motion vector direction and units, sha256
-checks, tar inputs, the image outputs and the native self-check."""
+checks, tar inputs, the image outputs and the native self-check, and the same for frames export_compact.py converted to
+PNG / OpenEXR."""
 
 import hashlib
 import io
@@ -15,9 +16,16 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image
 
+import export_compact
+import read_frame
 from beauty_batch import ALBEDO_FMT, DEPTH_FMT, LIT_FMT, MV_FMT, TONE_FMT
 from read_frame import frames, load_frame, main
 from release_manifest import capture, save
+
+try:
+    import OpenEXR
+except ImportError:
+    OpenEXR = None
 
 FORMATS = {"tonemapped": TONE_FMT, "lit_hdr": LIT_FMT, "depth": DEPTH_FMT, "albedo": ALBEDO_FMT, "ui": TONE_FMT,
            "motion_vectors": MV_FMT}
@@ -271,6 +279,96 @@ class NativeCheckTests(unittest.TestCase):
         code, out = run(write_frame(self.work / "f", tiers), "--native")
         self.assertEqual(code, 0)
         self.assertIn("无法判定", out)
+
+
+class CompactTests(unittest.TestCase):
+    """A frame export_compact.py converted (<channel>.png / .exr) reads as the very arrays of its raw frame, and the
+    image outputs and the native self-check come out the same."""
+
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.work = Path(work.name)
+        self.rng = np.random.default_rng(11)
+
+    def raw_frame(self, channels=None):
+        """Two tiers with random pixels: alpha not all 255 (but for tonemapped), every lit code (the all-ones exponent
+        only at the top tier, so it is stored as float32 there and half below), motion vectors with B bits, and A bits
+        at the top tier only."""
+        tiers = {}
+        for w, h in ((64, 32), (96, 48)):
+            top = w == 96
+            n = np.arange(w * h, dtype=np.uint32)
+            r11 = n % (2048 if top else 1984)
+            px = self.rng.integers(0, 256, (h, w, 4), dtype=np.uint8)
+            opaque = px.copy()
+            opaque[..., 3] = 255
+            mv = ((n % 1024) << 20) | (((n * 7) % 1024) << 10) | ((n * 13) % 1024) | (((n % 4) << 30) if top else 0)
+            every = {"tonemapped": opaque.tobytes(), "albedo": px.tobytes(), "ui": px.tobytes(),
+                     "lit_hdr": (r11 | (((2047 - r11) % 1984) << 11) | ((n % 992) << 22)).astype("<u4").tobytes(),
+                     "depth": self.rng.integers(0, 1 << 24, w * h, dtype=np.uint32).astype("<u4").tobytes(),
+                     "motion_vectors": mv.astype("<u4").tobytes()}
+            tiers[w, h] = {c: every[c] for c in channels or every}
+        return write_frame(self.work / "raw", tiers)
+
+    def converted(self, raw):
+        """raw frame -> the frame export_compact writes, one process (as main does for each frame)."""
+        (job,) = export_compact.find_frames(raw)
+        export_compact.convert_frame(job, self.work / "compact")
+        return self.work / "compact" / job[0]
+
+    def assert_same_arrays(self, raw, compact):
+        want, got = load_frame(raw), load_frame(compact, check=True)
+        self.assertEqual({t: list(c) for t, c in got.items()}, {t: list(c) for t, c in want.items()})
+        for tier, channels in want.items():
+            for channel, array in channels.items():
+                back = got[tier][channel]
+                self.assertEqual((back.dtype, back.shape), (array.dtype, array.shape), f"{tier}/{channel}")
+                self.assertEqual(back.tobytes(), array.tobytes(), f"{tier}/{channel}")
+
+    def test_png_channels_read_without_openexr(self):
+        raw = self.raw_frame(("tonemapped", "albedo", "ui"))
+        compact = self.converted(raw)
+        self.assertEqual(sorted(p.name for p in (compact / "96x48").iterdir()),
+                         ["albedo.png", "tonemapped.png", "ui.png"])
+        with patch.object(read_frame, "OpenEXR", None):
+            self.assert_same_arrays(raw, compact)
+
+    @unittest.skipIf(OpenEXR is None, export_compact.NO_OPENEXR)
+    def test_every_channel_reads_as_the_raw_arrays(self):
+        raw = self.raw_frame()
+        compact = self.converted(raw)
+        entry = json.loads((compact / "frame.json").read_text(encoding="utf-8"))
+        self.assertEqual([entry["tiers"][t]["lit_hdr"]["format"] for t in ("64x32", "96x48")],
+                         ["OpenEXR ZIP, R G B half", "OpenEXR ZIP, R G B float32 (有 half 表示不了的值)"])
+        self.assertEqual([entry["tiers"][t]["motion_vectors"]["format"] for t in ("64x32", "96x48")],
+                         ["OpenEXR ZIP, R G B float32", "OpenEXR ZIP, R G B A float32"])
+        self.assert_same_arrays(raw, compact)
+        # As the platform sends a converted frame: a tar of the frame folder, frame.json naming the .png / .exr files.
+        tar = self.work / "ds-test-123456ab-40.tar"
+        with tarfile.open(tar, "w") as archive:
+            archive.add(compact, "ds-test-123456ab-40")
+        self.assert_same_arrays(raw, tar)
+        self.assertEqual(run(compact, "--check"), (0, "123456ab-40: 2 档 64x32, 96x48\n  sha256 核对通过: 12 个文件\n"))
+        self.assertEqual(run(compact)[1], run(raw)[1])
+        with patch.object(read_frame, "OpenEXR", None):
+            with self.assertRaisesRegex(ValueError, "pip install OpenEXR"):
+                load_frame(compact)
+
+    @unittest.skipIf(OpenEXR is None, export_compact.NO_OPENEXR)
+    def test_images_and_the_native_check_come_out_the_same(self):
+        raw = self.raw_frame()
+        compact = self.converted(raw)
+        self.assertEqual(run(compact, "--png", self.work / "png-compact"), run(raw, "--png", self.work / "png-raw"))
+        made = {folder: sorted(p.relative_to(self.work / folder) for p in (self.work / folder).rglob("*.png"))
+                for folder in ("png-raw", "png-compact")}
+        self.assertEqual((len(made["png-raw"]), made["png-compact"]), (12, made["png-raw"]))
+        for rel in made["png-raw"]:
+            with Image.open(self.work / "png-raw" / rel) as want, Image.open(self.work / "png-compact" / rel) as got:
+                np.testing.assert_array_equal(np.asarray(got), np.asarray(want), err_msg=str(rel))
+        native = run(raw, "--native")
+        self.assertIn("原生自检 (96x48 对 64x32 放大, 拉普拉斯方差比): albedo", native[1])
+        self.assertEqual(run(compact, "--native"), native)
 
 
 if __name__ == "__main__":

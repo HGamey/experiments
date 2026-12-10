@@ -15,9 +15,9 @@ MOTION_FULL_PX = 16   # 运动矢量预览: 折成 1080p 的位移达到这么�
 ACCOUNT_ID_BOX = {"com.miHoYo.Yuanshen": (0.845, 0.955, 0.955, 1.0)}
 
 
-def motion_png(raw, w, h):
-    """运动矢量预览: 色相是运动方向, 亮度是位移 (折成 1080p 像素, MOTION_FULL_PX 及以上最亮), 不动的地方是黑的。"""
-    v = mv_pixels(raw, w, h)
+def motion_png(v, h):
+    """运动矢量预览 (v 是 mv_pixels 给的位移, h 是档高): 色相是运动方向, 亮度是位移 (折成 1080p 像素, MOTION_FULL_PX
+    及以上最亮), 不动的地方是黑的。"""
     dx, dy = v[..., 0], v[..., 1]   # 翻正后的屏幕坐标, y 向下
     value = np.clip(np.hypot(dx, dy) * 1080 / h / MOTION_FULL_PX, 0, 1)
     hue = np.arctan2(dy, dx) / (2 * np.pi) % 1
@@ -74,8 +74,8 @@ def pictures(frame, roots, hide=None):
 
 
 def display(tiers, read, hide=None):
-    """一帧的显示图 {档: {通道: PIL 图}}。tiers 是清单里这一帧的 tiers, read(档, 通道) 返回那个 raw 的字节。
-    read_frame.py --png 也用它, 出的图和平台预览一样。"""
+    """一帧的显示图 {档: {通道: PIL 图}}。tiers 是清单里这一帧的 tiers, read(档, 通道) 返回那个 raw 的字节, 或者
+    read_frame 解出的数组 (读 export_compact 转好的 PNG / EXR 时)。read_frame.py --png 也用它, 出的图和平台预览一样。"""
     decoded = {}
     depths = {}
     for tier, members in tiers.items():
@@ -83,14 +83,19 @@ def display(tiers, read, hide=None):
         for channel, artifact in members.items():
             w, h = artifact["size"]
             data = read(tier, channel)
-            if channel == "depth":
-                depths[tier] = np.frombuffer(data, "<u4").reshape(h, w)[::-1] & 0xFFFFFF
-            elif channel == "lit_hdr":
-                decoded[tier][channel] = Image.fromarray(tonemap_png(decode_lit(data, w, h)))
+            array = isinstance(data, np.ndarray)   # 行序已是从上往下
+            if channel == "depth":   # D24 的整数值; 数组是它除以 2^24−1 的 float32, 乘回去取整就是原值
+                depths[tier] = (np.rint(data.astype(np.float64) * 0xFFFFFF).astype(np.uint32) if array
+                                else np.frombuffer(data, "<u4").reshape(h, w)[::-1] & 0xFFFFFF)
+            elif channel == "lit_hdr":   # tonemap_png 收从下往上的行序
+                lit = data[::-1].astype(np.float64) if array else decode_lit(data, w, h)
+                decoded[tier][channel] = Image.fromarray(tonemap_png(lit))
             elif channel == "motion_vectors":
-                decoded[tier][channel] = Image.fromarray(motion_png(data, w, h))
-            elif artifact.get("row_order") == "top_first":
-                decoded[tier][channel] = Image.frombytes("RGBA", (w, h), data).convert("RGB")
+                mv = data.astype(np.float64) if array else mv_pixels(data, w, h)
+                decoded[tier][channel] = Image.fromarray(motion_png(mv, h))
+            elif array or artifact.get("row_order") == "top_first":
+                decoded[tier][channel] = (Image.fromarray(data) if array
+                                          else Image.frombytes("RGBA", (w, h), data).convert("RGB"))
                 if channel == "ui" and hide:
                     x0, y0, x1, y1 = hide
                     ImageDraw.Draw(decoded[tier][channel]).rectangle(

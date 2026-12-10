@@ -189,18 +189,25 @@ def lap_var(rgb):
     return float((4 * g[1:-1, 1:-1] - g[:-2, 1:-1] - g[2:, 1:-1] - g[1:-1, :-2] - g[1:-1, 2:]).var())
 
 
+# native_ratios 比的图 (uint8 RGB): 通道 -> raw 的解码
+NATIVE_VIEWS = {"albedo": decode_rgba8, "lit_hdr": lambda raw, w, h: tonemap_png(decode_lit(raw, w, h)),
+                "tonemapped": decode_rgba8}
+
+
+def native_ratio(top, low):
+    """一个通道的原生比值: 最高档的图对最低档的图双三次放大到同尺寸的 Laplacian 方差比。"""
+    up = np.asarray(Image.fromarray(np.ascontiguousarray(low)).resize(top.shape[1::-1], Image.BICUBIC))
+    return round(lap_var(top) / max(lap_var(up), 1e-9), 2)
+
+
 def native_ratios(chans, lo, hi):
     """逐通道: 最高档对最低档双三次放大到同尺寸的 Laplacian 方差比。按档原生画的通道和物体本色同一量级 (1440 对 540 约 11–19);
     层把光照 pass 的 G-buffer 换成本档图像那一步没生效时, 光照是从游戏原生分辨率重采样的, 光照和成品只有 1–3。"""
-    decode = {"albedo": decode_rgba8, "lit_hdr": lambda raw, w, h: tonemap_png(decode_lit(raw, w, h)), "tonemapped": decode_rgba8}
     ratios = {}
-    for chan, fn in decode.items():
+    for chan, fn in NATIVE_VIEWS.items():
         paths = chans.get(chan, {})
         if lo in paths and hi in paths:
-            top = fn(open(paths[hi], "rb").read(), *hi)
-            low = np.ascontiguousarray(fn(open(paths[lo], "rb").read(), *lo))
-            up = np.asarray(Image.fromarray(low).resize(hi, Image.BICUBIC))
-            ratios[chan] = round(lap_var(top) / max(lap_var(up), 1e-9), 2)
+            ratios[chan] = native_ratio(fn(open(paths[hi], "rb").read(), *hi), fn(open(paths[lo], "rb").read(), *lo))
     return ratios
 
 
