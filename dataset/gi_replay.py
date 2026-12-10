@@ -498,6 +498,10 @@ def run_burst(a, dev, out, base, step, rec):
     bur = {"planned": a.burst, "heights": a.heights, "read": a.burst_read, "pan_frac": a.burst_pan, "pan_s": a.burst_pan_s,
            "pan_lead_s": a.burst_pan_lead, "nav_seed": a.nav_seed}
     rec["burst"] = bur
+    if a.burst_at:   # 进世界后先站着等到这一刻再开拍 (游戏里约现实 1 分钟 = 1 小时: 7–8 分钟日落, 10 分钟起夜里)
+        step(f"站着等到进世界后第 {a.burst_at:g} 秒再开拍")
+        time.sleep(max(0.0, a.burst_at - (time.monotonic() - a.entered_at)))
+        bur["at_s"] = round(time.monotonic() - a.entered_at, 1)
     battery = ab.batt_temp_c(dev)
     if battery is None or battery > a.max_battery_c:
         step(f"电池 {battery} °C，超过 {a.max_battery_c:g} °C，等降温 (最多 {BATCH_COOL_S} 秒)")
@@ -1110,6 +1114,7 @@ def main():
                     help="--burst-roam 每 N 程截一次图看爬墙和复苏页 (截图时游戏卡约 1 s; 0 = 不截图: 每程 2–4 s, 跑完盲按攻击/落下)")
     ap.add_argument("--burst-pan-lead", type=float, default=1.5, help="开始拖镜头后等多少秒再开始连拍")
     ap.add_argument("--burst-pre-run", type=float, default=0, metavar="秒", help="开拍前按住摇杆往 --burst-pre-angle 跑多少秒")
+    ap.add_argument("--burst-at", type=float, default=0, metavar="秒", help="进世界后站着等到第几秒再开拍 (按游戏时间采黄昏、夜里)")
     ap.add_argument("--burst-pre-angle", type=float, default=180, metavar="度", help="开拍前跑的方向, 相对镜头朝向 (0 = 往前, 180 = 背对镜头)")
     ap.add_argument("--sessions", type=int, default=0, help="单帧/会话 × N: 每次冷启动游戏→进世界→采前导航→抓 1 帧→强停 (规避多段 stall, 用已验证单帧路径)")
     ap.add_argument("--pre-nav", type=int, default=0, help="采前导航步数 (每步=净转镜头+偶尔短前冲, 变机位做跨帧覆盖)")
@@ -1252,6 +1257,7 @@ def main():
                                               fail_png=os.path.join(out, "enter_fail.png"),
                                               door_png=os.path.join(out, "door.png"))
         rec["enter"] = {"ok": ok, "seconds": secs, "taps": taps}
+        a.entered_at = time.monotonic()   # 进世界的时刻: --burst-at 从这里算
         if cancelled.is_set():
             raise _BatchDone(130)
         if a.human_play:
