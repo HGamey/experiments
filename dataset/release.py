@@ -241,6 +241,9 @@ def main():
     )
     m.add_argument("--workers", type=int, default=1, help="逐帧核对和 QC 的进程数（长连拍上千帧时用）")
     m.add_argument(
+        "--exclude", type=Path, help='不收的帧：JSON {"<作业>:<帧号>": "原因"}，原因写进 release-qc.json'
+    )
+    m.add_argument(
         "--dedupe",
         type=float,
         help="原神批量去掉近乎重复的机位：最低档成品色半分辨率的平均差（0–255）小于这个值就只留最早的一帧，旧版用 16",

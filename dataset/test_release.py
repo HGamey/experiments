@@ -119,12 +119,20 @@ class ReleaseTests(unittest.TestCase):
         out = self.work / "publish/dataset-manifest.json"
         with patch("release_manifest.beauty.qc_frame", side_effect=lambda *args: (True, {"reasons": []}, {})):
             make_manifest(SimpleNamespace(template=template, job=[str(root)], scene=None, include_rejected=False,
-                                          workers=1, out=out, render_description=None, dedupe=16))
+                                          workers=1, out=out, render_description=None, dedupe=16, exclude=None))
         self.assertEqual([f["frame"] for f in read(out)["frames"]], [40, 42])
         qc = read(out.parent / "release-qc.json")
         self.assertEqual(qc["kept"], 2)
         self.assertEqual([(d["frame"], d["keep"]) for d in qc["frames"]], [(40, True), (41, False), (42, True)])
         self.assertEqual(qc["frames"][1]["reasons"], ["near_duplicate of 123456abcdef f40: mean diff 3.0 < 16"])
+        # An excluded frame leaves before dedupe, so the near-identical view after it is kept instead.
+        exclude = self.work / "exclude.json"
+        save(exclude, {"123456abcdef:40": "known bad"})
+        with patch("release_manifest.beauty.qc_frame", side_effect=lambda *args: (True, {"reasons": []}, {})):
+            make_manifest(SimpleNamespace(template=template, job=[str(root)], scene=None, include_rejected=False,
+                                          workers=1, out=out, render_description=None, dedupe=16, exclude=exclude))
+        self.assertEqual([f["frame"] for f in read(out)["frames"]], [41, 42])
+        self.assertEqual(read(out.parent / "release-qc.json")["frames"][0]["reasons"], ["excluded: known bad"])
 
     def test_genshin_tone_check_segment_keeps_requested_tiers_and_is_rejected(self):
         root = self.work / "123456abcdef"

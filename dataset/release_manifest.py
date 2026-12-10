@@ -292,6 +292,12 @@ def make_manifest(args):
             renderers[job] = render
         if clock:
             clocks.append(clock)
+    excluded = read(args.exclude) if args.exclude else {}   # {"<作业>:<帧号>": 原因}: 帧本身过了 QC, 但已知有问题、登记时不收
+    for item, key in [(f["qc"], f"{f['job']}:{int(f['frame'])}") for f in frames] + [(d, f"{d['job']}:{int(d['frame'])}") for d in qc]:
+        if key in excluded:
+            item["keep"] = False
+            item["reasons"] = [*item["reasons"], f"excluded: {excluded[key]}"]
+    frames = [f for f in frames if f["qc"]["keep"] or args.include_rejected]
     if args.dedupe:
         dropped = near_duplicates([f for f in frames if f["qc"]["keep"]], roots, args.dedupe)
         for item, key in [(f["qc"], (f["job"], f["frame"])) for f in frames] + [(d, (d["job"], d["frame"])) for d in qc]:
