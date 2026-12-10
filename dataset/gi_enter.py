@@ -48,16 +48,22 @@ HP_POINTS_WIDE = [(x, 0.918) for x in (0.405, 0.41, 0.415, 0.42, 0.422, 0.424, 0
 
 
 def arrow_px(shot):
-    """小地图圆心附近饱和纯青 (角色箭头) 的像素数, 按全分辨率折算。"""
+    """小地图圆心附近饱和纯青 (角色箭头) 的像素数, 按全分辨率折算。
+    箭头是一小块孤立的青色, 外面一圈 (到 2 倍半径) 是地图; 夜间门口的青色云飘到这里时外圈也是青的, 那就不是箭头, 记 0
+    (12-10 实测: 世界里箭头 400–520、外圈 ≤17; 门口云框内 189–1920、外圈 824–4341)。"""
     w, h, _ = shot
     W, H = max(w, h), min(w, h)
     cx, cy, ra = MINIMAP_C[0] * W, MINIMAP_C[1] * H, 0.03 * H
-    step, n = max(1, int(H / 540)), 0
-    for y in range(int(cy - ra), int(cy + ra), step):
-        for x in range(int(cx - ra), int(cx + ra), step):
+    step, n, ring = max(1, int(H / 540)), 0, 0
+    for y in range(int(cy - 2 * ra), int(cy + 2 * ra), step):
+        for x in range(int(cx - 2 * ra), int(cx + 2 * ra), step):
             r, g, b = pixel(shot, x / (W - 1), y / (H - 1))
-            n += r < 80 and g > 180 and b > 225
-    return n * step * step
+            if r < 80 and g > 180 and b > 225:
+                if abs(x - cx) < ra and abs(y - cy) < ra:
+                    n += 1
+                else:
+                    ring += 1
+    return 0 if ring * 4 > n else n * step * step
 
 
 def in_world(shot):
