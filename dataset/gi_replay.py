@@ -509,6 +509,11 @@ def run_burst(a, dev, out, base, step, rec):
     if a.nav_seed:   # 换个机位 (每局都从同一个出生点开始)
         navigate_varied(a.serial, LAND, random.Random(a.nav_seed), a.nav_run_prob)
         time.sleep(1.5)
+    if a.burst_pre_run:   # 开拍前先往一个方向跑一段 (例: 180° 背对镜头跑开, 从水边跑到离水远的沙地, 镜头仍朝海)
+        with Mover(a.serial, "run", LAND, a.burst_pre_angle):
+            time.sleep(a.burst_pre_run)
+        time.sleep(1.0)
+        bur["pre_run"] = {"s": a.burst_pre_run, "angle": a.burst_pre_angle}
     pid = dev.shell(f"pidof {a.pkg}").strip()
     label = "burst"
     seg = f"{base}/{label}"
@@ -1104,6 +1109,8 @@ def main():
     ap.add_argument("--burst-roam-look", type=int, default=1, metavar="N",
                     help="--burst-roam 每 N 程截一次图看爬墙和复苏页 (截图时游戏卡约 1 s; 0 = 不截图: 每程 2–4 s, 跑完盲按攻击/落下)")
     ap.add_argument("--burst-pan-lead", type=float, default=1.5, help="开始拖镜头后等多少秒再开始连拍")
+    ap.add_argument("--burst-pre-run", type=float, default=0, metavar="秒", help="开拍前按住摇杆往 --burst-pre-angle 跑多少秒")
+    ap.add_argument("--burst-pre-angle", type=float, default=180, metavar="度", help="开拍前跑的方向, 相对镜头朝向 (0 = 往前, 180 = 背对镜头)")
     ap.add_argument("--sessions", type=int, default=0, help="单帧/会话 × N: 每次冷启动游戏→进世界→采前导航→抓 1 帧→强停 (规避多段 stall, 用已验证单帧路径)")
     ap.add_argument("--pre-nav", type=int, default=0, help="采前导航步数 (每步=净转镜头+偶尔短前冲, 变机位做跨帧覆盖)")
     ap.add_argument("--nav-seed", type=int, default=0, help="采前导航的随机种子基数 (不同会话给不同机位); 批量时非 0 = 段间按此种子随机变机位")
