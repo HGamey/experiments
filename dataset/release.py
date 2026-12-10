@@ -34,6 +34,22 @@ g_a1/g_a3 对应成品、光照、本色、深度。后者把逐帧图像 QC 与
 unreplayed、native_history、tone_check、rebind 保存在 release-qc.json，默认只收通过帧。
 预览保留同位置原像素细节和整幅原尺寸 PNG。HDR 用固定 Reinhard+sRGB，深度用该帧
 1080 档（缺失时取最接近档）的非零 1–99.5 百分位对比度。训练原件仍由清单指向 raw。
+
+无损压缩版：已登记版本的 raw 用 export_compact.py 转成 PNG / OpenEXR，放在中心的数据集存档目录
+（hgamey node_service 的 --dataset-archive）下的 frames/<帧>/ 后，可以删掉 raw，另登记一版指向转好的文件。
+帧名和平台下载里的一样（<作业前 8 位>-<帧号>）。compact-manifest 逐帧读 <存档目录>/frames/<帧>/frame.json，
+清单里每个文件换成 archive:frames/<帧>/<文件>，记转好的文件的字节数、sha256、格式、数值含义，原 raw 的
+格式、字节数、sha256、位置留在 raw 里；某帧没转、或记的原 raw sha256 和旧清单不同就报错。
+--add-frames 追加旧清单里没有的已转帧（条目取自其 frame.json）。预览和 release-qc.json 沿用旧版索引作业的，
+不重新生成：把旧索引作业的 dataset-manifest.json、previews.json、release-qc.json 下载到 old/，然后
+  python3 dataset/release.py compact-manifest --old old/dataset-manifest.json --root 存档目录 \
+      --out work/compact/dataset-manifest.json
+它打印清单的发布命令（work/compact 里只放这个清单）。发布成功后，模板沿用旧版的（版本名不变，换一个
+result_id，可加 "supersedes": "旧 result_id"）：
+  python3 dataset/release.py result --template template.json --hgamey ../hgamey \
+      --manifest work/compact/dataset-manifest.json --publish-job 新清单作业 \
+      --previews-job 旧索引作业 --previews-dir old --out work/result.json
+登记里 dataset-manifest 指向新清单作业，previews、release-qc 指向旧索引作业；追加的帧没有预览。
 """
 
 import argparse
@@ -43,6 +59,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 from release_manifest import make_manifest, read, save
@@ -183,16 +200,25 @@ def result(args):
     for source in sources:
         if source.get("kind") == "job_output" and source.get("job_id") == "@publish":
             source["job_id"] = args.publish_job
-    preview = read(args.manifest.parent / "previews.json")
-    if [(f["job"], f["frame"]) for f in doc["frames"]] != [
-        (f["job"], f["frame"]) for f in preview["frames"]
-    ] or (doc["dataset"], doc["version"]) != (preview["dataset"], preview["version"]):
+    index = args.previews_dir or args.manifest.parent
+    preview = read(index / "previews.json")
+    listed = [(f["job"], f["frame"]) for f in doc["frames"]]
+    shown = [(f["job"], f["frame"]) for f in preview["frames"]]
+    # Reused previews may leave out frames the new version added.
+    if (shown != listed if args.previews_job is None else not set(shown) <= set(listed)) or (
+        doc["dataset"],
+        doc["version"],
+    ) != (preview["dataset"], preview["version"]):
         raise ValueError("preview index and manifest describe different datasets or frames")
-    required = {"dataset-manifest": args.manifest.name, "previews": "previews.json"}
-    if (args.manifest.parent / "release-qc.json").exists():
-        required["release-qc"] = "release-qc.json"
-    for name, path in required.items():
-        source = {"name": name, "kind": "job_output", "job_id": args.publish_job, "path": path}
+    previews_job = args.previews_job or args.publish_job
+    required = {
+        "dataset-manifest": (args.publish_job, args.manifest.name),
+        "previews": (previews_job, "previews.json"),
+    }
+    if (index / "release-qc.json").exists():
+        required["release-qc"] = (previews_job, "release-qc.json")
+    for name, (job, path) in required.items():
+        source = {"name": name, "kind": "job_output", "job_id": job, "path": path}
         existing = next((i for i, s in enumerate(sources) if s["name"] == name), None)
         if existing is None:
             sources.append(source)
@@ -207,6 +233,78 @@ def result(args):
     manifest(template)
     save(args.out, template)
     print(shlex.join([PF_NODE, "results", "register", str(args.out)]))
+
+
+def frame_name(entry, number):
+    """The frame's name on the platform (hgamey dataset_download): <job[:8]>-<frame>, or frame-<n> without them."""
+    job, frame = entry.get("job"), entry.get("frame")
+    if isinstance(job, str) and frame is not None:
+        return f"{job[:8]}-{re.sub(r'[^A-Za-z0-9_.-]', '_', str(frame))[:64]}"
+    return f"frame-{number:04d}"
+
+
+def compact_tiers(folder, root):
+    """A compact frame directory (export_compact.py) -> its frame.json and its files as manifest tiers, each with an
+    archive: path relative to the archive root."""
+    meta = read(folder / "frame.json")
+    at = folder.resolve().relative_to(root)
+    tiers = {}
+    for tier, members in meta["tiers"].items():
+        for channel, item in members.items():
+            size = (folder / item["file"]).stat().st_size
+            if size != item["bytes"]:
+                raise ValueError(f"{folder / item['file']}: {size} bytes, frame.json says {item['bytes']}")
+            tiers.setdefault(tier, {})[channel] = {
+                "path": f"archive:{(at / item['file']).as_posix()}",
+                **{k: item[k] for k in ("bytes", "sha256", "format", "size", "row_order", "meaning", "raw")},
+            }
+    return meta, tiers
+
+
+def compact_manifest(args):
+    doc = read(args.old)
+    root = args.root.resolve()
+    frames = []
+    for number, entry in enumerate(doc["frames"], 1):
+        name = frame_name(entry, number)
+        folder = root / "frames" / name
+        if not (folder / "frame.json").is_file():
+            raise ValueError(f"{name}: not converted, no {folder / 'frame.json'}")
+        _, tiers = compact_tiers(folder, root)
+        old = {(t, c): item["sha256"] for t, members in entry["tiers"].items() for c, item in members.items()}
+        new = {(t, c): item["raw"].get("sha256") for t, members in tiers.items() for c, item in members.items()}
+        if new != old:
+            differ = sorted(f"{t}/{c}" for t, c in old.keys() | new.keys() if old.get((t, c)) != new.get((t, c)))
+            raise ValueError(f"{name}: converted from other raw files than the old manifest's ({', '.join(differ)})")
+        frames.append({**entry, "tiers": tiers})
+    for folder in args.add_frames:
+        meta, tiers = compact_tiers(folder, root)
+        # dataset and name come from the platform download, export from export_compact: not manifest entry fields.
+        entry = {k: v for k, v in meta.items() if k not in ("dataset", "name", "export", "tiers")}
+        frames.append({**entry, "tiers": tiers})
+    twice = [name for name, n in Counter(frame_name(f, i) for i, f in enumerate(frames, 1)).items() if n > 1]
+    if twice:
+        raise ValueError(f"two frames would be named {', '.join(twice)}")
+    counts = Counter(f["scene"] for f in frames)
+    doc.update(
+        frames=frames,
+        jobs=list(dict.fromkeys(f["job"] for f in frames)),
+        scenes=list(counts),
+        scene_frame_counts=counts,
+        size_bytes=sum(a["bytes"] for f in frames for t in f["tiers"].values() for a in t.values()),
+        compact={
+            "by": "HGamey/experiments dataset/export_compact.py",
+            "formats": "PNG / OpenEXR",
+            "lossless": "每个文件由 raw 无损转换，读回后和 raw 解码的数组逐位相同",
+            "row_order": "top_first",
+            "raw_size_bytes": doc["size_bytes"],
+            "files": "frames 里每个文件记转换后的格式、数值含义、字节数和 sha256，"
+            "原 raw 的格式、字节数、sha256、位置记在 raw 里",
+        },
+    )
+    save(args.out, doc)
+    print(f"{args.out}: {len(frames)} frames, {doc['size_bytes']} bytes, raw {doc['compact']['raw_size_bytes']}")
+    print(publish_command(args.out.parent))
 
 
 def job_id(value):
@@ -288,10 +386,26 @@ def main():
     )
     r.add_argument("--publish-job", type=job_id, required=True, help="包含清单和 previews.json 的索引作业号")
     r.add_argument(
+        "--previews-job",
+        type=job_id,
+        help="previews.json 和 release-qc.json 沿用这个已发布的索引作业（旧版本的），不用 --publish-job 的",
+    )
+    r.add_argument(
+        "--previews-dir", type=Path, help="previews.json、release-qc.json 的本地副本所在目录，缺省为清单所在目录"
+    )
+    r.add_argument(
         "--hgamey", type=Path, required=True, help="HGamey/hgamey 检出目录，使用其中的官方 manifest()"
     )
     r.add_argument("--out", type=Path, required=True, help="输出 result.json，放在发布目录外")
     r.set_defaults(run=result)
+    c = sub.add_parser("compact-manifest", help="已登记版本的帧转成 PNG / OpenEXR 存档后，生成指向存档的清单")
+    c.add_argument("--old", type=Path, required=True, help="旧版本（raw）的 dataset-manifest.json")
+    c.add_argument("--root", type=Path, required=True, help="数据集存档目录，帧在其下的 frames/<帧>/")
+    c.add_argument(
+        "--add-frames", type=Path, nargs="+", default=[], help="追加旧清单里没有的已转帧目录，须在存档目录下"
+    )
+    c.add_argument("--out", type=Path, required=True, help="输出清单，放在只发布它的独立目录里")
+    c.set_defaults(run=compact_manifest)
     args = parser.parse_args()
     try:
         args.run(args)

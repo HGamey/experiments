@@ -1,14 +1,24 @@
-"""File-only regression cases for burst timing, beauty batch misses and partitioned previews."""
+"""File-only regression cases for burst timing, beauty batch misses, partitioned previews and the manifest of a
+version kept as lossless compact files."""
 
 import csv
+import hashlib
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from release import link, plan
+import numpy as np
+
+import export_compact
+from export_compact import convert_frame, find_frames
+from release import compact_manifest, link, plan, result
 from release_manifest import burst_times, capture, make_manifest, read, save
+from test_read_frame import write_frame
+
+JOB, OLD_INDEX, NEW_INDEX = "123456abcdef", "0123456789ab", "ba9876543210"
 
 
 class ReleaseTests(unittest.TestCase):
@@ -318,6 +328,138 @@ class ReleaseTests(unittest.TestCase):
             _, job, rel = entry.split(":", 2)
             part = stage / f"part-{jobs.index(job) + 1:04d}"
             self.assertEqual((part / rel).read_bytes(), (source / rel).read_bytes())
+
+
+
+class CompactReleaseTests(unittest.TestCase):
+    """compact-manifest on frames that export_compact.py converted from synthetic downloads, and result reusing the
+    old version's previews. PNG channels need no OpenEXR; the depth case is skipped without it."""
+
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.work = Path(work.name)
+        self.root, self.old = self.work / "archive", self.work / "old" / "dataset-manifest.json"
+        self.out = self.work / "compact" / "dataset-manifest.json"
+
+    def download(self, frame, channels=("tonemapped", "albedo")):
+        """One frame as the platform's download gives it (frame.json: the manifest entry with its dataset and name), at
+        two tiers -> its entry in the old (raw) manifest."""
+        rng = np.random.default_rng(frame)
+        tiers = {(w, h): {c: (rng.integers(0, 1 << 24, w * h, dtype=np.uint32).astype("<u4") if c == "depth"
+                              else rng.integers(0, 256, w * h * 4, dtype=np.uint8)).tobytes() for c in channels}
+                 for w, h in ((8, 4), (16, 8))}
+        folder = write_frame(self.work / "download" / f"{JOB[:8]}-{frame}", tiers, f"{JOB[:8]}-{frame}")
+        meta = read(folder / "frame.json")
+        meta.update(frame=frame, scene="meadow", qc={"keep": True, "reasons": []})
+        save(folder / "frame.json", meta)
+        return {**{k: v for k, v in meta.items() if k not in ("dataset", "name")},
+                "tiers": {t: {c: {k: v for k, v in item.items() if k != "file"} for c, item in members.items()}
+                          for t, members in meta["tiers"].items()}}
+
+    def convert(self, frame):
+        for job in find_frames(self.work / "download" / f"{JOB[:8]}-{frame}"):
+            convert_frame(job, self.root / "frames")
+
+    def old_version(self, entries):
+        save(self.old, {"schema": "hgamey/dataset-manifest@1", "dataset": "ds", "version": "v1", "game_id": "example.game",
+                        "pairing": "real", "scenes": ["meadow"], "scene_frame_counts": {"meadow": len(entries)},
+                        "jobs": [JOB], "tiers": {"8x4": [8, 4], "16x8": [16, 8]}, "limitations": ["synthetic"],
+                        "render": {"raw_layout": "4 bytes per pixel"}, "frames": entries,
+                        "size_bytes": sum(a["bytes"] for f in entries for t in f["tiers"].values() for a in t.values())})
+
+    def compact(self, *add):
+        with patch("release.publish_command", return_value="publish"):
+            compact_manifest(SimpleNamespace(old=self.old, root=self.root, add_frames=list(add), out=self.out))
+        return read(self.out)
+
+    def test_every_file_points_at_its_compact_copy_in_the_archive(self):
+        entries = [self.download(40), self.download(41)]
+        self.old_version(entries)
+        for frame in (40, 41):
+            self.convert(frame)
+        doc, old = self.compact(), read(self.old)
+        self.assertEqual({k: v for k, v in doc.items() if k not in ("frames", "size_bytes", "compact")},
+                         {k: v for k, v in old.items() if k not in ("frames", "size_bytes")}, "top-level fields kept")
+        self.assertEqual(doc["compact"]["raw_size_bytes"], old["size_bytes"])
+        total = 0
+        for before, after in zip(entries, doc["frames"]):
+            self.assertEqual({k: v for k, v in after.items() if k != "tiers"}, {k: v for k, v in before.items() if k != "tiers"})
+            for tier, members in before["tiers"].items():
+                for channel, raw in members.items():
+                    item = after["tiers"][tier][channel]
+                    self.assertEqual(item["path"], f"archive:frames/{JOB[:8]}-{before['frame']}/{tier}/{channel}.png")
+                    body = (self.root / item["path"].removeprefix("archive:")).read_bytes()
+                    self.assertEqual((item["bytes"], item["sha256"]), (len(body), hashlib.sha256(body).hexdigest()))
+                    self.assertEqual((item["size"], item["row_order"]), (raw["size"], "top_first"))
+                    self.assertEqual((item["raw"]["sha256"], item["raw"]["bytes"], item["raw"]["path"]),
+                                     (raw["sha256"], raw["bytes"], raw["path"]))
+                    self.assertTrue(item["format"].startswith("PNG") and item["meaning"])
+                    total += len(body)
+        self.assertEqual(doc["size_bytes"], total)
+
+    def test_a_frame_not_converted_or_from_other_raw_files_stops_it(self):
+        entries = [self.download(40), self.download(41)]
+        self.old_version(entries)
+        self.convert(40)
+        with self.assertRaisesRegex(ValueError, f"{JOB[:8]}-41: not converted"):
+            self.compact()
+        self.convert(41)
+        entries[1]["tiers"]["16x8"]["albedo"]["sha256"] = "0" * 64
+        self.old_version(entries)
+        with self.assertRaisesRegex(ValueError, f"{JOB[:8]}-41: converted from other raw files .*\\(16x8/albedo\\)"):
+            self.compact()
+        self.assertFalse(self.out.exists())
+
+    def test_added_frames_come_from_their_frame_json(self):
+        self.old_version([self.download(40)])
+        self.download(42)
+        for frame in (40, 42):
+            self.convert(frame)
+        doc = self.compact(self.root / "frames" / f"{JOB[:8]}-42")
+        added = doc["frames"][1]
+        self.assertEqual({k: v for k, v in added.items() if k != "tiers"},
+                         {"job": JOB, "frame": 42, "scene": "meadow", "qc": {"keep": True, "reasons": []}})
+        self.assertEqual((doc["jobs"], doc["scene_frame_counts"]), ([JOB], {"meadow": 2}))
+        self.assertEqual(added["tiers"]["8x4"]["tonemapped"]["path"], f"archive:frames/{JOB[:8]}-42/8x4/tonemapped.png")
+        with self.assertRaisesRegex(ValueError, f"two frames would be named {JOB[:8]}-40"):
+            self.compact(self.root / "frames" / f"{JOB[:8]}-40")
+
+    @unittest.skipIf(export_compact.OpenEXR is None, export_compact.NO_OPENEXR)
+    def test_exr_channels_keep_their_extension(self):
+        self.old_version([self.download(40, ("tonemapped", "depth"))])
+        self.convert(40)
+        depth = self.compact()["frames"][0]["tiers"]["16x8"]["depth"]
+        self.assertEqual((depth["path"], depth["format"]), (f"archive:frames/{JOB[:8]}-40/16x8/depth.exr", "OpenEXR ZIP, Y float32"))
+
+    def test_result_reuses_the_old_index_for_previews_and_release_qc(self):
+        self.old_version([self.download(40), self.download(41)])
+        self.download(42)
+        for frame in (40, 41, 42):
+            self.convert(frame)
+        save(self.old.parent / "previews.json", {"dataset": "ds", "version": "v1", "files": [],
+                                                 "frames": [{"job": JOB, "frame": f, "key": f"{JOB[:8]}-{f}"} for f in (40, 41)]})
+        save(self.old.parent / "release-qc.json", {"frames": [], "kept": 2})
+        doc = self.compact(self.root / "frames" / f"{JOB[:8]}-42")
+        template = self.work / "template.json"
+        save(template, {"result_id": "ds-v1-compact", "title": "ds", "labels": {"game_id": "example.game"},
+                        "dataset": {"name": "ds", "version": "v1"}, "limitations": ["synthetic"]})
+        hgamey = self.work / "hgamey"
+        (hgamey / "harness-ops/node").mkdir(parents=True)
+        (hgamey / "harness-ops/node/node_results.py").touch()
+        args = SimpleNamespace(template=template, manifest=self.out, publish_job=NEW_INDEX, previews_job=OLD_INDEX,
+                               previews_dir=self.old.parent, hgamey=hgamey, out=self.work / "result.json")
+        with patch.dict(sys.modules, {"node_results": SimpleNamespace(manifest=lambda value: value)}), \
+                patch.object(sys, "path", list(sys.path)):
+            result(args)
+            registered = read(args.out)
+            self.assertEqual({s["name"]: (s["job_id"], s["path"]) for s in registered["sources"]},
+                             {"dataset-manifest": (NEW_INDEX, "dataset-manifest.json"),
+                              "previews": (OLD_INDEX, "previews.json"), "release-qc": (OLD_INDEX, "release-qc.json")})
+            self.assertEqual((registered["dataset"]["frames"], registered["dataset"]["size_bytes"]), (3, doc["size_bytes"]))
+            args.previews_job = None
+            with self.assertRaisesRegex(ValueError, "different datasets or frames"):
+                result(args)
 
 
 if __name__ == "__main__":
