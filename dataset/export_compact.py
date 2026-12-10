@@ -69,6 +69,8 @@ README = """\
 
 ## Python（numpy、Pillow、`pip install OpenEXR`）
 
+`dataset/read_frame.py` 也能直接读这里的帧（`load_frame("<帧目录>")`，或命令行），数组和读 raw 时的完全相同。
+
 ```python
 rgb   = np.asarray(Image.open("2388x1080/tonemapped.png"))                       # (H, W, 3|4) uint8
 depth = OpenEXR.File("2388x1080/depth.exr").channels()["Y"].pixels               # (H, W) float32

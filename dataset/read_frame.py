@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""把平台「数据集」页下载的帧读成数组或图片 (要 numpy 和 Pillow)。
+"""把平台「数据集」页下载的帧读成数组或图片 (要 numpy 和 Pillow; 读 .exr 还要 OpenEXR)。
 
     python3 -I dataset/read_frame.py <帧目录或 tar> [--png 目录] [--npy 目录] [--check] [--native]
 
 输入可以是「下载这一帧」得到的 tar 或解开后的目录 (frame.json 加 <W>x<H>/<通道>.raw), 也可以是「下载全部」的整版
 tar 或解开后的目录 (每帧一个子目录), 逐帧处理。不带选项时打印每档每个通道的数组形状和取值范围。
-  --check   逐个文件核对字节数和 sha256 是否和 frame.json 一致, 不一致时报错, 退出码 1
+无损压缩版 (export_compact.py 的输出, 或平台上无损压缩版数据集的下载) 里的文件是 <通道>.png / .exr, 也照样读:
+得到的数组和读原 raw 的逐位相同 (export_compact 写出时核对过), 下面的选项也都一样用。
+  --check   逐个文件核对字节数和 sha256 是否和 frame.json 一致, 不一致时报错, 退出码 1 (无损压缩版核对的是转好的文件)
   --png     出可看的图 <目录>/<帧名>/<档>.<通道>.png, 和平台预览是同一套变换 (release_images.display):
             光照 HDR 做 x/(1+x) 再转 sRGB; 深度按接近 1080 那档的 1%–99.5% 分位拉伸; 运动矢量的色相是方向,
             亮度是位移 (折成 1080p 16 像素及以上最亮)
@@ -36,10 +38,16 @@ from pathlib import Path, PurePosixPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import numpy as np  # noqa: E402
-from beauty_batch import (NATIVE_SHARE, decode_depth, decode_lit, decode_rgba8, native_ratios,  # noqa: E402
-                          native_shortfall, sha256_of)
+from beauty_batch import (NATIVE_SHARE, NATIVE_VIEWS, decode_depth, decode_lit, decode_rgba8,  # noqa: E402
+                          native_ratio, native_shortfall, sha256_of, tonemap_png)
 from gi_mv_check import mv_pixels  # noqa: E402
+from PIL import Image  # noqa: E402
 from release_images import display  # noqa: E402
+
+try:
+    import OpenEXR
+except ImportError:
+    OpenEXR = None
 
 # 每个通道的 raw 格式 (frame.json 的 format 以它开头), 每像素 4 字节
 FORMATS = {"tonemapped": "R8G8B8A8_", "albedo": "R8G8B8A8_", "ui": "R8G8B8A8_", "lit_hdr": "B10G11R11_UFLOAT",
@@ -63,6 +71,31 @@ def decode(channel, item, data):
     if item.get("row_order") == "top_first":
         return np.frombuffer(data, np.uint8).reshape(h, w, 4)[..., :3].copy()
     return decode_rgba8(data, w, h)
+
+
+def compact(item):
+    """frame.json 里的这个文件是 export_compact 转好的 PNG / EXR, 不是 raw。"""
+    return PurePosixPath(item["file"]).suffix in (".png", ".exr")
+
+
+def read_file(channel, item, path):
+    """frame.json 里的一个文件 -> 数组 (见模块说明)。raw 用 decode; 转好的 PNG / EXR 直接读, 得到的数组和 decode 读原 raw
+    的逐位相同: PNG 是 RGB(A) 字节, 去掉 alpha; EXR 的深度是 Y, 光照是 R G B (half 换成 float32), 运动矢量是 R G
+    (B、A 是 raw 里 decode 不读的分量)。"""
+    suffix = PurePosixPath(item["file"]).suffix
+    if suffix == ".png":
+        with Image.open(path) as image:
+            return np.asarray(image)[..., :3].copy()
+    if suffix != ".exr":
+        return decode(channel, item, Path(path).read_bytes())
+    if OpenEXR is None:
+        raise ValueError("缺少 Python 包 OpenEXR, 读不了 .exr。先装: pip install OpenEXR "
+                         "(国内可用镜像: pip install -i https://mirrors.aliyun.com/pypi/simple OpenEXR)")
+    with OpenEXR.File(str(path), separate_channels=True) as f:
+        pixels = {name: c.pixels for name, c in f.channels().items()}
+    if channel == "depth":
+        return pixels["Y"].astype(np.float32)
+    return np.dstack([pixels[c] for c in ("RGB" if channel == "lit_hdr" else "RG")]).astype(np.float32)
 
 
 def _relative(file):
@@ -150,7 +183,7 @@ def read_tiers(meta, locate, check=False):
         problems = verify(meta, locate)
         if problems:
             raise ValueError(f"{meta.get('name', '?')}: " + "; ".join(problems))
-    return {tier: {channel: decode(channel, item, locate(item["file"]).read_bytes()) for channel, item in members.items()}
+    return {tier: {channel: read_file(channel, item, locate(item["file"])) for channel, item in members.items()}
             for tier, members in meta["tiers"].items()}
 
 
@@ -168,7 +201,7 @@ def load_frame(path, check=False):
 
 
 def native_report(meta, locate):
-    """原生自检, 和平台质检同一个函数、同一条合格线 (beauty_batch.native_ratios / native_shortfall):
+    """原生自检, 和平台质检同一个比值、同一条合格线 (beauty_batch.native_ratios 用的 native_ratio / native_shortfall):
     每个通道把最低档双三次放大到最高档的尺寸, 算最高档的拉普拉斯方差 (细节有多少) 除以放大图的拉普拉斯方差。
     真按本档分辨率画的通道比值大 (原神 1440 对 540 约 11–19); 高档其实是从更低的分辨率放大来的, 比值只有 1–3。
     合格线以物体本色 (albedo, 一定按档原生画) 为参照: 光照和成品的比值都要至少是它的 NATIVE_SHARE 倍。
@@ -179,13 +212,22 @@ def native_report(meta, locate):
     if len(sizes) < 2:
         return report
     lo, hi = sizes[0], sizes[-1]
-    chans = {}
+    views = {}
     for _, channel, item in _items(meta):
-        if tuple(item["size"]) in (lo, hi) and channel in ("albedo", "lit_hdr", "tonemapped"):
-            chans.setdefault(channel, {})[tuple(item["size"])] = str(locate(item["file"]))
-    report["ratios"] = native_ratios(chans, lo, hi)
+        if tuple(item["size"]) in (lo, hi) and channel in NATIVE_VIEWS:
+            views.setdefault(channel, {})[tuple(item["size"])] = _native_view(channel, item, locate(item["file"]))
+    report["ratios"] = {channel: native_ratio(views[channel][hi], views[channel][lo])
+                        for channel in NATIVE_VIEWS if {lo, hi} <= views.get(channel, {}).keys()}
     report["short"] = native_shortfall(report["ratios"])
     return report
+
+
+def _native_view(channel, item, path):
+    """平台质检比的图 (beauty_batch.NATIVE_VIEWS): raw 照它解码; 转好的文件从数组得到同样的图。"""
+    if not compact(item):
+        return NATIVE_VIEWS[channel](Path(path).read_bytes(), *item["size"])
+    array = read_file(channel, item, path)
+    return tonemap_png(array[::-1].astype(np.float64)) if channel == "lit_hdr" else array
 
 
 def _name(meta, fallback):
@@ -230,7 +272,11 @@ def main(argv=None):
             del tiers
         if a.png:
             (a.png / name).mkdir(parents=True, exist_ok=True)
-            images = display(meta["tiers"], lambda tier, channel: locate(meta["tiers"][tier][channel]["file"]).read_bytes())
+            def read(tier, channel):
+                item = meta["tiers"][tier][channel]
+                path = locate(item["file"])
+                return read_file(channel, item, path) if compact(item) else path.read_bytes()
+            images = display(meta["tiers"], read)
             for tier, channels in images.items():
                 for channel, image in channels.items():
                     image.save(a.png / name / f"{tier}.{channel}.png")
