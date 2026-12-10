@@ -421,6 +421,7 @@ class CompactReleaseTests(unittest.TestCase):
         self.assertEqual({k: v for k, v in added.items() if k != "tiers"},
                          {"job": JOB, "frame": 42, "scene": "meadow", "qc": {"keep": True, "reasons": []}})
         self.assertEqual((doc["jobs"], doc["scene_frame_counts"]), ([JOB], {"meadow": 2}))
+        self.assertEqual(doc["compact"]["raw_size_bytes"], 2 * read(self.old)["size_bytes"], "added frames' raw counted too")
         self.assertEqual(added["tiers"]["8x4"]["tonemapped"]["path"], f"archive:frames/{JOB[:8]}-42/8x4/tonemapped.png")
         with self.assertRaisesRegex(ValueError, f"two frames would be named {JOB[:8]}-40"):
             self.compact(self.root / "frames" / f"{JOB[:8]}-40")

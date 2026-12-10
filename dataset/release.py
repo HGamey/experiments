@@ -297,7 +297,7 @@ def compact_manifest(args):
             "formats": "PNG / OpenEXR",
             "lossless": "每个文件由 raw 无损转换，读回后和 raw 解码的数组逐位相同",
             "row_order": "top_first",
-            "raw_size_bytes": doc["size_bytes"],
+            "raw_size_bytes": sum(a["raw"]["bytes"] for f in frames for t in f["tiers"].values() for a in t.values()),
             "files": "frames 里每个文件记转换后的格式、数值含义、字节数和 sha256，"
             "原 raw 的格式、字节数、sha256、位置记在 raw 里",
         },
