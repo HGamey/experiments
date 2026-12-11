@@ -502,6 +502,14 @@ def run_burst(a, dev, out, base, step, rec):
         step(f"站着等到进世界后第 {a.burst_at:g} 秒再开拍")
         time.sleep(max(0.0, a.burst_at - (time.monotonic() - a.entered_at)))
         bur["at_s"] = round(time.monotonic() - a.entered_at, 1)
+        # 站这么久会被附近的怪打倒 (12-11 171e76217fd5 等到第 1200 秒时已在复苏页, 1200 帧拍的全是复苏页)
+        shot = gi_enter.raw_shot(a.serial)
+        if shot and revive_page(shot):
+            bur["revived"] = bool(a.revive) and revive(a.serial, step, "开拍前")[0]
+            if not bur["revived"]:
+                save_shot(shot, os.path.join(out, "stopped_burst.png"))
+                step(f"开拍前在复苏页{'' if a.revive else ' (没开 --revive)'}, 截图 stopped_burst.png, 不采连拍")
+                return 1
     battery = ab.batt_temp_c(dev)
     if battery is None or battery > a.max_battery_c:
         step(f"电池 {battery} °C，超过 {a.max_battery_c:g} °C，等降温 (最多 {BATCH_COOL_S} 秒)")
@@ -1088,7 +1096,7 @@ def main():
     ap.add_argument("--roam-far", action="store_true",
                     help="和 --roam 一起: 一局大致保持一个朝向往远处走 (每程只偏 8–32°、跑 5–10 s, 先转回上一段取景转的角度)")
     ap.add_argument("--revive", action="store_true",
-                    help="段间碰到摔死/淹死的复苏页就点「复苏」, 回到世界接着采 (不开时截图停批, 给人先看清是什么画面)")
+                    help="段间或 --burst-at 等完开拍前碰到复苏页 (摔死/淹死/被打倒) 就点「复苏」, 回到世界接着采 (不开时截图停下, 给人先看清是什么画面)")
     ap.add_argument("--segment-run", action="store_true",
                     help="批量: 采每段时按住摇杆跑 (段里相邻帧之间有真实位移, 运动矢量不是 0)")
     ap.add_argument("--segment-frames", type=int, default=1,
