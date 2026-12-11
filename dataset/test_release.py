@@ -441,6 +441,18 @@ class CompactReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, f"two frames would be named {JOB[:8]}-40"):
             self.compact(self.root / "frames" / f"{JOB[:8]}-40")
 
+    def test_frames_can_be_added_to_a_compact_version(self):
+        self.old_version([self.download(40), self.download(41)])
+        self.download(42)
+        for frame in (40, 41, 42):
+            self.convert(frame)
+        first = self.compact()
+        save(self.old, first)
+        doc = self.compact(self.root / "frames" / f"{JOB[:8]}-42")
+        self.assertEqual(doc["frames"][:2], first["frames"], "the compact version's frames unchanged")
+        self.assertEqual([f["frame"] for f in doc["frames"]], [40, 41, 42])
+        self.assertEqual(doc["compact"]["raw_size_bytes"], first["compact"]["raw_size_bytes"] * 3 // 2)
+
     @unittest.skipIf(export_compact.OpenEXR is None, export_compact.NO_OPENEXR)
     def test_exr_channels_keep_their_extension(self):
         self.old_version([self.download(40, ("tonemapped", "depth"))])

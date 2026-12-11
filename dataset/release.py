@@ -271,7 +271,8 @@ def compact_manifest(args):
         if not (folder / "frame.json").is_file():
             raise ValueError(f"{name}: not converted, no {folder / 'frame.json'}")
         _, tiers = compact_tiers(folder, root)
-        old = {(t, c): item["sha256"] for t, members in entry["tiers"].items() for c, item in members.items()}
+        # --old 可以是已经压缩过的清单 (在压缩版上再追加帧): 那里每个文件原 raw 的 sha256 在 raw 字段
+        old = {(t, c): item.get("raw", item)["sha256"] for t, members in entry["tiers"].items() for c, item in members.items()}
         new = {(t, c): item["raw"].get("sha256") for t, members in tiers.items() for c, item in members.items()}
         if new != old:
             differ = sorted(f"{t}/{c}" for t, c in old.keys() | new.keys() if old.get((t, c)) != new.get((t, c)))
