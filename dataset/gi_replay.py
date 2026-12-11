@@ -928,10 +928,18 @@ def run_batch(a, dev, out, base, step, rec):
             bat["roam"] = {k: round(bat["roam"][k] + moved[k], 1) for k in moved}
             if not lenient_in_world(serial)[0]:
                 shot = gi_enter.raw_shot(serial)
-                if not (shot and revive_page(shot) and a.revive):
-                    break   # 别的画面交给下面原有的处理 (等回到世界 / 截图停批)
-                revive(serial, step, f"b{i}")
-                bat["revives"] += 1
+                if shot and revive_page(shot) and a.revive:
+                    revive(serial, step, f"b{i}")
+                    bat["revives"] += 1
+                    continue
+                # 读图页、重连: 等它回到世界再接着走到时刻 (12-11 ffc95c847de5 回来就直接采, b1/b2 在第 128/213 秒就采了)
+                waited = time.monotonic()
+                while not lenient_in_world(serial)[0] and time.monotonic() - waited < BATCH_WAIT_WORLD_S:
+                    time.sleep(3)
+                if time.monotonic() - waited >= BATCH_WAIT_WORLD_S:
+                    break   # 别的画面交给下面原有的处理 (截图停批)
+                bat["world_waits"] = bat.get("world_waits", 0) + 1
+                step(f"b{i}: 走向时刻途中不在世界, 等 {time.monotonic() - waited:.0f} 秒回来了, 接着走")
         if i > 0 or rng:   # 随机走位从第一段前就走: 每局出生点相同, 原地第一帧各局都一样
             try:
                 if a.roam and rng:
