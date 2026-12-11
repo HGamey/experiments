@@ -344,7 +344,8 @@ def main():
     m.add_argument(
         "--dedupe",
         type=float,
-        help="原神批量去掉近乎重复的机位：最低档成品色半分辨率的平均差（0–255）小于这个值就只留最早的一帧，旧版用 16",
+        help="原神批量去掉近乎重复的机位：最低档成品色半分辨率按平均亮度归一化后（release_manifest.dedupe_image）"
+        "的平均差（0–255）小于这个值就只留最早的一帧；12-11 以前的版本不归一化，用过 16、12",
     )
     m.set_defaults(run=make_manifest)
     p = sub.add_parser(

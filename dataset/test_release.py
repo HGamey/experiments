@@ -15,7 +15,7 @@ import numpy as np
 import export_compact
 from export_compact import convert_frame, find_frames
 from release import compact_manifest, link, plan, result
-from release_manifest import burst_times, capture, make_manifest, read, save
+from release_manifest import burst_times, capture, dedupe_image, make_manifest, read, save
 from test_read_frame import write_frame
 
 JOB, OLD_INDEX, NEW_INDEX = "123456abcdef", "0123456789ab", "ba9876543210"
@@ -134,7 +134,7 @@ class ReleaseTests(unittest.TestCase):
         qc = read(out.parent / "release-qc.json")
         self.assertEqual(qc["kept"], 2)
         self.assertEqual([(d["frame"], d["keep"]) for d in qc["frames"]], [(40, True), (41, False), (42, True)])
-        self.assertEqual(qc["frames"][1]["reasons"], ["near_duplicate of 123456abcdef f40: mean diff 3.0 < 16"])
+        self.assertEqual(qc["frames"][1]["reasons"], ["near_duplicate of 123456abcdef f40: mean diff 2.52 < 16"])
         # An excluded frame leaves before dedupe, so the near-identical view after it is kept instead.
         exclude = self.work / "exclude.json"
         save(exclude, {"123456abcdef:40": "known bad"})
@@ -143,6 +143,21 @@ class ReleaseTests(unittest.TestCase):
                                           workers=1, out=out, render_description=None, dedupe=16, exclude=exclude))
         self.assertEqual([f["frame"] for f in read(out)["frames"]], [41, 42])
         self.assertEqual(read(out.parent / "release-qc.json")["frames"][0]["reasons"], ["excluded: known bad"])
+
+    def test_dedupe_compares_brightness_normalized_pictures(self):
+        import numpy as np
+
+        def stripes(a, b):   # 8x8 RGB, columns alternate a, b
+            return np.tile(np.array([a, b], np.uint8).repeat(2)[None, :, None], (8, 2, 3))
+
+        diff = lambda x, y: float(np.abs(dedupe_image(x) - dedupe_image(y)).mean())
+        # The same 10-level change: in a daylit picture it stays a near duplicate, in a dark one (night, a rock face in
+        # shadow) it is a different view; without normalizing both would be 10.
+        self.assertLess(diff(stripes(120, 110), stripes(110, 120)), 12)
+        self.assertGreater(diff(stripes(45, 35), stripes(35, 45)), 12)
+        # The same view, only darker, is still the same picture; below the floor of 40 the picture is not stretched further.
+        self.assertLess(diff(stripes(120, 110), stripes(60, 55)), 1)
+        self.assertAlmostEqual(diff(stripes(12, 8), stripes(8, 12)), 4 * 116 / 40, places=3)
 
     def test_genshin_tone_check_segment_keeps_requested_tiers_and_is_rejected(self):
         root = self.work / "123456abcdef"

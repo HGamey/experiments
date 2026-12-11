@@ -251,9 +251,22 @@ def capture(root, game_id, scene_name, include_rejected, workers=1):
     return frames, decisions, render, clock, package
 
 
+DEDUPE_LUMA, DEDUPE_FLOOR = 116.0, 40.0
+
+
+def dedupe_image(rgb):
+    """去重比的图: 最低档成品色 (H, W, 3 或 4) 取半分辨率, 再乘 116 / max(这一帧的平均亮度, 40)。
+    不归一化时暗的画面 (夜里, 贴着岩壁的近景) 换了机位平均差也小, 会被当成重复 (12-11: 新采的夜里帧四成被这样去掉);
+    116 是白天帧平均亮度的中位数, 40 是下限, 免得把很暗的画面里的噪声放大。两帧只要行序一致就能比。"""
+    import numpy as np
+
+    image = np.asarray(rgb)[::2, ::2, :3].astype(np.float32)
+    return image * (DEDUPE_LUMA / max(float(image.mean()), DEDUPE_FLOOR))
+
+
 def near_duplicates(frames, roots, threshold):
-    """原神批量每局都从同一出生点起步, 机位会撞。按清单顺序贪心去重: 和已收的每一帧比最低档成品色 (半分辨率) 的
-    平均绝对差 (0–255), 最近的一帧也不到阈值就不收, 每组近乎重复的机位留最早的一帧。返回 {(作业, 帧): (作业, 帧, 差)}。"""
+    """原神批量每局都从同一出生点起步, 机位会撞。按清单顺序贪心去重: 和已收的每一帧比 dedupe_image 的平均绝对差
+    (亮度归一化后的 0–255), 最近的一帧也不到阈值就不收, 每组近乎重复的机位留最早的一帧。返回 {(作业, 帧): (作业, 帧, 差)}。"""
     import numpy as np
 
     kept, small, dropped = [], [], {}
@@ -261,7 +274,7 @@ def near_duplicates(frames, roots, threshold):
         tone = min((t["tonemapped"] for t in frame["tiers"].values()), key=lambda a: a["size"][1])
         _, job, rel = tone["path"].split(":", 2)
         w, h = tone["size"]
-        image = np.fromfile(roots[job] / rel, np.uint8).reshape(h, w, 4)[::2, ::2, :3].astype(np.float32)
+        image = dedupe_image(np.fromfile(roots[job] / rel, np.uint8).reshape(h, w, 4))
         if small:
             diffs = [float(np.abs(image - other).mean()) for other in small]
             nearest = min(range(len(diffs)), key=diffs.__getitem__)
