@@ -94,6 +94,18 @@ def focus(serial):
     return out.strip()
 
 
+LOGIN_BTN = (0.50, 0.61)   # 米哈游 SDK 登录框 (已记住的账号) 的「进入游戏」按钮中心 (红魔 2688x1216 实测)
+
+
+def sdk_login(shot):
+    """米哈游 SDK 的登录框: 白框里一条深灰 (57,59,64) 的宽按钮「进入游戏」(x 0.345–0.655, y 0.56–0.66)。
+    登录失效以后 (12-11 「网络响应超时, 是否重新登录」之后) 冷启动先出这个框, 点屏幕中间点不到按钮。
+    只认这个框: 同一个 SdkActivity 里的协议、隐私弹窗不点。"""
+    dark = all(max(abs(a - b) for a, b in zip(pixel(shot, x, y), (57, 59, 64))) <= 12
+               for x in (0.36, 0.42, 0.58, 0.64) for y in (0.58, 0.64))
+    return dark and all(min(pixel(shot, x, y)) >= 245 for x, y in ((0.32, 0.61), (0.68, 0.61), (0.5, 0.52), (0.5, 0.73)))
+
+
 def enter_world(serial, pkg, cold=True, timeout=900, tap_every=6.0, first_tap_after=20.0, log=print, fail_png=None, relaunch=2, cancelled=None,
                 door_png=None):
     """冷启动 (cold) 或接着当前画面进世界。返回 (ok, 秒数, 点了几下)。连续两次看到血条才算进了。
@@ -143,7 +155,10 @@ def enter_world(serial, pkg, cold=True, timeout=900, tap_every=6.0, first_tap_af
             w, h, _ = shot
             if door_png and not taps:
                 save_png(serial, door_png)
-            sh(f"input tap {w // 2} {h // 2}")
+            login = "SdkActivity" in f and sdk_login(shot)   # 已记住的账号再登录一次 (不是换号)
+            sh(f"input tap {int(LOGIN_BTN[0] * w) if login else w // 2} {int(LOGIN_BTN[1] * h) if login else h // 2}")
+            if login:
+                log("SDK 登录框: 点「进入游戏」")
             taps += 1
             last_tap = time.time()
     if fail_png:
