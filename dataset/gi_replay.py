@@ -882,7 +882,7 @@ def revive(serial, step, where):
 BATCH_COOL_S = 300   # 批量里电池超过 --max-battery-c 时原地等降温的最长秒数, 等不下来就停批
 # 段间不在世界、也不是复苏页时原地等它自己回来的最长秒数: 传送/复位的读图页和「重新连接服务器」都会自己过去
 # (12-08/09 第 47、52、67 局因此停批, 手机空着); 检测、警告、协议之类的弹窗不会自己消失, 等完还在就照旧截图停批
-BATCH_WAIT_WORLD_S = 90
+BATCH_WAIT_WORLD_S = 180   # 12-11 办公室 Wi-Fi 差时重连后的加载页超过 90 秒 (35b4b5e931a7)
 
 
 def run_batch(a, dev, out, base, step, rec):
