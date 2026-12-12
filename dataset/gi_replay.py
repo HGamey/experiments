@@ -596,7 +596,8 @@ def burst_roam(a, dev, bur, stop, label, out):
     tonemap, 12-08 试跑 8c899da82fa9), 所以连拍里不拖镜头。开拍前截一次图, 在爬墙就先落下。
     --burst-roam-look N: 每 N 程跑完截一次图, 在爬墙就点「落下」、下一程往回跑, 是复苏页就让层提前收尾 (不点);
     截图时游戏卡约 1 s (d5e0914ef2b3 每程都截, 62 处约 1 s 的帧间隔)。N = 0 不截图, 连拍不卡: 每程 2–4 s,
-    跑完盲按一下攻击键 (在墙上是「落下」, 在地上是挥一刀), 三成再跳一下; 这时死了不会发现。"""
+    跑完盲按一下攻击键 (在墙上是「落下」, 在地上是挥一刀), 三成再跳一下; 这时死了不会发现。
+    --roam-far: 每程只偏 ±30°, 一路大致朝一个方向跑远; 两成的程大转弯 (90–150°), 免得一直顶着同一面崖壁。"""
     w_, h_ = LAND
     rng = random.Random(a.nav_seed)
     roam = bur["roam"] = {"legs": 0, "run_s": 0.0, "jumps": 0, "drops": 0}
@@ -605,7 +606,9 @@ def burst_roam(a, dev, bur, stop, label, out):
     back = False
     while not stop.is_set():
         seconds = rng.uniform(3, 5) if a.burst_roam_look else rng.uniform(2, 4)
-        with Mover(a.serial, "run", LAND, 180.0 if back else rng.uniform(-100, 100)):
+        turn = (rng.uniform(-30, 30) if rng.random() < 0.8 else rng.choice((-1, 1)) * rng.uniform(90, 150)) if a.roam_far else \
+            rng.uniform(-100, 100)
+        with Mover(a.serial, "run", LAND, 180.0 if back else turn):
             stop.wait(seconds)
         back = False
         roam["legs"] += 1
@@ -1102,7 +1105,8 @@ def main():
     ap.add_argument("--roam", action="store_true",
                     help="批量段间人物真的走动: 每次 1–3 程, 每程转到随机朝向跑 3–8 s, 有时跳; 和 --nav-seed 一起用")
     ap.add_argument("--roam-far", action="store_true",
-                    help="和 --roam 一起: 一局大致保持一个朝向往远处走 (每程只偏 8–32°、跑 5–10 s, 先转回上一段取景转的角度)")
+                    help="和 --roam 一起: 一局大致保持一个朝向往远处走 (每程只偏 8–32°、跑 5–10 s, 先转回上一段取景转的角度); "
+                         "和 --burst-roam 一起: 连拍每程只偏 ±30°, 两成大转弯")
     ap.add_argument("--revive", action="store_true",
                     help="段间或 --burst-at 等完开拍前碰到复苏页 (摔死/淹死/被打倒) 就点「复苏」, 回到世界接着采 (不开时截图停下, 给人先看清是什么画面)")
     ap.add_argument("--segment-run", action="store_true",
