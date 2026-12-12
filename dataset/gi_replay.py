@@ -496,7 +496,7 @@ def run_burst(a, dev, out, base, step, rec):
     整段在手机上写完; 灰层会话结束、游戏关掉之后再
     打包拉回 (burst_pull, 拉回的时长不占会话的 3600 秒上限), 设备还原之后逐帧核对字节数、写连拍清单 (burst_finish)。"""
     bur = {"planned": a.burst, "heights": a.heights, "read": a.burst_read, "pan_frac": a.burst_pan, "pan_s": a.burst_pan_s,
-           "pan_lead_s": a.burst_pan_lead, "nav_seed": a.nav_seed}
+           "pan_lead_s": a.burst_pan_lead, "nav_seed": a.nav_seed, "roam_far": a.roam_far}
     rec["burst"] = bur
     if a.burst_at:   # 进世界后先站着等到这一刻再开拍 (游戏里约现实 1 分钟 = 1 小时: 7–8 分钟日落, 10 分钟起夜里)
         step(f"站着等到进世界后第 {a.burst_at:g} 秒再开拍")
