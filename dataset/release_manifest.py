@@ -151,6 +151,11 @@ def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst
     job, number = root.name, replay["frame"]
     if replay.get("fence_ok") is not True:
         raise ValueError(f"{path}: failed readback fence")
+    source = f"job:{job}:{path.relative_to(root).as_posix()}"
+    if is_beauty and (replay.get("passes") or {}).get("tone_check"):
+        # 诊断段 (原生档对照, 不进数据集): 不读 raw, 采集途中就能删它们的 raw (12-13 中心磁盘不够一轮多机位)
+        return None, {"keep": False, "reasons": ["tone_check diagnostic"], "fence_ok": True, "tone_check": True,
+                      "source": source, "job": job, "frame": number}
     evidence = entry.get("files")
     tiers, paths = inventory(
         root, path, replay, channels, heights, is_beauty, evidence if isinstance(evidence, dict) else None
@@ -164,7 +169,7 @@ def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst
         frame.update(present_ns=ts, interval_ns=dt, elapsed_ns=ts - first)
     decision = None
     if is_beauty:
-        frame["qc"] = beauty_qc(f"job:{job}:{path.relative_to(root).as_posix()}", replay, paths, heights, burst,
+        frame["qc"] = beauty_qc(source, replay, paths, heights, burst,
                                 "warmup_of" in entry)
         decision = {**frame["qc"], "job": job, "frame": number}
     return frame, decision
@@ -245,7 +250,7 @@ def capture(root, game_id, scene_name, include_rejected, workers=1):
     for frame, decision in results:
         if decision is not None:
             decisions.append(decision)
-            if not decision["keep"] and not include_rejected:
+            if not decision["keep"] and not include_rejected or frame is None:   # 诊断段没有清单条目
                 continue
         frames.append(frame)
     return frames, decisions, render, clock, package

@@ -159,7 +159,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertLess(diff(stripes(120, 110), stripes(60, 55)), 1)
         self.assertAlmostEqual(diff(stripes(12, 8), stripes(8, 12)), 4 * 116 / 40, places=3)
 
-    def test_genshin_tone_check_segment_keeps_requested_tiers_and_is_rejected(self):
+    def test_genshin_tone_check_segment_is_rejected_without_reading_its_raw(self):
         root = self.work / "123456abcdef"
         replay = root / "gi_replay_sample" / "replay"
         replay.mkdir(parents=True)
@@ -178,9 +178,12 @@ class ReleaseTests(unittest.TestCase):
                 names.append(name)
             save(replay / f"b{number - 40}_replay.json", {"frame": number, "files": names, "fence_ok": True,
                                                           "passes": {"tone_check": extra}})
+            if extra:   # 诊断段的 raw 采集途中就删了
+                for name in names:
+                    (replay / name).unlink()
         with patch("release_manifest.beauty.qc_frame", side_effect=lambda *args: (True, {"reasons": []}, {})):
             frames, qc, *_ = capture(root, "com.miHoYo.Yuanshen", None, True)
-        self.assertEqual([list(f["tiers"]) for f in frames], [["32x16"], ["32x16"]])
+        self.assertEqual([(f["frame"], list(f["tiers"])) for f in frames], [(41, ["32x16"])], "no entry for the diagnostic segment")
         self.assertEqual([(d["frame"], d["keep"], d["reasons"]) for d in qc],
                          [(40, False, ["tone_check diagnostic"]), (41, True, [])])
 
