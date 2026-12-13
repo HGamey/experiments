@@ -142,10 +142,14 @@ def main():
     def median_px(mv, w, h):
         return float(np.median(np.hypot(mv[..., 0] * w, mv[..., 1] * h)))
 
+    def drawn(n, wh):   # 连拍里偶尔整帧没画 (成品和深度全 0, 运动矢量是垃圾值; 12-13 4ef5d888ca9a f25766–25768): 不算
+        f = frames[n].get(wh, {})
+        return "depth" in f and decode(f["depth"], "depth", *wh).max() > 0
+
     # 方向在镜头动得最大的那一对帧上定 (镜头还没动的帧对, 8 种取法误差一样, 定不出来)
     motion = {}
     for prev, cur in pairs:
-        if "mv" in frames[cur].get(hi, {}):
+        if "mv" in frames[cur].get(hi, {}) and drawn(prev, hi) and drawn(cur, hi):
             motion[cur] = median_px(decode(frames[cur][hi]["mv"], "mv", *hi), *hi)
     if not motion:
         sys.exit("没有带运动矢量的连续帧")
@@ -160,7 +164,7 @@ def main():
         row = {"frame": cur}
         for (w, h) in tiers:
             data = load_pair(prev, cur, w, h)
-            if data is None:
+            if data is None or not (data[2].max() > 0 and data[3].max() > 0):   # 没画的帧 (见 drawn)
                 continue
             err, base, frac = warp_errors(*data, convention)
             moving = median_px(data[4], w, h)
