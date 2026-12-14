@@ -104,6 +104,9 @@ def navigate_varied(serial, size, rng, run_prob=0.4):
 # 红魔 (2688×1216) 上量的右下按键 (gi_nav 的坐标是别的机型的: 它的跳跃键在这台上点空, 剑的模板也对不上这个号的图标)
 ATTACK = (0.800, 0.765)                 # 攻击键; 攀爬时变成「落下」
 JUMP = (0.873, 0.655)                   # 跳跃键
+SKILL = (0.722, 0.855)                  # 元素战技键 (E)
+BURST = (0.653, 0.895)                  # 元素爆发键 (Q)
+DASH = (0.875, 0.855)                   # 冲刺/闪避键
 ICON_BOX = (0.765, 0.69, 0.835, 0.84)   # 攻击键图标所在的一块
 # button_bits 在这台上的模板: 站在地上是剑压菱形, 攀爬时是「落下」(向下的箭头和小人)。12-08 重采第 5 局的画面取的
 TPL_SWORD = 0x800081c180e3e380ffff807fff007e3e007e7e007ffe00ffff01e7f783e7e7c1ffff80ffff007ffe007f7e007f7e007ffe00ffff01c3e18181c08000000000000
@@ -548,11 +551,15 @@ def run_burst(a, dev, out, base, step, rec):
     def roam_loop():
         burst_roam(a, dev, bur, stop_pan, label, out)
 
-    if a.burst_roam and drop_off_wall(a.serial, LAND):   # 开拍前在爬墙就先落下 (12-08 试跑 58feaa6913e0 整段贴在墙上)
+    def combat_loop():
+        burst_combat(a, dev, bur, stop_pan, label, out)
+
+    if (a.burst_roam or a.burst_combat) and drop_off_wall(a.serial, LAND):   # 开拍前在爬墙就先落下 (12-08 试跑 58feaa6913e0 整段贴在墙上)
         bur["dropped_before"] = True
         time.sleep(1.0)
 
-    pan = threading.Thread(target=roam_loop if a.burst_roam else pan_loop, daemon=True)
+    pan_target = combat_loop if a.burst_combat else (roam_loop if a.burst_roam else pan_loop)
+    pan = threading.Thread(target=pan_target, daemon=True)
     pan.start()
     time.sleep(a.burst_pan_lead)   # 镜头先转起来 / 人先跑起来 (adb 起手有延迟), 连拍里每一帧都在动
     dev.shell(f"setprop debug.knobs.framedump_go {label}")
@@ -645,6 +652,61 @@ def burst_roam(a, dev, bur, stop, label, out):
             tap(JUMP)
             roam["jumps"] += 1
             stop.wait(1.0)
+
+
+def burst_combat(a, dev, bur, stop, label, out):
+    """--burst-combat: 连拍期间留在营地内持续战斗，不截屏不卡顿。
+    每轮先短距贴近/侧移 (0.6–0.9 s，相对镜头 ±40° 以内，避免跑出怪堆)，连按 4–5 下普攻触发连段与受击/倒地动画；
+    每隔一轮长按元素战技 (E, 1.1 s，风涡/元素扩散特效)，每三轮点元素爆发 (Q) 与冲刺闪避。"""
+    w_, h_ = LAND
+    rng = random.Random(a.nav_seed or 42)
+    cbt = bur["combat"] = {"cycles": 0, "attacks": 0, "skills": 0, "bursts": 0, "dashes": 0, "move_s": 0.0}
+
+    def tap(xy):
+        subprocess.run(["adb", "-s", a.serial, "shell", f"input tap {int(xy[0] * w_)} {int(xy[1] * h_)}"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, pass_fds=lock_fds())
+
+    def hold(xy, ms):
+        x, y = int(xy[0] * w_), int(xy[1] * h_)
+        subprocess.run(["adb", "-s", a.serial, "shell", f"input swipe {x} {y} {x} {y} {int(ms)}"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, pass_fds=lock_fds())
+
+    while not stop.is_set():
+        cbt["cycles"] += 1
+        # 1. 短距贴近敌人（保持在怪堆内，不跑远）
+        move_s = rng.uniform(0.55, 0.85)
+        angle = 0.0 if cbt["cycles"] == 1 else rng.uniform(-40.0, 40.0)
+        with Mover(a.serial, "run", LAND, angle):
+            stop.wait(move_s)
+        cbt["move_s"] = round(cbt["move_s"] + move_s, 1)
+        if stop.is_set():
+            return
+        # 2. 普攻连段（4–5 刀）
+        for _ in range(rng.randint(4, 5)):
+            if stop.is_set():
+                return
+            tap(ATTACK)
+            cbt["attacks"] += 1
+            stop.wait(0.32)
+        if stop.is_set():
+            return
+        # 3. 隔轮长按元素战技 (E) 放出明显元素漩涡/扩散特效
+        if cbt["cycles"] % 2 == 1:
+            hold(SKILL, 1100)
+            cbt["skills"] += 1
+            stop.wait(0.45)
+        if stop.is_set():
+            return
+        # 4. 每 3 轮尝试元素爆发 (Q) + 冲刺闪避
+        if cbt["cycles"] % 3 == 0:
+            tap(BURST)
+            cbt["bursts"] += 1
+            stop.wait(0.35)
+            if stop.is_set():
+                return
+            tap(DASH)
+            cbt["dashes"] += 1
+            stop.wait(0.35)
 
 
 def burst_pull(a, dev, out, bur, step):
@@ -1133,6 +1195,8 @@ def main():
     ap.add_argument("--burst-check", type=int, default=0, metavar="K",
                     help="连拍: 收尾后在节点上跑 gi_mv_check, 每 K 对相邻帧查一对 (长序列用; 0=不跑)")
     ap.add_argument("--burst-roam", action="store_true", help="连拍期间人物一路跑着穿过场景 (只用摇杆, 代替原地来回转镜头)")
+    ap.add_argument("--burst-combat", action="store_true",
+                    help="连拍期间原位/短距拉近持续战斗: 普通攻击连段、长按元素战技 (E)、元素爆发 (Q) 与冲刺闪避, 不截屏不卡顿")
     ap.add_argument("--burst-roam-look", type=int, default=1, metavar="N",
                     help="--burst-roam 每 N 程截一次图看爬墙和复苏页 (截图时游戏卡约 1 s; 0 = 不截图: 每程 2–4 s, 跑完盲按攻击/落下)")
     ap.add_argument("--burst-pan-lead", type=float, default=1.5, help="开始拖镜头后等多少秒再开始连拍")
@@ -1161,6 +1225,8 @@ def main():
     a = ap.parse_args()
     if a.burst and (not a.beauty or a.batch != 1 or a.sessions or a.human_play or a.probe):
         ap.error("--burst 要 --beauty, 与批量、多会话、真人游玩和探针互斥")
+    if a.burst_combat and (not a.burst or a.burst_roam):
+        ap.error("--burst-combat 要 --burst, 与 --burst-roam 互斥")
     if a.ui and (not a.beauty or a.beauty_stage != "full" or a.probe):
         ap.error("--ui 要 --beauty (full), 不和探针一起用")
     if a.segment_frames < 1 or (a.segment_frames > 1 and (a.batch == 1 or a.burst or not a.beauty)):
