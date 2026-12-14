@@ -3,6 +3,7 @@
 import csv
 import json
 import math
+import os
 import re
 import tempfile
 from collections import Counter
@@ -43,17 +44,28 @@ def save(path, value):
 
 def job_roots(paths):
     roots = {}
+    jobs_dir = os.environ.get("HG_JOBS_DIR")
     for path in paths:
+        raw = str(path)
         root = Path(path)
-        if not re.fullmatch(r"[0-9a-f]{12}", root.name) or not root.is_dir():
+        if re.fullmatch(r"[0-9a-f]{12}", raw) and not root.is_dir() and jobs_dir:
+            cand = Path(jobs_dir) / raw / "out"
+            if cand.is_dir():
+                jid, root = raw, cand
+            else:
+                raise ValueError(f"job {raw} not found under HG_JOBS_DIR ({cand})")
+        elif re.fullmatch(r"[0-9a-f]{12}", root.name) and root.is_dir():
+            jid = root.name
+        else:
             raise ValueError(f"expected a downloaded job directory named by its 12-digit hex ID: {root}")
-        if root.name in roots:
-            raise ValueError(f"duplicate job {root.name}")
-        roots[root.name] = root
+        if jid in roots:
+            raise ValueError(f"duplicate job {jid}")
+        roots[jid] = root
     return roots
 
 
-def inventory(root, path, replay, channels, heights, beauty_pass, evidence):
+def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_id=None):
+    job = job_id or root.name
     tiers, paths = {}, {}
     # 原神 tone-check 诊断段在游戏渲染尺寸多画一档, 和游戏的成品 T 比字节 (带 ui 时界面按送显尺寸画, 和送显比);
     # 这几个尺寸没要的话不算进档位
@@ -93,7 +105,7 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence):
         if not beauty_pass and channel == "depth":
             fmt += ", sample 0"
         members[channel] = {
-            "path": f"job:{root.name}:{source.relative_to(root).as_posix()}",
+            "path": f"job:{job}:{source.relative_to(root).as_posix()}",
             "size": [w, h],
             "format": fmt,
             "bytes": size,
@@ -184,9 +196,9 @@ def burst_times(base, captured, count):
     return csv_path, times
 
 
-def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst, scene, times, first):
+def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst, scene, times, first, job_id=None):
     """One replay record: inventory (sizes and digests) and, for beauty, the per-frame QC decision."""
-    job, number = root.name, replay["frame"]
+    job, number = job_id or root.name, replay["frame"]
     if replay.get("fence_ok") is not True:
         raise ValueError(f"{path}: failed readback fence")
     source = f"job:{job}:{path.relative_to(root).as_posix()}"
@@ -196,7 +208,7 @@ def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst
                       "source": source, "job": job, "frame": number}
     evidence = entry.get("files")
     tiers, paths = inventory(
-        root, path, replay, channels, heights, is_beauty, evidence if isinstance(evidence, dict) else None
+        root, path, replay, channels, heights, is_beauty, evidence if isinstance(evidence, dict) else None, job_id=job
     )
     segment = path.name.removesuffix("_replay.json") if path.name.endswith("_replay.json") else path.parent.name
     frame = {"job": job, "frame": number, "scene": scene, "segment": segment, "tiers": tiers}
@@ -244,8 +256,8 @@ def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst
     return frame, decision
 
 
-def capture(root, game_id, scene_name, include_rejected, workers=1):
-    job = root.name
+def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None):
+    job = job_id or root.name
     reports = []
     for path in root.glob("*/report.json"):
         report = read(path)
@@ -307,7 +319,7 @@ def capture(root, game_id, scene_name, include_rejected, workers=1):
     if not records or len(set(ids)) != len(ids) or (captured and set(ids) != set(reported)):
         raise ValueError(f"{base}: replay records missing, duplicated or inconsistent with report")
     work = [
-        (root, path, replay, reported.get(replay["frame"], {}), channels, heights, is_beauty, burst, scene, times, first)
+        (root, path, replay, reported.get(replay["frame"], {}), channels, heights, is_beauty, burst, scene, times, first, job)
         for replay, path in records
     ]
     if workers > 1:   # 长连拍上千帧: 逐帧核对 sha 和 QC 分到多个进程, 结果按帧号顺序
@@ -368,7 +380,7 @@ def make_manifest(args):
     packages = set()
     for job, root in roots.items():
         group, decisions, render, clock, package = capture(
-            root, template["labels"]["game_id"], args.scene, args.include_rejected, args.workers
+            root, template["labels"]["game_id"], args.scene, args.include_rejected, args.workers, job_id=job
         )
         packages.add(package)
         if len(packages) != 1:
@@ -380,11 +392,12 @@ def make_manifest(args):
         if clock:
             clocks.append(clock)
     excluded = read(args.exclude) if args.exclude else {}   # {"<作业>:<帧号>": 原因}: 帧本身过了 QC, 但已知有问题、登记时不收
-    for item, key in [(f["qc"], f"{f['job']}:{int(f['frame'])}") for f in frames] + [(d, f"{d['job']}:{int(d['frame'])}") for d in qc]:
-        if key in excluded:
-            item["keep"] = False
-            item["reasons"] = [*item["reasons"], f"excluded: {excluded[key]}"]
-    frames = [f for f in frames if f["qc"]["keep"] or args.include_rejected]
+    if excluded:
+        for item, key in [(f["qc"], f"{f['job']}:{int(f['frame'])}") for f in frames if "qc" in f] + [(d, f"{d['job']}:{int(d['frame'])}") for d in qc]:
+            if key in excluded:
+                item["keep"] = False
+                item["reasons"] = [*item["reasons"], f"excluded: {excluded[key]}"]
+        frames = [f for f in frames if f.get("qc", {}).get("keep", True) or args.include_rejected]
     if args.dedupe:
         dropped = near_duplicates([f for f in frames if f["qc"]["keep"]], roots, args.dedupe)
         for item, key in [(f["qc"], (f["job"], f["frame"])) for f in frames] + [(d, (d["job"], d["frame"])) for d in qc]:

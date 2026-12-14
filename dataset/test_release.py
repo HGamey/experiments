@@ -492,6 +492,44 @@ class CompactReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "different datasets or frames"):
                 result(args)
 
+    def test_center_publish_resolves_hg_jobs_dir(self):
+        import os
+        from release import center_publish
+        jobs_dir = self.work / "_jobs"
+        job_out = jobs_dir / JOB / "out"
+        base = job_out / "megacity"
+        seg = base / "flight_1"
+        seg.mkdir(parents=True)
+        save(base / "report.json", {
+            "package": "com.unity.megacity.metro", "height_tiers": [16],
+            "channels": ["tone"], "pass_signature": "main", "samples": 4,
+            "source_size": [32, 16], "frames": [{"frame": 42}],
+        })
+        name = "f0000000042_replay_t_a1_32x16.raw"
+        (seg / name).write_bytes(bytes([40, 80, 120, 255]) * (32 * 16))
+        save(seg / "replay.json", {"frame": 42, "files": [name], "fence_ok": True})
+        template = self.work / "center_tpl.json"
+        save(template, {
+            "result_id": "center-test", "title": "center",
+            "labels": {"game_id": "com.unity.megacity.metro"},
+            "dataset": {"name": "center-ds", "version": "20261214"},
+            "limitations": ["synthetic"],
+        })
+        out_dir = self.work / "center_out"
+        with patch.dict(os.environ, {"HG_JOBS_DIR": str(jobs_dir)}):
+            center_publish(SimpleNamespace(
+                template=template, job=[JOB], scene="flight",
+                render_description=None, workers=1, exclude=None, dedupe=None,
+                whole_format="jpeg", legacy_previews=True, out_dir=out_dir,
+            ))
+        manifest = read(out_dir / "dataset-manifest.json")
+        self.assertEqual(manifest["jobs"], [JOB])
+        self.assertEqual(manifest["frames"][0]["job"], JOB)
+        self.assertTrue(manifest["frames"][0]["tiers"]["32x16"]["tonemapped"]["path"].startswith(f"job:{JOB}:"))
+        previews = read(out_dir / "previews.json")
+        self.assertEqual(len(previews["frames"]), 1)
+        self.assertTrue(all((out_dir / p).is_file() for p in previews["files"]))
+
 
 if __name__ == "__main__":
     unittest.main()
