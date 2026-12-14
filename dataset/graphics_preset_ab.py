@@ -218,9 +218,6 @@ def _capture_one_arm(a, dev, out, arm_name, switch_to_max, fca, gi_enter, ab, lo
                             break
                     else:
                         gear_hits = 0
-                    if gi_enter.has_enter_bar(shot):
-                        # 进门前已登录门页；稍等或直接看齿轮
-                        pass
                 time.sleep(2.0)
             if not shot_door:
                 raise RuntimeError("门页设置齿轮未出现，无法切换极高预设")
