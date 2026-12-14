@@ -98,6 +98,27 @@ def read_file(channel, item, path):
     return np.dstack([pixels[c] for c in ("RGB" if channel == "lit_hdr" else "RG")]).astype(np.float32)
 
 
+def read_dynamic_mask(item, path):
+    """读运动矢量文件里的动态物体标记 (B 通道 > 0.5, bool (H, W), 屏幕坐标从上往下)。
+    精简 EXR 直接读 B 通道; raw A2R10G10B10_UNORM 读低 10 位 B 分量并上下翻转 (与 export_compact.motion_vectors 一致)。"""
+    suffix = PurePosixPath(item["file"]).suffix
+    if suffix == ".exr":
+        if OpenEXR is None:
+            raise ValueError("缺少 Python 包 OpenEXR, 读不了 .exr。先装: pip install OpenEXR "
+                             "(国内可用镜像: pip install -i https://mirrors.aliyun.com/pypi/simple OpenEXR)")
+        with OpenEXR.File(str(path), separate_channels=True) as f:
+            channels = f.channels()
+            if "B" not in channels:
+                raise ValueError(f"{path}: motion_vectors EXR 缺少 B 通道（动态物体标记）")
+            return channels["B"].pixels > 0.5
+    w, h = item["size"]
+    data = Path(path).read_bytes()
+    if len(data) != w * h * 4:
+        raise ValueError(f"motion_vectors: {len(data)} 字节, {w}x{h} 应是 {w * h * 4}")
+    words = np.frombuffer(data, "<u4").reshape(h, w)[::-1]
+    return (words & 1023) > 511
+
+
 def _relative(file):
     rel = PurePosixPath(file)
     if rel.is_absolute() or not rel.parts or ".." in rel.parts:
