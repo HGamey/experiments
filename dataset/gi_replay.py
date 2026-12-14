@@ -423,10 +423,13 @@ def pull_replay_segment(serial, seg, frame, directory, timeout=1800, present=Fal
 
 def beauty_frame_means(channels, heights):
     from beauty_batch import EXPECT_BYTES
+    optional = {"normal", "material"}
     sizes = sorted(channels.get("tonemapped", {}), key=lambda size: size[1])
     if [h for w, h in sizes] != heights:
         raise ValueError(f"成品色档位 {sizes} 与要求 {heights} 不符")
     for channel, bpp in EXPECT_BYTES.items():
+        if channel in optional and not channels.get(channel):
+            continue
         if set(channels.get(channel, {})) != set(sizes):
             raise ValueError(f"{channel} 档位不齐")
         for (w, h), path in channels[channel].items():

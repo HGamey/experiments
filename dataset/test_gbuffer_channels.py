@@ -159,6 +159,34 @@ class TestGbufferChannels(unittest.TestCase):
             self.assertFalse(dec2["keep"])
             self.assertTrue(any("未知着色模型 ID" in r for r in dec2["reasons"]), dec2["reasons"])
 
+    def test_beauty_frame_means_optional_gbuffer_channels(self):
+        import gi_replay
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tiers = [(32, 16), (64, 32)]
+            chans = {}
+            for ch in ("tonemapped", "depth", "lit_hdr", "albedo"):
+                chans[ch] = {}
+                for w, h in tiers:
+                    p = root / f"{ch}_{w}x{h}.raw"
+                    p.write_bytes(b"\x80" * (w * h * 4))
+                    chans[ch][(w, h)] = str(p)
+            # Without normal/material: must succeed
+            means = gi_replay.beauty_frame_means(chans, [16, 32])
+            self.assertEqual(set(means.keys()), {"32x16", "64x32"})
+            # With partial normal (only 1 of 2 tiers): must fail
+            p_n1 = root / "normal_32x16.raw"
+            p_n1.write_bytes(b"\x80" * (32 * 16 * 4))
+            chans["normal"] = {(32, 16): str(p_n1)}
+            with self.assertRaisesRegex(ValueError, "normal 档位不齐"):
+                gi_replay.beauty_frame_means(chans, [16, 32])
+            # With full normal across all tiers: must succeed
+            p_n2 = root / "normal_64x32.raw"
+            p_n2.write_bytes(b"\x80" * (64 * 32 * 4))
+            chans["normal"][(64, 32)] = str(p_n2)
+            means2 = gi_replay.beauty_frame_means(chans, [16, 32])
+            self.assertEqual(means2, means)
+
 
 if __name__ == "__main__":
     unittest.main()
