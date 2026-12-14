@@ -10,6 +10,8 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import beauty_batch as beauty
+import read_frame
+import translucent_qc
 
 RAW = re.compile(r"f(\d+)_replay_(?:(g|l|t|u|v)_)?a(\d+)_(\d+)x(\d+)\.raw")
 GAME_TONE = re.compile(r"f\d+_replay_T_a0_\d+x\d+\.raw")   # tone-check: 游戏自己的成品, 在游戏渲染尺寸
@@ -115,7 +117,31 @@ def beauty_qc(path, replay, paths, heights, burst=False, warmup=False):
         stats["reasons"].append("tone_check diagnostic")
     if warmup:   # --segment-frames: 段里前面的帧只给本档攒时域历史
         stats["reasons"].append("segment warm-up")
-    return {
+    tags = []
+    translucent_info = None
+    if beauty.HAVE_NP and "depth" in paths and "motion_vectors" in paths:
+        common = sorted(paths["depth"].keys() & paths["motion_vectors"].keys(), key=lambda wh: wh[0] * wh[1])
+        if common:
+            w, h = common[0]
+            depth_arr = beauty.decode_depth(paths["depth"][(w, h)].read_bytes(), w, h)
+            mv_path = paths["motion_vectors"][(w, h)]
+            dyn_mask = read_frame.read_dynamic_mask({"file": mv_path.name, "size": [w, h]}, mv_path)
+            t_res = translucent_qc.score_arrays(depth_arr, dyn_mask)
+            translucent_info = {
+                "lap_frac_005": t_res["lap_frac_005"],
+                "depth_cb_mean": t_res["depth_cb_mean"],
+                "dyn_area_frac": t_res["dyn_area_frac"],
+                "interior_pixels": t_res["interior_pixels"],
+                "depth_dyn_p90": t_res["depth_dyn_p90"],
+                "tier": f"{w}x{h}",
+                "translucent": t_res["translucent"],
+            }
+            if t_res["translucent"]:
+                tags.append(translucent_qc.TAG_TRANSLUCENT)
+                stats["reasons"].append(
+                    f"{translucent_qc.TAG_TRANSLUCENT}: lap_frac_005={t_res['lap_frac_005']:.4f} >= {translucent_qc.DEFAULT_THRESHOLD:g}"
+                )
+    out = {
         **stats,
         "keep": keep and not stats["reasons"],
         "fence_ok": replay["fence_ok"],
@@ -125,6 +151,10 @@ def beauty_qc(path, replay, paths, heights, burst=False, warmup=False):
         "rebind": replay.get("rebind"),
         "source": path,
     }
+    if translucent_info is not None:
+        out["translucent"] = translucent_info
+        out["tags"] = tags
+    return out
 
 
 def burst_times(base, captured, count):
@@ -201,6 +231,8 @@ def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst
     if is_beauty:
         frame["qc"] = beauty_qc(source, replay, paths, heights, burst,
                                 "warmup_of" in entry)
+        if "tags" in frame["qc"]:
+            frame["tags"] = list(frame["qc"]["tags"])
         decision = {**frame["qc"], "job": job, "frame": number}
     return frame, decision
 
@@ -388,6 +420,7 @@ def make_manifest(args):
             render["description"] = args.render_description
         doc["render"] = {**render, "raw_layout": "4 字节/像素，小端紧密打包，预览时垂直翻正。"}
     if clocks:
+        max_gap_s = getattr(args, "max_gap_s", translucent_qc.DEFAULT_MAX_GAP_S)
         timing = {
             "unit": "ns",
             "present_ns": "设备单调时钟上的 vkQueuePresentKHR 调用时间",
@@ -395,6 +428,8 @@ def make_manifest(args):
             "elapsed_ns": "从本段首帧开始的时间",
             "source": clocks[0] if len(clocks) == 1 else clocks,
         }
+        if max_gap_s is not None and float(max_gap_s) > 0:
+            timing["segment_max_gap_s"] = float(max_gap_s)
         if any("engine_dt_s" in f for f in frames):
             timing["engine_dt_s"] = "引擎本帧时间步长（秒，浮点）"
         if any("engine_time_s" in f for f in frames):
@@ -402,5 +437,34 @@ def make_manifest(args):
         if any("wall_ns" in f for f in frames):
             timing["wall_ns"] = "设备系统墙钟时间戳（纳秒，CLOCK_REALTIME）"
         doc["timing"] = timing
+        doc["segments"] = translucent_qc.recompute_burst_segments(frames, max_gap_s=max_gap_s)
+    translucent_excluded = [
+        {
+            "name": f"{d['job'][:8]}-{d['frame']}",
+            "job": d["job"],
+            "frame": d["frame"],
+            "split": None,
+            "tags": list(d.get("tags") or [translucent_qc.TAG_TRANSLUCENT]),
+            "reason": next(
+                (r for r in (d.get("reasons") or []) if str(r).startswith(translucent_qc.TAG_TRANSLUCENT)),
+                translucent_qc.TAG_TRANSLUCENT,
+            ),
+            "translucent_qc": d["translucent"],
+        }
+        for d in qc
+        if isinstance(d.get("translucent"), dict) and d["translucent"].get("translucent")
+    ]
+    if translucent_excluded:
+        doc["excluded_frames"] = translucent_excluded
+        doc["translucent_qc"] = {
+            "schema": "hgamey/translucent-qc@1",
+            "method": "dynamic_mask_interior_depth_laplacian",
+            "lap_eps": translucent_qc.DEFAULT_LAP_EPS,
+            "threshold": translucent_qc.DEFAULT_THRESHOLD,
+            "min_interior": translucent_qc.DEFAULT_MIN_INTERIOR,
+            "tag": translucent_qc.TAG_TRANSLUCENT,
+            "excluded_frames": len(translucent_excluded),
+            "kept_frames": len(frames),
+        }
     save(args.out, doc)
     print(f"{args.out}: {len(frames)} frames, {doc['size_bytes']} raw bytes")
