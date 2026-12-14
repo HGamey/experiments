@@ -175,6 +175,28 @@ def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst
     wall = replay.get("wall_ns")
     if isinstance(wall, int) and not isinstance(wall, bool) and wall > 0:
         frame["wall_ns"] = wall
+    for key, length in (
+        ("camera_view", 16),
+        ("camera_proj", 16),
+        ("camera_vp", 16),
+        ("camera_pos", 3),
+        ("camera_proj_params", 4),
+        ("camera_zbuffer_params", 4),
+    ):
+        arr = replay.get(key)
+        if (
+            isinstance(arr, list)
+            and len(arr) == length
+            and all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in arr)
+        ):
+            frame[key] = [float(x) for x in arr]
+    cam_meta = replay.get("camera_meta")
+    if isinstance(cam_meta, dict) and cam_meta.get("has_view") and cam_meta.get("has_proj"):
+        frame["camera_meta"] = {
+            k: cam_meta[k]
+            for k in ("convention", "ubo_layout", "reverse_z", "camera_relative", "match_mode", "vp_err", "aspect", "jitter", "has_jitter")
+            if k in cam_meta
+        }
     decision = None
     if is_beauty:
         frame["qc"] = beauty_qc(source, replay, paths, heights, burst,
