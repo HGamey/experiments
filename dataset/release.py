@@ -321,6 +321,35 @@ def previews(args):
     make_previews(args)
 
 
+def center_publish(args):
+    """Run manifest + previews directly on the center node (reading raw jobs via HG_JOBS_DIR) into --out-dir (@out)."""
+    from release_images import make_previews
+
+    out_dir = args.out_dir.resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = out_dir / "dataset-manifest.json"
+    m_args = argparse.Namespace(
+        template=args.template,
+        job=args.job,
+        scene=args.scene,
+        render_description=args.render_description,
+        include_rejected=False,
+        out=manifest_path,
+        workers=args.workers,
+        exclude=args.exclude,
+        dedupe=args.dedupe,
+    )
+    make_manifest(m_args)
+    p_args = argparse.Namespace(
+        manifest=manifest_path,
+        job=args.job,
+        whole_format=args.whole_format,
+        legacy_previews=args.legacy_previews,
+        workers=args.workers,
+    )
+    make_previews(p_args)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=DESCRIPTION)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -415,6 +444,21 @@ def main():
     )
     c.add_argument("--out", type=Path, required=True, help="输出清单，放在只发布它的独立目录里")
     c.set_defaults(run=compact_manifest)
+    cp = sub.add_parser(
+        "center-publish",
+        help="在中心机直接执行 manifest + previews（--job 可直接传 12 位作业 ID，通过 HG_JOBS_DIR 定位 raw）并输出到 --out-dir",
+    )
+    cp.add_argument("--template", type=Path, required=True, help="登记模板")
+    cp.add_argument("--job", action="append", required=True, help="作业目录或 12 位作业 ID（读 HG_JOBS_DIR/<id>/out）")
+    cp.add_argument("--scene", help="场景名称，缺省读取采集报告的 batch.scene")
+    cp.add_argument("--render-description", help="前向主 pass 采集说明")
+    cp.add_argument("--workers", type=int, default=4, help="并发进程数")
+    cp.add_argument("--exclude", type=Path, help="排除帧 JSON")
+    cp.add_argument("--dedupe", type=float, help="亮度归一化去重阈值")
+    cp.add_argument("--whole-format", choices=["png", "jpeg"], default="jpeg", help="缩略整图格式，默认 JPEG")
+    cp.add_argument("--legacy-previews", action="store_true", help="省略原尺寸 PNG，只出整图与细节图（长连拍推荐）")
+    cp.add_argument("--out-dir", type=Path, required=True, help="输出目录（中心作业传 @out）")
+    cp.set_defaults(run=center_publish)
     args = parser.parse_args()
     try:
         args.run(args)
