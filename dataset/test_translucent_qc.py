@@ -267,6 +267,129 @@ class TranslucentQcTests(unittest.TestCase):
         self.assertEqual(new_bdm["segments"][1]["frames"], 1)
         self.assertEqual(bsum["excluded_names"], ["cccccccc-102"])
 
+    def test_recompute_burst_segments_splits_on_time_gap_and_respects_max_gap_s(self):
+        # 5 frame-contiguous frames (100..104) with a 0.6 s pause between 101 and 102
+        ms = 1_000_000
+        times = [1000 * ms, 1016 * ms, 1616 * ms, 1632 * ms, 1648 * ms]
+        dts = [16 * ms, 16 * ms, 600 * ms, 16 * ms, 16 * ms]
+        base = [
+            {"job": "cccccccc3333", "frame": 100 + i, "present_ns": t, "interval_ns": dt, "elapsed_ns": t - times[0]}
+            for i, (t, dt) in enumerate(zip(times, dts))
+        ]
+
+        # Default max_gap_s=0.5 splits at 101 -> 102
+        frames_default = json.loads(json.dumps(base))
+        segs = tqc.recompute_burst_segments(frames_default)
+        self.assertEqual(
+            [(s["segment"], s["start_frame"], s["end_frame"], s["frames"], s["duration_ns"]) for s in segs],
+            [("burst-01", 100, 101, 2, 16 * ms), ("burst-02", 102, 104, 3, 32 * ms)],
+        )
+        self.assertEqual([f["segment"] for f in frames_default], ["burst-01", "burst-01", "burst-02", "burst-02", "burst-02"])
+        self.assertEqual([f["elapsed_ns"] for f in frames_default], [0, 16 * ms, 0, 16 * ms, 32 * ms])
+
+        # Custom max_gap_s=1.0 keeps all 5 frames in one segment
+        frames_1s = json.loads(json.dumps(base))
+        segs_1s = tqc.recompute_burst_segments(frames_1s, max_gap_s=1.0)
+        self.assertEqual(len(segs_1s), 1)
+        self.assertEqual((segs_1s[0]["start_frame"], segs_1s[0]["end_frame"], segs_1s[0]["frames"]), (100, 104, 5))
+
+        # max_gap_s=0 disables time-gap splitting (frame-number continuity only)
+        frames_0 = json.loads(json.dumps(base))
+        segs_0 = tqc.recompute_burst_segments(frames_0, max_gap_s=0)
+        self.assertEqual(len(segs_0), 1)
+        self.assertEqual(segs_0[0]["frames"], 5)
+
+    def test_release_manifest_burst_time_gap_and_engine_dt_propagation(self):
+        import csv
+        import hashlib
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import release_manifest
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            root = work / "123456abcdef"
+            base = root / "gi_replay_sample"
+            burst = base / "burst"
+            burst.mkdir(parents=True)
+            release_manifest.save(
+                base / "report.json",
+                {
+                    "pkg": "com.miHoYo.Yuanshen",
+                    "heights": "8",
+                    "props": {"debug.knobs.framedump_beauty_read": "tone,depth,mv"},
+                    "burst": {"read": "tone,depth,mv", "captured": 4},
+                },
+            )
+            ms = 1_000_000
+            # Frames 40, 41, 42, 43 with a 600 ms pause between 41 and 42
+            schedule = [
+                (40, 1000 * ms, 16 * ms, 0.0166, 10.0, 1700000000_000000000),
+                (41, 1016 * ms, 16 * ms, 0.0167, 10.0167, 1700000000_016000000),
+                (42, 1616 * ms, 600 * ms, 0.0166, 10.6167, 1700000000_616000000),
+                (43, 1632 * ms, 16 * ms, 0.0166, 10.6333, 1700000000_632000000),
+            ]
+            bf, rows = [], [["frame", "t_ns", "dt_ns", "gap_before"]]
+            for num, t_ns, dt_ns, edt, etime, wall in schedule:
+                files = {}
+                for key in ("t_a0", "g_a3", "v_a0"):
+                    name = f"f{num:010d}_replay_{key}_16x8.raw"
+                    data = bytes(16 * 8 * 4)
+                    (burst / name).write_bytes(data)
+                    files[name] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+                release_manifest.save(
+                    burst / f"f{num:010d}.replay.json",
+                    {
+                        "frame": num,
+                        "fence_ok": True,
+                        "files": list(files),
+                        "present_ns": t_ns,
+                        "interval_ns": dt_ns,
+                        "engine_dt_s": edt,
+                        "engine_time_s": etime,
+                        "wall_ns": wall,
+                    },
+                )
+                bf.append({"frame": num, "present_ns": t_ns, "interval_ns": dt_ns, "files": files})
+                rows.append([num, t_ns, dt_ns, 0])
+            release_manifest.save(burst / "burst_manifest.json", {"frames": bf})
+            with (burst / "index.csv").open("w") as f:
+                csv.writer(f).writerows(rows)
+
+            template = work / "template.json"
+            release_manifest.save(
+                template,
+                {"labels": {"game_id": "com.miHoYo.Yuanshen"}, "dataset": {"name": "burst-test", "version": "v1"}},
+            )
+            out = work / "out" / "dataset-manifest.json"
+            with patch("release_manifest.beauty.qc_frame", side_effect=lambda *args: (True, {"reasons": []}, {})):
+                release_manifest.make_manifest(
+                    SimpleNamespace(
+                        template=template,
+                        job=[str(root)],
+                        scene="run",
+                        include_rejected=False,
+                        workers=1,
+                        out=out,
+                        render_description=None,
+                        dedupe=None,
+                        exclude=None,
+                        max_gap_s=0.5,
+                    )
+                )
+            doc = release_manifest.read(out)
+            self.assertEqual(doc["timing"]["segment_max_gap_s"], 0.5)
+            self.assertIn("engine_dt_s", doc["timing"])
+            self.assertIn("engine_time_s", doc["timing"])
+            self.assertIn("wall_ns", doc["timing"])
+            self.assertEqual(doc["frames"][0]["engine_dt_s"], 0.0166)
+            self.assertEqual(doc["frames"][0]["wall_ns"], 1700000000_000000000)
+            self.assertEqual(
+                [(s["segment"], s["start_frame"], s["end_frame"], s["frames"]) for s in doc["segments"]],
+                [("burst-01", 40, 41, 2), ("burst-02", 42, 43, 2)],
+            )
+            self.assertEqual([f["elapsed_ns"] for f in doc["frames"]], [0, 16 * ms, 0, 16 * ms])
+
 
 if __name__ == "__main__":
     unittest.main()

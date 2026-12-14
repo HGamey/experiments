@@ -39,6 +39,7 @@ TAG_TRANSLUCENT = "near_camera_translucent"
 DEFAULT_LAP_EPS = 0.005
 DEFAULT_THRESHOLD = 0.05
 DEFAULT_MIN_INTERIOR = 200
+DEFAULT_MAX_GAP_S = 0.5
 REF_RE = re.compile(r"(?:job:([0-9a-f]{12})|archive):(.+)\Z")
 
 
@@ -345,37 +346,70 @@ def render_combined_20(pos_pick, neg_pick, color_paths, out_path, *, thumb_w=520
     return out_path
 
 
-def recompute_burst_segments(frames):
-    """Recompute contiguous burst segments (frame == prev + 1 within the same job) and reset
-    per-segment `segment` label (`burst-01`, `burst-02`, ...) and `elapsed_ns`."""
+def _int_or_none(val):
+    return val if isinstance(val, int) and not isinstance(val, bool) else None
+
+
+def _adjacent_gap_ns(prev_entry, cur_entry):
+    prev_ts = _int_or_none(prev_entry.get("present_ns"))
+    cur_ts = _int_or_none(cur_entry.get("present_ns"))
+    if prev_ts is not None and cur_ts is not None:
+        return cur_ts - prev_ts
+    dt = _int_or_none(cur_entry.get("interval_ns"))
+    if dt is not None and dt >= 0:
+        return dt
+    return None
+
+
+def recompute_burst_segments(frames, *, max_gap_s=DEFAULT_MAX_GAP_S):
+    """Recompute contiguous burst segments (same job, frame == prev + 1, and adjacent-frame time
+    interval <= max_gap_s when timestamps are present and max_gap_s > 0) and reset per-segment
+    `segment` label (`burst-01`, `burst-02`, ...) and `elapsed_ns`."""
+    if max_gap_s is not None and float(max_gap_s) < 0:
+        raise ValueError(f"max_gap_s must be non-negative, got {max_gap_s}")
+    max_gap_ns = int(round(float(max_gap_s) * 1_000_000_000)) if max_gap_s is not None and float(max_gap_s) > 0 else None
     segments = []
     if not frames:
         return segments
     runs = []
     cur_run = []
+    prev_entry = None
     prev_key = None
     for entry in frames:
         job = entry.get("job")
         num = entry.get("frame")
         is_int = isinstance(num, int) and not isinstance(num, bool)
-        if cur_run and prev_key is not None and is_int and prev_key[0] == job and num == prev_key[1] + 1:
+        same_run = (
+            bool(cur_run)
+            and prev_key is not None
+            and is_int
+            and prev_key[0] == job
+            and num == prev_key[1] + 1
+        )
+        if same_run and max_gap_ns is not None and prev_entry is not None:
+            gap_ns = _adjacent_gap_ns(prev_entry, entry)
+            if gap_ns is not None and (gap_ns < 0 or gap_ns > max_gap_ns):
+                same_run = False
+        if same_run:
             cur_run.append(entry)
         else:
             if cur_run:
                 runs.append(cur_run)
             cur_run = [entry]
+        prev_entry = entry
         prev_key = (job, num) if is_int else None
     if cur_run:
         runs.append(cur_run)
 
     for seg_idx, run in enumerate(runs, 1):
         seg_name = f"burst-{seg_idx:02d}"
-        first_ts = run[0].get("present_ns")
-        last_ts = run[-1].get("present_ns")
+        first_ts = _int_or_none(run[0].get("present_ns"))
+        last_ts = _int_or_none(run[-1].get("present_ns"))
         for entry in run:
             entry["segment"] = seg_name
-            if first_ts is not None and entry.get("present_ns") is not None:
-                entry["elapsed_ns"] = int(entry["present_ns"]) - int(first_ts)
+            cur_ts = _int_or_none(entry.get("present_ns"))
+            if first_ts is not None and cur_ts is not None:
+                entry["elapsed_ns"] = cur_ts - first_ts
         seg_info = {
             "segment": seg_name,
             "job": run[0].get("job"),
@@ -384,7 +418,7 @@ def recompute_burst_segments(frames):
             "frames": len(run),
         }
         if first_ts is not None and last_ts is not None:
-            seg_info["duration_ns"] = int(last_ts) - int(first_ts)
+            seg_info["duration_ns"] = last_ts - first_ts
         segments.append(seg_info)
     return segments
 
@@ -418,6 +452,7 @@ def filter_dataset_manifest(
     old_previews_job=None,
     release_qc=None,
     scan_job=None,
+    max_gap_s=DEFAULT_MAX_GAP_S,
 ):
     """Build a new manifest-only dataset version tagging & excluding translucent frames without
     re-converting any archive files.
@@ -511,8 +546,10 @@ def filter_dataset_manifest(
     segments = None
     is_burst = bool("timing" in new_dm or any(f.get("present_ns") is not None for f in kept_frames))
     if is_burst:
-        segments = recompute_burst_segments(kept_frames)
+        segments = recompute_burst_segments(kept_frames, max_gap_s=max_gap_s)
         new_dm["segments"] = segments
+        if isinstance(new_dm.get("timing"), dict) and max_gap_s is not None and float(max_gap_s) > 0:
+            new_dm["timing"]["segment_max_gap_s"] = float(max_gap_s)
 
     new_dm["translucent_qc"] = {
         "schema": "hgamey/translucent-qc@1",
@@ -667,6 +704,7 @@ def main(argv=None):
     ap.add_argument("--preview-count", type=int, default=10, help="每组抽样预览帧数（默认 10，合计 20 帧）")
     ap.add_argument("--filter-version", default=None, help="若指定，则基于扫描结果输出去半透明帧的新版 dataset-manifest.json / previews.json / release-qc.json")
     ap.add_argument("--report-job", default=None, help="复用已有扫描作业的 translucent_report.json（与 --filter-version 合用，跳过重复扫描）")
+    ap.add_argument("--max-gap-s", type=float, default=DEFAULT_MAX_GAP_S, help=f"连拍重算分段的最大相邻帧时间间隔（秒，默认 {DEFAULT_MAX_GAP_S}；设 0 仅按帧号连续）")
     ap.add_argument("--out", type=Path, default=None, help="输出目录（默认读 PF_JOB_OUT 或当前目录）")
     args = ap.parse_args(argv)
 
@@ -741,6 +779,7 @@ def main(argv=None):
             old_previews_job=old_previews_job,
             release_qc=qc_doc,
             scan_job=scan_job,
+            max_gap_s=args.max_gap_s,
         )
         (out_dir / "dataset-manifest.json").write_text(
             json.dumps(new_dm, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"

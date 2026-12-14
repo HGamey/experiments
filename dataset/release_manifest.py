@@ -398,6 +398,7 @@ def make_manifest(args):
             render["description"] = args.render_description
         doc["render"] = {**render, "raw_layout": "4 字节/像素，小端紧密打包，预览时垂直翻正。"}
     if clocks:
+        max_gap_s = getattr(args, "max_gap_s", translucent_qc.DEFAULT_MAX_GAP_S)
         timing = {
             "unit": "ns",
             "present_ns": "设备单调时钟上的 vkQueuePresentKHR 调用时间",
@@ -405,6 +406,8 @@ def make_manifest(args):
             "elapsed_ns": "从本段首帧开始的时间",
             "source": clocks[0] if len(clocks) == 1 else clocks,
         }
+        if max_gap_s is not None and float(max_gap_s) > 0:
+            timing["segment_max_gap_s"] = float(max_gap_s)
         if any("engine_dt_s" in f for f in frames):
             timing["engine_dt_s"] = "引擎本帧时间步长（秒，浮点）"
         if any("engine_time_s" in f for f in frames):
@@ -412,15 +415,7 @@ def make_manifest(args):
         if any("wall_ns" in f for f in frames):
             timing["wall_ns"] = "设备系统墙钟时间戳（纳秒，CLOCK_REALTIME）"
         doc["timing"] = timing
-        has_gap = any(
-            frames[i]["job"] == frames[i - 1]["job"]
-            and isinstance(frames[i]["frame"], int)
-            and isinstance(frames[i - 1]["frame"], int)
-            and frames[i]["frame"] != frames[i - 1]["frame"] + 1
-            for i in range(1, len(frames))
-        )
-        if has_gap:
-            doc["segments"] = translucent_qc.recompute_burst_segments(frames)
+        doc["segments"] = translucent_qc.recompute_burst_segments(frames, max_gap_s=max_gap_s)
     translucent_excluded = [
         {
             "name": f"{d['job'][:8]}-{d['frame']}",

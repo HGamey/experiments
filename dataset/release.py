@@ -63,6 +63,7 @@ from collections import Counter
 from pathlib import Path
 
 from release_manifest import make_manifest, read, save
+from translucent_qc import DEFAULT_MAX_GAP_S
 
 HERE = Path(__file__).resolve()
 DESCRIPTION = argparse.RawDescriptionHelpFormatter
@@ -347,6 +348,12 @@ def main():
         type=float,
         help="原神批量去掉近乎重复的机位：最低档成品色半分辨率按平均亮度归一化后（release_manifest.dedupe_image）"
         "的平均差（0–255）小于这个值就只留最早的一帧；12-11 以前的版本不归一化，用过 16、12",
+    )
+    m.add_argument(
+        "--max-gap-s",
+        type=float,
+        default=DEFAULT_MAX_GAP_S,
+        help=f"连拍按时间停顿断开连续段的阈值（秒，默认 {DEFAULT_MAX_GAP_S}；设 0 表示仅按帧号连续）",
     )
     m.set_defaults(run=make_manifest)
     p = sub.add_parser(
