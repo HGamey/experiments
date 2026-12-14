@@ -98,7 +98,7 @@ def pick_highest_quality_y(shot):
 
 
 def diff_graphics_prefs(before, after):
-    """对比两份 parse_graphics_prefs 快照，列出所有变化的键。"""
+    """对比两份 parse_graphics_prefs 快照，列出 custom_grades 与活跃 global_perf_items 的变化。"""
     b = before or {}
     a = after or {}
     bg = b.get("custom_grades") or {}
@@ -107,9 +107,16 @@ def diff_graphics_prefs(before, after):
     for k in sorted(set(bg) | set(ag), key=lambda x: int(x) if str(x).isdigit() else 999):
         if bg.get(k) != ag.get(k):
             changed[str(k)] = {"before": bg.get(k), "after": ag.get(k)}
+    bp = {x["entryType"]: x["index"] for x in (b.get("global_perf_items") or []) if isinstance(x, dict) and "entryType" in x}
+    ap = {x["entryType"]: x["index"] for x in (a.get("global_perf_items") or []) if isinstance(x, dict) and "entryType" in x}
+    perf_changed = {}
+    for k in sorted(set(bp) | set(ap)):
+        if bp.get(k) != ap.get(k):
+            perf_changed[str(k)] = {"before": bp.get(k), "after": ap.get(k)}
     return {
         "current_grade": {"before": b.get("current_grade"), "after": a.get("current_grade")},
         "custom_grades_changed": changed,
+        "global_perf_items_changed": perf_changed,
     }
 
 
