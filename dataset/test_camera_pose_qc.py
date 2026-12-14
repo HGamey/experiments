@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Unit tests for dataset/camera_pose_qc.py and release_manifest camera pose propagation."""
+import json
+import math
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from dataset import camera_pose_qc as qc
+from dataset import release_manifest as rm
+
+
+def _make_reverse_z_proj(fov_y_deg: float, aspect: float, near: float = 0.25, far: float = 6001.0, y_flip: bool = False):
+    fy = 1.0 / math.tan(math.radians(fov_y_deg) * 0.5)
+    fx = fy / aspect
+    if y_flip:
+        fy = -fy
+    az = near / (far - near)
+    bz = (near * far) / (far - near)
+    P = np.array([
+        [fx, 0.0, 0.0, 0.0],
+        [0.0, fy, 0.0, 0.0],
+        [0.0, 0.0, az, bz],
+        [0.0, 0.0, -1.0, 0.0],
+    ], dtype=np.float64)
+    return P
+
+
+def _make_view(pos, yaw_deg: float, pitch_deg: float = 0.0, rh_unity: bool = True):
+    cy, sy = math.cos(math.radians(yaw_deg)), math.sin(math.radians(yaw_deg))
+    cp, sp = math.cos(math.radians(pitch_deg)), math.sin(math.radians(pitch_deg))
+    Ry = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]], dtype=np.float64)
+    Rx = np.array([[1, 0, 0], [0, cp, -sp], [0, sp, cp]], dtype=np.float64)
+    R = Rx @ Ry
+    if rh_unity:
+        # Unity world->view negates Z row so det(R) == -1
+        R = np.diag([1.0, 1.0, -1.0]) @ R
+    t = -(R @ np.asarray(pos, dtype=np.float64))
+    V = np.eye(4, dtype=np.float64)
+    V[:3, :3] = R
+    V[:3, 3] = t
+    return V
+
+
+class TestCameraPoseQc(unittest.TestCase):
+    def test_algebra_and_reprojection_exact_both_y_conventions(self):
+        H, W = 90, 200
+        aspect = W / float(H)
+        for y_flip in (False, True):
+            P_prev = _make_reverse_z_proj(45.0, aspect, y_flip=y_flip)
+            P_curr = _make_reverse_z_proj(45.0, aspect, y_flip=y_flip)
+            V_prev = _make_view([10.0, 2.0, -5.0], yaw_deg=15.0, pitch_deg=-5.0)
+            V_curr = _make_view([10.35, 2.05, -4.75], yaw_deg=17.5, pitch_deg=-4.2)
+
+            meta = {
+                "camera_view": V_curr.ravel().tolist(),
+                "camera_proj": P_curr.ravel().tolist(),
+                "camera_vp": (P_curr @ V_curr).ravel().tolist(),
+            }
+            alg = qc.check_pose_algebra(meta, W, H)
+            self.assertTrue(alg["ok"], alg)
+            self.assertLess(alg["ortho_err"], 1e-6)
+            self.assertAlmostEqual(abs(alg["det_r"]), 1.0, places=5)
+            self.assertAlmostEqual(alg["fov_y_deg"], 45.0, places=2)
+
+            # Build synthetic depth plane at z_eye in [2m, 60m] -> Reverse-Z d = (near*far/(far-near))/z_eye + near/(far-near)
+            yy, xx = np.mgrid[0:H, 0:W]
+            z_eye = 2.0 + 58.0 * (1.0 - yy / float(H))
+            near, far = 0.25, 6001.0
+            depth = ((near * far / (far - near)) / z_eye + near / (far - near)).astype(np.float32)
+
+            # Ground-truth MV from exact unproject->reproject
+            gt_mv, valid = qc.predict_static_mv_from_depth(depth, V_curr, P_curr, V_prev, P_prev, y_flip=y_flip)
+            self.assertTrue(np.all(valid))
+            dyn_mask = np.zeros((H, W), dtype=bool)
+            dyn_mask[35:55, 90:110] = True
+            noisy_mv = gt_mv.copy()
+            noisy_mv[dyn_mask] += np.array([12.0, -4.0], dtype=np.float32)
+
+            ev = qc.evaluate_pair(
+                depth, noisy_mv, dyn_mask, V_curr, P_curr, V_prev, P_prev,
+                zbuffer_params=[far / near - 1.0, 1.0, (far / near - 1.0) / far, 1.0 / far],
+            )
+            self.assertTrue(ev["ok"], ev)
+            self.assertLess(ev["err_med_px"], 1e-4)
+            self.assertGreater(ev["mv_mag_med_px"], 2.0)
+            self.assertGreater(ev["dyn_err_med_px"], 10.0)
+            self.assertGreater(ev["alt_y_flip_err_med_px"], 1.0)
+            self.assertIn("near_lt15m", ev["strata"])
+            self.assertIn("mid_15_80m", ev["strata"])
+
+    def test_release_manifest_propagates_camera_fields(self):
+        V = _make_view([1.0, 2.0, 3.0], yaw_deg=10.0)
+        P = _make_reverse_z_proj(45.0, 2.21)
+        VP = P @ V
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            raw_dir = root / "gi_replay_test"
+            raw_dir.mkdir()
+            raw = raw_dir / "f0000000001_replay_t_a1_4x2.raw"
+            raw.write_bytes(bytes(4 * 2 * 4))
+            replay_path = raw_dir / "f0000000001.replay.json"
+            replay = {
+                "frame": 1,
+                "fence_ok": True,
+                "present_ns": 1000,
+                "interval_ns": 16666666,
+                "wall_ns": 1700000000000000000,
+                "engine_dt_s": 0.01667,
+                "camera_view": V.ravel().tolist(),
+                "camera_proj": P.ravel().tolist(),
+                "camera_vp": VP.ravel().tolist(),
+                "camera_pos": [1.0, 2.0, 3.0],
+                "camera_proj_params": [-1.0, 0.25, 6001.0, 1.0 / 6001.0],
+                "camera_zbuffer_params": [24003.0, 1.0, 4.0, 1.0 / 6001.0],
+                "camera_meta": {
+                    "has_view": True,
+                    "has_proj": True,
+                    "convention": "row_major_clip_eq_P_V_world",
+                    "ubo_layout": "col_major",
+                    "reverse_z": True,
+                },
+                "files": [raw.name],
+            }
+            replay_path.write_text(json.dumps(replay), encoding="utf-8")
+            frame, _ = rm.capture_frame(
+                root, replay_path, replay, {}, ("tonemapped",), [2], False, False, "test", {}, None
+            )
+            self.assertEqual(len(frame["camera_view"]), 16)
+            self.assertEqual(len(frame["camera_proj"]), 16)
+            self.assertEqual(len(frame["camera_vp"]), 16)
+            self.assertEqual(frame["camera_pos"], [1.0, 2.0, 3.0])
+            self.assertEqual(frame["camera_meta"]["ubo_layout"], "col_major")
+
+
+if __name__ == "__main__":
+    unittest.main()
