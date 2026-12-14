@@ -243,39 +243,25 @@ def _capture_one_arm(a, dev, out, arm_name, switch_to_max, fca, gi_enter, ab, lo
             y_click, pick_info = pick_highest_quality_y(shot_opt or shot_set)
             arm["quality_pick"] = pick_info
             dev.shell(f"input tap {int(SETTINGS_QUALITY_DROPDOWN[0] * W)} {y_click}")
-            time.sleep(2.0)
+            time.sleep(2.5)
             shot_after = gi_enter.raw_shot(a.serial)
             if shot_after:
                 fca.redact_and_save_shot(shot_after, os.path.join(arm_dir, "settings_after_quality.png"))
-                # 若弹出「极高画质可能导致发热」二次确认框，点右侧确认按钮
-                if not fca.settings_page_visible(shot_after):
-                    dev.shell(f"input tap {int(0.62 * W)} {int(0.71 * H)}")
-                    time.sleep(1.8)
-                    shot_after2 = gi_enter.raw_shot(a.serial)
-                    if shot_after2:
-                        fca.redact_and_save_shot(shot_after2, os.path.join(arm_dir, "settings_after_confirm.png"))
-            # 切回 60fps（部分预设会把帧率设为 30，保持帧率一致便于严格对照）
-            dev.shell(f"input tap {int(SETTINGS_FPS_DROPDOWN[0] * W)} {int(SETTINGS_FPS_DROPDOWN[1] * H)}")
-            time.sleep(1.2)
-            shot_fps = gi_enter.raw_shot(a.serial)
-            if shot_fps:
-                fspan = detect_dropdown_rows(shot_fps, x_rel=0.85, y_min_rel=0.50, y_max_rel=0.85)
-                if fspan:
-                    # 60 在末行
-                    fy = int(fspan[1] - 0.028 * H)
-                    dev.shell(f"input tap {int(SETTINGS_FPS_DROPDOWN[0] * W)} {fy}")
-                    time.sleep(1.5)
-            shot_final = gi_enter.raw_shot(a.serial)
-            if shot_final:
-                fca.redact_and_save_shot(shot_final, os.path.join(arm_dir, "settings_final.png"))
-            # 关闭设置页
+            # 关闭设置页 -> 退回桌面触发 Unity OnApplicationPause 刷盘 playerprefs.xml -> 返回以重启游戏生效
             dev.shell(f"input tap {int(fca.SETTINGS_CLOSE_BTN[0] * W)} {int(fca.SETTINGS_CLOSE_BTN[1] * H)}")
-            time.sleep(1.8)
+            time.sleep(2.0)
             cand_close = gi_enter.raw_shot(a.serial)
             if cand_close and fca.settings_page_visible(cand_close):
                 dev.shell(f"input tap {int(fca.SETTINGS_CLOSE_BTN[0] * W)} {int(fca.SETTINGS_CLOSE_BTN[1] * H)}")
-                time.sleep(1.8)
-            step(f"[{arm_name}] 已在官方设置页切换极高预设并关闭设置")
+                time.sleep(2.0)
+            dev.shell("input keyevent KEYCODE_HOME")
+            time.sleep(4.0)
+            arm["graphics_prefs_after_switch"] = fca.parse_graphics_prefs(
+                _read_prefs_bytes(a.serial, a.pkg, lock_fds_fn).decode("utf-8", "replace")
+            )
+            step(f"[{arm_name}] 已切至官方极高并退后台刷盘，准备重启生效: prefs={arm['graphics_prefs_after_switch']}")
+            arm["ok"] = True
+            return arm
 
         ok, secs, taps = gi_enter.enter_world(
             a.serial, a.pkg, cold=False, timeout=480, log=step,
@@ -395,8 +381,13 @@ def run_capture(a):
             a, dev, out, "baseline", False, fca, gi_enter, ab, lock_fds, step
         )
         save_report()
+        # 切换官方「极高」预设并退后台刷盘，随后重启游戏让需重启生效的画质子项真正生效
+        rec["switch_step"] = _capture_one_arm(
+            a, dev, out, "switch_to_max", True, fca, gi_enter, ab, lock_fds, step
+        )
+        save_report()
         rec["arms"]["max_preset"] = _capture_one_arm(
-            a, dev, out, "max_preset", True, fca, gi_enter, ab, lock_fds, step
+            a, dev, out, "max_preset", False, fca, gi_enter, ab, lock_fds, step
         )
         rec["prefs_diff"] = diff_graphics_prefs(
             rec["before"]["graphics_prefs"],
