@@ -120,12 +120,12 @@ def run_capture(a):
         for k, v in (
             ("debug.knobs.framedump", "1"),
             ("debug.knobs.framedump_dir", dump_base),
-            ("debug.knobs.framedump_n", "1"),
-            ("debug.knobs.framedump_replay", "fmt43:1"),
+            ("debug.knobs.framedump_n", "16"),
             ("debug.knobs.framedump_replay_beauty", "1"),
+            ("debug.knobs.framedump_beauty_stage", "full"),
             ("debug.knobs.framedump_replay_heights", a.heights),
             ("debug.knobs.framedump_beauty_read", "albedo,depth,tone"),
-            ("debug.knobs.framedump_go", "0"),
+            ("debug.knobs.framedump_go", ""),
             ("debug.knobs.framedump_mip_bias", "0"),
         ):
             dev.shell(f"setprop {k} {shlex.quote(v)}")
@@ -198,8 +198,8 @@ def run_capture(a):
                 for fname in rj.get("files", []):
                     if not isinstance(fname, str) or "WRITE_FAILED" in fname:
                         continue
-                    # 拉回 albedo (g_a0) 与 tonemapped (t_a0) 原始文件用于离线拉普拉斯方差量化与对比图
-                    if re.search(r"_replay_[gt]_a0_", fname):
+                    # 拉回 albedo (g_a1) 与 tonemapped (t_a0) 原始文件用于离线拉普拉斯方差量化与对比图
+                    if re.search(r"_replay_(g_a1|t_a0)_", fname):
                         nbytes = pull_file(a.serial, f"{remote_dir}/{fname}", os.path.join(arm_dir, fname), lock_fds)
                         if nbytes > 0:
                             pulled.append({"file": fname, "bytes": nbytes})
@@ -291,11 +291,11 @@ def analyze_capture(capture_dir, out_dir=None):
     loaded = {}
     for tag in arm_order:
         arm_dir = os.path.join(capture_dir, tag)
-        for path in sorted(glob.glob(os.path.join(arm_dir, "f*_replay_*_a0_*x*.raw"))):
-            m = re.search(r"_replay_([gt])_a0_(\d+)x(\d+)\.raw$", path)
+        for path in sorted(glob.glob(os.path.join(arm_dir, "f*_replay_*_a[01]_*x*.raw"))):
+            m = re.search(r"_replay_(g_a1|t_a0)_(\d+)x(\d+)\.raw$", path)
             if not m:
                 continue
-            ch = "albedo" if m.group(1) == "g" else "tonemapped"
+            ch = "albedo" if m.group(1) == "g_a1" else "tonemapped"
             w, h = int(m.group(2)), int(m.group(3))
             tier = f"{w}x{h}"
             rgb = decode_rgba8(open(path, "rb").read(), w, h)

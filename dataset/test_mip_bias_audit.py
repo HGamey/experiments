@@ -37,7 +37,7 @@ class TestMipBiasAudit(unittest.TestCase):
                 ad = os.path.join(d, tag)
                 os.makedirs(ad)
                 # Raw format is bottom-first RGBA8 (decode_rgba8 flips vertically)
-                open(os.path.join(ad, f"f100_replay_g_a0_{w}x{h}.raw"), "wb").write(arr[::-1].tobytes())
+                open(os.path.join(ad, f"f100_replay_g_a1_{w}x{h}.raw"), "wb").write(arr[::-1].tobytes())
             json.dump({
                 "arms": {
                     "b0_0": {"bias": "0", "ok": True},
