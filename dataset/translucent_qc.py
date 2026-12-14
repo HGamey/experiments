@@ -226,12 +226,19 @@ def score_arrays(depth, dynamic_mask, *, lap_eps=DEFAULT_LAP_EPS, threshold=DEFA
 
 def _score_one_task(task):
     idx, name, tier_name, depth_item, mv_item, depth_path, mv_path, lap_eps, threshold, min_interior = task
-    d_item = {**depth_item, "file": Path(depth_path).name}
-    m_item = {**mv_item, "file": Path(mv_path).name}
-    depth = read_frame.read_file("depth", d_item, depth_path)
-    mask = read_frame.read_dynamic_mask(m_item, mv_path)
-    metrics = score_arrays(depth, mask, lap_eps=lap_eps, threshold=threshold, min_interior=min_interior)
-    return {"index": idx, "name": name, "tier": tier_name, **metrics}
+    try:
+        if not Path(depth_path).is_file():
+            return {"index": idx, "name": name, "tier": tier_name, "unreadable": f"missing depth: {Path(depth_path).name}"}
+        if not Path(mv_path).is_file():
+            return {"index": idx, "name": name, "tier": tier_name, "unreadable": f"missing motion_vectors: {Path(mv_path).name}"}
+        d_item = {**depth_item, "file": Path(depth_path).name}
+        m_item = {**mv_item, "file": Path(mv_path).name}
+        depth = read_frame.read_file("depth", d_item, depth_path)
+        mask = read_frame.read_dynamic_mask(m_item, mv_path)
+        metrics = score_arrays(depth, mask, lap_eps=lap_eps, threshold=threshold, min_interior=min_interior)
+        return {"index": idx, "name": name, "tier": tier_name, **metrics}
+    except Exception as exc:
+        return {"index": idx, "name": name, "tier": tier_name, "unreadable": str(exc)}
 
 
 def select_preview_frames(results, count=10):
@@ -419,37 +426,43 @@ def main(argv=None):
     )
     elapsed_s = round(time.monotonic() - t0, 2)
 
-    positives = [r for r in results if r["translucent"]]
-    negatives = [r for r in results if not r["translucent"]]
-    ghosts = [r for r in results if r["ghost_candidate"]]
-    pos_pick, neg_pick = select_preview_frames(results, count=args.preview_count)
+    readable = [r for r in results if not r.get("unreadable")]
+    unreadable = [r for r in results if r.get("unreadable")]
+    positives = [r for r in readable if r["translucent"]]
+    negatives = [r for r in readable if not r["translucent"]]
+    ghosts = [r for r in readable if r["ghost_candidate"]]
+    pos_pick, neg_pick = select_preview_frames(readable, count=args.preview_count)
 
     previews = {}
     if color_paths and args.preview_count > 0:
-        if pos_pick:
+        avail_color = {k: v for k, v in color_paths.items() if Path(v).is_file()}
+        pos_draw = [r for r in pos_pick if r["name"] in avail_color]
+        neg_draw = [r for r in neg_pick if r["name"] in avail_color]
+        ghost_draw = [r for r in ghosts[:10] if r["name"] in avail_color]
+        if pos_draw:
             p1 = render_contact_sheet(
-                f"TRANSLUCENT ({len(pos_pick)} of {len(positives)}) — {args.result or manifest_path.name}",
-                pos_pick, color_paths, out_dir / "preview_translucent_10.png",
+                f"TRANSLUCENT ({len(pos_draw)} of {len(positives)}) — {args.result or manifest_path.name}",
+                pos_draw, avail_color, out_dir / "preview_translucent_10.png",
             )
             if p1:
                 previews["translucent_10"] = p1.name
-        if neg_pick:
+        if neg_draw:
             p2 = render_contact_sheet(
-                f"BORDERLINE NORMAL (top {len(neg_pick)} below threshold {args.threshold}) — {args.result or manifest_path.name}",
-                neg_pick, color_paths, out_dir / "preview_borderline_normal_10.png",
+                f"BORDERLINE NORMAL (top {len(neg_draw)} below threshold {args.threshold}) — {args.result or manifest_path.name}",
+                neg_draw, avail_color, out_dir / "preview_borderline_normal_10.png",
             )
             if p2:
                 previews["borderline_normal_10"] = p2.name
-        if pos_pick or neg_pick:
+        if pos_draw or neg_draw:
             p3 = render_combined_20(
-                pos_pick, neg_pick, color_paths, out_dir / "preview_20_comparison.png",
+                pos_draw, neg_draw, avail_color, out_dir / "preview_20_comparison.png",
             )
             if p3:
                 previews["comparison_20"] = p3.name
-        if ghosts:
+        if ghost_draw:
             p4 = render_contact_sheet(
-                f"GHOST CANDIDATES ({min(10, len(ghosts))} of {len(ghosts)})",
-                ghosts[:10], color_paths, out_dir / "preview_ghost_candidates.png",
+                f"GHOST CANDIDATES ({len(ghost_draw)} of {len(ghosts)})",
+                ghost_draw, avail_color, out_dir / "preview_ghost_candidates.png",
             )
             if p4:
                 previews["ghost_candidates"] = p4.name
@@ -469,29 +482,33 @@ def main(argv=None):
         "elapsed_s": elapsed_s,
         "summary": {
             "total_frames": len(results),
+            "readable_frames": len(readable),
+            "unreadable_frames": len(unreadable),
             "translucent_count": len(positives),
-            "translucent_ratio": round(len(positives) / max(1, len(results)), 5),
+            "translucent_ratio": round(len(positives) / max(1, len(readable)), 5),
             "normal_count": len(negatives),
             "ghost_candidate_count": len(ghosts),
             "max_normal_lap_frac_005": max((r["lap_frac_005"] for r in negatives), default=0.0),
             "min_translucent_lap_frac_005": min((r["lap_frac_005"] for r in positives), default=None),
         },
-        "histogram_lap_frac_005": build_histogram(results),
+        "histogram_lap_frac_005": build_histogram(readable),
         "previews": previews,
         "preview_translucent": pos_pick,
         "preview_borderline_normal": neg_pick,
+        "unreadable_frames": unreadable,
         "ghost_candidates": ghosts[:30],
         "top_translucent": sorted(positives, key=lambda r: r["lap_frac_005"], reverse=True)[:30],
         "weakest_translucent": sorted(positives, key=lambda r: r["lap_frac_005"])[:30],
         "borderline_normal": sorted(negatives, key=lambda r: r["lap_frac_005"], reverse=True)[:30],
-        "frames": results,
+        "frames": readable,
     }
     report_path = out_dir / "translucent_report.json"
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     s = report["summary"]
     print(
-        f"DONE {args.result or manifest_path.name}: {s['total_frames']} frames in {elapsed_s}s | "
+        f"DONE {args.result or manifest_path.name}: {s['readable_frames']}/{s['total_frames']} readable "
+        f"(unreadable={s['unreadable_frames']}) in {elapsed_s}s | "
         f"translucent={s['translucent_count']} ({s['translucent_ratio']*100:.2f}%) | "
         f"max_normal={s['max_normal_lap_frac_005']:.4f} | min_translucent={s['min_translucent_lap_frac_005']} | "
         f"ghosts={s['ghost_candidate_count']}",
