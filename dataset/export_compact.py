@@ -44,9 +44,16 @@ except ImportError:
 
 NO_OPENEXR = ("缺少 Python 包 OpenEXR, 写不了 EXR。先装: pip install OpenEXR "
               "(国内可用镜像: pip install -i https://mirrors.aliyun.com/pypi/simple OpenEXR)")
-RGBA8 = ("tonemapped", "albedo", "ui")
+RGBA8 = ("tonemapped", "albedo", "normal", "material", "ui")
+FORCE_RGBA8 = ("albedo", "normal", "material")
 PNG_LEVEL = 6   # zlib 级别: 9 只小 3%, 慢 6 倍
-WHAT = {"tonemapped": "成品画面 (tonemap 之后)", "albedo": "物体本色, sRGB 编码的值", "ui": "带界面的画面"}
+WHAT = {
+    "tonemapped": "成品画面 (tonemap 之后)",
+    "albedo": "物体本色与实体材质分组 (G-buffer g_a1, sRGB): RGB=BaseColor/Albedo, A=实体材质分组标签 (0地形/1植被/57-60角色)",
+    "normal": "世界空间单位法线与表面光滑度 (G-buffer g_a0, UNORM): RGB=N*0.5+0.5 (解码 N=RGB/255*2-1, 非天空区 ||N||≈1.0), A=光滑度 (0-255)",
+    "material": "镜面 F0/二次着色色与着色模型 ID (G-buffer g_a2, sRGB): RGB=地形F0(恒56≈0.04线性)/植被透射色/角色亮面色, A=离散着色模型ID (0地形PBR/2植被/4角色本体/5角色1px描边)",
+    "ui": "带界面的画面",
+}
 README = """\
 # 原神多分辨率帧（无损转换版）
 
@@ -61,21 +68,28 @@ README = """\
 | 文件 | 内容 |
 |---|---|
 | tonemapped.png | 成品画面，8 位 RGB（raw 的 alpha 全是 255 时不存；不是时存 RGBA） |
-| albedo.png | 物体本色，8 位 RGBA，RGB 是 sRGB 编码的值，A 是 raw 的 alpha 原样 |
+| albedo.png | 物体本色与材质分组（`g_a1`），8 位 RGBA：RGB 是 sRGB 编码的 BaseColor/Albedo，A 是实体材质分组标签（`0`=地形/岩石/沙地，`1`=植被灌木，`57–60`=角色） |
+| normal.png | 世界空间法线与光滑度（`g_a0`，无损 8 位 RGBA）：RGB = `N*0.5+0.5`（解码 `N = RGB/255*2 - 1`，非天空区为单位向量 `||N||≈1.0`），A = 表面光滑度（0–255） |
+| material.png | 镜面 F0/二次着色色与着色模型 ID（`g_a2`，无损 8 位 RGBA）：RGB = 地形 F0（恒 56≈0.04 线性）/植被透射色/角色亮面卡通色，A = 离散着色模型 ID（`0`=地形 PBR，`2`=植被，`4`=角色本体卡通，`5`=角色 1px 描边） |
 | ui.png | 带界面的画面，8 位 RGBA，A 是 raw 的 alpha 原样 |
 | lit_hdr.exr | 光照，线性 RGB，没有 tonemap；通道 R G B，half（个别帧是 float32，见 frame.json） |
 | depth.exr | 深度，通道 Y，float32，0–1，reverse-Z：越近越大，0 是远平面（天空） |
-| motion_vectors.exr | 通道 R G B，float32。R、G 是本档像素的位移：像素 (x, y) 在上一帧的位置是 (x − R, y − G)；B 实拍只有 0 和 1，1 落在角色、怪物这类会动的物体上。raw 的 2 位 A 不全是 0 的帧（4K 数据集）多一个通道 A（0 或 1，raw 的 A / 3），frame.json 的 format 会写明 |
+| motion_vectors.exr | 通道 R G B，float32。R、G 是本档像素的位移：像素 (x, y) 在上一帧的位置是 (x − R, y − G)；B 实拍只有 0 和 1，1 落在角色、怪物这类会动的物体上（动态物体掩码）。raw 的 2 位 A 不全是 0 的帧（4K 数据集）多一个通道 A（0 或 1，raw 的 A / 3），frame.json 的 format 会写明 |
+
+若采集层支持，每帧 `frame.json` 另带 `engine_dt_s`/`wall_ns` 与行主序 4×4 相机矩阵 `camera_view`/`camera_proj`/`camera_vp`（`p_clip = P @ V @ p_world`）及 `camera_pos`。
 
 ## Python（numpy、Pillow、`pip install OpenEXR`）
 
 `dataset/read_frame.py` 也能直接读这里的帧（`load_frame("<帧目录>")`，或命令行），数组和读 raw 时的完全相同。
 
 ```python
-rgb   = np.asarray(Image.open("2388x1080/tonemapped.png"))                       # (H, W, 3|4) uint8
-depth = OpenEXR.File("2388x1080/depth.exr").channels()["Y"].pixels               # (H, W) float32
-lit   = OpenEXR.File("2388x1080/lit_hdr.exr").channels()["RGB"].pixels           # (H, W, 3) float16，R G B
-mv    = OpenEXR.File("2388x1080/motion_vectors.exr").channels()["RGB"].pixels    # (H, W, 3) float32：x, y, 动态物体
+rgb    = np.asarray(Image.open("2388x1080/tonemapped.png"))                       # (H, W, 3|4) uint8
+n_rgba = np.asarray(Image.open("2388x1080/normal.png"))                           # (H, W, 4) uint8: N=RGB/255*2-1, smoothness=A
+m_rgba = np.asarray(Image.open("2388x1080/material.png"))                         # (H, W, 4) uint8: F0/toon=RGB, shading_model_id=A
+a_rgba = np.asarray(Image.open("2388x1080/albedo.png"))                           # (H, W, 4) uint8: albedo(sRGB)=RGB, material_group=A
+depth  = OpenEXR.File("2388x1080/depth.exr").channels()["Y"].pixels               # (H, W) float32
+lit    = OpenEXR.File("2388x1080/lit_hdr.exr").channels()["RGB"].pixels           # (H, W, 3) float16，R G B
+mv     = OpenEXR.File("2388x1080/motion_vectors.exr").channels()["RGB"].pixels    # (H, W, 3) float32：x, y, 动态物体
 ```
 
 ## OpenCV
@@ -156,11 +170,13 @@ def read_raw(source, item):
 
 def rgba8(channel, item, data):
     """-> (PNG 的像素, 说明)。RGB 是 read_frame 的数组; alpha 也走 decode (每个字节都换成 alpha), 行序规则只有一份。"""
-    rgb = decode(channel, item, data)
+    decoded = decode(channel, item, data)
+    if decoded.shape[-1] == 4:
+        return decoded, ("PNG 8 位 RGBA", f"{WHAT[channel]}; 值是 raw 的 R G B A 字节原样")
     alpha = decode(channel, item, np.repeat(np.frombuffer(data, np.uint8)[3::4], 4).tobytes())[..., 0]
-    if (alpha == 255).all():
-        return rgb, ("PNG 8 位 RGB", f"{WHAT[channel]}; 值是 raw 的 R G B 字节原样。raw 的 alpha 全是 255, 没存")
-    return np.dstack([rgb, alpha]), ("PNG 8 位 RGBA", f"{WHAT[channel]}; 值是 raw 的 R G B A 字节原样")
+    if channel not in FORCE_RGBA8 and (alpha == 255).all():
+        return decoded, ("PNG 8 位 RGB", f"{WHAT[channel]}; 值是 raw 的 R G B 字节原样。raw 的 alpha 全是 255, 没存")
+    return np.dstack([decoded, alpha]), ("PNG 8 位 RGBA", f"{WHAT[channel]}; 值是 raw 的 R G B A 字节原样")
 
 
 def lit_hdr(item, data):
