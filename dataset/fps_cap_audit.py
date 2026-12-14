@@ -133,8 +133,8 @@ def redact_and_save_shot(shot, path, mask_box=UID_MASK_BOX):
     return out_w, out_h
 
 
-def box_stats(shot, x0, y0, x1, y1, step=2):
-    """横屏比例框内亮白 (>230) 与深暗 (<80) 像素占比，用于稳定识别门口设置按钮与关闭按钮。"""
+def box_stats(shot, x0, y0, x1, y1, step=2, white_thr=230):
+    """横屏比例框内亮白 (>white_thr) 与深暗 (<80) 像素占比，用于稳定识别门口设置按钮与关闭按钮。"""
     w, h, _ = shot
     W, H = max(w, h), min(w, h)
     total = white = dark = 0
@@ -143,7 +143,7 @@ def box_stats(shot, x0, y0, x1, y1, step=2):
         for px in range(int(x0 * W), int(x1 * W), step):
             r, g, b = gi_enter.pixel(shot, px / max(W - 1, 1), fy)
             total += 1
-            if r > 230 and g > 230 and b > 230:
+            if r > white_thr and g > white_thr and b > white_thr:
                 white += 1
             elif r < 80 and g < 80 and b < 80:
                 dark += 1
@@ -155,15 +155,15 @@ def box_stats(shot, x0, y0, x1, y1, step=2):
 def door_gear_visible(shot):
     if not shot:
         return False
-    w_frac, d_frac = box_stats(shot, 0.903, 0.435, 0.933, 0.490)
+    w_frac, d_frac = box_stats(shot, 0.903, 0.435, 0.933, 0.490, white_thr=230)
     return w_frac >= 0.20 and d_frac >= 0.08
 
 
 def settings_page_visible(shot):
     if not shot:
         return False
-    gear_w, _ = box_stats(shot, 0.903, 0.435, 0.933, 0.490)
-    close_w, _ = box_stats(shot, 0.905, 0.030, 0.940, 0.085)
+    gear_w, _ = box_stats(shot, 0.903, 0.435, 0.933, 0.490, white_thr=230)
+    close_w, _ = box_stats(shot, 0.905, 0.030, 0.940, 0.085, white_thr=200)
     return gear_w < 0.05 and close_w >= 0.20
 
 
@@ -482,18 +482,28 @@ def main():
 
         # 1) 登录门口打开设置页并截「设置/图像」+「帧率下拉选项」
         door_shot = None
+        seen_gear = 0
         for _ in range(90):
             time.sleep(2)
             shot = gi_enter.raw_shot(a.serial)
             if shot and a.pkg in gi_enter.focus(a.serial) and door_gear_visible(shot):
-                door_shot = shot
-                break
+                seen_gear += 1
+                if seen_gear >= 2:
+                    door_shot = shot
+                    break
+            else:
+                seen_gear = 0
         if door_shot:
             W, H = max(door_shot[0], door_shot[1]), min(door_shot[0], door_shot[1])
-            dev.shell(f"input tap {int(DOOR_GEAR_BTN[0] * W)} {int(DOOR_GEAR_BTN[1] * H)}")
-            time.sleep(2.5)
-            shot_set = gi_enter.raw_shot(a.serial)
-            if shot_set and settings_page_visible(shot_set):
+            shot_set = None
+            for attempt in range(3):
+                dev.shell(f"input tap {int(DOOR_GEAR_BTN[0] * W)} {int(DOOR_GEAR_BTN[1] * H)}")
+                time.sleep(3.0)
+                cand = gi_enter.raw_shot(a.serial)
+                if cand and settings_page_visible(cand):
+                    shot_set = cand
+                    break
+            if shot_set:
                 redact_and_save_shot(shot_set, os.path.join(out, "settings_graphics.png"))
                 dev.shell(f"input tap {int(SETTINGS_FPS_DROPDOWN[0] * W)} {int(SETTINGS_FPS_DROPDOWN[1] * H)}")
                 time.sleep(1.5)
@@ -503,9 +513,9 @@ def main():
                     got_settings = True
                 # 两次点右上角关闭：先收下拉框，再关设置页
                 dev.shell(f"input tap {int(SETTINGS_CLOSE_BTN[0] * W)} {int(SETTINGS_CLOSE_BTN[1] * H)}")
-                time.sleep(1.0)
+                time.sleep(1.2)
                 dev.shell(f"input tap {int(SETTINGS_CLOSE_BTN[0] * W)} {int(SETTINGS_CLOSE_BTN[1] * H)}")
-                time.sleep(1.5)
+                time.sleep(2.0)
                 step("已截设置/图像与帧率下拉选项（已打码）并关闭设置页")
             else:
                 step("点门口设置按钮后未进入设置页，继续进世界")
