@@ -147,6 +147,126 @@ class TranslucentQcTests(unittest.TestCase):
             self.assertTrue((out_dir / "preview_translucent_10.png").is_file())
             self.assertTrue((out_dir / "preview_borderline_normal_10.png").is_file())
 
+    def test_filter_manifest_multiscene_splits_and_burst_segments(self):
+        # 1) Multiscene manifest with train/val/test splits
+        dm = {
+            "schema": "hgamey/dataset-manifest@1",
+            "dataset": "gi-multi",
+            "version": "20261214",
+            "game_id": "com.miHoYo.Yuanshen",
+            "scenes": ["S1"],
+            "scene_frame_counts": {"S1": 3},
+            "jobs": ["aaaaaaaa1111", "bbbbbbbb2222"],
+            "splits": {"train": ["aaaaaaaa1111"], "val": ["bbbbbbbb2222"], "test": []},
+            "limitations": ["近景角色半透明帧予以保留"],
+            "compact": {"raw_size_bytes": 300},
+            "frames": [
+                {
+                    "job": "aaaaaaaa1111", "frame": 10, "scene": "S1", "segment": "b0", "split": "train",
+                    "qc": {"keep": True, "reasons": []},
+                    "tiers": {"1194x540": {"depth": {"path": "archive:frames/aaaaaaaa-10/1194x540/depth.exr", "bytes": 50, "raw": {"bytes": 100}}}},
+                },
+                {
+                    "job": "aaaaaaaa1111", "frame": 20, "scene": "S1", "segment": "b1", "split": "train",
+                    "qc": {"keep": True, "reasons": []},
+                    "tiers": {"1194x540": {"depth": {"path": "archive:frames/aaaaaaaa-20/1194x540/depth.exr", "bytes": 50, "raw": {"bytes": 100}}}},
+                },
+                {
+                    "job": "bbbbbbbb2222", "frame": 30, "scene": "S1", "segment": "b0", "split": "val",
+                    "qc": {"keep": True, "reasons": []},
+                    "tiers": {"1194x540": {"depth": {"path": "archive:frames/bbbbbbbb-30/1194x540/depth.exr", "bytes": 50, "raw": {"bytes": 100}}}},
+                },
+            ],
+            "size_bytes": 150,
+        }
+        report = {
+            "params": {"tier": "1194x540", "lap_eps": 0.005, "threshold": 0.05, "min_interior": 200},
+            "unreadable_frames": [],
+            "frames": [
+                {"name": "aaaaaaaa-10", "tier": "1194x540", "lap_frac_005": 0.001, "depth_cb_mean": 0.0001, "dyn_area_frac": 0.02, "interior_pixels": 5000, "depth_dyn_p90": 0.1, "translucent": False},
+                {"name": "aaaaaaaa-20", "tier": "1194x540", "lap_frac_005": 0.65, "depth_cb_mean": 0.12, "dyn_area_frac": 0.15, "interior_pixels": 30000, "depth_dyn_p90": 0.45, "translucent": True},
+                {"name": "bbbbbbbb-30", "tier": "1194x540", "lap_frac_005": 0.002, "depth_cb_mean": 0.0001, "dyn_area_frac": 0.03, "interior_pixels": 6000, "depth_dyn_p90": 0.12, "translucent": False},
+            ],
+        }
+        previews = {
+            "dataset": "gi-multi", "version": "20261214",
+            "frames": [
+                {"job": "aaaaaaaa1111", "frame": 10, "key": "aaaaaaaa-10"},
+                {"job": "aaaaaaaa1111", "frame": 20, "key": "aaaaaaaa-20"},
+                {"job": "bbbbbbbb2222", "frame": 30, "key": "bbbbbbbb-30"},
+            ],
+            "files": [
+                "job:1234567890ab:frames/aaaaaaaa-10/1194x540.tonemapped.jpg",
+                "job:1234567890ab:frames/aaaaaaaa-20/1194x540.tonemapped.jpg",
+                "frames/bbbbbbbb-30/1194x540.tonemapped.jpg",
+            ],
+        }
+        qc_doc = {
+            "kept": 3,
+            "frames": [
+                {"job": "aaaaaaaa1111", "frame": 10, "keep": True, "reasons": []},
+                {"job": "aaaaaaaa1111", "frame": 20, "keep": True, "reasons": []},
+                {"job": "bbbbbbbb2222", "frame": 30, "keep": True, "reasons": []},
+            ],
+        }
+        new_dm, new_pv, new_qc, summary = tqc.filter_dataset_manifest(
+            dm, report, new_version="20261214b", previews=previews,
+            old_previews_job="999999999999", release_qc=qc_doc, scan_job="abcd12345678",
+        )
+        self.assertEqual(len(new_dm["frames"]), 2)
+        self.assertEqual(len(new_dm["excluded_frames"]), 1)
+        self.assertEqual(new_dm["excluded_frames"][0]["name"], "aaaaaaaa-20")
+        self.assertEqual(new_dm["excluded_frames"][0]["tags"], ["near_camera_translucent"])
+        self.assertIsNone(new_dm["excluded_frames"][0]["split"])
+        self.assertEqual(new_dm["excluded_frames"][0]["original_split"], "train")
+        self.assertEqual(new_dm["excluded_frames"][0]["translucent_qc"]["lap_frac_005"], 0.65)
+        self.assertEqual(summary["splits"], {"train": 1, "val": 1, "test": 0})
+        self.assertEqual(new_dm["size_bytes"], 100)
+        self.assertEqual(new_dm["compact"]["raw_size_bytes"], 200)
+        self.assertEqual(len(new_pv["frames"]), 2)
+        self.assertEqual(
+            new_pv["files"],
+            [
+                "job:1234567890ab:frames/aaaaaaaa-10/1194x540.tonemapped.jpg",
+                "job:999999999999:frames/bbbbbbbb-30/1194x540.tonemapped.jpg",
+            ],
+        )
+        self.assertEqual(new_qc["kept"], 2)
+        self.assertFalse(new_qc["frames"][1]["keep"])
+        self.assertEqual(new_qc["frames"][1]["tags"], ["near_camera_translucent"])
+
+        # 2) Burst sequence splits into 2 contiguous segments when middle frame is excluded
+        burst_dm = {
+            "dataset": "gi-burst", "version": "20261213", "scenes": ["B"], "scene_frame_counts": {"B": 4},
+            "jobs": ["cccccccc3333"], "timing": {"unit": "ns"},
+            "frames": [
+                {"job": "cccccccc3333", "frame": n, "scene": "B", "segment": "burst",
+                 "present_ns": 1000 + (n - 100) * 16, "interval_ns": 16, "elapsed_ns": (n - 100) * 16,
+                 "qc": {"keep": True, "reasons": []},
+                 "tiers": {"1194x540": {"depth": {"path": f"archive:frames/cccccccc-{n}/1194x540/depth.exr", "bytes": 10}}}}
+                for n in (100, 101, 102, 103)
+            ],
+            "size_bytes": 40,
+        }
+        burst_rep = {
+            "params": {"tier": "1194x540", "lap_eps": 0.005, "threshold": 0.05, "min_interior": 200},
+            "unreadable_frames": [],
+            "frames": [
+                {"name": f"cccccccc-{n}", "tier": "1194x540", "lap_frac_005": 0.5 if n == 102 else 0.0,
+                 "depth_cb_mean": 0.1 if n == 102 else 0.0, "dyn_area_frac": 0.1, "interior_pixels": 5000,
+                 "depth_dyn_p90": 0.4, "translucent": (n == 102)}
+                for n in (100, 101, 102, 103)
+            ],
+        }
+        new_bdm, _, _, bsum = tqc.filter_dataset_manifest(burst_dm, burst_rep, new_version="20261214")
+        self.assertEqual(len(new_bdm["frames"]), 3)
+        self.assertEqual([f["segment"] for f in new_bdm["frames"]], ["burst-01", "burst-01", "burst-02"])
+        self.assertEqual([f["elapsed_ns"] for f in new_bdm["frames"]], [0, 16, 0])
+        self.assertEqual(len(new_bdm["segments"]), 2)
+        self.assertEqual(new_bdm["segments"][0]["frames"], 2)
+        self.assertEqual(new_bdm["segments"][1]["frames"], 1)
+        self.assertEqual(bsum["excluded_names"], ["cccccccc-102"])
+
 
 if __name__ == "__main__":
     unittest.main()

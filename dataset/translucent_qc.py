@@ -20,6 +20,7 @@
   python3 dataset/translucent_qc.py --manifest dataset-manifest.json --archive /path/to/archive --out out/
 """
 import argparse
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 import json
 import os
@@ -69,8 +70,8 @@ def resolve_ref_path(ref_str, *, archive_root=None, jobs_dir=None):
     return Path(jobs_dir) / jid / "out" / rel_path
 
 
-def resolve_manifest_from_result(result_id, data_root, jobs_dir):
-    """Read dataset-manifest path for a registered result_id from center's read-only results index."""
+def resolve_result_sources(result_id, data_root, jobs_dir):
+    """Read registered result manifest and resolve its job_output source paths on the center node."""
     db_path = Path(data_root) / "_results" / "index.sqlite3"
     if not db_path.is_file():
         raise FileNotFoundError(f"未找到结果索引库：{db_path}")
@@ -85,11 +86,19 @@ def resolve_manifest_from_result(result_id, data_root, jobs_dir):
     if row is None:
         raise KeyError(f"结果不存在：{result_id}")
     reg_manifest = json.loads(row[0])
-    sources = reg_manifest.get("sources") or []
-    src = next((s for s in sources if isinstance(s, dict) and s.get("name") == "dataset-manifest"), None)
-    if src is None or src.get("kind") != "job_output":
+    resolved = {}
+    for src in reg_manifest.get("sources") or []:
+        if isinstance(src, dict) and src.get("kind") == "job_output" and src.get("name"):
+            resolved[src["name"]] = (src["job_id"], Path(jobs_dir) / src["job_id"] / "out" / src["path"])
+    return reg_manifest, resolved
+
+
+def resolve_manifest_from_result(result_id, data_root, jobs_dir):
+    """Read dataset-manifest path for a registered result_id from center's read-only results index."""
+    reg_manifest, resolved = resolve_result_sources(result_id, data_root, jobs_dir)
+    if "dataset-manifest" not in resolved:
         raise ValueError(f"结果 {result_id} 缺少 job_output 类型的 dataset-manifest 来源")
-    manifest_path = Path(jobs_dir) / src["job_id"] / "out" / src["path"]
+    _, manifest_path = resolved["dataset-manifest"]
     if not manifest_path.is_file():
         raise FileNotFoundError(f"未找到清单文件：{manifest_path}")
     return manifest_path, reg_manifest
@@ -336,6 +345,267 @@ def render_combined_20(pos_pick, neg_pick, color_paths, out_path, *, thumb_w=520
     return out_path
 
 
+def recompute_burst_segments(frames):
+    """Recompute contiguous burst segments (frame == prev + 1 within the same job) and reset
+    per-segment `segment` label (`burst-01`, `burst-02`, ...) and `elapsed_ns`."""
+    segments = []
+    if not frames:
+        return segments
+    runs = []
+    cur_run = []
+    prev_key = None
+    for entry in frames:
+        job = entry.get("job")
+        num = entry.get("frame")
+        is_int = isinstance(num, int) and not isinstance(num, bool)
+        if cur_run and prev_key is not None and is_int and prev_key[0] == job and num == prev_key[1] + 1:
+            cur_run.append(entry)
+        else:
+            if cur_run:
+                runs.append(cur_run)
+            cur_run = [entry]
+        prev_key = (job, num) if is_int else None
+    if cur_run:
+        runs.append(cur_run)
+
+    for seg_idx, run in enumerate(runs, 1):
+        seg_name = f"burst-{seg_idx:02d}"
+        first_ts = run[0].get("present_ns")
+        last_ts = run[-1].get("present_ns")
+        for entry in run:
+            entry["segment"] = seg_name
+            if first_ts is not None and entry.get("present_ns") is not None:
+                entry["elapsed_ns"] = int(entry["present_ns"]) - int(first_ts)
+        seg_info = {
+            "segment": seg_name,
+            "job": run[0].get("job"),
+            "start_frame": run[0].get("frame"),
+            "end_frame": run[-1].get("frame"),
+            "frames": len(run),
+        }
+        if first_ts is not None and last_ts is not None:
+            seg_info["duration_ns"] = int(last_ts) - int(first_ts)
+        segments.append(seg_info)
+    return segments
+
+
+def _preview_file_frame_key(locator):
+    if ":frames/" in locator:
+        return locator.split(":frames/", 1)[1].split("/", 1)[0]
+    if locator.startswith("frames/"):
+        parts = locator.split("/", 2)
+        if len(parts) >= 2:
+            return parts[1]
+    return None
+
+
+def _qc_frame_int(val):
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        m = re.fullmatch(r"f?(\d+)", val.strip(), re.I)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def filter_dataset_manifest(
+    dm,
+    report,
+    *,
+    new_version,
+    previews=None,
+    old_previews_job=None,
+    release_qc=None,
+    scan_job=None,
+):
+    """Build a new manifest-only dataset version tagging & excluding translucent frames without
+    re-converting any archive files.
+
+    Returns (new_dm, new_previews, new_release_qc, summary).
+    """
+    params = report.get("params") or {}
+    threshold = float(params.get("threshold", DEFAULT_THRESHOLD))
+    lap_eps = float(params.get("lap_eps", DEFAULT_LAP_EPS))
+    min_interior = int(params.get("min_interior", DEFAULT_MIN_INTERIOR))
+    by_name = {r["name"]: r for r in report.get("frames") or []}
+    if report.get("unreadable_frames"):
+        raise ValueError(f"扫描报告包含 {len(report['unreadable_frames'])} 帧不可读，拒绝生成过滤清单")
+
+    old_frames = dm.get("frames") or []
+    kept_frames = []
+    excluded_frames = []
+    excluded_keys = set()
+
+    for idx, entry in enumerate(old_frames, 1):
+        name = safe_frame_name(entry, idx)
+        rec = by_name.get(name)
+        if rec is None:
+            raise ValueError(f"扫描报告缺少帧 {name}")
+        qc_metric = {
+            "lap_frac_005": rec["lap_frac_005"],
+            "depth_cb_mean": rec["depth_cb_mean"],
+            "dyn_area_frac": rec["dyn_area_frac"],
+            "interior_pixels": rec["interior_pixels"],
+            "depth_dyn_p90": rec.get("depth_dyn_p90"),
+            "tier": rec.get("tier"),
+            "translucent": bool(rec["translucent"]),
+        }
+        if rec["translucent"]:
+            excluded_keys.add(name)
+            ex_entry = {
+                "name": name,
+                "job": entry.get("job"),
+                "frame": entry.get("frame"),
+                "scene": entry.get("scene"),
+                "segment": entry.get("segment"),
+                "split": None,
+                "tags": [TAG_TRANSLUCENT],
+                "reason": f"{TAG_TRANSLUCENT}: lap_frac_005={rec['lap_frac_005']:.4f} >= {threshold:g}",
+                "translucent_qc": qc_metric,
+            }
+            if entry.get("split") is not None:
+                ex_entry["original_split"] = entry["split"]
+            excluded_frames.append(ex_entry)
+            continue
+
+        cloned = json.loads(json.dumps(entry))
+        tags = [t for t in (cloned.get("tags") or []) if t != TAG_TRANSLUCENT]
+        cloned["tags"] = tags
+        if isinstance(cloned.get("qc"), dict):
+            cloned["qc"]["translucent"] = qc_metric
+        kept_frames.append(cloned)
+
+    new_dm = json.loads(json.dumps(dm))
+    new_dm["version"] = str(new_version)
+    new_dm["frames"] = kept_frames
+    new_dm["excluded_frames"] = excluded_frames
+    counts = Counter(f["scene"] for f in kept_frames)
+    new_dm["scenes"] = list(counts)
+    new_dm["scene_frame_counts"] = dict(counts)
+    kept_jobs = list(dict.fromkeys(f["job"] for f in kept_frames))
+    kept_jobs_set = set(kept_jobs)
+    new_dm["jobs"] = kept_jobs
+    new_dm["size_bytes"] = sum(
+        int(a["bytes"]) for f in kept_frames for t in f["tiers"].values() for a in t.values()
+    )
+    if isinstance(new_dm.get("compact"), dict) and kept_frames:
+        sample_item = next(iter(next(iter(kept_frames[0]["tiers"].values())).values()))
+        if isinstance(sample_item.get("raw"), dict) and "bytes" in sample_item["raw"]:
+            new_dm["compact"]["raw_size_bytes"] = sum(
+                int(a["raw"]["bytes"]) for f in kept_frames for t in f["tiers"].values() for a in t.values()
+            )
+
+    split_frame_counts = None
+    if isinstance(new_dm.get("splits"), dict):
+        new_splits = {}
+        for sp_name, job_list in new_dm["splits"].items():
+            if isinstance(job_list, list):
+                new_splits[sp_name] = [j for j in job_list if j in kept_jobs_set]
+            else:
+                new_splits[sp_name] = job_list
+        new_dm["splits"] = new_splits
+        fc = Counter(f.get("split") for f in kept_frames if f.get("split") is not None)
+        split_frame_counts = {k: int(fc.get(k, 0)) for k in ("train", "val", "test")}
+
+    segments = None
+    is_burst = bool("timing" in new_dm or any(f.get("present_ns") is not None for f in kept_frames))
+    if is_burst:
+        segments = recompute_burst_segments(kept_frames)
+        new_dm["segments"] = segments
+
+    new_dm["translucent_qc"] = {
+        "schema": "hgamey/translucent-qc@1",
+        "method": "dynamic_mask_interior_depth_laplacian",
+        "tier": params.get("tier"),
+        "lap_eps": lap_eps,
+        "threshold": threshold,
+        "min_interior": min_interior,
+        "tag": TAG_TRANSLUCENT,
+        "scan_job": scan_job,
+        "source_frames": len(old_frames),
+        "kept_frames": len(kept_frames),
+        "excluded_frames": len(excluded_frames),
+    }
+
+    lims = list(new_dm.get("limitations") or [])
+    lims = [line for line in lims if "半透明" not in str(line)]
+    lims.append(
+        f"近景角色半透明（抖动/镂空）帧已按动态掩码内部深度拉普拉斯（lap_frac_005 >= {threshold:g}）"
+        f"打标签 {TAG_TRANSLUCENT} 并从默认帧列表与切分中剔除（剔除 {len(excluded_frames)}/{len(old_frames)} 帧，"
+        f"明细见 excluded_frames）"
+    )
+    new_dm["limitations"] = lims
+
+    new_previews = None
+    if previews is not None:
+        new_previews = json.loads(json.dumps(previews))
+        new_previews["version"] = str(new_version)
+        new_previews["frames"] = [
+            fr for fr in (new_previews.get("frames") or []) if fr.get("key") not in excluded_keys
+        ]
+        if is_burst:
+            seg_by_key = {safe_frame_name(f, i): (f.get("segment"), f.get("elapsed_ns"))
+                          for i, f in enumerate(kept_frames, 1)}
+            for fr in new_previews["frames"]:
+                info = seg_by_key.get(fr.get("key"))
+                if info and info[1] is not None:
+                    fr["elapsed_ns"] = info[1]
+        filtered_files = []
+        for loc in new_previews.get("files") or []:
+            key = _preview_file_frame_key(loc)
+            if key in excluded_keys:
+                continue
+            if loc.startswith("frames/") and old_previews_job:
+                loc = f"job:{old_previews_job}:{loc}"
+            filtered_files.append(loc)
+        new_previews["files"] = filtered_files
+
+    new_qc = None
+    if release_qc is not None:
+        new_qc = json.loads(json.dumps(release_qc))
+        for q_entry in new_qc.get("frames") or []:
+            job = q_entry.get("job")
+            fnum = _qc_frame_int(q_entry.get("frame"))
+            if not isinstance(job, str) or fnum is None:
+                continue
+            name = f"{job[:8]}-{fnum}"
+            rec = by_name.get(name)
+            if rec is None:
+                continue
+            q_entry["translucent_qc"] = {
+                "lap_frac_005": rec["lap_frac_005"],
+                "depth_cb_mean": rec["depth_cb_mean"],
+                "dyn_area_frac": rec["dyn_area_frac"],
+                "interior_pixels": rec["interior_pixels"],
+                "translucent": bool(rec["translucent"]),
+            }
+            q_entry["tags"] = [TAG_TRANSLUCENT] if rec["translucent"] else []
+            if rec["translucent"]:
+                reason = f"{TAG_TRANSLUCENT}: lap_frac_005={rec['lap_frac_005']:.4f} >= {threshold:g}"
+                reasons = list(q_entry.get("reasons") or [])
+                if not any(str(r).startswith(TAG_TRANSLUCENT) for r in reasons):
+                    reasons.append(reason)
+                q_entry["reasons"] = reasons
+                q_entry["keep"] = False
+        new_qc["kept"] = sum(1 for r in (new_qc.get("frames") or []) if r.get("keep"))
+        new_qc["translucent_qc"] = new_dm["translucent_qc"]
+
+    summary = {
+        "old_version": dm.get("version"),
+        "new_version": str(new_version),
+        "source_frames": len(old_frames),
+        "kept_frames": len(kept_frames),
+        "excluded_frames": len(excluded_frames),
+        "size_bytes": new_dm["size_bytes"],
+        "scenes": len(new_dm["scenes"]),
+        "splits": split_frame_counts,
+        "segments": segments,
+        "excluded_names": [e["name"] for e in excluded_frames],
+    }
+    return new_dm, new_previews, new_qc, summary
+
+
 def build_histogram(results):
     bins = [
         ("0.000", lambda v: v == 0.0),
@@ -395,6 +665,8 @@ def main(argv=None):
     ap.add_argument("--min-interior", type=int, default=DEFAULT_MIN_INTERIOR, help=f"最小动态掩码内部像素数（默认 {DEFAULT_MIN_INTERIOR}）")
     ap.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 1), help="并行进程数")
     ap.add_argument("--preview-count", type=int, default=10, help="每组抽样预览帧数（默认 10，合计 20 帧）")
+    ap.add_argument("--filter-version", default=None, help="若指定，则基于扫描结果输出去半透明帧的新版 dataset-manifest.json / previews.json / release-qc.json")
+    ap.add_argument("--report-job", default=None, help="复用已有扫描作业的 translucent_report.json（与 --filter-version 合用，跳过重复扫描）")
     ap.add_argument("--out", type=Path, default=None, help="输出目录（默认读 PF_JOB_OUT 或当前目录）")
     args = ap.parse_args(argv)
 
@@ -404,14 +676,94 @@ def main(argv=None):
     out_dir = args.out or Path(os.environ.get("PF_JOB_OUT") or ".")
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    resolved_sources = {}
     if args.manifest is not None:
         manifest_path = args.manifest
     elif args.result:
         if data_root is None or jobs_dir is None:
             ap.error("--result 需要 HG_DATA_ROOT 与 HG_JOBS_DIR（或显式传 --data-root / --jobs-dir）")
-        manifest_path, _ = resolve_manifest_from_result(args.result, data_root, jobs_dir)
+        _, resolved_sources = resolve_result_sources(args.result, data_root, jobs_dir)
+        if "dataset-manifest" not in resolved_sources:
+            ap.error(f"结果 {args.result} 缺少 dataset-manifest 来源")
+        manifest_path = resolved_sources["dataset-manifest"][1]
     else:
         ap.error("必须指定 --result 或 --manifest")
+
+    if args.filter_version:
+        dm = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if args.report_job:
+            if jobs_dir is None:
+                ap.error("--report-job 需要 HG_JOBS_DIR 或 --jobs-dir")
+            rep_path = jobs_dir / args.report_job / "out" / "translucent_report.json"
+            report = json.loads(rep_path.read_text(encoding="utf-8"))
+            scan_job = args.report_job
+        else:
+            t0 = time.monotonic()
+            _, results, _ = analyze_manifest(
+                manifest_path,
+                archive_root=archive_root,
+                jobs_dir=jobs_dir,
+                preferred_tier=args.tier,
+                lap_eps=args.lap_eps,
+                threshold=args.threshold,
+                min_interior=args.min_interior,
+                workers=args.workers,
+            )
+            readable = [r for r in results if not r.get("unreadable")]
+            unreadable = [r for r in results if r.get("unreadable")]
+            report = {
+                "params": {
+                    "tier": results[0]["tier"] if results else args.tier,
+                    "lap_eps": args.lap_eps,
+                    "threshold": args.threshold,
+                    "min_interior": args.min_interior,
+                },
+                "elapsed_s": round(time.monotonic() - t0, 2),
+                "unreadable_frames": unreadable,
+                "frames": readable,
+            }
+            scan_job = os.environ.get("PF_JOB_ID")
+
+        previews_doc = None
+        old_previews_job = None
+        if "previews" in resolved_sources and resolved_sources["previews"][1].is_file():
+            old_previews_job, pv_path = resolved_sources["previews"]
+            previews_doc = json.loads(pv_path.read_text(encoding="utf-8"))
+        qc_doc = None
+        if "release-qc" in resolved_sources and resolved_sources["release-qc"][1].is_file():
+            qc_doc = json.loads(resolved_sources["release-qc"][1].read_text(encoding="utf-8"))
+
+        new_dm, new_previews, new_qc, summary = filter_dataset_manifest(
+            dm,
+            report,
+            new_version=args.filter_version,
+            previews=previews_doc,
+            old_previews_job=old_previews_job,
+            release_qc=qc_doc,
+            scan_job=scan_job,
+        )
+        (out_dir / "dataset-manifest.json").write_text(
+            json.dumps(new_dm, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        if new_previews is not None:
+            (out_dir / "previews.json").write_text(
+                json.dumps(new_previews, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+        if new_qc is not None:
+            (out_dir / "release-qc.json").write_text(
+                json.dumps(new_qc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+        (out_dir / "filter-summary.json").write_text(
+            json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        print(
+            f"FILTERED {args.result or manifest_path.name} -> version={summary['new_version']}: "
+            f"{summary['kept_frames']}/{summary['source_frames']} kept "
+            f"(excluded={summary['excluded_frames']}) splits={summary['splits']} "
+            f"segments={len(summary['segments']) if summary['segments'] else None}",
+            flush=True,
+        )
+        return 0
 
     t0 = time.monotonic()
     dm, results, color_paths = analyze_manifest(
