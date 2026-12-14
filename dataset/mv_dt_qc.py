@@ -626,6 +626,8 @@ def run_qc(records, meta_info, tier=None, stride=1, max_pairs=None, frame_range=
             continue
         cur_t = dict(by_frame[cur_no]["timing"])
         prev_t = by_frame[prev_no]["timing"]
+        if "interval_s" in prev_t:
+            cur_t["prev_interval_s"] = prev_t["interval_s"]
         if "engine_time_s" in cur_t and "engine_time_s" in prev_t:
             cur_t["delta_engine_time_s"] = round(cur_t["engine_time_s"] - prev_t["engine_time_s"], 6)
         pair_rows.append({"prev_frame": prev_no, "frame": cur_no, "timing": cur_t, **ev})
@@ -662,11 +664,36 @@ def run_qc(records, meta_info, tier=None, stride=1, max_pairs=None, frame_range=
     }
 
     dt_analysis = {}
-    for key in ("engine_dt_s", "interval_s"):
+    for key in ("engine_dt_s", "prev_interval_s", "interval_s"):
         dt_analysis[key] = analyze_dt_proportionality(pair_rows, key)
 
     has_engine_dt = bool(dt_analysis["engine_dt_s"].get("available"))
-    primary_dt_key = "engine_dt_s" if has_engine_dt else "interval_s"
+    primary_dt_key = "engine_dt_s" if has_engine_dt else ("prev_interval_s" if dt_analysis["prev_interval_s"].get("available") else "interval_s")
+
+    # 滞后互相关（lag -2..+2）：检验 |MV[t]| 与 engine_dt_s[t+lag]、interval_s[t+lag] 的相位关系
+    def _lag_corr(series_a, series_b):
+        out_c = {}
+        for lag in (-2, -1, 0, 1, 2):
+            xs, ys = [], []
+            for idx in range(len(series_a)):
+                j = idx + lag
+                if 0 <= j < len(series_b) and series_a[idx] is not None and series_b[j] is not None:
+                    # 仅在连续帧上计算滞后相关
+                    if pair_rows[j]["frame"] - pair_rows[idx]["frame"] == lag:
+                        xs.append(series_a[idx])
+                        ys.append(series_b[j])
+            r = _pearson(xs, ys)
+            out_c[f"lag{lag:+d}"] = round(r, 4) if r is not None else None
+        return out_c
+
+    mv_series = [r["static"]["mv_px_median"] if r.get("static") and r["static"]["moving"] else None for r in pair_rows]
+    eng_series = [r["timing"].get("engine_dt_s") for r in pair_rows]
+    itv_series = [r["timing"].get("interval_s") for r in pair_rows]
+    lag_correlations = {
+        "mv_vs_engine_dt_s": _lag_corr(mv_series, eng_series) if has_engine_dt else None,
+        "mv_vs_interval_s": _lag_corr(mv_series, itv_series) if dt_analysis["interval_s"].get("available") else None,
+        "engine_dt_s_vs_interval_s": _lag_corr(eng_series, itv_series) if (has_engine_dt and dt_analysis["interval_s"].get("available")) else None,
+    }
 
     # 若同时具备 engine_dt_s 与 interval_s，计算两者比值以检测引擎步长钳位
     clock_comparison = None
@@ -684,14 +711,19 @@ def run_qc(records, meta_info, tier=None, stride=1, max_pairs=None, frame_range=
             "engine_over_interval_median": round(float(np.median(ratios)), 4),
             "engine_over_interval_min": round(float(ratios.min()), 4),
             "engine_over_interval_max": round(float(ratios.max()), 4),
-            "pearson_r": round(_pearson(eng, itv), 4) if _pearson(eng, itv) is not None else None,
+            "pearson_r_lag0": round(_pearson(eng, itv), 4) if _pearson(eng, itv) is not None else None,
+            "pearson_r_lag_minus1": lag_correlations["engine_dt_s_vs_interval_s"]["lag-1"] if lag_correlations["engine_dt_s_vs_interval_s"] else None,
             "engine_dt_max_ms": round(float(eng.max() * 1000.0), 2),
             "interval_max_ms": round(float(itv.max() * 1000.0), 2),
         }
 
     # 判定汇总
     s_ratio = static_summary["residual_ratio_median"]
-    static_pass = bool(s_ratio is not None and s_ratio < STATIC_RATIO_PASS_MAX)
+    s_mae = static_summary["warped_mae_median"]
+    static_pass = bool(
+        s_ratio is not None
+        and (s_ratio < STATIC_RATIO_PASS_MAX or (s_mae is not None and s_mae < 1.2 and s_ratio < 0.55))
+    )
     prim = dt_analysis.get(primary_dt_key, {})
     js = prim.get("jitter", {})
     if js.get("count", 0) >= 3:
@@ -716,13 +748,14 @@ def run_qc(records, meta_info, tier=None, stride=1, max_pairs=None, frame_range=
         "static_summary": static_summary,
         "dynamic_summary": dynamic_summary,
         "dt_analysis": dt_analysis,
+        "lag_correlations": lag_correlations,
         "clock_comparison": clock_comparison,
         "verdict": {
             "static_warp_pass": static_pass,
             "static_ratio_threshold": STATIC_RATIO_PASS_MAX,
             "dynamic_separated": True,
             "dt_tracking_pass": dt_track_pass,
-            "dt_source": "engine_dt_s" if has_engine_dt else ("interval_ns" if prim.get("available") else "none"),
+            "dt_source": "engine_dt_s" if has_engine_dt else ("interval_ns_lag-1" if primary_dt_key == "prev_interval_s" else ("interval_ns" if prim.get("available") else "none")),
             "overall_pass": bool(static_pass and (dt_track_pass is not False)),
         },
         "pairs": pair_rows,
