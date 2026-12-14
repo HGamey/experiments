@@ -2,6 +2,7 @@
 
 import csv
 import json
+import math
 import re
 import tempfile
 from collections import Counter
@@ -167,6 +168,13 @@ def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst
         if any((obj["present_ns"], obj["interval_ns"]) != (ts, dt) for obj in (replay, entry)):
             raise ValueError(f"{path}: present time differs from report or index.csv")
         frame.update(present_ns=ts, interval_ns=dt, elapsed_ns=ts - first)
+    for key in ("engine_dt_s", "engine_smooth_dt_s", "engine_time_s"):
+        val = replay.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and (val > 0 or key == "engine_time_s"):
+            frame[key] = float(val)
+    wall = replay.get("wall_ns")
+    if isinstance(wall, int) and not isinstance(wall, bool) and wall > 0:
+        frame["wall_ns"] = wall
     decision = None
     if is_beauty:
         frame["qc"] = beauty_qc(source, replay, paths, heights, burst,
@@ -358,12 +366,19 @@ def make_manifest(args):
             render["description"] = args.render_description
         doc["render"] = {**render, "raw_layout": "4 字节/像素，小端紧密打包，预览时垂直翻正。"}
     if clocks:
-        doc["timing"] = {
+        timing = {
             "unit": "ns",
             "present_ns": "设备单调时钟上的 vkQueuePresentKHR 调用时间",
             "interval_ns": "距上一次呈现的时间，首帧参照连拍前的最后一次呈现",
             "elapsed_ns": "从本段首帧开始的时间",
             "source": clocks[0] if len(clocks) == 1 else clocks,
         }
+        if any("engine_dt_s" in f for f in frames):
+            timing["engine_dt_s"] = "引擎本帧时间步长（秒，浮点）"
+        if any("engine_time_s" in f for f in frames):
+            timing["engine_time_s"] = "引擎累计时间（秒，浮点）"
+        if any("wall_ns" in f for f in frames):
+            timing["wall_ns"] = "设备系统墙钟时间戳（纳秒，CLOCK_REALTIME）"
+        doc["timing"] = timing
     save(args.out, doc)
     print(f"{args.out}: {len(frames)} frames, {doc['size_bytes']} raw bytes")
