@@ -530,6 +530,21 @@ class CompactReleaseTests(unittest.TestCase):
         self.assertEqual(len(previews["frames"]), 1)
         self.assertTrue(all((out_dir / p).is_file() for p in previews["files"]))
 
+    def test_cli_entrypoints_import_cleanly_in_fresh_subprocess(self):
+        import subprocess
+        dataset_dir = Path(__file__).resolve().parent
+        repo_root = dataset_dir.parent
+        for script in ("release.py", "read_frame.py"):
+            for cwd, arg in ((dataset_dir, script), (repo_root, str(dataset_dir / script))):
+                done = subprocess.run(
+                    [sys.executable, arg, "--help"],
+                    cwd=cwd, capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(
+                    done.returncode, 0,
+                    f"{script} --help failed (cwd={cwd}): {done.stderr}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
