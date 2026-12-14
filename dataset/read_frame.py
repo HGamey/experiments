@@ -44,7 +44,6 @@ from beauty_batch import (NATIVE_SHARE, NATIVE_VIEWS, decode_depth, decode_lit, 
                           native_ratio, native_shortfall, sha256_of, tonemap_png)
 from gi_mv_check import mv_pixels  # noqa: E402
 from PIL import Image  # noqa: E402
-from release_images import display  # noqa: E402
 
 try:
     import OpenEXR
@@ -300,6 +299,7 @@ def main(argv=None):
                         print(f"  {tier:10} {channel:15} {_describe(array)}")
             del tiers
         if a.png:
+            from release_images import display
             (a.png / name).mkdir(parents=True, exist_ok=True)
             def read(tier, channel):
                 item = meta["tiers"][tier][channel]
