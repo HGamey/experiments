@@ -15,13 +15,18 @@ import translucent_qc
 
 RAW = re.compile(r"f(\d+)_replay_(?:(g|l|t|u|v)_)?a(\d+)_(\d+)x(\d+)\.raw")
 GAME_TONE = re.compile(r"f\d+_replay_T_a0_\d+x\d+\.raw")   # tone-check: 游戏自己的成品, 在游戏渲染尺寸
-ROLES = {"t0": "tonemapped", "l0": "lit_hdr", "g3": "depth", "g1": "albedo", "u0": "ui", "v0": "motion_vectors",
-         "1": "lit_hdr", "0": "depth"}
+ROLES = {"t0": "tonemapped", "l0": "lit_hdr", "g3": "depth", "g1": "albedo", "g0": "normal", "g2": "material",
+         "u0": "ui", "v0": "motion_vectors", "1": "lit_hdr", "0": "depth"}
 BEAUTY_CHANNELS = ("tonemapped", "lit_hdr", "depth", "albedo")
-CHANNELS = (*BEAUTY_CHANNELS, "ui", "motion_vectors")
+CHANNELS = (*BEAUTY_CHANNELS, "normal", "material", "ui", "motion_vectors")
 # gi_replay 连拍的 --burst-read 通道名
-BURST_READ = {"tone": "tonemapped", "light": "lit_hdr", "depth": "depth", "albedo": "albedo", "mv": "motion_vectors",
-              "ui": "ui"}
+BURST_READ = {"tone": "tonemapped", "light": "lit_hdr", "depth": "depth", "albedo": "albedo",
+              "normal": "normal", "material": "material", "mv": "motion_vectors", "ui": "ui"}
+CHANNEL_ENCODINGS = {
+    "normal": "G-buffer g_a0 (R8G8B8A8_UNORM): RGB=world unit normal (N*0.5+0.5, decode N=RGB/255*2-1), A=smoothness (0..255)",
+    "material": "G-buffer g_a2 (R8G8B8A8_SRGB): RGB=specular F0 (terrain const 56~0.04 linear) / foliage tint / character lit toon color, A=discrete shading model ID (0=PBR terrain, 2=foliage, 4=character toon, 5=character outline)",
+    "albedo": "G-buffer g_a1 (R8G8B8A8_SRGB): RGB=BaseColor/Albedo (sRGB), A=entity/material group tag (0=terrain, 1=foliage, 57..60=character)",
+}
 
 
 def read(path):
@@ -94,6 +99,8 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence):
             "bytes": size,
             "sha256": sha,
         }
+        if beauty_pass and channel in ("normal", "material"):
+            members[channel]["encoding"] = CHANNEL_ENCODINGS[channel]
         if display_color:
             # The final presentation pass has already flipped the offscreen camera image.
             members[channel]["row_order"] = "top_first"

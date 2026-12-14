@@ -169,16 +169,82 @@ def group_frames(replay_dir):
         if not m:
             continue
         fr, role, att, w, h = m.group(1), m.group(2), int(m.group(3)), int(m.group(4)), int(m.group(5))
-        chan = {("t", 0): "tonemapped", ("g", 3): "depth", ("l", 0): "lit_hdr", ("g", 1): "albedo"}.get((role, att))
+        chan = {("t", 0): "tonemapped", ("g", 3): "depth", ("l", 0): "lit_hdr",
+                ("g", 0): "normal", ("g", 1): "albedo", ("g", 2): "material"}.get((role, att))
         if not chan:
             continue
         frames.setdefault(fr, {}).setdefault(chan, {})[(w, h)] = f
     return frames
 
 
+NORMAL_FMT = "R8G8B8A8_UNORM(37)"     # G-buffer g_a0: RGB=世界空间单位法线(N*0.5+0.5), A=表面光滑度
+MATERIAL_FMT = "R8G8B8A8_SRGB(43)"    # G-buffer g_a2: RGB=镜面F0/二次着色色, A=离散着色模型ID(0地形/2植被/4角色/5描边)
 MV_FMT = "A2R10G10B10_UNORM_PACK32(58)"   # 原神连拍的运动矢量: R、G 两个 10 位分量, 解码见 gi_mv_check.decode_mv
-CHAN_FMT = {"tonemapped": TONE_FMT, "depth": DEPTH_FMT, "lit_hdr": LIT_FMT, "albedo": ALBEDO_FMT, "motion_vectors": MV_FMT}
-EXPECT_BYTES = {"tonemapped": 4, "depth": 4, "lit_hdr": 4, "albedo": 4}   # 每像素字节
+CHAN_FMT = {"tonemapped": TONE_FMT, "depth": DEPTH_FMT, "lit_hdr": LIT_FMT, "albedo": ALBEDO_FMT,
+            "normal": NORMAL_FMT, "material": MATERIAL_FMT, "motion_vectors": MV_FMT}
+EXPECT_BYTES = {"tonemapped": 4, "depth": 4, "lit_hdr": 4, "albedo": 4, "normal": 4, "material": 4}   # 每像素字节
+# G-buffer g_a2.A 着色模型 ID 白名单（实测：0=地形PBR，2=植被，4=角色本体卡通，5=角色描边；留足 0..15 兼容其他生物群落/特殊材质）
+KNOWN_SHADING_MODEL_IDS = frozenset(range(0, 16))
+
+
+def decode_rgba8_full(raw, w, h):
+    """RGBA8 raw (底行在前) -> uint8 (h, w, 4) 顶行在前，保留全部 4 通道。"""
+    return np.frombuffer(raw, np.uint8).reshape(h, w, 4)[::-1].copy()
+
+
+def qc_gbuffer_channels(chans, depth_arr, tiers):
+    """可选 G-buffer 通道质检（仅在对应通道存在时执行）：
+    1) normal (g_a0): 非天空区法线单位长度（||RGB/255*2-1|| ≈ 1.0）；
+    2) material (g_a2): 非天空区着色模型 ID (A) 仅取已知离散值；
+    3) albedo (g_a1): 记录材质分组标签 (A) 分布。
+    返回 (gbuf_stats: dict, reasons: list[str])。"""
+    stats, reasons = {}, []
+    ref = tiers[-1]
+    w, h = ref
+    non_sky = depth_arr[ref] > 1e-6
+    n_valid = int(non_sky.sum())
+    if n_valid == 0:
+        return stats, reasons
+    if "normal" in chans and ref in chans["normal"]:
+        n_rgba = decode_rgba8_full(open(chans["normal"][ref], "rb").read(), w, h)
+        n_vec = n_rgba[non_sky, :3].astype(np.float32) / 255.0 * 2.0 - 1.0
+        norms = np.linalg.norm(n_vec, axis=-1)
+        p5, med, p95 = np.percentile(norms, [5, 50, 95])
+        unit_frac = float(np.mean((norms >= 0.90) & (norms <= 1.10)))
+        stats["normal"] = {
+            "wh": f"{w}x{h}",
+            "norm_p5": round(float(p5), 4),
+            "norm_med": round(float(med), 4),
+            "norm_p95": round(float(p95), 4),
+            "unit_frac": round(unit_frac, 4),
+            "smoothness_med": round(float(np.median(n_rgba[non_sky, 3])), 1),
+        }
+        if unit_frac < 0.90 or abs(float(med) - 1.0) > 0.05:
+            reasons.append(f"normal@{w}x{h} 非单位法线 (med={med:.3f} unit_frac={unit_frac:.3f})")
+    if "material" in chans and ref in chans["material"]:
+        m_rgba = decode_rgba8_full(open(chans["material"][ref], "rb").read(), w, h)
+        ids = m_rgba[non_sky, 3]
+        uniq, cnts = np.unique(ids, return_counts=True)
+        unknown_cnt = int(sum(int(c) for v, c in zip(uniq, cnts) if int(v) not in KNOWN_SHADING_MODEL_IDS))
+        unknown_frac = unknown_cnt / n_valid
+        stats["material"] = {
+            "wh": f"{w}x{h}",
+            "shading_ids": {int(v): round(100.0 * int(c) / n_valid, 3) for v, c in zip(uniq, cnts)},
+            "unknown_frac": round(unknown_frac, 5),
+        }
+        if unknown_frac > 0.005:
+            bad = [int(v) for v in uniq if int(v) not in KNOWN_SHADING_MODEL_IDS]
+            reasons.append(f"material@{w}x{h} 含未知着色模型 ID {bad[:8]} (占比 {unknown_frac:.3%})")
+    if "albedo" in chans and ref in chans["albedo"]:
+        a_rgba = decode_rgba8_full(open(chans["albedo"][ref], "rb").read(), w, h)
+        tags = a_rgba[non_sky, 3]
+        uniq, cnts = np.unique(tags, return_counts=True)
+        order = np.argsort(-cnts)[:8]
+        stats["material_group"] = {
+            "wh": f"{w}x{h}",
+            "top_tags": {int(uniq[i]): round(100.0 * int(cnts[i]) / n_valid, 3) for i in order},
+        }
+    return stats, reasons
 
 
 NATIVE_SHARE = 0.5   # 光照和成品的原生比值至少要有物体本色的一半
@@ -277,6 +343,11 @@ def qc_frame(fr, chans, expect_tiers):
     ratios = info["native_lap_ratio"] = native_ratios(chans, tiers[0], tiers[-1])
     if native_shortfall(ratios):
         info["reasons"].append(f"光照/成品不是按档原生 (Laplacian 方差比 {ratios}, 低于物体本色的 {NATIVE_SHARE:g})")
+    # 5) 可选 G-buffer 通道质检（法线单位长度、着色模型 ID 合法性、材质分组统计）
+    gbuf_stats, gbuf_reasons = qc_gbuffer_channels(chans, depth_arr, tiers)
+    if gbuf_stats:
+        info["gbuffer_qc"] = gbuf_stats
+    info["reasons"].extend(gbuf_reasons)
     keep = not info["reasons"]
     return keep, info, tone_rgb
 

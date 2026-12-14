@@ -94,8 +94,10 @@ def display(tiers, read, hide=None):
                 mv = data.astype(np.float64) if array else mv_pixels(data, w, h)
                 decoded[tier][channel] = Image.fromarray(motion_png(mv, h))
             elif array or artifact.get("row_order") == "top_first":
-                decoded[tier][channel] = (Image.fromarray(data) if array
-                                          else Image.frombytes("RGBA", (w, h), data).convert("RGB"))
+                if array:
+                    decoded[tier][channel] = Image.fromarray(data[..., :3] if data.ndim == 3 and data.shape[-1] == 4 else data)
+                else:
+                    decoded[tier][channel] = Image.frombytes("RGBA", (w, h), data).convert("RGB")
                 if channel == "ui" and hide:
                     x0, y0, x1, y1 = hide
                     ImageDraw.Draw(decoded[tier][channel]).rectangle(
