@@ -273,6 +273,28 @@ class ReleaseTests(unittest.TestCase):
         shown = np.asarray(pictures(frames[0], {root.name: root})["32x16"]["ui_layer"])
         self.assertEqual(shown[0, 0].tolist(), hud(black, draws)[0, 0].tolist())
         self.assertEqual(shown[15, 31].tolist(), checker(16, 32)[15, 31].tolist())
+        # the platform's game id masks the account the same way as the package name, on both HUD channels
+        from PIL import Image
+        from release_images import make_previews
+        doc = {"dataset": "d", "version": "v", "game_id": "genshin", "tiers": {"32x16": [32, 16]},
+               "channels": {c: "" for c in tier}, "frames": frames}
+        save(self.work / "previews/dataset-manifest.json", doc)
+        make_previews(SimpleNamespace(manifest=self.work / "previews/dataset-manifest.json", job=[str(root)],
+                                      whole_format="png", legacy_previews=False, workers=1))
+        self.assertEqual(set(read(self.work / "previews/previews.json")["hidden"]), {"ui", "ui_layer"})
+        for channel in ("ui", "ui_layer"):
+            with Image.open(self.work / f"previews/frames/123456ab-40/32x16.{channel}.original.png") as image:
+                self.assertEqual(image.getpixel((28, 15))[:3], (32, 32, 32))
+        # a template carrying the previous version's generated note gets this version's instead, once
+        from release_manifest import UI_LAYER_NOTE
+        template = self.work / "template.json"
+        save(template, {"labels": {"game_id": "genshin"}, "dataset": {"name": "d", "version": "v"},
+                        "limitations": ["synthetic", UI_LAYER_NOTE + "the previous version's numbers"]})
+        out = self.work / "publish/dataset-manifest.json"
+        with patch("release_manifest.beauty.qc_frame", side_effect=lambda *args: (True, {"reasons": []}, {})):
+            make_manifest(SimpleNamespace(template=template, job=[str(root)], scene=None, include_rejected=False,
+                                          workers=1, out=out, render_description=None, dedupe=None, exclude=None))
+        self.assertEqual(read(out)["limitations"], ["synthetic", note["limitation"]])
 
     def test_genshin_burst_channels_history_and_motion_preview(self):
         import hashlib
@@ -426,6 +448,7 @@ class CompactReleaseTests(unittest.TestCase):
         save(self.old, {"schema": "hgamey/dataset-manifest@1", "dataset": "ds", "version": "v1", "game_id": "example.game",
                         "pairing": "real", "scenes": ["meadow"], "scene_frame_counts": {"meadow": len(entries)},
                         "jobs": [JOB], "tiers": {"8x4": [8, 4], "16x8": [16, 8]}, "limitations": ["synthetic"],
+                        "channels": {c: item["format"] for f in entries for t in f["tiers"].values() for c, item in t.items()},
                         "render": {"raw_layout": "4 bytes per pixel"}, "frames": entries,
                         "size_bytes": sum(a["bytes"] for f in entries for t in f["tiers"].values() for a in t.values())})
 
@@ -433,6 +456,29 @@ class CompactReleaseTests(unittest.TestCase):
         with patch("release.publish_command", return_value="publish"):
             compact_manifest(SimpleNamespace(old=self.old, root=self.root, add_frames=list(add), out=self.out))
         return read(self.out)
+
+    def test_appending_the_first_ui_layer_frame_updates_channels_and_the_measured_note(self):
+        from release_manifest import UI_LAYER_NOTE
+        from ui_matte import check_tier
+
+        old = self.download(40, ("tonemapped", "ui"))
+        self.old_version([old])
+        doc = read(self.old)
+        save(self.old, {**doc, "limitations": [*doc["limitations"], UI_LAYER_NOTE + "an older version's numbers"]})
+        self.download(41, ("tonemapped", "ui", "ui_layer"))
+        meta = read(self.work / "download" / f"{JOB[:8]}-41" / "frame.json")
+        flat = np.zeros((8, 16, 4), np.uint8)
+        meta["qc"]["ui_layer"] = {"16x8": check_tier(flat, flat, flat)}
+        save(self.work / "download" / f"{JOB[:8]}-41" / "frame.json", meta)
+        for frame in (40, 41):
+            self.convert(frame)
+        doc = self.compact(self.root / "frames" / f"{JOB[:8]}-41")
+        self.assertEqual(doc["channels"]["ui_layer"], "R8G8B8A8_UNORM(37)")
+        self.assertEqual(doc["ui_layer"]["frames"], 1)
+        notes = [x for x in doc["limitations"] if x.startswith(UI_LAYER_NOTE)]
+        self.assertEqual(len(notes), 1)
+        self.assertIn("本版有界面层的 1 帧（1 档）", notes[0])
+        self.assertEqual(doc["limitations"][0], "synthetic")
 
     def test_every_file_points_at_its_compact_copy_in_the_archive(self):
         entries = [self.download(40), self.download(41)]

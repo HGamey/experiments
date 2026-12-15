@@ -13,7 +13,8 @@ from ui_matte import composite
 
 MOTION_FULL_PX = 16   # 运动矢量预览: 折成 1080p 的位移达到这么多像素时最亮
 # 带界面的画面里显示游戏账号的位置 (相对宽高的 x0, y0, x1, y1): 预览里盖掉, raw 不动。原神是右下角的 UID。
-ACCOUNT_ID_BOX = {"com.miHoYo.Yuanshen": (0.845, 0.955, 0.955, 1.0)}
+GENSHIN_UID = (0.845, 0.955, 0.955, 1.0)
+ACCOUNT_ID_BOX = {"com.miHoYo.Yuanshen": GENSHIN_UID, "genshin": GENSHIN_UID}   # 清单的 game_id: 包名或平台的游戏 ID
 HUD_CHANNELS = ("ui", "ui_layer")   # 画着界面的通道, 预览里都盖掉账号
 
 
