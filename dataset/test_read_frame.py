@@ -370,6 +370,49 @@ class CompactTests(unittest.TestCase):
         self.assertIn("原生自检 (96x48 对 64x32 放大, 拉普拉斯方差比): albedo", native[1])
         self.assertEqual(run(compact, "--native"), native)
 
+    def test_ue5_r16g16_motion_vectors_decode_mask_and_preview(self):
+        from release_images import display
+        w, h = 4, 2
+        # Row 0: static sentinel (0,0), zero-vel dynamic (32768,32768), +X/-Y motion, -X/+Y motion
+        # Row 1: half-zero dynamic (0,32768), static sentinel (0,0), max +X, min -Y
+        raw_u16 = np.array([
+            [[0, 0], [32768, 32768], [32768 + 6554, 32768 + 3277], [32768 - 3277, 32768 - 6554]],
+            [[0, 32768], [0, 0], [49152, 32768], [32768, 16384]],
+        ], dtype="<u2")
+        data = raw_u16.tobytes()
+        item = {"file": "4x2/motion_vectors.raw", "size": [w, h], "format": "R16G16_UNORM(77)", "row_order": "top_first"}
+        mv = read_frame.decode("motion_vectors", item, data)
+        self.assertEqual(mv.shape, (h, w, 2))
+        self.assertEqual(mv.dtype, np.float32)
+        # Static sentinels -> (0, 0)
+        np.testing.assert_array_equal(mv[0, 0], [0.0, 0.0])
+        np.testing.assert_array_equal(mv[1, 1], [0.0, 0.0])
+        # Zero-velocity dynamic pixel -> (0, 0)
+        np.testing.assert_array_equal(mv[0, 1], [0.0, 0.0])
+        # Positive encoded u -> +dx (prev_x = x - dx), positive encoded v -> -dy (prev_y = y - dy = y + |dy|)
+        self.assertAlmostEqual(float(mv[0, 2, 0]), (6554 / 65535.0) * (2.0 * w), places=5)
+        self.assertAlmostEqual(float(mv[0, 2, 1]), -(3277 / 65535.0) * (2.0 * h), places=5)
+        self.assertAlmostEqual(float(mv[0, 3, 0]), -(3277 / 65535.0) * (2.0 * w), places=5)
+        self.assertAlmostEqual(float(mv[0, 3, 1]), (6554 / 65535.0) * (2.0 * h), places=5)
+        # Dynamic mask: (0,0) -> False, any non-zero (including (0, 32768)) -> True
+        p = self.work / "ue5_mv.raw"
+        p.write_bytes(data)
+        mask = read_frame.read_dynamic_mask(item, p)
+        expected_mask = np.array([[False, True, True, True], [True, False, True, True]])
+        np.testing.assert_array_equal(mask, expected_mask)
+        # Preview image renders without error
+        shown = display({"4x2": {"motion_vectors": item}}, lambda _t, _c: data)
+        self.assertEqual(shown["4x2"]["motion_vectors"].size, (w, h))
+        # Mismatched row_order or format must be rejected
+        with self.assertRaisesRegex(ValueError, "row_order=top_first"):
+            read_frame.decode("motion_vectors", {"size": [w, h], "format": "R16G16_UNORM(77)"}, data)
+        with self.assertRaisesRegex(ValueError, "row_order=top_first"):
+            read_frame.decode("motion_vectors", {"size": [w, h], "format": "A2R10G10B10_UNORM(58)", "row_order": "top_first"}, data)
+        with self.assertRaisesRegex(ValueError, "row_order=top_first"):
+            read_frame.read_dynamic_mask({"file": "m.raw", "size": [w, h], "format": "R16G16_UNORM(77)"}, p)
+        with self.assertRaisesRegex(ValueError, "row_order=top_first"):
+            display({"4x2": {"motion_vectors": {"size": [w, h], "format": "R16G16_UNORM(77)"}}}, lambda _t, _c: data)
+
 
 if __name__ == "__main__":
     unittest.main()

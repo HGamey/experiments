@@ -329,6 +329,31 @@ class ExportTests(unittest.TestCase):
             with self.assertRaisesRegex(ExportError, "pip install -i https://mirrors.aliyun.com/pypi/simple OpenEXR"):
                 run(frame, "--out", self.work / "out")
 
+    def test_ue5_r16g16_motion_vectors_export_and_reject_mismatched_row_order(self):
+        raw_u16 = np.array([
+            [[0, 0], [32768 + 6554, 32768 - 3277]],
+        ], dtype="<u2")
+        data = raw_u16.tobytes()
+        item_ok = {"file": "2x1/motion_vectors.raw", "size": [2, 1], "format": "R16G16_UNORM(77)", "row_order": "top_first"}
+        chans, dtype, (fmt, meaning) = export_compact.motion_vectors(item_ok, data)
+        self.assertEqual(dtype, np.float32)
+        self.assertEqual(fmt, "OpenEXR ZIP, R G B float32")
+        self.assertIn("UE5 SceneVelocity", meaning)
+        self.assertEqual(chans["B"].tolist(), [[0.0, 1.0]])
+        self.assertAlmostEqual(float(chans["R"][0, 0]), 0.0, places=6)
+        self.assertAlmostEqual(float(chans["R"][0, 1]), (6554 / 65535.0) * 4.0, places=5)
+        self.assertAlmostEqual(float(chans["G"][0, 1]), (3277 / 65535.0) * 2.0, places=5)
+        # Reject R16G16_UNORM without top_first and A2R10G10B10_UNORM with top_first
+        with self.assertRaisesRegex(ExportError, "row_order=top_first"):
+            export_compact.motion_vectors(
+                {"file": "2x1/motion_vectors.raw", "size": [2, 1], "format": "R16G16_UNORM(77)"}, data
+            )
+        with self.assertRaisesRegex(ExportError, "row_order=top_first"):
+            export_compact.motion_vectors(
+                {"file": "2x1/motion_vectors.raw", "size": [2, 1], "format": "A2R10G10B10_UNORM(58)", "row_order": "top_first"},
+                data,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

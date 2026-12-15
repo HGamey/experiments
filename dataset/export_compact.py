@@ -226,11 +226,23 @@ def depth(item, data):
 
 
 def motion_vectors(item, data):
-    if item.get("row_order") == "top_first":
-        raise ExportError(
-            f"{item['file']}: motion_vectors 暂不支持 row_order=top_first（当前解码仅适用于 Unity A2R10G10B10 编码）"
-        )
+    fmt = item.get("format", "")
+    top_first = item.get("row_order") == "top_first"
     w, h = item["size"]
+    if fmt.startswith("R16G16_UNORM"):
+        if not top_first:
+            raise ExportError(f"{item['file']}: motion_vectors R16G16_UNORM 需要 row_order=top_first")
+        mv = decode("motion_vectors", item, data)
+        words = np.frombuffer(data, "<u2").reshape(h, w, 2)
+        dyn = ((words[..., 0] > 0) | (words[..., 1] > 0)).astype(np.float32)
+        meaning = ("UE5 SceneVelocity 动态物体运动矢量 (R16G16_UNORM 解码)。R、G: 本档像素位移，"
+                   "屏幕坐标 (x 向右, y 向下)，像素 (x, y) 在上一帧的位置是 (x − R, y − G)；"
+                   "B: 动态物体掩码 (1 = 动态物体写入速度, 0 = 静态背景哨兵值，静态相机重投影需由深度与相机矩阵另算)")
+        return ({"R": mv[..., 0], "G": mv[..., 1], "B": dyn}, np.float32, ("OpenEXR ZIP, R G B float32", meaning))
+    if top_first:
+        raise ExportError(
+            f"{item['file']}: motion_vectors 暂不支持 row_order=top_first（当前 A2R10G10B10 解码仅适用于 Unity 编码）"
+        )
     words = np.frombuffer(data, "<u4").reshape(h, w)[::-1]   # 和 gi_mv_check.decode_mv 一样: 运动矢量的 raw 从下往上存
     mv = decode("motion_vectors", item, data)
     channels = {"R": mv[..., 0], "G": mv[..., 1], "B": (words & 1023).astype(np.float32) / np.float32(1023)}
