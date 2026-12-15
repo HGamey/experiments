@@ -381,8 +381,8 @@ def already_done(out_root, name, meta):
 
 
 def refresh_meanings(out_root, name):
-    """续导时已经转好的帧: frame.json 里 PNG 通道的说明换成现在的写法 (12-15 ui_layer 的说明改过, 沿用的老帧还是旧的,
-    精简清单从 frame.json 读)。PNG 和 raw 的摘要不动; 说明没变就不写。"""
+    """输出包里已经转好的帧 (这一批没传进来的也算): frame.json 里 PNG 通道的说明换成现在的写法 (12-15 ui_layer 的说明改过,
+    沿用的老帧还是旧的, 精简清单从 frame.json 读)。PNG 和 raw 的摘要不动; 说明没变就不写。"""
     path = Path(out_root) / name / "frame.json"
     meta = json.loads(path.read_text(encoding="utf-8"))
     changed = False
@@ -432,8 +432,8 @@ def main(argv=None):
             jobs.append(job)
     a.out.mkdir(parents=True, exist_ok=True)
     todo = [job for job in jobs if not already_done(a.out, job[0], job[1])]
-    for name in {job[0] for job in jobs} - {job[0] for job in todo}:
-        refresh_meanings(a.out, name)
+    for path in a.out.glob("*/frame.json"):   # 和 README 一样按整个输出包: 续导只传新帧时, 之前批次的帧也换
+        refresh_meanings(a.out, path.parent.name)
     print(f"{len(jobs)} 帧: {len(jobs) - len(todo)} 帧已经转好, 跳过; 转 {len(todo)} 帧, {a.workers} 个进程")
     totals = {}
     start = time.monotonic()
