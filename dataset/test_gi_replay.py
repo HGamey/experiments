@@ -62,45 +62,55 @@ class BatchFrameMeansTests(unittest.TestCase):
 
 
 class SegmentFrameTests(unittest.TestCase):
-    def test_a_previous_frame_that_does_not_come_back_whole_leaves_the_segment_unpaired(self):
-        from gi_replay import pull_previous
-        with tempfile.TemporaryDirectory() as work:
-            for key in ("t_a0", "v_a0"):   # the segment's kept frame, already pulled
-                Path(work, f"f0000000041_replay_{key}_32x16.raw").write_bytes(bytes(2048))
+    def test_segment_pairs_are_checked_against_the_device_before_anything_is_deleted(self):
+        import hashlib
+        from gi_replay import check_pair_segment
 
-            def device(raw_bytes, manifest=True):
+        def run(device, local, pulls=None):
+            """device: the segment's files on the phone; local: what the kept frame's pull brought back;
+            pulls: one entry per pull of the previous frame (None = transfer interrupted, else {name: bytes} it brings)."""
+            with tempfile.TemporaryDirectory() as work:
+                for name, data in local.items():
+                    Path(work, name).write_bytes(data)
+                attempts = iter(pulls or [])
+
+                def sums(serial, seg, frame):
+                    return {n: hashlib.sha256(d).hexdigest() for n, d in device.items() if n.startswith(f"f{frame}")}
+
                 def pull(serial, seg, members, directory, timeout):
-                    for key in ("t_a0", "v_a0"):
-                        Path(directory, f"f0000000040_replay_{key}_32x16.raw").write_bytes(bytes(raw_bytes if key == "v_a0" else 2048))
-                    if manifest:
-                        Path(directory, "f0000000040.replay.json").write_text("{}")
-                return pull
+                    got = next(attempts)
+                    if got is None:
+                        raise RuntimeError("设备归档失败")
+                    for name, data in got.items():
+                        Path(directory, name).write_bytes(data)
+                with patch("gi_replay.device_sums", side_effect=sums), patch("gi_replay.pull_tar", side_effect=pull):
+                    result = check_pair_segment("SERIAL", "/data/seg/b0", "0000000041", "0000000040", work, "b0")
+                return result, sorted(p.name for p in Path(work).iterdir())
 
-            def failing(*args):
-                raise RuntimeError("设备归档失败")
-
-            kept = ["f0000000041_replay_t_a0_32x16.raw", "f0000000041_replay_v_a0_32x16.raw"]
-            # the previous frame is optional: not coming back, short or without its record leaves the segment unpaired
-            for pull, error in ((failing, "拉了 3 次没拉回来: 设备归档失败"),
-                                (device(12), "长度不对: ['f0000000040_replay_v_a0_32x16.raw']"),
-                                (device(2048, manifest=False), "对不上")):
-                with patch("gi_replay.pull_tar", side_effect=pull):
-                    got, broken = pull_previous("SERIAL", "/data/seg/b0", "0000000041", "0000000040", work, "b0")
-                self.assertIn(error, got)
-                self.assertFalse(broken)
-                self.assertEqual(sorted(p.name for p in Path(work).iterdir()), kept)
-            # the kept frame itself cut short (both cut to the same length): no pair, and the capture fails on it
-            Path(work, "f0000000041_replay_v_a0_32x16.raw").write_bytes(bytes(12))
-            with patch("gi_replay.pull_tar", side_effect=device(12)):
-                got, broken = pull_previous("SERIAL", "/data/seg/b0", "0000000041", "0000000040", work, "b0")
-            self.assertIn("f0000000041_replay_v_a0_32x16.raw", got)
-            self.assertTrue(broken)
-            Path(work, "f0000000041_replay_v_a0_32x16.raw").write_bytes(bytes(2048))
-            # a transfer that fails once comes back on the next try
-            attempts = iter([failing, device(2048)])
-            with patch("gi_replay.pull_tar", side_effect=lambda *args: next(attempts)(*args)):
-                self.assertEqual(pull_previous("SERIAL", "/data/seg/b0", "0000000041", "0000000040", work, "b0"), (None, False))
-            self.assertTrue(Path(work, "b0_prev_replay.json").exists())
+        frame = lambda n, mv=2048: {f"f00000000{n}_replay_t_a0_32x16.raw": bytes([n]) * 2048,
+                                    f"f00000000{n}_replay_v_a0_32x16.raw": bytes([n + 1]) * mv}
+        manifest = {"f0000000040.replay.json": b"{}"}
+        device = {**frame(40), **manifest, **frame(41)}
+        main = sorted(frame(41))
+        # a pull interrupted once comes back on the next try: paired, nothing kept on the phone
+        (error, broken, keep), files = run(device, frame(41), [None, {**frame(40), **manifest}])
+        self.assertEqual((error, broken, keep), (None, False, False))
+        self.assertEqual(files, ["b0_prev_replay.json", *sorted(frame(40)), *main])
+        # interrupted every time, or brought back different bytes: unpaired, the segment stays on the phone
+        for pulls in ([None, None, None], [{**frame(40, 12), **manifest}] * 3):
+            (error, broken, keep), files = run(device, frame(41), pulls)
+            self.assertIn("前一帧拉了 3 次都没和设备上的对上", error)
+            self.assertEqual((broken, keep, files), (False, True, main))
+        # the phone's previous frame itself is short or has no record: unpaired, kept
+        for phone in ({**frame(40, 12), **manifest, **frame(41)}, {**frame(40), **frame(41)}):
+            (error, broken, keep), files = run(phone, frame(41), [{n: d for n, d in phone.items() if n.startswith("f0000000040")}])
+            self.assertEqual((broken, keep, files), (False, True, main))
+            self.assertIsNotNone(error)
+        # the kept frame came back different from the phone, or the phone has it short too: broken, kept, no pair tried
+        for phone, local in ((device, frame(41, 12)), ({**frame(40), **manifest, **frame(41, 12)}, frame(41, 12))):
+            (error, broken, keep), _ = run(phone, local)
+            self.assertEqual((broken, keep), (True, True))
+            self.assertIn("收的那一帧", error)
 
     def test_segment_previous_is_the_frame_right_before_or_none(self):
         from gi_replay import segment_previous

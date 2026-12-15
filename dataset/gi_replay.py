@@ -18,6 +18,7 @@
 import argparse
 import contextlib
 import glob
+import hashlib
 import json
 import math
 import os
@@ -418,35 +419,71 @@ def pull_replay_segment(serial, seg, frame, directory, timeout=1800, present=Fal
     pull_tar(serial, seg, f"f{frame}_replay_*.raw{extra} {manifest} summary.json index.csv", directory, timeout)
 
 
-def pull_previous(serial, seg, frame, previous, directory, label, timeout=1800, tries=3):
-    """--segment-pairs: 一段收的那一帧 (已拉回) 的前一帧, 读回和清单 (存成 <段>_prev_replay.json)。
-    返回 (不成对的原因, 收的那一帧自己坏了): 成了是 (None, False)。前一帧拉了 tries 次都没拉回来、读回和这一帧的不是一一对应、
-    不是每个 宽×高×4 字节或者没有清单时, 这一段不成对 (前一帧是可选的, 设备上的随收尾删掉, 和短段一样); 收的那一帧的读回长度不对时
-    第二项是 True, 采集算失败。不成对时拉回的前一帧文件都删掉。"""
+KEEP_ROOT = "/data/local/tmp/i3dump-kept"   # 核对没过的段移到这里: 不在 i3dump 里, 以后的采集收尾不会删
+
+
+def device_sums(serial, seg, frame):
+    """设备上这一段里一帧的读回和清单: {文件名: sha256}。"""
+    cmd = f"cd {shlex.quote(seg)} && sha256sum f{frame}_replay_*.raw f{frame}.replay.json 2>/dev/null"
+    out = subprocess.run(["adb", "-s", serial, "exec-out", f"su -c {shlex.quote(cmd)}"], capture_output=True, text=True,
+                         timeout=600, pass_fds=lock_fds()).stdout
+    return {name.strip(): sha for sha, name in (line.split(None, 1) for line in out.splitlines() if line.strip())}
+
+
+def file_sums(directory, names):
+    """本地拉回的这些文件: {文件名: sha256} (没有的不列)。"""
+    sums = {}
+    for name in names:
+        path = os.path.join(directory, name)
+        if os.path.exists(path):
+            h = hashlib.sha256()
+            with open(path, "rb") as f:
+                for block in iter(lambda: f.read(1 << 20), b""):
+                    h.update(block)
+            sums[name] = h.hexdigest()
+    return sums
+
+
+def check_pair_segment(serial, seg, frame, previous, directory, label, tries=3):
+    """--segment-pairs 每段拉回之后: 收的那一帧 (已拉回) 和前一帧 (这里拉, 最多 tries 次) 的读回都和设备上的逐个核对 sha256,
+    每个读回 宽×高×4 字节。返回 (这一段不成对的原因, 收的那一帧坏了, 这一段要留在设备上):
+    收的那一帧和设备上的对不上或长度不对 -> 坏了 (采集算失败); 前一帧在设备上就不全 (没有清单、读回和这一帧的不一一对应、长度不对)
+    或拉了 tries 次都和设备上的对不上 -> 不成对。核对没过的段都留在设备上 (设备上的原件核对过才删)。
+    成对时前一帧的清单存成 <段>_prev_replay.json; 不成对时拉回的前一帧文件都删掉。"""
+    expected = lambda name: (lambda w, h: int(w) * int(h) * 4)(*re.search(r"_(\d+)x(\d+)\.raw$", name).groups())
+    raws = lambda sums: {n: s for n, s in sums.items() if n.endswith(".raw")}
+    sized = lambda names: all(os.path.getsize(os.path.join(directory, n)) == expected(n) for n in names)
+    main = raws(device_sums(serial, seg, frame))
+    if not main or file_sums(directory, main) != main or not sized(main):
+        return "收的那一帧拉回的读回和设备上的对不上, 或者长度不对", True, True
+    if previous is None:
+        return None, False, False
+    prev = device_sums(serial, seg, previous)
+    strip = lambda sums, f: {n[len(f"f{f}_"):] for n in raws(sums)}
+    if f"f{previous}.replay.json" not in prev or strip(prev, previous) != strip(main, frame):
+        return "设备上的前一帧不全 (没有清单或读回和这一帧的对不上)", False, True
+
     def clear():
-        for name in os.listdir(directory):
-            if name.startswith(f"f{previous}_replay_") or name == f"f{previous}.replay.json":
+        for name in prev:
+            if os.path.exists(os.path.join(directory, name)):
                 os.remove(os.path.join(directory, name))
     for _ in range(tries):
         clear()
         try:
-            pull_tar(serial, seg, f"f{previous}_replay_*.raw f{previous}.replay.json", directory, timeout)
-            break
+            pull_tar(serial, seg, f"f{previous}_replay_*.raw f{previous}.replay.json", directory, 1800)
+            if file_sums(directory, prev) == prev:
+                break
+            error = "拉回的和设备上的 sha256 对不上"
         except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
             error = exc
     else:
         clear()
-        return f"拉了 {tries} 次没拉回来: {error}", False
-    sizes = lambda f: {n.replace(f"f{f}_", "", 1): os.path.getsize(os.path.join(directory, n))
-                       for n in os.listdir(directory) if n.startswith(f"f{f}_replay_") and n.endswith(".raw")}
-    expected = lambda name: (lambda w, h: int(w) * int(h) * 4)(*re.search(r"_(\d+)x(\d+)\.raw$", name).groups())
-    short = [f"f{f}_{n}" for f in (previous, frame) for n, size in sizes(f).items() if size != expected(n)]
-    if not os.path.exists(os.path.join(directory, f"f{previous}.replay.json")) or sizes(previous).keys() != sizes(frame).keys() or short:
+        return f"前一帧拉了 {tries} 次都没和设备上的对上: {error}", False, True
+    if not sized(raws(prev)):
         clear()
-        return (f"前一帧和这一帧的读回对不上 (长度不对: {short})",
-                any(name.startswith(f"f{frame}_") for name in short))
+        return "前一帧的读回长度不对 (设备上的就是这样)", False, True
     os.rename(os.path.join(directory, f"f{previous}.replay.json"), os.path.join(directory, f"{label}_prev_replay.json"))
-    return None, False
+    return None, False, False
 
 
 def pull_tar(serial, seg, members, directory, timeout):
@@ -1300,13 +1337,23 @@ def run_batch(a, dev, out, base, step, rec):
         names = [(manifest, "replay.json"), ("summary.json", "summary.json"), ("index.csv", "index.csv")]
         for name, kept in names:
             os.rename(os.path.join(sdir_out, name), os.path.join(sdir_out, f"{label}_{kept}"))
-        if previous:   # 前一帧拉不回或对不上: 这一段不成对 (报告记原因), 收的那一帧和后面的段照常
-            error, broken = pull_previous(serial, seg, frame, previous, sdir_out, label)
+        if a.segment_pairs:   # 设备上的原件核对过才删: 收的那一帧和前一帧都和设备上的比 sha256, 没核对上的段移到 KEEP_ROOT
+            error, broken, keep = check_pair_segment(serial, seg, frame, previous, sdir_out, label)
             if error:
                 record.update(previous=None, previous_error=error)
-                step(f"{label}: 前一帧 {previous} 没拉成, 这一段不成对: {error}")
-            if broken:   # 收的那一帧自己的读回长度不对: 采集算失败 (发布也收不了它)
+                step(f"{label}: 这一段不成对: {error}")
+            if broken:   # 收的那一帧自己坏了: 采集算失败 (发布也收不了它)
                 bat.setdefault("broken_frames", []).append(label)
+            if keep:
+                kept = f"{KEEP_ROOT}/{os.environ.get('PF_JOB_ID') or time.strftime('%Y%m%d-%H%M%S')}-{label}"
+                moved = dev.su(f"mkdir -p {KEEP_ROOT} && mv {shlex.quote(seg)} {shlex.quote(kept)} && echo moved").strip()
+                if moved.endswith("moved"):
+                    record["kept_on_device"] = kept
+                    bat.setdefault("kept_on_device", []).append(kept)
+                    step(f"{label}: 设备上的这一段留在 {kept} (可以重拉)")
+                else:   # 挪不走就整个输出目录都不删
+                    bat["keep_in_place"] = True
+                    step(f"{label}: 这一段没挪成, 收尾不删设备上的输出目录")
     pulled = [f for f in os.listdir(sdir_out) if "_replay_" in f and f.endswith(".raw")]
     bytes_total = sum(os.path.getsize(os.path.join(sdir_out, f)) for f in pulled)
     bat.update({"captured": len(captured), "pulled_raw": len(pulled), "bytes": bytes_total, "replay_dir": sdir_out})
@@ -1319,10 +1366,10 @@ def run_batch(a, dev, out, base, step, rec):
         bat["temps_after"] = f"err: {e}"
     step(f"批量: 采 {len(captured)} 帧, 拉 {len(pulled)} raw, {bytes_total / 1e6:.0f} MB, 未命中 {bat['missed']}")
     bat["pid_end"] = game_pid()
+    if bat.get("broken_frames"):
+        step(f"拉回的读回和设备上的对不上或长度不对的帧: {bat['broken_frames']}")
+        return 1
     if a.beauty and a.beauty_stage == "full" and not a.probe:
-        if bat.get("broken_frames"):
-            step(f"读回长度不对的帧: {bat['broken_frames']}")
-            return 1
         if not batch_frame_means(bat["frames"], {label for label, *_ in captured}, sdir_out,
                                  sorted(map(int, a.heights.split(","))), step):
             return 1
@@ -1739,7 +1786,8 @@ def main():
             except Exception as e:
                 rec["burst"]["pull_error"] = f"{type(e).__name__}: {e}"
                 step(f"连拍拉回失败: {rec['burst']['pull_error']}")
-        dev.su(f"rm -rf {base}")
+        if not (rec.get("batch") or {}).get("keep_in_place"):
+            dev.su(f"rm -rf {base}")
         active_knobs = re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M)
         if active_knobs:
             dev.shell("; ".join(f"setprop {shlex.quote(k)} ''" for k in active_knobs))
@@ -1756,6 +1804,7 @@ def main():
                       "layer_removed": layer_ok, "layer_info": info,
                       "knobs_left": re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M),
                       "output_dir_left": dev.su(f"ls -d {base} 2>/dev/null").strip(),
+                      "kept_on_device": (rec.get("batch") or {}).get("kept_on_device", []),
                       "game_running": bool(dev.shell(f"pidof {a.pkg}").strip())}
     if a.fan:
         rec["restore"]["fan"] = dev.su(f"cat {fan_path} 2>/dev/null").strip()
