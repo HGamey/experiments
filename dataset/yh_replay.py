@@ -21,7 +21,13 @@ import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from capture_run import CaptureRun, CaptureRunError, device_sha256_files, verify_pulled_files
+from capture_run import (
+    CaptureRun,
+    CaptureRunError,
+    device_sha256_files,
+    has_device_capture_files,
+    verify_pulled_files,
+)
 import gi_replay as replay
 
 PACKAGE = "com.hottagames.yh.laohu"
@@ -699,7 +705,8 @@ def capture(args, out):
                 while time.monotonic() < seg_deadline:
                     files = root(f"ls {shlex.quote(seg_dir)} 2>/dev/null || true").split()
                     if "refused.json" in files:
-                        run.discard_unwritten_device_segment(segment)
+                        if not has_device_capture_files(files):
+                            run.discard_unwritten_device_segment(segment)
                         raise RuntimeError(f"{segment} refused: " + root(f"cat {shlex.quote(seg_dir)}/refused.json"))
                     if "summary.json" in files:
                         if args.probe or "replay.json" in files:

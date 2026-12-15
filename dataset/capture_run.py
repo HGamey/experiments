@@ -102,14 +102,24 @@ def _read_json(path):
     return data
 
 
+UNWRITTEN_ONLY_DEVICE_FILES = frozenset({"refused.json", "session.json"})
+
+
+def has_device_capture_files(names):
+    """Return True if a device segment directory contains any file beyond refused.json/session.json."""
+    return bool({str(n).strip() for n in (names or ()) if str(n).strip()} - UNWRITTEN_ONLY_DEVICE_FILES)
+
+
 def format_repull_command(device_dir, *, local_dir=None):
-    """Build a copy-pasteable host repull command for preserved device capture files (no real serial embedded)."""
+    """Build a copy-pasteable host repull command into a fresh empty directory (never overwrites existing files)."""
     dst = str(local_dir) if local_dir is not None else "./repull"
+    parent = str(Path(dst).parent)
     remote = f"cd {shlex.quote(str(device_dir))} && tar -cf - ."
     return (
-        f"mkdir -p {shlex.quote(dst)} && "
+        f"mkdir -p {shlex.quote(parent)} && "
+        f"mkdir {shlex.quote(dst)} && "
         f"adb -s <SERIAL> exec-out {shlex.quote('su -c ' + shlex.quote(remote))} | "
-        f"tar -C {shlex.quote(dst)} -xf -"
+        f"tar -C {shlex.quote(dst)} -xkf -"
     )
 
 
@@ -371,6 +381,7 @@ class CaptureRun:
         self._new_files = []
         self._new_dirs = []
         self._preserved_device_segments = {}
+        self._multi_repull_dir = None
         self._recorded_segments = {str(f.get("segment")) for f in self.frames if f.get("segment") is not None}
         self._recorded_frames = {int(f["frame"]) for f in self.frames if isinstance(f.get("frame"), int)}
 
@@ -717,14 +728,27 @@ class CaptureRun:
             raise CaptureRunError("device_base is not configured for this capture run")
         return f"{self.device_base}/{self.device_segment_label(segment)}"
 
+    def _fresh_repull_dir(self, tag):
+        """Return a non-existent, attempt-scoped directory inside run_dir so repull never touches accepted files."""
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", str(tag)).strip("._-") or "seg"
+        base_name = f"repull_r{self.resumed_count}_{safe}"
+        cand = self.run_dir / base_name
+        idx = 2
+        while cand.exists() or cand.is_symlink():
+            cand = self.run_dir / f"{base_name}_{idx}"
+            idx += 1
+        return cand
+
     def mark_device_segment_pending(self, segment, device_dir, *, local_dir=None):
         """Mark a device-side segment as holding unverified originals; device base cannot be deleted until released."""
         key = str(segment)
+        repull_dir = self._fresh_repull_dir(key)
         entry = {
             "segment": key,
             "device_dir": str(device_dir),
             "local_dir": str(local_dir) if local_dir is not None else None,
-            "repull_command": format_repull_command(device_dir, local_dir=local_dir),
+            "repull_dir": str(repull_dir),
+            "repull_command": format_repull_command(device_dir, local_dir=repull_dir),
         }
         self._preserved_device_segments[key] = entry
         return entry
@@ -764,15 +788,19 @@ class CaptureRun:
             return None
         segs = [dict(v) for v in self._preserved_device_segments.values()]
         primary_dir = segs[0]["device_dir"] if len(segs) == 1 else (self.device_base or segs[0]["device_dir"])
-        primary_local = segs[0].get("local_dir") if len(segs) == 1 else str(self.run_dir)
+        if len(segs) == 1:
+            repull_cmd = segs[0]["repull_command"]
+            repull_dir = segs[0]["repull_dir"]
+        else:
+            if self._multi_repull_dir is None:
+                self._multi_repull_dir = self._fresh_repull_dir("all")
+            repull_dir = str(self._multi_repull_dir)
+            repull_cmd = format_repull_command(primary_dir, local_dir=repull_dir)
         return {
             "preserved_device_dir": self.device_base or primary_dir,
             "preserved_device_segments": segs,
-            "repull_command": (
-                segs[0]["repull_command"]
-                if len(segs) == 1
-                else format_repull_command(primary_dir, local_dir=primary_local)
-            ),
+            "repull_dir": repull_dir,
+            "repull_command": repull_cmd,
         }
 
     def track_attempt_file(self, path):

@@ -2536,6 +2536,287 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             self.assertEqual(pub["ui_layer"]["frames"], 2)
             self.assertTrue(any(x.startswith("ui_layer（只有界面的一层）：") for x in pub["limitations"]))
 
+    def test_gi_incomplete_segment_corrupt_replay_json_and_safe_repull_command(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_so = root / "libVkLayer_refknobs.so"
+            fake_so.write_bytes(b"\x7fELF" + b"\x00" * 64)
+            chans = ("t_a0", "l_a0", "g_a3", "g_a1")
+
+            # (a) Incomplete segment (b0 has 4 raw + replay.json + index.csv, missing summary.json; b1 ok)
+            #     MUST keep b0 preserved, NOT rm -rf base, return 1, and record repull_command.
+            job_a = root / "f1f2f3f4f5a0"
+            job_a.mkdir()
+            props_a, bases_a, rm_a, payloads_a = {}, [], [], {}
+            idx_a = [0]
+            spec_a = [(40, True), (41, False)]  # (frame, omit_summary)
+
+            class FakeIncDev:
+                def __init__(self, _s):
+                    pass
+                def prop(self, name):
+                    return props_a.get(name, "")
+                def shell(self, cmd):
+                    if "dumpsys package" in cmd:
+                        return "versionName=5.0"
+                    if cmd == "wm size":
+                        return "Physical size: 1216x2688"
+                    if "getprop |" in cmd:
+                        return ""
+                    if cmd == "getprop":
+                        return "\n".join(f"[{k}]: [{v}]" for k, v in props_a.items() if v)
+                    if "dumpsys power" in cmd:
+                        return "mWakefulness=Awake"
+                    if cmd.startswith("pidof "):
+                        return "7777" if props_a.get("debug.knobs.framedump") == "1" else ""
+                    if "setprop " in cmd:
+                        for part in cmd.split(";"):
+                            toks = part.strip().split(None, 2)
+                            if len(toks) >= 2 and toks[0] == "setprop":
+                                k, v = toks[1], (toks[2].strip("'\"") if len(toks) >= 3 else "")
+                                props_a[k] = v
+                                if k == "debug.knobs.framedump_dir" and v:
+                                    bases_a.append(v)
+                                if k == "debug.knobs.framedump_go" and v:
+                                    fnum, omit_sum = spec_a[idx_a[0]]
+                                    idx_a[0] += 1
+                                    fmap = {}
+                                    raw_names = []
+                                    for ch in chans:
+                                        rn = f"f{fnum:010d}_replay_{ch}_32x16.raw"
+                                        fmap[rn] = _make_gi_raw(32, 16, fnum)
+                                        raw_names.append(rn)
+                                    fmap["replay.json"] = json.dumps({
+                                        "frame": fnum, "fence_ok": True, "files": raw_names,
+                                        "passes": {"gbuf": True, "light": True, "tone": True},
+                                    }).encode("utf-8")
+                                    if not omit_sum:
+                                        fmap["summary.json"] = json.dumps({"label": v, "err": "", "first_frame": fnum, "last_frame": fnum}).encode("utf-8")
+                                    fmap["index.csv"] = f"frame,t_ns,dt_ns,gap_before\n{fnum},1000,16,0\n".encode("utf-8")
+                                    payloads_a[f"{props_a['debug.knobs.framedump_dir']}/{v}"] = fmap
+                    return ""
+                def su(self, cmd, timeout=30):
+                    if "&& sha256sum " in cmd:
+                        return _fake_sha256sum(cmd, lambda d, n: payloads_a[d][n])
+                    if "test ! -e " in cmd and "echo absent" in cmd:
+                        return "absent"
+                    if cmd.startswith("rm -rf "):
+                        rm_a.append(cmd)
+                        return ""
+                    if cmd.startswith("ls -d "):
+                        return bases_a[-1] if (bases_a and not rm_a) else ""
+                    if cmd.startswith("ls "):
+                        target = cmd.split()[1].strip("'\"")
+                        return "\n".join(sorted(payloads_a.get(target, {})))
+                    return ""
+
+            class FakeProcA:
+                def poll(self):
+                    return None
+                def wait(self, timeout=None):
+                    props_a.clear()
+                    return 0
+
+            # Advance monotonic clock by 40s per call: b1 breaks on first poll, b0 times out after one poll
+            t_mono = [0.0]
+            def fake_mono():
+                t_mono[0] += 40.0
+                return t_mono[0]
+
+            with mock.patch.object(sys, "argv", [
+                "gi_replay.py", "TESTSER", "--so", str(fake_so), "--beauty",
+                "--heights", "16", "--batch", "2", "--batch-gap", "0", "--settle", "0",
+                "--move", "none", "--scene", "缺摘要保源", "--out", str(job_a),
+            ]), \
+                 mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
+                 mock.patch.object(gi_replay.ab, "Dev", FakeIncDev), \
+                 mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                 mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
+                 mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
+                 mock.patch.object(gi_replay.ab, "batt_temp_c", return_value=30.0), \
+                 mock.patch.object(gi_replay.subprocess, "Popen", return_value=FakeProcA()), \
+                 mock.patch.object(gi_replay.gi_enter, "enter_world", return_value=(True, 1.0, 0)), \
+                 mock.patch.object(gi_replay.gi_enter, "save_png", return_value=None), \
+                 mock.patch.object(gi_replay.gi_enter, "focus", return_value="com.miHoYo.Yuanshen"), \
+                 mock.patch.object(gi_replay, "lenient_in_world", return_value=(True, 4, 80.0)), \
+                 mock.patch.object(gi_replay, "navigate_between", return_value=None), \
+                 mock.patch.object(gi_replay, "pull_bytes", side_effect=lambda _s, rp, timeout=60: payloads_a.get(rp.rsplit("/", 1)[0], {}).get(rp.rsplit("/", 1)[1], b"")), \
+                 mock.patch.object(gi_replay, "pull_replay_segment", side_effect=lambda _s, seg, _fr, d, **_kw: [
+                     (Path(d) / n).write_bytes(b) for n, b in payloads_a[seg].items()
+                 ]), \
+                 mock.patch.object(gi_replay.time, "monotonic", side_effect=fake_mono), \
+                 mock.patch.object(gi_replay.time, "sleep", return_value=None):
+                rc_a = gi_replay.main()
+            self.assertEqual(rc_a, 1)
+            self.assertEqual(rm_a, [])
+            run_a = next(job_a.iterdir())
+            rep_a = json.loads((run_a / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep_a["preserved_device_dir"], bases_a[0])
+            self.assertEqual([s["segment"] for s in rep_a["preserved_device_segments"]], ["b0"])
+            self.assertIn("adb -s <SERIAL> exec-out", rep_a["repull_command"])
+            man_a = json.loads((run_a / capture_run.MANIFEST_FILE).read_text(encoding="utf-8"))
+            self.assertNotEqual(man_a["status"], "completed")
+
+            # (b) Local replay.json frame tampered in transit (40 -> 42) while device replay.json & raws are intact
+            #     MUST fail verification via device sha256sum, preserve device originals, and return 1.
+            job_b = root / "f1f2f3f4f5b0"
+            job_b.mkdir()
+            props_b, bases_b, rm_b, payloads_b = {}, [], [], {}
+            idx_b = [0]
+            spec_b = [40, 41]
+
+            class FakeTamperMetaDev(FakeIncDev):
+                def prop(self, name):
+                    return props_b.get(name, "")
+                def shell(self, cmd):
+                    if "dumpsys package" in cmd:
+                        return "versionName=5.0"
+                    if cmd == "wm size":
+                        return "Physical size: 1216x2688"
+                    if "getprop |" in cmd:
+                        return ""
+                    if cmd == "getprop":
+                        return "\n".join(f"[{k}]: [{v}]" for k, v in props_b.items() if v)
+                    if "dumpsys power" in cmd:
+                        return "mWakefulness=Awake"
+                    if cmd.startswith("pidof "):
+                        return "7777" if props_b.get("debug.knobs.framedump") == "1" else ""
+                    if "setprop " in cmd:
+                        for part in cmd.split(";"):
+                            toks = part.strip().split(None, 2)
+                            if len(toks) >= 2 and toks[0] == "setprop":
+                                k, v = toks[1], (toks[2].strip("'\"") if len(toks) >= 3 else "")
+                                props_b[k] = v
+                                if k == "debug.knobs.framedump_dir" and v:
+                                    bases_b.append(v)
+                                if k == "debug.knobs.framedump_go" and v:
+                                    fnum = spec_b[idx_b[0]]
+                                    idx_b[0] += 1
+                                    fmap = {}
+                                    raw_names = []
+                                    for ch in chans:
+                                        rn = f"f{fnum:010d}_replay_{ch}_32x16.raw"
+                                        fmap[rn] = _make_gi_raw(32, 16, fnum)
+                                        raw_names.append(rn)
+                                    fmap["replay.json"] = json.dumps({
+                                        "frame": fnum, "fence_ok": True, "files": raw_names,
+                                        "passes": {"gbuf": True, "light": True, "tone": True},
+                                    }).encode("utf-8")
+                                    fmap["summary.json"] = json.dumps({"label": v, "err": "", "first_frame": fnum, "last_frame": fnum}).encode("utf-8")
+                                    fmap["index.csv"] = f"frame,t_ns,dt_ns,gap_before\n{fnum},1000,16,0\n".encode("utf-8")
+                                    payloads_b[f"{props_b['debug.knobs.framedump_dir']}/{v}"] = fmap
+                    return ""
+                def su(self, cmd, timeout=30):
+                    if "&& sha256sum " in cmd:
+                        return _fake_sha256sum(cmd, lambda d, n: payloads_b[d][n])
+                    if "test ! -e " in cmd and "echo absent" in cmd:
+                        return "absent"
+                    if cmd.startswith("rm -rf "):
+                        rm_b.append(cmd)
+                        return ""
+                    if cmd.startswith("ls -d "):
+                        return bases_b[-1] if (bases_b and not rm_b) else ""
+                    if cmd.startswith("ls "):
+                        target = cmd.split()[1].strip("'\"")
+                        return "\n".join(sorted(payloads_b.get(target, {})))
+                    return ""
+
+            class FakeProcB:
+                def poll(self):
+                    return None
+                def wait(self, timeout=None):
+                    props_b.clear()
+                    return 0
+
+            def tamper_replay_pull(_s, seg, frame, directory, **_kw):
+                for n, data in payloads_b[seg].items():
+                    if n == "replay.json" and int(frame) == 40:
+                        doc = json.loads(data.decode("utf-8"))
+                        doc["frame"] = 42  # tamper frame number locally while raws remain valid
+                        data = json.dumps(doc).encode("utf-8")
+                    (Path(directory) / n).write_bytes(data)
+
+            with mock.patch.object(sys, "argv", [
+                "gi_replay.py", "TESTSER", "--so", str(fake_so), "--beauty",
+                "--heights", "16", "--batch", "2", "--batch-gap", "0", "--settle", "0",
+                "--move", "none", "--scene", "清单篡改保源", "--out", str(job_b),
+            ]), \
+                 mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
+                 mock.patch.object(gi_replay.ab, "Dev", FakeTamperMetaDev), \
+                 mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                 mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
+                 mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
+                 mock.patch.object(gi_replay.ab, "batt_temp_c", return_value=30.0), \
+                 mock.patch.object(gi_replay.subprocess, "Popen", return_value=FakeProcB()), \
+                 mock.patch.object(gi_replay.gi_enter, "enter_world", return_value=(True, 1.0, 0)), \
+                 mock.patch.object(gi_replay.gi_enter, "save_png", return_value=None), \
+                 mock.patch.object(gi_replay.gi_enter, "focus", return_value="com.miHoYo.Yuanshen"), \
+                 mock.patch.object(gi_replay, "lenient_in_world", return_value=(True, 4, 80.0)), \
+                 mock.patch.object(gi_replay, "navigate_between", return_value=None), \
+                 mock.patch.object(gi_replay, "pull_replay_segment", side_effect=tamper_replay_pull), \
+                 mock.patch.object(gi_replay.time, "sleep", return_value=None):
+                rc_b = gi_replay.main()
+            self.assertEqual(rc_b, 1)
+            self.assertEqual(rm_b, [])
+            run_b = next(job_b.iterdir())
+            rep_b = json.loads((run_b / "report.json").read_text(encoding="utf-8"))
+            self.assertIn("sha256 mismatch", rep_b["error"])
+            self.assertEqual(rep_b["preserved_device_dir"], bases_b[0])
+            self.assertIn("b0", [s["segment"] for s in rep_b["preserved_device_segments"]])
+            self.assertIn("adb -s <SERIAL> exec-out", rep_b["repull_command"])
+
+            # (c) Executing repull_command from a failed resume report with REAL tar (once & twice)
+            #     MUST extract into an isolated repull_r1_* dir, NEVER overwrite accepted replay/ files,
+            #     and refuse repeated execution.
+            job_c = root / "f1f2f3f4f5c0"
+            job_c.mkdir()
+            rc_c1, run_c_dir, _, _ = self._run_gi_capture_via_main(
+                job_c, fake_so, heights=[16],
+                frames_spec=[(40, [16], chans), (41, [16], chans)],
+                ui=False, extra_args=("--scene", "安全重拉"),
+            )
+            self.assertEqual(rc_c1, 0)
+            run_c_id = json.loads((run_c_dir / "report.json").read_text(encoding="utf-8"))["run_id"]
+            orig_f40 = (run_c_dir / "replay" / "f0000000040_replay_t_a0_32x16.raw").read_bytes()
+
+            # Failed resume: b2=60 succeeds, b3=duplicate 40 fails -> writes report.resume_r1.failed.json
+            rc_c2, _, _, _ = self._run_gi_capture_via_main(
+                job_c, fake_so, heights=[16],
+                frames_spec=[(60, [16], chans), (40, [16], chans)],
+                ui=False, extra_args=("--resume", run_c_id, "--scene", "安全重拉"),
+            )
+            self.assertEqual(rc_c2, 1)
+            failed_rep = json.loads((run_c_dir / "report.resume_r1.failed.json").read_text(encoding="utf-8"))
+            repull_cmd = failed_rep["repull_command"]
+            self.assertIn("repull_r1_", repull_cmd)
+            self.assertNotIn(f"mkdir {shlex.quote(str(run_c_dir / 'replay'))}", repull_cmd)
+
+            # Simulate executing repull_cmd with real tar streaming DIFFERENT bytes for f0000000040_replay_t_a0_32x16.raw
+            fake_dev_seg = root / "fake_dev_b3"
+            fake_dev_seg.mkdir()
+            alt_f40 = b"\xAB" * len(orig_f40)
+            (fake_dev_seg / "f0000000040_replay_t_a0_32x16.raw").write_bytes(alt_f40)
+            prefix_part, pipe_part = repull_cmd.split("adb -s <SERIAL> exec-out ", 1)
+            _, tar_extract_part = pipe_part.split(" | ", 1)
+            real_shell_cmd = f"{prefix_part}tar -C {shlex.quote(str(fake_dev_seg))} -cf - . | {tar_extract_part}"
+
+            res1 = subprocess.run(real_shell_cmd, shell=True, capture_output=True, text=True)
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            # Original accepted file & manifest MUST remain 100% untouched and verifiable!
+            self.assertEqual((run_c_dir / "replay" / "f0000000040_replay_t_a0_32x16.raw").read_bytes(), orig_f40)
+            verified_after = capture_run.load_verified_run(run_c_dir)
+            self.assertEqual([f["frame"] for f in verified_after["frames"]], [40, 41])
+            # Repulled file landed in isolated repull_r1_* directory
+            repull_dir = Path(failed_rep["preserved_device_segments"][0]["repull_dir"])
+            self.assertEqual((repull_dir / "f0000000040_replay_t_a0_32x16.raw").read_bytes(), alt_f40)
+
+            # Running the EXACT same repull command a second time MUST fail without overwriting anything!
+            (fake_dev_seg / "f0000000040_replay_t_a0_32x16.raw").write_bytes(b"\xCD" * len(orig_f40))
+            res2 = subprocess.run(real_shell_cmd, shell=True, capture_output=True, text=True)
+            self.assertNotEqual(res2.returncode, 0)
+            self.assertEqual((repull_dir / "f0000000040_replay_t_a0_32x16.raw").read_bytes(), alt_f40)
+            self.assertEqual((run_c_dir / "replay" / "f0000000040_replay_t_a0_32x16.raw").read_bytes(), orig_f40)
+
 
 if __name__ == "__main__":
     unittest.main()
