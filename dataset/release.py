@@ -62,7 +62,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from release_manifest import make_manifest, read, save
+from release_manifest import CHANNELS, make_manifest, read, save, ui_layer_note, with_ui_layer_note
 from translucent_qc import DEFAULT_MAX_GAP_S
 
 HERE = Path(__file__).resolve()
@@ -187,6 +187,8 @@ def result(args):
         raise ValueError(
             "inspection manifest contains rejected frames; use the default manifest selection to register"
         )
+    # 有界面层时登记也写编码、贴回公式和这一版的实测 (模板沿用上一版的那条换掉)
+    template["limitations"] = with_ui_layer_note(template.get("limitations", []), doc.get("ui_layer"))
     template.update(schema="phonefarm/result@1")
     template.setdefault("job_id", doc["jobs"][0])
     if template["job_id"] not in doc["jobs"]:
@@ -304,6 +306,14 @@ def compact_manifest(args):
             "原 raw 的格式、字节数、sha256、位置记在 raw 里",
         },
     )
+    # 追加的帧可能带旧版没有的通道 (比如界面层): 通道目录 (旧清单可以没有) 和界面层实测都按这一版的帧
+    if "channels" in doc:
+        present = {c: item["raw"]["format"] for f in frames for t in f["tiers"].values() for c, item in t.items()}
+        doc["channels"] = {c: doc["channels"].get(c, present.get(c)) for c in CHANNELS if c in doc["channels"] or c in present}
+    note = ui_layer_note(frames)
+    doc["limitations"] = with_ui_layer_note(doc.get("limitations", []), note)
+    if note:
+        doc["ui_layer"] = note
     save(args.out, doc)
     print(f"{args.out}: {len(frames)} frames, {doc['size_bytes']} bytes, raw {doc['compact']['raw_size_bytes']}")
     print(publish_command(args.out.parent))

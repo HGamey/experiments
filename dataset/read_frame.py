@@ -23,6 +23,7 @@ tar 或解开后的目录 (每帧一个子目录), 逐帧处理。不带选项�
   tonemapped / albedo / ui  uint8 (H, W, 3) RGB, 去掉 alpha (和平台预览一样)。albedo 的值是 sRGB 编码（原始/PNG 文件保留 A=实体材质分组标签）。
   normal                    uint8 (H, W, 4) RGBA (g_a0, UNORM): RGB = 世界空间单位法线 N*0.5+0.5（解码 N=RGB/255*2-1）, A = 表面光滑度。
   material                  uint8 (H, W, 4) RGBA (g_a2, SRGB): RGB = 镜面 F0/二次着色色, A = 离散着色模型 ID（0地形/2植被/4角色/5角色描边）。
+  ui_layer                  uint8 (H, W, 4) RGBA: 只有界面的一层, RGB = 预乘过 α 的界面颜色, A = α; 贴回见 ui_matte.composite。
   lit_hdr                   float32 (H, W, 3) 线性 RGB, B10G11R11_UFLOAT 的原值, 没有 tonemap。
   depth                     float32 (H, W), D24 的低 24 位除以 2^24−1, 0–1。reverse-Z: 越近越大, 0 是远平面 (天空)。
   motion_vectors            float32 (H, W, 2), 单位是本档像素, 屏幕坐标: 像素 (x, y) 上的这一点在上一帧的位置是
@@ -52,9 +53,9 @@ except ImportError:
 
 # 每个通道的 raw 格式 (frame.json 的 format 以它开头), 每像素 4 字节
 FORMATS = {"tonemapped": "R8G8B8A8_", "albedo": "R8G8B8A8_", "normal": "R8G8B8A8_", "material": "R8G8B8A8_",
-           "ui": "R8G8B8A8_", "lit_hdr": "B10G11R11_UFLOAT", "depth": "D24_UNORM_S8_UINT",
+           "ui": "R8G8B8A8_", "ui_layer": "R8G8B8A8_", "lit_hdr": "B10G11R11_UFLOAT", "depth": "D24_UNORM_S8_UINT",
            "motion_vectors": "A2R10G10B10_UNORM"}
-RGBA8_KEEP_ALPHA = ("normal", "material")
+RGBA8_KEEP_ALPHA = ("normal", "material", "ui_layer")
 
 
 def decode(channel, item, data):

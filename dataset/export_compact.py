@@ -44,8 +44,8 @@ except ImportError:
 
 NO_OPENEXR = ("缺少 Python 包 OpenEXR, 写不了 EXR。先装: pip install OpenEXR "
               "(国内可用镜像: pip install -i https://mirrors.aliyun.com/pypi/simple OpenEXR)")
-RGBA8 = ("tonemapped", "albedo", "normal", "material", "ui")
-FORCE_RGBA8 = ("albedo", "normal", "material")
+RGBA8 = ("tonemapped", "albedo", "normal", "material", "ui", "ui_layer")
+FORCE_RGBA8 = ("albedo", "normal", "material", "ui_layer")
 PNG_LEVEL = 6   # zlib 级别: 9 只小 3%, 慢 6 倍
 WHAT = {
     "tonemapped": "成品画面 (tonemap 之后)",
@@ -53,7 +53,17 @@ WHAT = {
     "normal": "世界空间单位法线与表面光滑度 (G-buffer g_a0, UNORM): RGB=N*0.5+0.5 (解码 N=RGB/255*2-1, 非天空区 ||N||≈1.0), A=光滑度 (0-255)",
     "material": "镜面 F0/二次着色色与着色模型 ID (G-buffer g_a2, sRGB): RGB=地形F0(恒56≈0.04线性)/植被透射色/角色亮面色, A=离散着色模型ID (0地形PBR/2植被/4角色本体/5角色1px描边)",
     "ui": "带界面的画面",
+    "ui_layer": "只有界面的一层: RGB=预乘过 α 的界面颜色 (界面叠在透明黑底上), A=255-(叠在白底上-叠在黑底上) 三通道之和除以 3 "
+                "向下取整; 贴回 out=RGB+round(tonemapped*(255-A)/255)",
 }
+UI_ROW = "| ui.png | 带界面的画面，8 位 RGBA，A 是 raw 的 alpha 原样 |\n"
+ALBEDO_EXAMPLE = 'a_rgba = np.asarray(Image.open("2388x1080/albedo.png"))                           # (H, W, 4) uint8: albedo(sRGB)=RGB, material_group=A\n'
+# 只有导出里有界面层时 README 才写它的一行和读法
+UI_LAYER_ROW = """| ui_layer.png | 只有界面的一层，8 位 RGBA。RGB = 界面叠在透明黑底上的结果（预乘过 α 的界面颜色），A = 255 −（叠在不透明白底上的结果 − 叠在黑底上的结果），三通道之和除以 3 向下取整，夹到 255。贴回本档成品：`out = RGB + round(tonemapped × (255 − A) / 255)`，A = 255 的地方和 ui.png 一样；半透明处差几个色阶（游戏每画一个半透明元素都舍入成 8 位再画下一个，单独一层只有一个 8 位的颜色和 α），这一版的实测见清单的 limitations |
+"""
+UI_LAYER_EXAMPLE = """layer  = np.asarray(Image.open("2388x1080/ui_layer.png")).astype(np.int32)        # (H, W, 4): 预乘界面颜色=RGB, α=A
+hud    = np.minimum(layer[..., :3] + (rgb[..., :3] * (255 - layer[..., 3:]) + 127) // 255, 255).astype(np.uint8)  # 贴回本档成品 = ui.png（半透明处差几个色阶）
+"""
 README = """\
 # 原神多分辨率帧（无损转换版）
 
@@ -103,6 +113,23 @@ exr = cv2.imread("2388x1080/motion_vectors.exr", cv2.IMREAD_UNCHANGED)  # (H, W,
 
 depth.exr 用 OpenCV 读出来是 (H, W) float32；lit_hdr.exr 读出来是 float32 的 B G R。
 """
+
+
+def readme(channels):
+    """README.md: 这次导出里有的通道才写 (界面层)。"""
+    text = README
+    if "ui_layer" in channels:
+        text = text.replace(UI_ROW, UI_ROW + UI_LAYER_ROW).replace(ALBEDO_EXAMPLE, ALBEDO_EXAMPLE + UI_LAYER_EXAMPLE)
+    return text
+
+
+def write_readme(out):
+    """README.md 按输出包里已经导出的所有帧写 (这一批和之前批次的): 包里有的可选通道才写它的说明。"""
+    channels = set()
+    for path in out.glob("*/frame.json"):
+        meta = json.loads(path.read_text(encoding="utf-8"))
+        channels.update(c for members in meta["tiers"].values() for c in members)
+    (out / "README.md").write_text(readme(channels), encoding="utf-8")
 
 
 class ExportError(Exception):
@@ -346,19 +373,21 @@ def main(argv=None):
             seen[job[0]] = path
             jobs.append(job)
     a.out.mkdir(parents=True, exist_ok=True)
-    (a.out / "README.md").write_text(README, encoding="utf-8")
     todo = [job for job in jobs if not already_done(a.out, job[0], job[1])]
     print(f"{len(jobs)} 帧: {len(jobs) - len(todo)} 帧已经转好, 跳过; 转 {len(todo)} 帧, {a.workers} 个进程")
     totals = {}
     start = time.monotonic()
-    for number, (name, (sizes, seconds)) in enumerate(_results(todo, a.out, a.workers), 1):
-        raw, out = (sum(s[k] for s in sizes.values()) for k in (0, 1))
-        print(f"[{number}/{len(todo)}] {name}: {_mb(raw)} -> {_mb(out)} ({raw / out:.2f} 倍), {seconds:.1f} 秒",
-              flush=True)
-        for channel, (r, o) in sizes.items():
-            total = totals.setdefault(channel, [0, 0])
-            total[0] += r
-            total[1] += o
+    try:
+        for number, (name, (sizes, seconds)) in enumerate(_results(todo, a.out, a.workers), 1):
+            raw, out = (sum(s[k] for s in sizes.values()) for k in (0, 1))
+            print(f"[{number}/{len(todo)}] {name}: {_mb(raw)} -> {_mb(out)} ({raw / out:.2f} 倍), {seconds:.1f} 秒",
+                  flush=True)
+            for channel, (r, o) in sizes.items():
+                total = totals.setdefault(channel, [0, 0])
+                total[0] += r
+                total[1] += o
+    finally:
+        write_readme(a.out)   # 中途出错时已经转好的帧也有说明
     if totals:
         print(f"完成 {len(todo)} 帧, {time.monotonic() - start:.1f} 秒。各通道 raw -> 输出:")
         for channel, (r, o) in totals.items():

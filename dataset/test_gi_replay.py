@@ -670,6 +670,17 @@ class BurstClimbTests(unittest.TestCase):
                 self.assertFalse(mv.t.is_alive(), motion)
             self.assertEqual(len(attempts), 1, (motion, attempts))
 
+    def test_ui_layer_takes_the_ui_channel_along(self):
+        import os
+        import subprocess
+        import sys
+
+        script = str(Path(gi_replay.__file__).resolve())
+        res = subprocess.run([sys.executable, script, "SERIAL", "--so", "/tmp/dummy.so", "--ui-layer"], capture_output=True,
+                             text=True, env={**os.environ, "PF_LOCK_FDS": "1"})
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("--ui 要 --beauty", res.stderr)
+
     def test_burst_climb_cli_validation_and_help(self):
         import os
         import subprocess

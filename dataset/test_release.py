@@ -231,6 +231,71 @@ class ReleaseTests(unittest.TestCase):
             frames, *_ = capture(root, "com.miHoYo.Yuanshen", None, False)
             self.assertEqual(list(frames[0]["tiers"]["32x16"]), ["tonemapped", "lit_hdr", "depth", "albedo", "motion_vectors"])
 
+    def test_genshin_ui_layer_qc_note_and_preview(self):
+        from release_images import checker, pictures
+        from release_manifest import ui_layer_note
+        from test_ui_matte import frame as hud
+        from ui_matte import matte
+
+        root = self.work / "123456abcdef"
+        replay = root / "gi_replay_sample" / "replay"
+        replay.mkdir(parents=True)
+        save(replay.parent / "report.json", {"pkg": "com.miHoYo.Yuanshen", "heights": "16", "ui": True,
+                                             "props": {"debug.knobs.framedump_beauty_read": "tone,ui,uimatte"},
+                                             "batch": {"scene": "sample", "frames": [{"frame": "0000000040"}]}})
+        scene = np.random.default_rng(3).integers(0, 256, (16, 32, 3), dtype=np.uint8)
+        draws = [(0, 4, 0, 8, (0.9, 0.5, 0.1), 1.0, False), (8, 12, 4, 20, (0.2, 0.6, 0.9), 0.5, False)]
+        opaque = lambda rgb: np.dstack([rgb, np.full(rgb.shape[:2], 255, np.uint8)])
+        black, white = np.zeros_like(scene), np.full_like(scene, 255)
+        raws = {"t_a0": opaque(scene)[::-1], "u_a0": opaque(hud(scene, draws)),
+                "h_a0": matte(hud(black, draws), hud(white, draws))}
+        names = []
+        for key, pixels in raws.items():
+            name = f"f0000000040_replay_{key}_32x16.raw"
+            (replay / name).write_bytes(np.ascontiguousarray(pixels).tobytes())
+            names.append(name)
+        save(replay / "b0_replay.json", {"frame": 40, "files": names, "fence_ok": True})
+        with patch("release_manifest.beauty.qc_frame", side_effect=lambda *args: (True, {"reasons": []}, {})):
+            frames, *_ = capture(root, "com.miHoYo.Yuanshen", None, False)
+        tier = frames[0]["tiers"]["32x16"]
+        self.assertEqual(list(tier), ["tonemapped", "ui", "ui_layer"])
+        self.assertEqual((tier["ui_layer"]["format"], tier["ui_layer"]["row_order"]), ("R8G8B8A8_UNORM(37)", "top_first"))
+        self.assertIn("RGB=B", tier["ui_layer"]["encoding"])
+        row = frames[0]["qc"]["ui_layer"]["32x16"]
+        self.assertEqual((row["opaque"], row["opaque_exact"]), (32, 32))
+        self.assertEqual((row["translucent"], row["translucent_within"]), (64, 64))
+        self.assertTrue(frames[0]["qc"]["keep"])
+        note = ui_layer_note(frames)
+        self.assertEqual(note["measured"]["opaque_exact"], 1.0)
+        self.assertIn("A = 255 的像素逐字节一样 100%", note["limitation"])
+        self.assertIn("向下取整", note["limitation"])
+        # the preview puts the layer over a checkerboard: the opaque box keeps its colour, the rest shows the board
+        shown = np.asarray(pictures(frames[0], {root.name: root})["32x16"]["ui_layer"])
+        self.assertEqual(shown[0, 0].tolist(), hud(black, draws)[0, 0].tolist())
+        self.assertEqual(shown[15, 31].tolist(), checker(16, 32)[15, 31].tolist())
+        # the platform's game id masks the account the same way as the package name, on both HUD channels
+        from PIL import Image
+        from release_images import make_previews
+        doc = {"dataset": "d", "version": "v", "game_id": "genshin", "tiers": {"32x16": [32, 16]},
+               "channels": {c: "" for c in tier}, "frames": frames}
+        save(self.work / "previews/dataset-manifest.json", doc)
+        make_previews(SimpleNamespace(manifest=self.work / "previews/dataset-manifest.json", job=[str(root)],
+                                      whole_format="png", legacy_previews=False, workers=1))
+        self.assertEqual(set(read(self.work / "previews/previews.json")["hidden"]), {"ui", "ui_layer"})
+        for channel in ("ui", "ui_layer"):
+            with Image.open(self.work / f"previews/frames/123456ab-40/32x16.{channel}.original.png") as image:
+                self.assertEqual(image.getpixel((28, 15))[:3], (32, 32, 32))
+        # a template carrying the previous version's generated note gets this version's instead, once
+        from release_manifest import UI_LAYER_NOTE
+        template = self.work / "template.json"
+        save(template, {"labels": {"game_id": "genshin"}, "dataset": {"name": "d", "version": "v"},
+                        "limitations": ["synthetic", UI_LAYER_NOTE + "the previous version's numbers"]})
+        out = self.work / "publish/dataset-manifest.json"
+        with patch("release_manifest.beauty.qc_frame", side_effect=lambda *args: (True, {"reasons": []}, {})):
+            make_manifest(SimpleNamespace(template=template, job=[str(root)], scene=None, include_rejected=False,
+                                          workers=1, out=out, render_description=None, dedupe=None, exclude=None))
+        self.assertEqual(read(out)["limitations"], ["synthetic", note["limitation"]])
+
     def test_genshin_burst_channels_history_and_motion_preview(self):
         import hashlib
         import struct
@@ -390,6 +455,30 @@ class CompactReleaseTests(unittest.TestCase):
         with patch("release.publish_command", return_value="publish"):
             compact_manifest(SimpleNamespace(old=self.old, root=self.root, add_frames=list(add), out=self.out))
         return read(self.out)
+
+    def test_appending_the_first_ui_layer_frame_updates_channels_and_the_measured_note(self):
+        from release_manifest import UI_LAYER_NOTE
+        from ui_matte import check_tier
+
+        old = self.download(40, ("tonemapped", "ui"))
+        self.old_version([old])
+        doc = read(self.old)
+        save(self.old, {**doc, "limitations": [*doc["limitations"], UI_LAYER_NOTE + "an older version's numbers"],
+                        "channels": {"tonemapped": "R8G8B8A8_UNORM(37)", "ui": "R8G8B8A8_UNORM(37)"}})
+        self.download(41, ("tonemapped", "ui", "ui_layer"))
+        meta = read(self.work / "download" / f"{JOB[:8]}-41" / "frame.json")
+        flat = np.zeros((8, 16, 4), np.uint8)
+        meta["qc"]["ui_layer"] = {"16x8": check_tier(flat, flat, flat)}
+        save(self.work / "download" / f"{JOB[:8]}-41" / "frame.json", meta)
+        for frame in (40, 41):
+            self.convert(frame)
+        doc = self.compact(self.root / "frames" / f"{JOB[:8]}-41")
+        self.assertEqual(doc["channels"]["ui_layer"], "R8G8B8A8_UNORM(37)")
+        self.assertEqual(doc["ui_layer"]["frames"], 1)
+        notes = [x for x in doc["limitations"] if x.startswith(UI_LAYER_NOTE)]
+        self.assertEqual(len(notes), 1)
+        self.assertIn("本版有界面层的 1 帧（1 档）", notes[0])
+        self.assertEqual(doc["limitations"][0], "synthetic")
 
     def test_every_file_points_at_its_compact_copy_in_the_archive(self):
         entries = [self.download(40), self.download(41)]
