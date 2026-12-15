@@ -88,15 +88,24 @@ def repeated_frames(records):
     return {frame: labels for frame, labels in sorted(where.items()) if len(labels) > 1}
 
 
+def committed_segments(replay_dir):
+    """gi_replay 分段暂存的批量 (报告里 batch.staged) 里要读的段: [(段目录, 报告里这一段的记录)], 只有报告记了 committed
+    的, 和发布读同一份报告、同一份列表 (改名进 replay/ 之后、报告落盘之前断掉的段不算)。replay_dir 可以是批量的 replay/
+    (报告在上一级, 各段) 或其中一段 replay/<段>/ (报告在上两级, 只这一段; 没提交就是空)。别的 (平铺的采集) 返回 None。"""
+    path = os.path.abspath(replay_dir)
+    for run, label in ((os.path.dirname(path), None), (os.path.dirname(os.path.dirname(path)), os.path.basename(path))):
+        report = os.path.join(run, "report.json")
+        if os.path.isfile(report):
+            with open(report) as f:
+                batch = json.load(f).get("batch") or {}
+            if not batch.get("staged"):
+                return None
+            root = path if label is None else os.path.dirname(path)
+            return [(os.path.join(root, f["label"]), f) for f in batch["frames"] if f.get("committed") and label in (None, f["label"])]
+    return None
+
+
 def replay_dirs(replay_dir):
-    """一次采集要读的读回目录。gi_replay 分段暂存的批量 (旁边 report.json 里 batch.staged): 报告记了 committed 的段
-    <replay_dir>/<段>/, 和发布读同一份报告、同一份列表 (改名进 replay/ 之后、报告落盘之前断掉的段不算); 别的 (平铺的
-    采集): replay_dir 本身。"""
-    report = os.path.join(os.path.dirname(os.path.abspath(replay_dir)), "report.json")
-    batch = {}
-    if os.path.isfile(report):
-        with open(report) as f:
-            batch = json.load(f).get("batch") or {}
-    if batch.get("staged"):
-        return [os.path.join(replay_dir, f["label"]) for f in batch["frames"] if f.get("committed")]
-    return [replay_dir]
+    """一次采集要读的读回目录: 分段暂存的批量是已提交的段目录 (committed_segments), 平铺的采集是 replay_dir 本身。"""
+    segments = committed_segments(replay_dir)
+    return [replay_dir] if segments is None else [directory for directory, _ in segments]

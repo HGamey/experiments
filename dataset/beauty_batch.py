@@ -2,8 +2,8 @@
 """beauty_batch.py — 批量 beauty 数据集的逐帧 QC + 登记清单生成。
 
 输入 <replay_dir> 里是多帧 (多个 framedump_go 段) 的严格配对读回文件 (gi_replay 批量每段在 <replay_dir>/<段>/ 里,
-只读旁边 report.json 记了 committed 的段, 和发布一样; 早先的采集是平铺的。同一帧同一通道同一档出现两次报错, 不挑一份;
-一帧都没有也报错):
+只读报告记了 committed 的段, 和发布一样: 段的清单要在, 登记的文件要和报告里采集时核对过的摘要一样, 不然报错; 早先的
+采集是平铺的。同一帧同一通道同一档出现两次报错, 不挑一份; 一帧都没有也报错):
   f<帧>_replay_t_a0_<W>x<H>.raw   原生 tonemapped 成片 (RGBA8; TAA 旁路/bloom 近似)   [主通道]
   f<帧>_replay_g_a3_<W>x<H>.raw   深度 (D24S8, reverse-Z)                               [主通道]
   f<帧>_replay_l_a0_<W>x<H>.raw   原生 lit-HDR 场景色 (B10G11R11_UFLOAT_PACK32)        [附带]
@@ -34,7 +34,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # python3 -I 不把脚本所在目录放进 sys.path
-from capture_checks import replay_dirs  # noqa: E402
+from capture_checks import committed_segments  # noqa: E402
 
 try:                       # 节点作业环境可能没有 numpy/PIL: 没有就只出 sha256/尺寸/结构清单, 解码类 QC(对齐/深度/亮度/锐度/sheet)本地做
     import numpy as np
@@ -412,7 +412,21 @@ def manifest_flags(*dirs):
 def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, version,
                     supersedes=None, expect_tiers=4, mindiff=1.5, make_sheets=True, jobsub=None):
     os.makedirs(out_dir, exist_ok=True)
-    dirs = replay_dirs(replay_dir)
+    segments = committed_segments(replay_dir)
+    dirs = [replay_dir] if segments is None else [d for d, _ in segments]
+    digests = None
+    if segments is not None:   # 分段批量: 已提交段的清单要在, 段里的读回就是报告里采集时和设备核对过的那些、摘要一样 (发布同样核)
+        digests = {}
+        for d, record in segments:
+            for name in [f"{record['label']}_replay.json"] + [f"{record['label']}_prev_replay.json"] * (record.get("previous") is not None):
+                if not os.path.isfile(os.path.join(d, name)):
+                    raise ValueError(f"{os.path.join(d, name)}: 已提交段的清单不在")
+            checked = {**record.get("files", {}), **record.get("previous_files", {})}
+            for name in sorted(set(checked) | {n for n in os.listdir(d) if "_replay_" in n and n.endswith(".raw")}):
+                path = os.path.join(d, name)
+                digests[path] = sha256_of(path) if os.path.isfile(path) else None
+                if name not in checked or digests[path] != checked[name]["sha256"]:
+                    raise ValueError(f"{path}: 和采集时核对过的不符 (缺了、摘要不同, 或报告里没有它)")
     frames = group_frames(*dirs)
     if not frames:
         raise ValueError(f"{replay_dir}: 没有读回的帧")
@@ -483,10 +497,10 @@ def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, ve
             for chan in frames[fr]:
                 p = frames[fr][chan].get((w, h))
                 if p:
-                    sz = os.path.getsize(p)
+                    sz, sha = os.path.getsize(p), sha256_of(p) if digests is None else digests[p]
                     size_bytes += sz
                     cell[chan] = {"path": f"{jobsub}/{os.path.relpath(p, replay_dir)}", "size": [w, h],
-                                  "format": CHAN_FMT.get(chan), "bytes": sz, "sha256": sha256_of(p)}
+                                  "format": CHAN_FMT.get(chan), "bytes": sz, "sha256": sha}
             ftiers[t] = cell
         ds_frames.append({"frame": f"f{fr}", "align_dx_dy": [0.0, 0.0], "tiers": ftiers})
 
