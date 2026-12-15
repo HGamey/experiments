@@ -19,7 +19,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from capture_run import CaptureRun, CaptureRunError
+from capture_run import CaptureRun, CaptureRunError, sha256_file as _capture_sha256
 import gi_replay as replay
 
 PACKAGE = "com.tencent.nrc"
@@ -276,10 +276,12 @@ def validate_segment(segment, local, heights, compare_source, acquired_files=Non
 
 def _capture_metadata(args):
     heights = (720,) if args.compare_source else args.heights
+    so_sha256 = _capture_sha256(Path(args.so))[1] if getattr(args, "so", None) and Path(args.so).is_file() else None
     return {
         "scene": args.scene,
         "heights": list(heights),
         "sig": DEFAULT_SIG,
+        "so_sha256": so_sha256,
         "compare_source": bool(args.compare_source),
     }
 
@@ -367,6 +369,8 @@ def capture(args, out):
         "frames": [],
         "steps": [],
     }
+    if run.metadata and run.metadata.get("so_sha256") is not None:
+        report["so_sha256"] = run.metadata["so_sha256"]
     if run.resumed_count > 0 and (out / "report.json").is_file():
         try:
             prev_report = json.loads((out / "report.json").read_text(encoding="utf-8"))

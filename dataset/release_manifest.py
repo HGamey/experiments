@@ -89,7 +89,7 @@ def parse_job_specs(paths, run_selectors=None):
             raise ValueError(f"duplicate job {jid}")
         roots[jid] = root.resolve()
         if run_hint is not None:
-            selected[jid] = run_hint
+            selected[jid] = {"dir": run_hint}
 
     bare_selectors = []
     for item in run_selectors or ():
@@ -100,18 +100,20 @@ def parse_job_specs(paths, run_selectors=None):
             jid_key, rid_val = text.split("=", 1)
             if jid_key not in roots:
                 raise ValueError(f"--run references unknown job {jid_key!r}")
-            if jid_key in selected and selected[jid_key] != rid_val:
-                raise ValueError(f"conflicting run selectors for job {jid_key}: {selected[jid_key]!r} vs {rid_val!r}")
-            selected[jid_key] = rid_val
+            cur = selected.setdefault(jid_key, {})
+            if "id" in cur and cur["id"] != rid_val:
+                raise ValueError(f"conflicting run selectors for job {jid_key}: {cur['id']!r} vs {rid_val!r}")
+            cur["id"] = rid_val
         else:
             bare_selectors.append(text)
     if bare_selectors:
         if len(bare_selectors) > 1 or len(roots) != 1:
             raise ValueError("when supplying multiple jobs, qualify --run as <job_id>=<run_id>")
         only_jid = next(iter(roots))
-        if only_jid in selected and selected[only_jid] != bare_selectors[0]:
-            raise ValueError(f"conflicting run selectors for job {only_jid}: {selected[only_jid]!r} vs {bare_selectors[0]!r}")
-        selected[only_jid] = bare_selectors[0]
+        cur = selected.setdefault(only_jid, {})
+        if "id" in cur and cur["id"] != bare_selectors[0]:
+            raise ValueError(f"conflicting run selectors for job {only_jid}: {cur['id']!r} vs {bare_selectors[0]!r}")
+        cur["id"] = bare_selectors[0]
     return roots, selected
 
 
@@ -323,8 +325,11 @@ def _is_capture_report_doc(report):
     )
 
 
-def _select_capture_report(root, run_id=None):
+def _select_capture_report(root, run_id=None, run_dir_name=None):
     root = Path(root).resolve()
+    if isinstance(run_id, dict):
+        run_dir_name = run_id.get("dir", run_dir_name)
+        run_id = run_id.get("id")
     subdirs = sorted(p for p in root.iterdir() if p.is_dir()) if root.is_dir() else []
 
     def _has_run_markers(d):
@@ -340,14 +345,38 @@ def _select_capture_report(root, run_id=None):
         except (OSError, ValueError):
             return None
 
+    if run_dir_name is not None:
+        chosen = root / run_dir_name
+        if not chosen.is_dir():
+            raise ValueError(f"{root}: selected capture directory not found: {run_dir_name!r}")
+        if run_id is not None:
+            if _has_run_markers(chosen):
+                owner_rid = _try_owner_run_id(chosen)
+                if owner_rid != run_id:
+                    raise ValueError(
+                        f"{chosen}: directory belongs to run_id {owner_rid!r}, not requested --run {run_id!r}"
+                    )
+            elif chosen.name != run_id:
+                raise ValueError(f"{chosen}: legacy directory name does not match --run {run_id!r}")
+        report_file = chosen / "report.json"
+        if not report_file.is_file():
+            raise ValueError(f"{chosen}: missing report.json for selected capture directory {run_dir_name!r}")
+        report = read(report_file)
+        if not _is_capture_report_doc(report):
+            raise ValueError(f"{report_file}: not a valid replay capture report")
+        return report_file, report
+
     if run_id is not None:
         matched = []
         for d in subdirs:
-            owner_rid = _try_owner_run_id(d)
-            if d.name == run_id or d.name.endswith("_" + run_id) or owner_rid == run_id:
-                matched.append(d)
-        if not matched:
-            for d in subdirs:
+            if _has_run_markers(d):
+                # Managed runs match strictly by authoritative capture_run.json run_id, never by directory name.
+                if _try_owner_run_id(d) == run_id:
+                    matched.append(d)
+            else:
+                if d.name == run_id:
+                    matched.append(d)
+                    continue
                 rpath = d / "report.json"
                 if not rpath.is_file():
                     continue

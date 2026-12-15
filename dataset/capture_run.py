@@ -210,6 +210,8 @@ class CaptureRun:
         lock_fd=None,
         prior_status=None,
         dirty=True,
+        prior_manifest_bytes=None,
+        prior_report_bytes=None,
     ):
         self.run_dir = Path(run_dir).resolve()
         self.run_id = run_id
@@ -227,6 +229,8 @@ class CaptureRun:
         self._lock_fd = lock_fd
         self._prior_status = prior_status
         self._dirty = bool(dirty)
+        self._prior_manifest_bytes = prior_manifest_bytes
+        self._prior_report_bytes = prior_report_bytes
         self._recorded_frames = {int(f["frame"]) for f in self.frames if isinstance(f.get("frame"), int)}
 
     def has_frame(self, frame_num):
@@ -492,6 +496,9 @@ class CaptureRun:
                 if size != info.get("bytes") or sha != info.get("sha256"):
                     raise CaptureRunError(f"cannot resume {target}: digest mismatch for existing file {rel}")
 
+            prior_manifest_bytes = manifest_path.read_bytes()
+            report_path = target / "report.json"
+            prior_report_bytes = report_path.read_bytes() if report_path.is_file() else None
             resumed_count = int(owner.get("resumed_count", 0)) + 1
             updated_owner = {
                 **owner,
@@ -517,6 +524,8 @@ class CaptureRun:
                 lock_fd=lock_fd,
                 prior_status=manifest.get("status"),
                 dirty=False,
+                prior_manifest_bytes=prior_manifest_bytes,
+                prior_report_bytes=prior_report_bytes,
             )
         except BaseException:
             try:
@@ -616,6 +625,39 @@ class CaptureRun:
         self._recorded_frames.add(frame_num)
         return by_basename
 
+    def _restore_prior_completed(self):
+        if self._prior_manifest_bytes is not None:
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{MANIFEST_FILE}.", dir=str(self.run_dir))
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(self._prior_manifest_bytes)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.chmod(tmp_name, 0o644)
+                os.replace(tmp_name, self.manifest_path)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+        if self._prior_report_bytes is not None:
+            target = self.run_dir / "report.json"
+            fd, tmp_name = tempfile.mkstemp(prefix=".report.json.", dir=str(self.run_dir))
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(self._prior_report_bytes)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.chmod(tmp_name, 0o644)
+                os.replace(tmp_name, target)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+
     def write_manifest(self, *, status="in_progress", extra=None):
         self.assert_owned()
         doc = {
@@ -638,19 +680,31 @@ class CaptureRun:
             doc["clock"] = self.clock
         if extra:
             doc["extra"] = extra
+        # When resuming an already-completed run, never overwrite the committed on-disk manifest
+        # with an intermediate in_progress snapshot; commit atomically only in finalize(ok=True).
+        if status == "in_progress" and self._prior_status == "completed":
+            return doc
         _save_json_atomic(self.manifest_path, doc)
         return doc
 
     def finalize(self, *, ok=True, extra=None):
-        if not ok and not self._dirty and self._prior_status == "completed":
+        if not ok and self._prior_status == "completed":
+            self._restore_prior_completed()
+            self._preserved_prior = True
             return _read_json(self.manifest_path)
+        self._preserved_prior = False
         return self.write_manifest(status="completed" if ok else "failed", extra=extra)
 
     def write_report(self, report, *, filename="report.json", force=False):
         self.assert_owned()
         target = self.run_dir / filename
-        if not force and not self._dirty and self._prior_status == "completed" and target.is_file():
-            return _read_json(target)
+        if not force and self._prior_status == "completed" and (
+            getattr(self, "_preserved_prior", False)
+            or (not self._dirty and target.is_file())
+            or (self.manifest_path.is_file() and _read_json(self.manifest_path).get("files") != self.files)
+        ):
+            if target.is_file():
+                return _read_json(target)
         doc = dict(report)
         doc["run_id"] = self.run_id
         doc["capture_run"] = OWNERSHIP_FILE
@@ -814,10 +868,15 @@ def load_verified_run(run_dir, report=None):
                     raise CaptureRunError(
                         f"{base}/report.json: heights {rep_heights!r} differs from capture metadata {owner_meta['heights']!r}"
                     )
-            if "atts" in owner_meta and str(report.get("atts")) != str(owner_meta["atts"]):
+            if "atts" in owner_meta and str(report.get("atts", "")) != str(owner_meta["atts"]):
                 raise CaptureRunError(
                     f"{base}/report.json: atts {report.get('atts')!r} differs from capture metadata {owner_meta['atts']!r}"
                 )
+            if "so_sha256" in owner_meta and owner_meta["so_sha256"] is not None:
+                if report.get("so_sha256") != owner_meta["so_sha256"]:
+                    raise CaptureRunError(
+                        f"{base}/report.json: so_sha256 {report.get('so_sha256')!r} differs from capture metadata {owner_meta['so_sha256']!r}"
+                    )
             if "ui" in owner_meta and bool(report.get("ui")) != bool(owner_meta["ui"]):
                 raise CaptureRunError(
                     f"{base}/report.json: ui {report.get('ui')!r} differs from capture metadata {owner_meta['ui']!r}"

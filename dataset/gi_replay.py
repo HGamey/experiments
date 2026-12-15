@@ -330,6 +330,26 @@ def navigate_between(serial, size, i):
     time.sleep(0.6)
 
 
+def _verify_staged_replay_files(stage, rep_doc, label):
+    """Verify every file listed in replay.json is present as a regular file inside stage."""
+    diagnostic = bool((rep_doc.get("passes") or {}).get("tone_check"))
+    listed = rep_doc.get("files")
+    if not isinstance(listed, list) or not all(isinstance(n, str) for n in listed):
+        raise CaptureRunError(f"{label}: replay.json has invalid files list")
+    if not diagnostic and not listed:
+        raise CaptureRunError(f"{label}: replay.json listed no raw files")
+    missing = []
+    for name in listed:
+        if not name or os.path.basename(name) != name or name in (".", ".."):
+            raise CaptureRunError(f"{label}: invalid filename in replay.json: {name!r}")
+        p = os.path.join(stage, name)
+        if os.path.islink(p) or not os.path.isfile(p):
+            missing.append(name)
+    if missing:
+        raise CaptureRunError(f"{label}: missing replay file(s) in pulled archive: {missing}")
+    return list(listed)
+
+
 def _commit_staged_files(stage, dest):
     """Move all files from an isolated staging directory into dest, refusing to overwrite any existing file."""
     names = sorted(os.listdir(stage))
@@ -414,33 +434,40 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
             p = subprocess.Popen(["adb", "-s", serial, "exec-out",
                                   f"su -c {shlex.quote(f'cd {seg} && tar -cf - $(ls -d f*_replay_*.raw replay.json 2>/dev/null)')}"],
                                  stdout=subprocess.PIPE, pass_fds=lock_fds())
-            t = subprocess.run(["tar", "-C", stage, "-xf", "-"], stdin=p.stdout, timeout=1800)
-            p.wait(timeout=120)
+            try:
+                t = subprocess.run(["tar", "-C", stage, "-xf", "-"], stdin=p.stdout, timeout=1800)
+                p_rc = p.wait(timeout=120)
+            finally:
+                if p.stdout is not None:
+                    p.stdout.close()
+                if p.poll() is None:
+                    p.kill()
             rj = os.path.join(stage, "replay.json")
+            if p_rc != 0 or t.returncode != 0 or not os.path.isfile(rj):
+                rec["_preserve_device_files"] = True
+                ses["preserved_device_dir"] = seg
+                raise RuntimeError(
+                    f"{label}: session pull failed (device_rc={p_rc}, tar_rc={t.returncode}, has_replay={os.path.isfile(rj)})"
+                )
             kept_rj_stage = os.path.join(stage, f"{label}_replay.json")
-            if t.returncode == 0 and os.path.exists(rj):
-                os.replace(rj, kept_rj_stage)
-                with open(kept_rj_stage, encoding="utf-8") as _rf:
-                    rep_doc = json.load(_rf)
-                rep_frame = int(rep_doc["frame"])
-                if run is not None and run.has_frame(rep_frame):
-                    raise CaptureRunError(f"duplicate frame {rep_frame} in capture run {run.run_id}")
-                _commit_staged_files(stage, sdir_out)
-                kept_rj = os.path.join(sdir_out, f"{label}_replay.json")
-                if run is not None:
-                    raw_paths = [
-                        os.path.join(sdir_out, name)
-                        for name in rep_doc.get("files", [])
-                        if os.path.isfile(os.path.join(sdir_out, name))
-                    ]
-                    file_digests = run.record_frame(
-                        rep_frame,
-                        segment=label,
-                        replay_path=kept_rj,
-                        raw_paths=raw_paths,
-                        diagnostic=bool((rep_doc.get("passes") or {}).get("tone_check")),
-                    )
-                    run.write_manifest(status="in_progress")
+            os.replace(rj, kept_rj_stage)
+            with open(kept_rj_stage, encoding="utf-8") as _rf:
+                rep_doc = json.load(_rf)
+            rep_frame = int(rep_doc["frame"])
+            if run is not None and run.has_frame(rep_frame):
+                raise CaptureRunError(f"duplicate frame {rep_frame} in capture run {run.run_id}")
+            listed_raws = _verify_staged_replay_files(stage, rep_doc, label)
+            _commit_staged_files(stage, sdir_out)
+            kept_rj = os.path.join(sdir_out, f"{label}_replay.json")
+            if run is not None:
+                file_digests = run.record_frame(
+                    rep_frame,
+                    segment=label,
+                    replay_path=kept_rj,
+                    raw_paths=[os.path.join(sdir_out, name) for name in listed_raws],
+                    diagnostic=bool((rep_doc.get("passes") or {}).get("tone_check")),
+                )
+                run.write_manifest(status="in_progress")
         captured.append((label, frame))
         ses["frames"].append({
             "i": prior_offset + i, "label": label, "device_segment": dev_label,
@@ -924,7 +951,7 @@ def burst_climb(a, dev, bur, stop, label, out):
 
 
 def burst_pull(a, dev, out, bur, step, *, run=None):
-    """灰层会话结束、游戏关掉之后, 把手机上的连拍段打包拉回 out/burst 并删掉手机上的。"""
+    """灰层会话结束、游戏关掉之后, 把手机上的连拍段打包拉回 out/burst (本地核验通过后由外层删源)。"""
     dest = os.path.join(out, "burst")
     if os.path.exists(dest) or os.path.islink(dest):
         raise CaptureRunError(f"burst segment directory already exists: {dest}")
@@ -944,7 +971,6 @@ def burst_pull(a, dev, out, bur, step, *, run=None):
         os.rename(stage, dest)
     bur["pull_s"] = round(time.monotonic() - started, 1)
     bur["pull_bytes"] = sum(os.path.getsize(os.path.join(dest, f)) for f in os.listdir(dest))
-    dev.su(f"rm -rf {bur['seg']}")
     step(f"连拍拉回: {bur['pull_bytes'] / 1e9:.2f} GB, {bur['pull_s']} 秒")
 
 
@@ -1380,20 +1406,16 @@ def run_batch(a, dev, out, base, step, rec, *, run=None):
             rep_frame = int(rep_doc["frame"])
             if run is not None and run.has_frame(rep_frame):
                 raise CaptureRunError(f"duplicate frame {rep_frame} in capture run {run.run_id}")
+            listed_raws = _verify_staged_replay_files(stage, rep_doc, label)
             _commit_staged_files(stage, sdir_out)
         if run is not None:
             kept_rj = os.path.join(sdir_out, f"{label}_replay.json")
             kept_sum = os.path.join(sdir_out, f"{label}_summary.json")
-            raw_paths = [
-                os.path.join(sdir_out, name)
-                for name in rep_doc.get("files", [])
-                if os.path.isfile(os.path.join(sdir_out, name))
-            ]
             file_digests = run.record_frame(
                 rep_frame,
                 segment=label,
                 replay_path=kept_rj,
-                raw_paths=raw_paths,
+                raw_paths=[os.path.join(sdir_out, name) for name in listed_raws],
                 summary_path=kept_sum if os.path.isfile(kept_sum) else None,
                 diagnostic=bool((rep_doc.get("passes") or {}).get("tone_check")),
             )
@@ -1556,11 +1578,17 @@ def main():
     if a.human_play:
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda *_: cancelled.set())
+    with open(a.so, "rb") as _so_fh:
+        so_sha256 = __import__("hashlib").sha256(_so_fh.read()).hexdigest()
     mode = "burst" if a.burst else ("human_play" if a.human_play else ("sessions" if a.sessions else ("batch" if a.batch > 1 else "single")))
     capture_meta = {
         "scene": a.scene,
         "heights": a.heights,
         "sig": a.sig,
+        "atts": a.atts,
+        "att_rule": a.att_rule,
+        "knobs": sorted(a.knob),
+        "so_sha256": so_sha256,
         "beauty": bool(a.beauty),
         "ui": bool(a.ui),
         "probe": bool(a.probe),
@@ -1589,10 +1617,10 @@ def main():
         return 1
     out = str(run.run_dir)
     dev = ab.Dev(a.serial)
-    rec = {"run_id": run.run_id, "pkg": a.pkg, "sig": a.sig, "heights": a.heights, "probe": a.probe, "ui": a.ui,
+    rec = {"run_id": run.run_id, "pkg": a.pkg, "sig": a.sig, "heights": a.heights, "atts": a.atts, "probe": a.probe, "ui": a.ui,
            "scene": a.scene,
            "experiment_commit": os.environ.get("PF_EXPERIMENT_COMMIT"),
-           "so_sha256": __import__("hashlib").sha256(open(a.so, "rb").read()).hexdigest(), "steps": []}
+           "so_sha256": so_sha256, "steps": []}
 
     def step(msg):
         rec["steps"].append({"t": round(time.time(), 1), "msg": msg})
@@ -1819,17 +1847,13 @@ def main():
                     rec[jf] = f"parse_error: {e}"
         if not a.probe and isinstance(rec.get("replay"), dict) and "frame" in rec["replay"]:
             rep_doc = rec["replay"]
-            raw_paths = [
-                os.path.join(sdir_out, name)
-                for name in rep_doc.get("files", [])
-                if os.path.isfile(os.path.join(sdir_out, name))
-            ]
+            listed_raws = _verify_staged_replay_files(sdir_out, rep_doc, label)
             sum_p = os.path.join(sdir_out, "summary.json")
             file_digests = run.record_frame(
                 int(rep_doc["frame"]),
                 segment=label,
                 replay_path=os.path.join(sdir_out, "replay.json"),
-                raw_paths=raw_paths,
+                raw_paths=[os.path.join(sdir_out, name) for name in listed_raws],
                 summary_path=sum_p if os.path.isfile(sum_p) else None,
                 diagnostic=bool((rep_doc.get("passes") or {}).get("tone_check")),
             )
@@ -1890,14 +1914,26 @@ def main():
                 proc.terminate()
                 proc.wait(timeout=60)
         dev.shell(f"am force-stop {a.pkg}")
-        if rec.get("burst", {}).get("seg"):   # 连拍段在会话结束、游戏关掉之后才拉回
+        burst_finished = None
+        if rec.get("burst", {}).get("seg"):   # 连拍段在会话结束、游戏关掉之后才拉回并本地核验，核验通过才删设备原件
             try:
                 burst_pull(a, dev, out, rec["burst"], step, run=run)
             except Exception as e:
                 rec["burst"]["pull_error"] = f"{type(e).__name__}: {e}"
                 step(f"连拍拉回失败: {rec['burst']['pull_error']}")
             else:
-                rec["_preserve_device_files"] = False
+                try:
+                    burst_finished = burst_finish(a, out, rec["burst"], step, run=run)
+                except Exception as e:
+                    burst_finished = 1
+                    rec["burst"]["verify_error"] = f"{type(e).__name__}: {e}"
+                    step(f"连拍本地校验异常: {rec['burst']['verify_error']}")
+                if burst_finished == 0:
+                    dev.su(f"rm -rf {shlex.quote(rec['burst']['seg'])}")
+                    rec["_preserve_device_files"] = False
+                elif "verify_error" not in rec["burst"]:
+                    rec["burst"]["verify_error"] = "burst validation failed; device originals preserved"
+                    step(rec["burst"]["verify_error"])
         preserve_device = bool(rec.pop("_preserve_device_files", False))
         if created_base:
             if preserve_device:
@@ -1938,8 +1974,8 @@ def main():
     step("收尾完成")
     print(json.dumps(rec["restore"], ensure_ascii=False))
     burst_dir = os.path.join(out, "burst")
-    if a.burst and rec.get("burst", {}).get("seg"):   # 设备已还原, 只读本地文件
-        finished = burst_finish(a, out, rec["burst"], step, run=run) if rec["burst"].get("pull_s") is not None else 1
+    if a.burst and rec.get("burst", {}).get("seg"):
+        finished = burst_finished if burst_finished is not None else 1
         result = result or finished
     if a.burst and a.burst_check and os.path.isfile(os.path.join(burst_dir, "burst_manifest.json")):
         started = time.monotonic()

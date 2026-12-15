@@ -208,11 +208,13 @@ def parse_raw_dims(name):
 
 def _capture_metadata(args):
     heights = (792,) if args.compare_source else args.heights
+    so_sha256 = sha256_file(Path(args.so)) if getattr(args, "so", None) and Path(args.so).is_file() else None
     return {
         "scene": args.scene,
         "heights": list(heights),
         "atts": args.atts,
         "sig": args.sig,
+        "so_sha256": so_sha256,
         "mode": "burst" if args.burst else ("probe" if args.probe else "segment"),
         "compare_source": bool(args.compare_source),
     }
@@ -300,6 +302,8 @@ def capture(args, out):
         "frames": prior_frames,
         "steps": prior_steps,
     }
+    if run.metadata and run.metadata.get("so_sha256") is not None:
+        report["so_sha256"] = run.metadata["so_sha256"]
     if args.burst:
         report["burst"] = args.burst
 
