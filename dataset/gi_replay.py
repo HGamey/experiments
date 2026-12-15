@@ -47,7 +47,7 @@ import selfsr_ab as ab  # noqa: E402
 import gi_enter  # noqa: E402
 from cruise import BUTTON_POINTS, CAM_X, CAM_Y, RED_POINTS, REVIVE_TAP, STICK, lock_fds  # noqa: E402
 from framedump_probe import game_layer  # noqa: E402
-from fd_att_probe import Mover, pull_bytes  # noqa: E402
+from fd_att_probe import MOVER_CMD_TIMEOUT_S, MOVER_UP_TIMEOUT_S, Mover, pull_bytes  # noqa: E402
 
 LAND = (2688, 1216)   # 红魔横屏物理尺寸 (批量不改 wm size, 送显原生; 导航输入按此比例坐标注入)
 CLIMB_Y = (0.14, 0.86)   # --burst-climb 竖直俯仰拖镜区间 (避开顶部/底部边缘手势)
@@ -566,12 +566,15 @@ def run_burst(a, dev, out, base, step, rec):
         time.sleep(1.0)
 
     pan_target = climb_loop if a.burst_climb else (combat_loop if a.burst_combat else (roam_loop if a.burst_roam else pan_loop))
+    pan_join_s = max(a.burst_pan_s + 30, MOVER_CMD_TIMEOUT_S + MOVER_UP_TIMEOUT_S + 10) if a.burst_climb else a.burst_pan_s + 30
     pan = threading.Thread(target=pan_target, daemon=True)
     pan.start()
     stop_pan.wait(a.burst_pan_lead)   # 镜头先转起来 / 人先跑起来 (adb 起手有延迟), 连拍里每一帧都在动
     if bur.get("input_error"):
         stop_pan.set()
-        pan.join(timeout=a.burst_pan_s + 30)
+        pan.join(timeout=pan_join_s)
+        if pan.is_alive() and a.burst_climb:
+            bur.setdefault("input_error", f"连拍输入线程停止超时 ({pan_join_s:g}s)")
         step(f"连拍输入启动失败，未开拍: {bur['input_error']}")
         return 1
     dev.shell(f"setprop debug.knobs.framedump_go {label}")
@@ -596,7 +599,9 @@ def run_burst(a, dev, out, base, step, rec):
         time.sleep(0.5)
     bur["seconds"] = round(time.monotonic() - started, 1)
     stop_pan.set()
-    pan.join(timeout=a.burst_pan_s + 30)
+    pan.join(timeout=pan_join_s)
+    if pan.is_alive() and a.burst_climb:
+        bur.setdefault("input_error", f"连拍输入线程停止超时 ({pan_join_s:g}s)")
     bur["samples"] = samples
     if bur.get("stopped_dead"):
         step("连拍中人物死了 (复苏页), 截图 stopped_burst.png, 层已提前收尾")
