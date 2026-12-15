@@ -11,21 +11,15 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import beauty_batch as beauty
+from capture_checks import BURST_READ, GAME_TONE, RAW, ROLES, burst_times, times_differ  # noqa: F401
 import read_frame
 import translucent_qc
 import ui_matte
 
-RAW = re.compile(r"f(\d+)_replay_(?:(g|l|t|u|v|h)_)?a(\d+)_(\d+)x(\d+)\.raw")
-GAME_TONE = re.compile(r"f\d+_replay_T_a0_\d+x\d+\.raw")   # tone-check: 游戏自己的成品, 在游戏渲染尺寸
-ROLES = {"t0": "tonemapped", "l0": "lit_hdr", "g3": "depth", "g1": "albedo", "g0": "normal", "g2": "material",
-         "u0": "ui", "h0": "ui_layer", "v0": "motion_vectors", "1": "lit_hdr", "0": "depth"}
 YH_PACKAGE = "com.hottagames.yh.laohu"
 YH_DEFAULT_ATT_ROLES = {"0": "lit_hdr", "4": "depth"}
 BEAUTY_CHANNELS = ("tonemapped", "lit_hdr", "depth", "albedo")
 CHANNELS = (*BEAUTY_CHANNELS, "normal", "material", "ui", "ui_layer", "motion_vectors")
-# gi_replay 连拍的 --burst-read 通道名
-BURST_READ = {"tone": "tonemapped", "light": "lit_hdr", "depth": "depth", "albedo": "albedo",
-              "normal": "normal", "material": "material", "mv": "motion_vectors", "ui": "ui", "uimatte": "ui_layer"}
 CHANNEL_ENCODINGS = {
     "normal": "G-buffer g_a0 (R8G8B8A8_UNORM): RGB=world unit normal (N*0.5+0.5, decode N=RGB/255*2-1), A=smoothness (0..255)",
     "material": "G-buffer g_a2 (R8G8B8A8_SRGB): RGB=specular F0 (terrain const 56~0.04 linear) / foliage tint / character lit toon color, A=discrete shading model ID (0=PBR terrain, 2=foliage, 4=character toon, 5=character outline)",
@@ -216,26 +210,6 @@ def with_ui_layer_note(limitations, note):
     return [*kept, note["limitation"]] if note else kept
 
 
-def burst_times(base, captured, count):
-    if isinstance(count, dict):   # 原神连拍的报告: burst 是汇总
-        count = count["captured"]
-    csv_path = base / "burst" / "index.csv"
-    with csv_path.open() as f:
-        rows = sorted(csv.DictReader(f), key=lambda row: int(row["frame"]))
-    numbers = [int(r["frame"]) for r in rows]
-    if not rows or numbers != list(captured) or len(rows) != count:
-        raise ValueError(f"{csv_path}: incomplete burst")
-    times = {}
-    for i, (number, row) in enumerate(zip(numbers, rows)):
-        ts, dt = int(row["t_ns"]), int(row["dt_ns"])
-        if int(row["gap_before"]) or (
-            i and (number != numbers[i - 1] + 1 or dt <= 0 or ts - times[numbers[i - 1]][0] != dt)
-        ):
-            raise ValueError(f"{csv_path}: discontinuity at {number}")
-        times[number] = (ts, dt)
-    return csv_path, times
-
-
 def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst, scene, times, first, job_id=None, roles=None, top_first=False, samples=None):
     """One replay record: inventory (sizes and digests) and, for beauty, the per-frame QC decision."""
     job, number = job_id or root.name, replay["frame"]
@@ -258,7 +232,7 @@ def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst
     frame = {"job": job, "frame": number, "scene": scene, "segment": segment, "tiers": tiers}
     if times:
         ts, dt = times[number]
-        if any((obj["present_ns"], obj["interval_ns"]) != (ts, dt) for obj in (replay, entry)):
+        if times_differ(times, number, replay, entry):
             raise ValueError(f"{path}: present time differs from report or index.csv")
         frame.update(present_ns=ts, interval_ns=dt, elapsed_ns=ts - first)
     for key in ("engine_dt_s", "engine_smooth_dt_s", "engine_time_s"):

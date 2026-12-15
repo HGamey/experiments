@@ -48,6 +48,7 @@ if __name__ == "__main__" and not os.environ.get("PF_LOCK_FDS") and not {"-h", "
 sys.path[:0] = [HERE, os.path.join(os.path.dirname(HERE), "selfsr")]
 import selfsr_ab as ab  # noqa: E402
 import gi_enter  # noqa: E402
+from capture_checks import BURST_READ, burst_times, frame_channels, times_differ  # noqa: E402
 from cruise import BUTTON_POINTS, CAM_X, CAM_Y, RED_POINTS, REVIVE_TAP, STICK, lock_fds  # noqa: E402
 from framedump_probe import game_layer  # noqa: E402
 from fd_att_probe import MOVER_CMD_TIMEOUT_S, MOVER_UP_TIMEOUT_S, Mover, pull_bytes  # noqa: E402
@@ -525,9 +526,13 @@ def check_pair_segment(serial, seg, frame, previous, directory, label, tries=3, 
     else:
         clear()
         return {**result, "verified": True, "error": f"前帧 {int(previous)} 缺失：传输失败 {tries} 次，已丢弃（最后一次：{error}）"}
-    with open(os.path.join(directory, prev_json)) as f:
-        prev_claimed = int(json.loads(f.readline())["frame"])
-    if listed(os.path.join(directory, prev_json)) != set(prev_raws) or prev_claimed != int(previous) or not all(
+    try:
+        with open(os.path.join(directory, prev_json)) as f:
+            prev_claimed = int(json.loads(f.readline())["frame"])
+        prev_listed = listed(os.path.join(directory, prev_json))
+    except (OSError, ValueError, KeyError, TypeError):
+        prev_claimed = prev_listed = None
+    if prev_listed != set(prev_raws) or prev_claimed != int(previous) or not all(
             os.path.getsize(os.path.join(directory, n)) == expected(n) for n in prev_raws):
         clear()
         return {**result, "error": "前一帧的清单和读回对不上、清单里的帧号不对, 或者长度不对 (设备上的就是这样)"}
@@ -1114,9 +1119,10 @@ def burst_climb(a, dev, bur, stop, label, out):
 
 def burst_pull(a, dev, out, bur, step):
     """灰层会话结束、游戏关掉之后, 把手机上的连拍段打包拉回 out/burst, 和手机上的原件逐个核对 (文件一个不多一个不少、sha256
-    相同, 长度随 sha256 一起), 再做逐帧验收 (burst_finish: 字节数、帧号连续、送显时间) 和发布用的索引时钟核对 (burst_times),
-    都过了才删手机上的 (TEAM.md 合并规则第 3 条)。哪一步不成就抛异常、不删 (finish_rc 不是 0, 采集算失败); 手机上的原件收尾时
-    挪到 KEEP_ROOT, 报告记位置。"""
+    相同, 长度随 sha256 一起), 再做逐帧验收 (burst_finish: 字节数、档位和通道、帧号连续、送显时间) 和发布用的索引时钟核对
+    (capture_checks: 索引连续, 每帧送显时间和索引一致), 全都过了才记 finish_rc=0、删手机上的 (TEAM.md 合并规则第 3 条)。
+    哪一步不成就抛异常、不删 (finish_rc 是 1, 采集算失败); 手机上的原件收尾时挪到 KEEP_ROOT, 报告记位置。"""
+    bur["finish_rc"] = 1
     local = os.path.join(out, "burst")
     os.makedirs(local)
     started = time.monotonic()
@@ -1130,17 +1136,20 @@ def burst_pull(a, dev, out, bur, step):
     bur["pull_s"] = round(time.monotonic() - started, 1)
     bur["pull_bytes"] = sum(os.path.getsize(os.path.join(local, n)) for n in device)
     bur["pull_verified_files"] = len(device)
-    bur["finish_rc"] = burst_finish(a, out, bur, step)
+    rc = burst_finish(a, out, bur, step)
     try:
-        from release_manifest import burst_times
         with open(os.path.join(local, "burst_manifest.json")) as f:
-            numbers = [e["frame"] for e in json.load(f)["frames"]]
-        burst_times(Path(out), dict.fromkeys(numbers), len(numbers))
+            frames = json.load(f)["frames"]
+        _, times = burst_times(Path(out), dict.fromkeys(e["frame"] for e in frames), len(frames))
+        late = [e["frame"] for e in frames if times_differ(times, e["frame"], e)]
+        if late:
+            raise ValueError(f"送显时间和索引对不上的帧 {late[:5]}")
     except (OSError, ValueError, KeyError, TypeError) as exc:
         bur["problems"] = [*bur.get("problems", []), f"索引时钟: {exc}"][:20]
-        bur["finish_rc"] = 1
-    if bur["finish_rc"]:
+        rc = 1
+    if rc:
         raise RuntimeError(f"连拍验收没过, 手机上的原件留着: {bur.get('problems', [])[:3]}")
+    bur["finish_rc"] = 0
     dev.su(f"rm -rf {bur['seg']}")
     step(f"连拍拉回: {bur['pull_bytes'] / 1e9:.2f} GB, {len(device)} 个文件和手机上的核对过, {bur['pull_s']} 秒")
 
@@ -1171,6 +1180,8 @@ def burst_finish(a, out, bur, step):
     summary = bur["summary"]
     started = time.monotonic()
     frames, problems = [], []
+    heights = sorted(int(h) for h in str(a.heights).split(","))   # 每帧要有的档位和通道 (层按 --burst-read 读回)
+    channels = {BURST_READ[r] for r in a.burst_read.split(",")}
     for path in sorted(glob.glob(os.path.join(local, "f*.replay.json"))):
         with open(path) as f:
             manifest = json.loads(f.readline())
@@ -1186,6 +1197,9 @@ def burst_finish(a, out, bur, step):
                 continue
             entry["files"][name] = {"bytes": size, "sha256": ab_sha256(p)}
         entry.update(native_checks(local, manifest, entry["files"]))
+        missing = frame_channels(manifest.get("files", []), manifest["frame"], heights, channels)
+        if missing:
+            problems.append(f"f{entry['frame']}: {missing}")
         if not entry["fence_ok"] or entry["err"] or entry["unreplayed"]:
             problems.append(f"f{entry['frame']}: fence_ok={entry['fence_ok']} err={entry['err']} unreplayed={entry['unreplayed']}")
         frames.append(entry)
@@ -1359,35 +1373,26 @@ def segment_identity(directory, label, frame, multi):
     return [f"{n:010d}" for n in frames]
 
 
-def set_aside(directory, label, frame, manifest, out):
-    """没收成的段: 本地拉回的 (可能不全, 也可能是别的帧) 挪出 replay 目录, 免得 QC 或按文件扫的发布收进去。返回挪去的目录。"""
-    dest = os.path.join(out, "broken", label)
-    os.makedirs(dest, exist_ok=True)
-    loose = {manifest, "summary.json", "index.csv"}   # 拉到一半断了, 还没改名
-    for name in os.listdir(directory):
-        if name.startswith(f"{label}_") or name.startswith(f"f{frame}_replay_") or name == f"f{frame}.raw" or name in loose:
-            os.rename(os.path.join(directory, name), os.path.join(dest, name))
-    return dest
-
-
 def take_segment(a, dev, seg, label, frame, manifest, record, directory, out, present, bat, step):
-    """批量的一段: 拉回收的那一帧, 收的帧号要是摘要和索引里的末帧, 再和设备上的原件逐个核对 sha256 (check_pair_segment;
-    --segment-pairs 时连前一帧)。核对过才删设备上这一段 (TEAM.md 合并规则第 3 条)。列目录、拉取、解包、帧号、核对任何一步不成,
-    这一段就算没收成 (broken: 采集返回失败, 发布不收), 设备上的原件留着 (收尾挪到 KEEP_ROOT, 报告记位置), 本地拉回的挪到
-    <out>/broken/<段>。"""
+    """批量的一段: 拉到这一段自己的暂存目录, 核对收的那一帧是谁 (segment_identity), 再和设备上的原件逐个核对 sha256
+    (check_pair_segment; --segment-pairs 时连前一帧)。核对过的才挪进 directory (replay/), 核对过才删设备上这一段 (TEAM.md
+    合并规则第 3 条)。列目录、拉取、解包、身份、核对任何一步不成, 这一段就算没收成 (broken: 采集返回失败, 发布不收), 暂存的
+    整个挪到 <out>/broken/<段> (QC 和发布都不读那里), 设备上的原件留着 (收尾挪到 KEEP_ROOT, 报告记位置)。"""
+    stage = os.path.join(out, "staging", label)
+    os.makedirs(stage)
     previous = None
     try:
-        pull_replay_segment(a.serial, seg, frame, directory, present=present, manifest=manifest)
+        pull_replay_segment(a.serial, seg, frame, stage, present=present, manifest=manifest)
         for name, kept in ((manifest, "replay.json"), ("summary.json", "summary.json"), ("index.csv", "index.csv")):
-            os.rename(os.path.join(directory, name), os.path.join(directory, f"{label}_{kept}"))
+            os.rename(os.path.join(stage, name), os.path.join(stage, f"{label}_{kept}"))
         multi = manifest != "replay.json"
-        frames = segment_identity(directory, label, frame, multi)
+        frames = segment_identity(stage, label, frame, multi)
         if multi:   # 多帧段里有哪些帧以索引为准, 不以列目录为准
             record["segment"] = frames
         if a.segment_pairs:   # 发布按这里核对: 这一段该有哪一帧前一帧, 它是不是段首 (段首读游戏原生的上一帧)
             previous = segment_previous(record)
             record.update(previous=previous, previous_is_segment_first=previous is not None and previous == record["segment"][0])
-        check = check_pair_segment(a.serial, seg, frame, previous, directory, label, manifest=manifest, present=present)
+        check = check_pair_segment(a.serial, seg, frame, previous, stage, label, manifest=manifest, present=present)
     except (RuntimeError, OSError, ValueError, KeyError, csv.Error, subprocess.SubprocessError) as exc:
         check = {"error": f"收的那一帧没收成: {exc}", "broken": True, "verified": False}
         if a.segment_pairs:
@@ -1397,8 +1402,15 @@ def take_segment(a, dev, seg, label, frame, manifest, record, directory, out, pr
         record.update(previous=None, previous_error=check["error"])
         step(f"{label}: {check['error']}")
     if check["broken"]:
-        record.update(broken=True, set_aside=set_aside(directory, label, frame, manifest, out))
+        aside = os.path.join(out, "broken", label)
+        os.makedirs(os.path.dirname(aside), exist_ok=True)
+        os.rename(stage, aside)
+        record.update(broken=True, set_aside=aside)
         bat.setdefault("broken_frames", []).append(label)
+    else:
+        for name in os.listdir(stage):
+            os.rename(os.path.join(stage, name), os.path.join(directory, name))
+        os.rmdir(stage)
     if check["verified"]:
         dev.su(f"rm -rf {shlex.quote(seg)}")
 
@@ -2049,7 +2061,7 @@ def main():
     print(json.dumps(rec["restore"], ensure_ascii=False))
     burst_dir = os.path.join(out, "burst")
     if a.burst and rec.get("burst", {}).get("seg"):   # 设备已还原, 只读本地文件
-        finished = rec["burst"].get("finish_rc", 1)   # 拉回时 (删手机上的之前) 已经验收过
+        finished = 1 if rec["burst"].get("pull_error") else rec["burst"].get("finish_rc", 1)   # 拉回时 (删手机上的之前) 已经验收过
         result = result or finished
     if a.burst and a.burst_check and os.path.isfile(os.path.join(burst_dir, "burst_manifest.json")):
         started = time.monotonic()

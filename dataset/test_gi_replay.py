@@ -450,6 +450,13 @@ class SegmentFrameTests(unittest.TestCase):
                                                 ["0000000040", "0000000041"])
         self.assertEqual((record.get("broken"), record["previous"], removed), (None, None, []))
         self.assertIn("帧号不对", record["previous_error"])
+        # the phone's previous record is not readable ("{"): 41 is delivered unpaired, nothing of 40 is left in replay/
+        # (the release would stop on it), and the segment stays on the phone
+        record, bat, removed, kept, aside = run({**phone, "f0000000040.replay.json": b"{\n"}, 41, "f0000000041.replay.json", True,
+                                                ["0000000040", "0000000041"])
+        self.assertEqual((record.get("broken"), record["previous"], removed, aside), (None, None, [], []))
+        self.assertEqual(kept, sorted(["b0_replay.json", "b0_summary.json", "b0_index.csv",
+                                       *(n for n in phone if n.startswith("f0000000041_replay_"))]))
         # default batch (no --segment-frames): --n presents, the replay is the first hit, not the segment's last present
         window = {**frame(41, "replay.json"), **index(list(range(41, 57)))}
         record, kept = taken(run(window, 41, "replay.json", False, ["0000000041"]), "first hit of 41-56")
@@ -470,20 +477,21 @@ class SegmentFrameTests(unittest.TestCase):
         import types
         from gi_replay import burst_pull, finish_device
 
-        def burst(raw=2048, gap=0, with_index=True):
+        def burst(raw=2048, gap=0, with_index=True, mv=False, no_mv=(), shift=0):
             phone = {"summary.json": b'{"first_frame":500,"last_frame":502}\n'}
             rows = "seq,frame,t_ns,dt_ns,gap_before\n"
             for i, n in enumerate(range(500, 503)):
-                name = f"f{n:010d}_replay_t_a0_32x16.raw"
-                phone[name] = bytes([i]) * raw
+                names = [f"f{n:010d}_replay_t_a0_32x16.raw"] + ([f"f{n:010d}_replay_v_a0_32x16.raw"] if mv and n not in no_mv else [])
+                for name in names:
+                    phone[name] = bytes([i]) * raw
                 phone[f"f{n:010d}.replay.json"] = jsonlib.dumps({"frame": n, "present_ns": 1000 * (i + 1), "interval_ns": 1000,
-                                                                 "fence_ok": True, "err": "", "files": [name]}).encode() + b"\n"
-                rows += f"{i},{n},{1000 * (i + 1)},1000,{gap if i == 1 else 0}\n"
+                                                                 "fence_ok": True, "err": "", "files": names}).encode() + b"\n"
+                rows += f"{i},{n},{1000 * (i + 1) + shift},1000,{gap if i == 1 else 0}\n"
             if with_index:
                 phone["index.csv"] = rows.encode()
             return phone
 
-        def run(phone, pull="same", device=None):
+        def run(phone, pull="same", device=None, read="tone"):
             """pull: what the transfer brings back ("same" = the phone's files, None = it breaks off); device: the phone's
             sha256 listing ("same" = of its files), or an exception when find/sha256sum does not finish."""
             sums = {n: hashlib.sha256(d).hexdigest() for n, d in phone.items()}
@@ -501,10 +509,13 @@ class SegmentFrameTests(unittest.TestCase):
                 if isinstance(device, Exception):
                     raise device
                 return device if device is not None else sums
-            a = types.SimpleNamespace(serial="SERIAL", burst=3, heights="16", burst_read="tone")
+            a = types.SimpleNamespace(serial="SERIAL", burst=3, heights="16", burst_read=read)
             with tempfile.TemporaryDirectory() as out:
                 bur = {"seg": "/data/seg/burst", "summary": jsonlib.loads(phone["summary.json"]), "pid_changed": False}
-                with patch("gi_replay.pull_tar", side_effect=tar), patch("gi_replay.segment_sums", side_effect=listing):
+                # the acceptance runs on a capture node with the standard library only: nothing on the way needs NumPy
+                blocked = dict.fromkeys(("numpy", "read_frame", "release_manifest"))
+                with patch("gi_replay.pull_tar", side_effect=tar), patch("gi_replay.segment_sums", side_effect=listing), \
+                        patch.dict("sys.modules", blocked):
                     try:
                         burst_pull(a, dev, out, bur, lambda _m: None)
                         error = None
@@ -528,7 +539,17 @@ class SegmentFrameTests(unittest.TestCase):
         for phone_, pull, device, why in cases:
             bur, removed, error, _ = run(phone_, pull, device)
             self.assertIsNotNone(error, why)
-            self.assertEqual((removed, bur.get("finish_rc", 1) != 0), ([], True), why)
+            self.assertEqual((removed, bur["finish_rc"]), ([], 1), why)
+        # the index says every frame was shown 1 ms later than the frames themselves say; a channel asked for (mv) is
+        # missing in one frame: the release would refuse both, so the phone's copy stays
+        bur, removed, error, _ = run(burst(shift=1))
+        self.assertEqual((removed, bur["finish_rc"]), ([], 1))
+        self.assertIn("送显时间和索引对不上", str(error) + str(bur["problems"]))
+        bur, removed, error, _ = run(burst(mv=True), read="tone,mv")
+        self.assertEqual((error, removed, bur["finish_rc"]), (None, ["rm -rf /data/seg/burst"], 0))
+        bur, removed, error, _ = run(burst(mv=True, no_mv=(501,)), read="tone,mv")
+        self.assertEqual((removed, bur["finish_rc"]), ([], 1))
+        self.assertTrue(any("f501" in p and "motion_vectors" in p for p in bur["problems"]), bur["problems"])
         # a burst that could not be pulled stays on the phone: the run's directory is moved aside, never rm -rf
         commands = []
 
