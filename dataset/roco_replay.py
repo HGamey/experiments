@@ -276,7 +276,12 @@ def validate_segment(segment, local, heights, compare_source, acquired_files=Non
 
 def _capture_metadata(args):
     heights = (720,) if args.compare_source else args.heights
-    so_sha256 = _capture_sha256(Path(args.so))[1] if getattr(args, "so", None) and Path(args.so).is_file() else None
+    so_path = (
+        getattr(args, "so", None)
+        or os.environ.get("PF_GLES_LAYER_SO")
+        or (os.environ.get("PF_GRAY_LAYER_SO") if os.environ.get("PF_GRAY_LAYER_API") == "gles" else None)
+    )
+    so_sha256 = _capture_sha256(Path(so_path))[1] if so_path and Path(so_path).is_file() else None
     return {
         "scene": args.scene,
         "heights": list(heights),

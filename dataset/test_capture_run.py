@@ -1087,16 +1087,15 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             self.assertEqual((run1_dir / capture_run.MANIFEST_FILE).read_bytes(), man1_before)
             self.assertEqual((run1_dir / "report.json").read_bytes(), rep1_before)
             stray_f62.unlink(missing_ok=True)
-            for p in list((run1_dir / "replay").glob("f0000000060_*")) + list((run1_dir / "replay").glob("b2_*")):
-                p.unlink(missing_ok=True)
 
-            # Control: resuming with new frames 80, 81 succeeds and preserves all 4 frames
+            # Round-3 Finding #1: after failed [60, 40] resume, NO manual cleanup of b2_* / f60_* is needed!
+            # Immediate retry with [60, 61] directly succeeds and preserves all 4 frames [40, 41, 60, 61].
             rc_ok, _, _, _ = self._run_gi_capture_via_main(
                 job_dir, fake_so,
                 heights=[16],
                 frames_spec=[
-                    (80, [16], ("t_a0", "l_a0", "g_a3", "g_a1")),
-                    (81, [16], ("t_a0", "l_a0", "g_a3", "g_a1")),
+                    (60, [16], ("t_a0", "l_a0", "g_a3", "g_a1")),
+                    (61, [16], ("t_a0", "l_a0", "g_a3", "g_a1")),
                 ],
                 ui=False,
                 extra_args=("--scene", "原神场景A", "--resume", run1_id),
@@ -1104,7 +1103,38 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             self.assertEqual(rc_ok, 0)
             rep_after = json.loads((run1_dir / "report.json").read_text(encoding="utf-8"))
             verified2 = capture_run.load_verified_run(run1_dir, report=rep_after)
-            self.assertEqual([f["frame"] for f in verified2["frames"]], [40, 41, 80, 81])
+            self.assertEqual([f["frame"] for f in verified2["frames"]], [40, 41, 60, 61])
+
+            # Round-3 Finding #4 (effective repeated --knob order):
+            # Run with --knob x=16 --knob x=32 (effective x=32) must reject --knob x=32 --knob x=16 (effective x=16),
+            # while accepting --knob x=32.
+            rc_k1, run_k_dir, _, _ = self._run_gi_capture_via_main(
+                job_dir, fake_so,
+                heights=[16],
+                frames_spec=[(10, [16], ("t_a0", "l_a0", "g_a3", "g_a1")), (11, [16], ("t_a0", "l_a0", "g_a3", "g_a1"))],
+                ui=False,
+                extra_args=("--scene", "旋钮顺序", "--knob", "x=16", "--knob", "x=32"),
+            )
+            self.assertEqual(rc_k1, 0)
+            run_k_id = json.loads((run_k_dir / "report.json").read_text(encoding="utf-8"))["run_id"]
+            rc_k_bad, _, _, _ = self._run_gi_capture_via_main(
+                job_dir, fake_so,
+                heights=[16],
+                frames_spec=[(12, [16], ("t_a0", "l_a0", "g_a3", "g_a1")), (13, [16], ("t_a0", "l_a0", "g_a3", "g_a1"))],
+                ui=False,
+                extra_args=("--scene", "旋钮顺序", "--knob", "x=32", "--knob", "x=16", "--resume", run_k_id),
+            )
+            self.assertEqual(rc_k_bad, 1)
+            rc_k_ok, _, _, _ = self._run_gi_capture_via_main(
+                job_dir, fake_so,
+                heights=[16],
+                frames_spec=[(12, [16], ("t_a0", "l_a0", "g_a3", "g_a1")), (13, [16], ("t_a0", "l_a0", "g_a3", "g_a1"))],
+                ui=False,
+                extra_args=("--scene", "旋钮顺序", "--knob", "x=32", "--resume", run_k_id),
+            )
+            self.assertEqual(rc_k_ok, 0)
+            vk = capture_run.load_verified_run(run_k_dir, report=json.loads((run_k_dir / "report.json").read_text()))
+            self.assertEqual([f["frame"] for f in vk["frames"]], [10, 11, 12, 13])
 
     def test_burst_resume_refused_gi_burst_pull_failure_preserves_device_and_roco_session_resume(self):
         # (a) GI burst pull failure must preserve device originals and not rm -rf device_base
@@ -1315,10 +1345,21 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                      mock.patch.object(roco_replay.time, "sleep", return_value=None):
                     return roco_replay.main()
 
-            self.assertEqual(_run_roco_session(900), 0)
+            gles_so_a = root / "libGLES_A.so"
+            gles_so_a.write_bytes(b"\x7fELF" + b"\x11" * 32)
+            gles_so_b = root / "libGLES_B.so"
+            gles_so_b.write_bytes(b"\x7fELF" + b"\x22" * 32)
+            with mock.patch.dict(os.environ, {"PF_GLES_LAYER_SO": str(gles_so_a)}, clear=False):
+                self.assertEqual(_run_roco_session(900), 0)
             run_dir = next(p for p in job_dir.iterdir() if p.is_dir() and (p / capture_run.OWNERSHIP_FILE).is_file())
             run_id = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))["run_id"]
-            self.assertEqual(_run_roco_session(901, extra_args=("--resume", run_id)), 0)
+            # Swapping managed PF_GLES_LAYER_SO or unsetting it must refuse --resume
+            with mock.patch.dict(os.environ, {"PF_GLES_LAYER_SO": str(gles_so_b)}, clear=False):
+                self.assertEqual(_run_roco_session(902, extra_args=("--resume", run_id)), 1)
+            with mock.patch.dict(os.environ, {"PF_GLES_LAYER_SO": ""}, clear=False):
+                self.assertEqual(_run_roco_session(903, extra_args=("--resume", run_id)), 1)
+            with mock.patch.dict(os.environ, {"PF_GLES_LAYER_SO": str(gles_so_a)}, clear=False):
+                self.assertEqual(_run_roco_session(901, extra_args=("--resume", run_id)), 0)
             self.assertEqual(len(set(ctrl_dirs_used)), 2, ctrl_dirs_used)
             verified = capture_run.load_verified_run(run_dir, report=json.loads((run_dir / "report.json").read_text(encoding="utf-8")))
             self.assertEqual([f["frame"] for f in verified["frames"]], [900, 901])
@@ -1442,11 +1483,29 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                 finally:
                     os.chdir(prev_cwd)
 
-            # 1. Relative --out works cleanly
-            self.assertEqual(_run_yh(job_name, [64], "0,4", first_frame=100, scene="新手城A", cwd=root), 0)
+            # 1. Relative --out works cleanly (with managed default PF_GRAY_LAYER_SO pinned)
+            vk_so_a = root / "libVk_A.so"
+            vk_so_a.write_bytes(b"\x7fELF" + b"\xAA" * 32)
+            vk_so_b = root / "libVk_B.so"
+            vk_so_b.write_bytes(b"\x7fELF" + b"\xBB" * 32)
+            with mock.patch.dict(os.environ, {"PF_GRAY_LAYER_SO": str(vk_so_a)}, clear=False):
+                self.assertEqual(_run_yh(job_name, [64], "0,4", first_frame=100, scene="新手城A", cwd=root), 0)
             run1_dir = next(job_dir.iterdir())
             rep1_orig = (run1_dir / "report.json").read_text(encoding="utf-8")
             run1_id = json.loads(rep1_orig)["run_id"]
+
+            # 1b. Round-3 Finding #4: swapping PF_GRAY_LAYER_SO or unsetting it must reject --resume
+            with mock.patch.dict(os.environ, {"PF_GRAY_LAYER_SO": str(vk_so_b)}, clear=False):
+                self.assertEqual(
+                    _run_yh(job_name, [64], "0,4", first_frame=101, scene="新手城A", extra_args=("--resume", run1_id), cwd=root),
+                    1,
+                )
+            with mock.patch.dict(os.environ, {"PF_GRAY_LAYER_SO": ""}, clear=False):
+                self.assertEqual(
+                    _run_yh(job_name, [64], "0,4", first_frame=102, scene="新手城A", extra_args=("--resume", run1_id), cwd=root),
+                    1,
+                )
+            self.assertEqual((run1_dir / "report.json").read_text(encoding="utf-8"), rep1_orig)
 
             # 2. Resuming with a different scene is rejected without touching Run 1
             self.assertEqual(
@@ -1710,139 +1769,177 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             self.assertIn("preserved_device_dir", rep_b)
             self.assertEqual(len(json.loads((run_b / capture_run.MANIFEST_FILE).read_text())["frames"]), 0)
 
-            # (c) Finding #3: burst tar exits 0 on both ends, but pulled raw is truncated (12 bytes vs 16 for 2x2)
-            #     -> burst_finish fails AND device originals are NOT deleted!
-            job_c = root / "cc00dd00ee00"
-            job_c.mkdir()
-            dev_root_c = root / "dev_c"
-            dev_root_c.mkdir()
-            props_c = {}
-            rm_c = []
-
-            class FakeTruncBurstDev:
-                def __init__(self, _s):
-                    pass
-                def shell(self, cmd, timeout=30):
-                    if "dumpsys package" in cmd:
-                        return "versionName=5.0"
-                    if "wm size" in cmd:
-                        return "Physical size: 1216x2688"
-                    if "dumpsys power" in cmd:
-                        return "mWakefulness=Awake"
-                    if "pidof" in cmd:
-                        return "9999" if props_c.get("debug.knobs.framedump") == "1" else ""
-                    if cmd.startswith("getprop"):
-                        return "\n".join(f"[{k}]: [{v}]" for k, v in props_c.items() if v)
-                    if "setprop " in cmd:
-                        for part in cmd.split(";"):
-                            toks = part.strip().split(None, 2)
-                            if len(toks) >= 2 and toks[0] == "setprop":
-                                k, v = toks[1], (toks[2].strip("'\"") if len(toks) >= 3 else "")
-                                if v:
-                                    props_c[k] = v
-                                else:
-                                    props_c.pop(k, None)
-                                if k == "debug.knobs.framedump_go" and v:
-                                    sd = dev_root_c / f"{props_c['debug.knobs.framedump_dir'].lstrip('/')}/{v}"
-                                    sd.mkdir(parents=True, exist_ok=True)
-                                    raw_name = "f0000000010_replay_t_a0_2x2.raw"
-                                    (sd / raw_name).write_bytes(b"\x55" * 12)  # truncated: 2x2x4=16 expected
-                                    (sd / "f0000000010.replay.json").write_text(
-                                        json.dumps({"frame": 10, "fence_ok": True, "present_ns": 1000, "interval_ns": 16, "files": [raw_name]}),
-                                        encoding="utf-8",
-                                    )
-                                    (sd / "index.csv").write_text(
-                                        "seq,frame,t_ns,dt_ns,gap_before,file,write_us\n0,10,1000,16,0,f0000000010.replay.json,0\n",
-                                        encoding="utf-8",
-                                    )
-                                    (sd / "summary.json").write_text(
-                                        json.dumps({"captured": 1, "first_frame": 10, "last_frame": 10, "replay_bytes_written": 12, "err": ""}),
-                                        encoding="utf-8",
-                                    )
-                    return ""
-                def prop(self, name):
-                    return props_c.get(name, "")
-                def su(self, cmd, timeout=30):
-                    if "test ! -e " in cmd and "echo absent" in cmd:
-                        t = cmd.split("test ! -e ", 1)[1].split("&&", 1)[0].strip().strip("'\"")
-                        return "" if (dev_root_c / t.lstrip("/")).exists() else "absent"
-                    if cmd.startswith("mkdir -p "):
-                        (dev_root_c / cmd.split()[-1].strip("'\"").lstrip("/")).mkdir(parents=True, exist_ok=True)
-                        return ""
-                    if cmd.startswith("ls -d "):
-                        t = cmd.split()[2].strip("'\"")
-                        return t if (dev_root_c / t.lstrip("/")).exists() else ""
-                    if "echo files" in cmd:
-                        return "files 1\nsummary.json\ndf /data 100 50 50 50%\nbattery 300"
-                    if cmd.startswith("rm -rf "):
-                        rm_c.append(cmd)
-                        return ""
-                    return ""
-
-            class FakeBurstOkTarProc:
-                def __init__(self, cmd, **_kw):
-                    self.cmd = cmd
-                    self.stdout = None
-                    if isinstance(cmd, list) and cmd[:1] == ["adb"]:
-                        seg_rel = props_c["debug.knobs.framedump_dir"].lstrip("/")
-                        sd = next((dev_root_c / seg_rel).iterdir())
-                        tf = tempfile.TemporaryFile()
-                        tf.write(_make_tar_bytes({p.name: p.read_bytes() for p in sd.iterdir()}))
-                        tf.seek(0)
-                        self.stdout = tf
-                def __enter__(self):
-                    return self
-                def __exit__(self, *_a):
-                    if self.stdout is not None:
-                        self.stdout.close()
-                    return False
-                def poll(self):
-                    return None
-                def kill(self):
-                    pass
-                def wait(self, timeout=None):
-                    if not (isinstance(self.cmd, list) and self.cmd[:1] == ["adb"]):
-                        props_c.pop("debug.knobs.framedump", None)
-                    return 0
-
-            def _selective_run(cmd, *args, **kwargs):
-                if isinstance(cmd, list) and cmd[:1] == ["tar"]:
-                    dest_dir = cmd[cmd.index("-C") + 1]
-                    with tarfile.open(fileobj=kwargs["stdin"], mode="r:") as tf:
-                        tf.extractall(dest_dir)
-                    return subprocess.CompletedProcess(cmd, 0)
-                return subprocess.CompletedProcess(cmd, 0)
-
-            argv_c = [
+            # (b2) Round-3 Finding #2: run_sessions tar raises TimeoutExpired -> MUST also preserve device originals!
+            job_b2 = root / "bb01cc01dd01"
+            job_b2.mkdir()
+            rm_b.clear()
+            props_b.clear()
+            argv_b2 = [
                 "gi_replay.py", "TESTSER", "--so", str(fake_so), "--beauty",
-                "--heights", "2", "--burst", "1", "--burst-read", "tone",
-                "--burst-pan-lead", "0", "--burst-pan-s", "0.01",
-                "--scene", "截断保源", "--out", str(job_c),
+                "--heights", "16", "--sessions", "1", "--settle", "0",
+                "--scene", "会话超时保源", "--out", str(job_b2),
             ]
-            with mock.patch.object(sys, "argv", argv_c), \
+            with mock.patch.object(sys, "argv", argv_b2), \
                  mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
-                 mock.patch.object(gi_replay.ab, "Dev", FakeTruncBurstDev), \
+                 mock.patch.object(gi_replay.ab, "Dev", FakeSessDev), \
                  mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
                  mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
                  mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
-                 mock.patch.object(gi_replay.ab, "batt_temp_c", return_value=30.0), \
-                 mock.patch.object(gi_replay.subprocess, "Popen", side_effect=FakeBurstOkTarProc), \
-                 mock.patch.object(gi_replay.subprocess, "run", side_effect=_selective_run), \
+                 mock.patch.object(gi_replay.subprocess, "Popen", side_effect=FakeFailArchiveProc), \
+                 mock.patch.object(gi_replay.subprocess, "run", side_effect=subprocess.TimeoutExpired(["tar"], 1800)), \
                  mock.patch.object(gi_replay.gi_enter, "enter_world", return_value=(True, 1.0, 0)), \
                  mock.patch.object(gi_replay.gi_enter, "save_png", return_value=None), \
                  mock.patch.object(gi_replay.gi_enter, "focus", return_value="com.miHoYo.Yuanshen"), \
-                 mock.patch.object(gi_replay, "lenient_in_world", return_value=(True, 4, 80.0)), \
-                 mock.patch.object(gi_replay, "pull_bytes", side_effect=lambda _s, rp, timeout=120: (dev_root_c / rp.lstrip("/")).read_bytes()), \
                  mock.patch.object(gi_replay.time, "sleep", return_value=None):
-                rc_c = gi_replay.main()
-            self.assertEqual(rc_c, 1)
-            run_c = next(job_c.iterdir())
-            rep_c = json.loads((run_c / "report.json").read_text(encoding="utf-8"))
-            self.assertEqual(rm_c, [])
-            self.assertIn("preserved_device_dir", rep_c)
-            self.assertIn("verify_error", rep_c["burst"])
-            preserved_c = dev_root_c / rep_c["burst"]["preserved_device_dir"].lstrip("/")
-            self.assertTrue((preserved_c / "f0000000010_replay_t_a0_2x2.raw").is_file())
+                rc_b2 = gi_replay.main()
+            self.assertEqual(rc_b2, 1)
+            run_b2 = next(job_b2.iterdir())
+            rep_b2 = json.loads((run_b2 / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rm_b, [])
+            self.assertIn("preserved_device_dir", rep_b2)
+
+            # (c) Finding #3 & Round-3 Finding #3:
+            #     burst tar exits 0 on both ends, tested with:
+            #       (i) truncated raw (12 bytes vs 16 for 2x2),
+            #       (ii) valid 16-byte raw but missing index.csv,
+            #       (iii) valid 16-byte raw but index.csv has gap_before=1.
+            #     ALL three MUST fail burst_finish AND preserve device originals (no rm -rf)!
+            for case_idx, burst_mode in enumerate(("truncated", "missing_clock", "gap_clock")):
+                with self.subTest(burst_verify_case=burst_mode):
+                    job_c = root / f"cc0{case_idx}dd0{case_idx}ee0{case_idx}"
+                    job_c.mkdir()
+                    dev_root_c = root / f"dev_c_{case_idx}"
+                    dev_root_c.mkdir()
+                    props_c = {}
+                    rm_c = []
+                    raw_len = 12 if burst_mode == "truncated" else 16
+                    gap_val = 1 if burst_mode == "gap_clock" else 0
+
+                    class FakeTruncBurstDev:
+                        def __init__(self, _s):
+                            pass
+                        def shell(self, cmd, timeout=30):
+                            if "dumpsys package" in cmd:
+                                return "versionName=5.0"
+                            if "wm size" in cmd:
+                                return "Physical size: 1216x2688"
+                            if "dumpsys power" in cmd:
+                                return "mWakefulness=Awake"
+                            if "pidof" in cmd:
+                                return "9999" if props_c.get("debug.knobs.framedump") == "1" else ""
+                            if cmd.startswith("getprop"):
+                                return "\n".join(f"[{k}]: [{v}]" for k, v in props_c.items() if v)
+                            if "setprop " in cmd:
+                                for part in cmd.split(";"):
+                                    toks = part.strip().split(None, 2)
+                                    if len(toks) >= 2 and toks[0] == "setprop":
+                                        k, v = toks[1], (toks[2].strip("'\"") if len(toks) >= 3 else "")
+                                        if v:
+                                            props_c[k] = v
+                                        else:
+                                            props_c.pop(k, None)
+                                        if k == "debug.knobs.framedump_go" and v:
+                                            sd = dev_root_c / f"{props_c['debug.knobs.framedump_dir'].lstrip('/')}/{v}"
+                                            sd.mkdir(parents=True, exist_ok=True)
+                                            raw_name = "f0000000010_replay_t_a0_2x2.raw"
+                                            (sd / raw_name).write_bytes(b"\x55" * raw_len)
+                                            (sd / "f0000000010.replay.json").write_text(
+                                                json.dumps({"frame": 10, "fence_ok": True, "present_ns": 1000, "interval_ns": 16, "files": [raw_name]}),
+                                                encoding="utf-8",
+                                            )
+                                            if burst_mode != "missing_clock":
+                                                (sd / "index.csv").write_text(
+                                                    f"seq,frame,t_ns,dt_ns,gap_before,file,write_us\n0,10,1000,16,{gap_val},f0000000010.replay.json,0\n",
+                                                    encoding="utf-8",
+                                                )
+                                            (sd / "summary.json").write_text(
+                                                json.dumps({"captured": 1, "first_frame": 10, "last_frame": 10, "replay_bytes_written": raw_len, "err": ""}),
+                                                encoding="utf-8",
+                                            )
+                            return ""
+                        def prop(self, name):
+                            return props_c.get(name, "")
+                        def su(self, cmd, timeout=30):
+                            if "test ! -e " in cmd and "echo absent" in cmd:
+                                t = cmd.split("test ! -e ", 1)[1].split("&&", 1)[0].strip().strip("'\"")
+                                return "" if (dev_root_c / t.lstrip("/")).exists() else "absent"
+                            if cmd.startswith("mkdir -p "):
+                                (dev_root_c / cmd.split()[-1].strip("'\"").lstrip("/")).mkdir(parents=True, exist_ok=True)
+                                return ""
+                            if cmd.startswith("ls -d "):
+                                t = cmd.split()[2].strip("'\"")
+                                return t if (dev_root_c / t.lstrip("/")).exists() else ""
+                            if "echo files" in cmd:
+                                return "files 1\nsummary.json\ndf /data 100 50 50 50%\nbattery 300"
+                            if cmd.startswith("rm -rf "):
+                                rm_c.append(cmd)
+                                return ""
+                            return ""
+
+                    class FakeBurstOkTarProc:
+                        def __init__(self, cmd, **_kw):
+                            self.cmd = cmd
+                            self.stdout = None
+                            if isinstance(cmd, list) and cmd[:1] == ["adb"]:
+                                seg_rel = props_c["debug.knobs.framedump_dir"].lstrip("/")
+                                sd = next((dev_root_c / seg_rel).iterdir())
+                                tf = tempfile.TemporaryFile()
+                                tf.write(_make_tar_bytes({p.name: p.read_bytes() for p in sd.iterdir()}))
+                                tf.seek(0)
+                                self.stdout = tf
+                        def __enter__(self):
+                            return self
+                        def __exit__(self, *_a):
+                            if self.stdout is not None:
+                                self.stdout.close()
+                            return False
+                        def poll(self):
+                            return None
+                        def kill(self):
+                            pass
+                        def wait(self, timeout=None):
+                            if not (isinstance(self.cmd, list) and self.cmd[:1] == ["adb"]):
+                                props_c.pop("debug.knobs.framedump", None)
+                            return 0
+
+                    def _selective_run(cmd, *args, **kwargs):
+                        if isinstance(cmd, list) and cmd[:1] == ["tar"]:
+                            dest_dir = cmd[cmd.index("-C") + 1]
+                            with tarfile.open(fileobj=kwargs["stdin"], mode="r:") as tf:
+                                tf.extractall(dest_dir)
+                            return subprocess.CompletedProcess(cmd, 0)
+                        return subprocess.CompletedProcess(cmd, 0)
+
+                    argv_c = [
+                        "gi_replay.py", "TESTSER", "--so", str(fake_so), "--beauty",
+                        "--heights", "2", "--burst", "1", "--burst-read", "tone",
+                        "--burst-pan-lead", "0", "--burst-pan-s", "0.01",
+                        "--scene", f"连拍校验_{burst_mode}", "--out", str(job_c),
+                    ]
+                    with mock.patch.object(sys, "argv", argv_c), \
+                         mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
+                         mock.patch.object(gi_replay.ab, "Dev", FakeTruncBurstDev), \
+                         mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                         mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
+                         mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
+                         mock.patch.object(gi_replay.ab, "batt_temp_c", return_value=30.0), \
+                         mock.patch.object(gi_replay.subprocess, "Popen", side_effect=FakeBurstOkTarProc), \
+                         mock.patch.object(gi_replay.subprocess, "run", side_effect=_selective_run), \
+                         mock.patch.object(gi_replay.gi_enter, "enter_world", return_value=(True, 1.0, 0)), \
+                         mock.patch.object(gi_replay.gi_enter, "save_png", return_value=None), \
+                         mock.patch.object(gi_replay.gi_enter, "focus", return_value="com.miHoYo.Yuanshen"), \
+                         mock.patch.object(gi_replay, "lenient_in_world", return_value=(True, 4, 80.0)), \
+                         mock.patch.object(gi_replay, "pull_bytes", side_effect=lambda _s, rp, timeout=120: (dev_root_c / rp.lstrip("/")).read_bytes()), \
+                         mock.patch.object(gi_replay.time, "sleep", return_value=None):
+                        rc_c = gi_replay.main()
+                    self.assertEqual(rc_c, 1)
+                    run_c = next(job_c.iterdir())
+                    rep_c = json.loads((run_c / "report.json").read_text(encoding="utf-8"))
+                    self.assertEqual(rm_c, [])
+                    self.assertIn("preserved_device_dir", rep_c)
+                    self.assertIn("verify_error", rep_c["burst"])
+                    preserved_c = dev_root_c / rep_c["burst"]["preserved_device_dir"].lstrip("/")
+                    self.assertTrue((preserved_c / "f0000000010_replay_t_a0_2x2.raw").is_file())
 
 
 if __name__ == "__main__":

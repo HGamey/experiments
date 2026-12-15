@@ -240,20 +240,7 @@ def burst_times(base, captured, count, *, csv_path=None):
     if isinstance(count, dict):   # 原神连拍的报告: burst 是汇总
         count = count["captured"]
     csv_path = Path(csv_path) if csv_path is not None else (base / "burst" / "index.csv")
-    with csv_path.open() as f:
-        rows = sorted(csv.DictReader(f), key=lambda row: int(row["frame"]))
-    numbers = [int(r["frame"]) for r in rows]
-    if not rows or numbers != list(captured) or len(rows) != count:
-        raise ValueError(f"{csv_path}: incomplete burst")
-    times = {}
-    for i, (number, row) in enumerate(zip(numbers, rows)):
-        ts, dt = int(row["t_ns"]), int(row["dt_ns"])
-        if int(row["gap_before"]) or (
-            i and (number != numbers[i - 1] + 1 or dt <= 0 or ts - times[numbers[i - 1]][0] != dt)
-        ):
-            raise ValueError(f"{csv_path}: discontinuity at {number}")
-        times[number] = (ts, dt)
-    return csv_path, times
+    return capture_run.verify_burst_clock(csv_path, captured, count)
 
 
 def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst, scene, times, first, job_id=None, roles=None, top_first=False, samples=None, require_evidence=False):

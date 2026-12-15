@@ -208,7 +208,8 @@ def parse_raw_dims(name):
 
 def _capture_metadata(args):
     heights = (792,) if args.compare_source else args.heights
-    so_sha256 = sha256_file(Path(args.so)) if getattr(args, "so", None) and Path(args.so).is_file() else None
+    so_path = getattr(args, "so", None) or os.environ.get("PF_GRAY_LAYER_SO")
+    so_sha256 = sha256_file(Path(so_path)) if so_path and Path(so_path).is_file() else None
     return {
         "scene": args.scene,
         "heights": list(heights),

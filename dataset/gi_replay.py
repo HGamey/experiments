@@ -45,7 +45,7 @@ if __name__ == "__main__" and not os.environ.get("PF_LOCK_FDS") and not {"-h", "
 sys.path[:0] = [HERE, os.path.join(os.path.dirname(HERE), "selfsr")]
 import selfsr_ab as ab  # noqa: E402
 import gi_enter  # noqa: E402
-from capture_run import CaptureRun, CaptureRunError  # noqa: E402
+from capture_run import CaptureRun, CaptureRunError, verify_burst_clock  # noqa: E402
 from cruise import BUTTON_POINTS, CAM_X, CAM_Y, RED_POINTS, REVIVE_TAP, STICK, lock_fds  # noqa: E402
 from framedump_probe import game_layer  # noqa: E402
 from fd_att_probe import MOVER_CMD_TIMEOUT_S, MOVER_UP_TIMEOUT_S, Mover, pull_bytes  # noqa: E402
@@ -357,8 +357,12 @@ def _commit_staged_files(stage, dest):
         dst = os.path.join(dest, name)
         if os.path.exists(dst) or os.path.islink(dst):
             raise CaptureRunError(f"refusing to overwrite existing file {dst}")
+    committed = []
     for name in names:
-        os.replace(os.path.join(stage, name), os.path.join(dest, name))
+        dst = os.path.join(dest, name)
+        os.replace(os.path.join(stage, name), dst)
+        committed.append(dst)
+    return committed
 
 
 def run_sessions(a, dev, out, base, step, rec, *, run=None):
@@ -429,6 +433,8 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
         rf = [x.strip() for x in dev.su(f"ls {seg} 2>/dev/null").split() if "_replay_" in x]
         if run is not None and frame.isdigit() and run.has_frame(int(frame)):
             raise CaptureRunError(f"duplicate frame {frame} in capture run {run.run_id}")
+        rec["_preserve_device_files"] = True
+        ses["preserved_device_dir"] = seg
         file_digests = {}
         with tempfile.TemporaryDirectory(prefix=f".stage_{label}_", dir=sdir_out) as stage:
             p = subprocess.Popen(["adb", "-s", serial, "exec-out",
@@ -444,8 +450,6 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
                     p.kill()
             rj = os.path.join(stage, "replay.json")
             if p_rc != 0 or t.returncode != 0 or not os.path.isfile(rj):
-                rec["_preserve_device_files"] = True
-                ses["preserved_device_dir"] = seg
                 raise RuntimeError(
                     f"{label}: session pull failed (device_rc={p_rc}, tar_rc={t.returncode}, has_replay={os.path.isfile(rj)})"
                 )
@@ -457,9 +461,11 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
             if run is not None and run.has_frame(rep_frame):
                 raise CaptureRunError(f"duplicate frame {rep_frame} in capture run {run.run_id}")
             listed_raws = _verify_staged_replay_files(stage, rep_doc, label)
-            _commit_staged_files(stage, sdir_out)
+            committed_paths = _commit_staged_files(stage, sdir_out)
             kept_rj = os.path.join(sdir_out, f"{label}_replay.json")
             if run is not None:
+                for cp in committed_paths:
+                    run.track_attempt_file(cp)
                 file_digests = run.record_frame(
                     rep_frame,
                     segment=label,
@@ -483,7 +489,9 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
             except Exception as e:
                 step(f"{label} 采后导航异常: {e}")
         dev.shell(f"am force-stop {a.pkg}")
-        dev.su(f"rm -rf {seg}")   # 已拉, 删掉省设备空间
+        dev.su(f"rm -rf {seg}")   # 已拉并核验登记, 删掉省设备空间
+        rec["_preserve_device_files"] = False
+        ses.pop("preserved_device_dir", None)
     if run is not None:
         pulled = [rel for rel, info in run.files.items() if info.get("kind") == "raw"]
         bytes_total = sum(run.files[rel]["bytes"] for rel in pulled)
@@ -1025,6 +1033,15 @@ def burst_finish(a, out, bur, step, *, run=None):
         problems.append(f"帧号不连续: {numbers[:3]}…{numbers[-3:]}")
     if any(not e["present_ns"] for e in frames):
         problems.append("有帧没有送显时间")
+    index_csv = os.path.join(local, "index.csv")
+    try:
+        _, clock_times = verify_burst_clock(index_csv, numbers, a.burst)
+        for entry in frames:
+            fnum = int(entry["frame"])
+            if (entry.get("present_ns"), entry.get("interval_ns")) != clock_times.get(fnum):
+                problems.append(f"f{fnum}: present/interval differs from index.csv")
+    except (CaptureRunError, OSError, ValueError) as exc:
+        problems.append(f"clock: {exc}")
     # 帧间隔: 连拍里每帧等读回槽位, 写盘跟不上时间隔变长 (第一帧的间隔是连拍开始前那一帧到它)
     gaps = sorted(e["interval_ns"] / 1e6 for e in frames[1:] if e["interval_ns"])
     if gaps:
@@ -1407,8 +1424,10 @@ def run_batch(a, dev, out, base, step, rec, *, run=None):
             if run is not None and run.has_frame(rep_frame):
                 raise CaptureRunError(f"duplicate frame {rep_frame} in capture run {run.run_id}")
             listed_raws = _verify_staged_replay_files(stage, rep_doc, label)
-            _commit_staged_files(stage, sdir_out)
+            committed_paths = _commit_staged_files(stage, sdir_out)
         if run is not None:
+            for cp in committed_paths:
+                run.track_attempt_file(cp)
             kept_rj = os.path.join(sdir_out, f"{label}_replay.json")
             kept_sum = os.path.join(sdir_out, f"{label}_summary.json")
             file_digests = run.record_frame(
@@ -1581,13 +1600,53 @@ def main():
     with open(a.so, "rb") as _so_fh:
         so_sha256 = __import__("hashlib").sha256(_so_fh.read()).hexdigest()
     mode = "burst" if a.burst else ("human_play" if a.human_play else ("sessions" if a.sessions else ("batch" if a.batch > 1 else "single")))
+
+    def _build_props(base_dir):
+        p = {
+            "debug.knobs.framedump": "1",
+            "debug.knobs.framedump_dir": base_dir,
+            "debug.knobs.framedump_n": str(a.n),
+            "debug.knobs.framedump_replay_heights": a.heights,
+        }
+        if a.beauty:
+            p["debug.knobs.framedump_replay_beauty"] = "1"
+            p["debug.knobs.framedump_beauty_stage"] = a.beauty_stage
+        if a.burst:
+            p["debug.knobs.framedump_replay_burst"] = str(a.burst)
+            p["debug.knobs.framedump_beauty_read"] = a.burst_read
+        elif a.ui:
+            p["debug.knobs.framedump_beauty_read"] = "albedo,depth,light,tone,mv,ui"
+        else:
+            p["debug.knobs.framedump_replay"] = a.sig
+        if a.segment_frames > 1:
+            p["debug.knobs.framedump_replay_burst"] = str(a.segment_frames)
+            if a.ui and (a.tone_check or a.tone_check_at):
+                p["debug.knobs.framedump_burst_present"] = "1"
+        if a.probe:
+            p["debug.knobs.framedump_replay_probe"] = "1"
+        if a.atts:
+            p["debug.knobs.framedump_replay_atts"] = a.atts
+        if a.att_rule:
+            p["debug.knobs.framedump_att"] = a.att_rule
+        for item in a.knob:
+            if "=" not in item:
+                raise CaptureRunError(f"invalid --knob {item!r}; expected NAME=VALUE")
+            name, value = item.split("=", 1)
+            p[f"debug.knobs.{name}"] = value
+        return p
+
+    try:
+        effective_props = {k: v for k, v in _build_props("__RUN_BASE__").items() if k != "debug.knobs.framedump_dir"}
+    except CaptureRunError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     capture_meta = {
         "scene": a.scene,
         "heights": a.heights,
         "sig": a.sig,
         "atts": a.atts,
         "att_rule": a.att_rule,
-        "knobs": sorted(a.knob),
+        "effective_props": effective_props,
         "so_sha256": so_sha256,
         "beauty": bool(a.beauty),
         "ui": bool(a.ui),
@@ -1662,32 +1721,7 @@ def main():
     result = 1
     created_base = False
     try:
-        props = {"debug.knobs.framedump": "1", "debug.knobs.framedump_dir": base,
-                 "debug.knobs.framedump_n": str(a.n),
-                 "debug.knobs.framedump_replay_heights": a.heights}
-        if a.beauty:
-            props["debug.knobs.framedump_replay_beauty"] = "1"
-            props["debug.knobs.framedump_beauty_stage"] = a.beauty_stage
-        if a.burst:
-            props["debug.knobs.framedump_replay_burst"] = str(a.burst)
-            props["debug.knobs.framedump_beauty_read"] = a.burst_read
-        elif a.ui:
-            props["debug.knobs.framedump_beauty_read"] = "albedo,depth,light,tone,mv,ui"
-        else:
-            props["debug.knobs.framedump_replay"] = a.sig
-        if a.segment_frames > 1:   # 层的连拍在每段里按 N 帧走; 诊断段要和送显比界面时每帧读回送显
-            props["debug.knobs.framedump_replay_burst"] = str(a.segment_frames)
-            if a.ui and (a.tone_check or a.tone_check_at):
-                props["debug.knobs.framedump_burst_present"] = "1"
-        if a.probe:
-            props["debug.knobs.framedump_replay_probe"] = "1"
-        if a.atts:
-            props["debug.knobs.framedump_replay_atts"] = a.atts
-        if a.att_rule:
-            props["debug.knobs.framedump_att"] = a.att_rule
-        for item in a.knob:
-            name, value = item.split("=", 1)
-            props[f"debug.knobs.{name}"] = value
+        props = _build_props(base)
         base = props["debug.knobs.framedump_dir"]
         if dev.su(f"test ! -e {shlex.quote(base)} && echo absent").strip() != "absent":
             raise RuntimeError(f"设备端采集目录已存在，拒绝复用: {base}")

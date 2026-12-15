@@ -4,6 +4,7 @@ Shared by gi_replay.py, yh_replay.py, roco_replay.py, and verified by release_ma
 captures into the same output location can never overwrite prior runs or mix stale files into a release.
 """
 
+import csv
 import fcntl
 import hashlib
 import json
@@ -97,6 +98,30 @@ def _read_json(path):
     if not isinstance(data, dict):
         raise CaptureRunError(f"{path}: expected JSON object")
     return data
+
+
+def verify_burst_clock(csv_path, expected_frames, count):
+    """Validate burst index.csv completeness, frame order, gap_before==0, and monotonic intervals."""
+    csv_path = Path(csv_path)
+    if not csv_path.is_file():
+        raise CaptureRunError(f"{csv_path}: missing burst clock index.csv")
+    with csv_path.open(encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        if not reader.fieldnames or not {"frame", "t_ns", "dt_ns", "gap_before"} <= set(reader.fieldnames):
+            raise CaptureRunError(f"{csv_path}: missing required clock columns")
+        rows = sorted(reader, key=lambda row: int(row["frame"]))
+    numbers = [int(r["frame"]) for r in rows]
+    if not rows or numbers != list(expected_frames) or len(rows) != count:
+        raise CaptureRunError(f"{csv_path}: incomplete burst")
+    times = {}
+    for i, (number, row) in enumerate(zip(numbers, rows)):
+        ts, dt = int(row["t_ns"]), int(row["dt_ns"])
+        if int(row["gap_before"]) or (
+            i and (number != numbers[i - 1] + 1 or dt <= 0 or ts - times[numbers[i - 1]][0] != dt)
+        ):
+            raise CaptureRunError(f"{csv_path}: discontinuity at {number}")
+        times[number] = (ts, dt)
+    return csv_path, times
 
 
 def _acquire_run_lock(run_dir):
@@ -231,6 +256,9 @@ class CaptureRun:
         self._dirty = bool(dirty)
         self._prior_manifest_bytes = prior_manifest_bytes
         self._prior_report_bytes = prior_report_bytes
+        self._prior_files = set(self.files)
+        self._new_files = []
+        self._new_dirs = []
         self._recorded_frames = {int(f["frame"]) for f in self.frames if isinstance(f.get("frame"), int)}
 
     def has_frame(self, frame_num):
@@ -479,6 +507,13 @@ class CaptureRun:
             manifest_meta = manifest.get("metadata")
             if existing_meta is not None and manifest_meta is not None and existing_meta != manifest_meta:
                 raise CaptureRunError(f"cannot resume {target}: ownership and manifest metadata mismatch")
+            if isinstance(existing_meta, dict) and "so_sha256" in existing_meta:
+                if existing_meta.get("so_sha256") is None or (
+                    isinstance(metadata, dict) and metadata.get("so_sha256") is None
+                ):
+                    raise CaptureRunError(
+                        f"cannot resume {target}: gray-layer binary digest could not be confirmed for both runs"
+                    )
             if existing_meta is not None and metadata is not None and existing_meta != metadata:
                 raise CaptureRunError(
                     f"cannot resume {target}: capture settings differ from original run "
@@ -552,6 +587,7 @@ class CaptureRun:
             seg_dir.mkdir(exist_ok=False)
         except FileExistsError:
             raise CaptureRunError(f"segment directory already exists in run {self.run_id}: {seg_dir}") from None
+        self._new_dirs.append(seg_dir)
         return seg_dir
 
     def device_segment_label(self, segment):
@@ -568,11 +604,19 @@ class CaptureRun:
             raise CaptureRunError("device_base is not configured for this capture run")
         return f"{self.device_base}/{self.device_segment_label(segment)}"
 
+    def track_attempt_file(self, path):
+        """Record a non-manifest file created during this attempt so a failed resume can roll it back."""
+        rel, _ = _rel_inside(self.run_dir, path)
+        if rel not in self._prior_files and rel not in self._new_files:
+            self._new_files.append(rel)
+
     def record_file(self, path, *, kind="artifact"):
         self.assert_owned()
         rel, resolved = _rel_inside(self.run_dir, path)
         size, sha = sha256_file(resolved)
         info = {"bytes": size, "sha256": sha, "kind": kind}
+        if rel not in self._prior_files and rel not in self._new_files:
+            self._new_files.append(rel)
         self.files[rel] = info
         self._dirty = True
         return {"path": rel, **info}
@@ -657,6 +701,21 @@ class CaptureRun:
                 except OSError:
                     pass
                 raise
+        for rel in reversed(self._new_files):
+            try:
+                p = _validate_rel_path(self.run_dir, rel)
+                if p.is_file():
+                    p.unlink()
+            except (CaptureRunError, OSError):
+                pass
+        self._new_files.clear()
+        for seg_dir in reversed(self._new_dirs):
+            try:
+                if seg_dir.is_dir() and not any(seg_dir.iterdir()):
+                    seg_dir.rmdir()
+            except OSError:
+                pass
+        self._new_dirs.clear()
 
     def write_manifest(self, *, status="in_progress", extra=None):
         self.assert_owned()
@@ -877,6 +936,13 @@ def load_verified_run(run_dir, report=None):
                     raise CaptureRunError(
                         f"{base}/report.json: so_sha256 {report.get('so_sha256')!r} differs from capture metadata {owner_meta['so_sha256']!r}"
                     )
+            if isinstance(owner_meta.get("effective_props"), dict) and isinstance(report.get("props"), dict):
+                rep_props = report["props"]
+                for k, v in owner_meta["effective_props"].items():
+                    if rep_props.get(k) != v:
+                        raise CaptureRunError(
+                            f"{base}/report.json: prop {k}={rep_props.get(k)!r} differs from capture metadata {v!r}"
+                        )
             if "ui" in owner_meta and bool(report.get("ui")) != bool(owner_meta["ui"]):
                 raise CaptureRunError(
                     f"{base}/report.json: ui {report.get('ui')!r} differs from capture metadata {owner_meta['ui']!r}"
