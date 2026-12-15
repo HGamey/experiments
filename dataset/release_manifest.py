@@ -352,7 +352,13 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
                 for c, k in [("tonemapped", "tone"), ("ui", "ui"), ("lit_hdr", "hdr"), ("depth", "depth")]
                 if k in report.get("channels", ["hdr", "depth"])
             ]
-        top_first = report.get("row_order") == "top_first" or package == YH_PACKAGE
+        raw_row_order = report.get("row_order")
+        if raw_row_order is None:
+            top_first = (package == YH_PACKAGE)
+        elif raw_row_order in ("top_first", "bottom_first"):
+            top_first = (raw_row_order == "top_first")
+        else:
+            raise ValueError(f"{report_file}: unsupported row_order {raw_row_order!r}")
         samples = report.get("samples", 1 if package == YH_PACKAGE else None)
         if package == YH_PACKAGE or "channel_formats" in report:
             raw_cf = report.get("channel_formats")

@@ -1041,6 +1041,13 @@ def capture(args, out):
                         entry["mv_dynamic_frac"] = mv_dyn
 
                     if args.compare_source:
+                        want_src_keys = want_keys & {"0", "t0", "v0"}
+                        want_src_pairs = {(k, h) for k in want_src_keys for h in heights}
+                        missing_src = sorted(want_src_pairs - seen_src_pairs)
+                        if missing_src:
+                            raise RuntimeError(
+                                f"{segment}: --compare-source missing expected source reference(s) {missing_src}"
+                            )
                         compares = {}
                         for (rkey, rh), (sname, sw, sh) in sorted(src_files.items()):
                             rep_item = rep_files.get((rkey, rh))

@@ -949,6 +949,45 @@ class YhReleasePipelineTests(unittest.TestCase):
             self.assertNotEqual(done.returncode, 0)
             self.assertIn("top_first motion_vectors requires R16G16_UNORM", done.stderr)
 
+        # 7. release_manifest honors explicit row_order=bottom_first (rejecting UE5 R16G16_UNORM MV instead of overriding to top_first)
+        #    and rejects unrecognized row_order values, while omitted row_order keeps legacy YH top_first default.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rc, out, _, _ = self._run_fake_burst_capture(root, burst=1, ue5_chain=True)
+            self.assertEqual(rc, 0)
+            rep_path = out / "report.json"
+            orig_rep = json.loads(rep_path.read_text(encoding="utf-8"))
+            tpl = self._template(root)
+
+            bad_order = dict(orig_rep, row_order="bottom_first")
+            rep_path.write_text(json.dumps(bad_order), encoding="utf-8")
+            done = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(out.parent), "--out", str(root / "pub" / "m_bf.json"),
+            ], capture_output=True, text=True)
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("R16G16_UNORM motion_vectors requires row_order=top_first", done.stderr)
+
+            invalid_order = dict(orig_rep, row_order="diagonal")
+            rep_path.write_text(json.dumps(invalid_order), encoding="utf-8")
+            done2 = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(out.parent), "--out", str(root / "pub" / "m_inv.json"),
+            ], capture_output=True, text=True)
+            self.assertNotEqual(done2.returncode, 0)
+            self.assertIn("unsupported row_order", done2.stderr)
+
+            legacy_no_order = dict(orig_rep)
+            legacy_no_order.pop("row_order", None)
+            rep_path.write_text(json.dumps(legacy_no_order), encoding="utf-8")
+            done3 = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(out.parent), "--out", str(root / "pub" / "m_leg.json"),
+            ], capture_output=True, text=True)
+            self.assertEqual(done3.returncode, 0, done3.stderr)
+            leg_doc = json.loads((root / "pub" / "m_leg.json").read_text(encoding="utf-8"))
+            self.assertEqual(leg_doc["frames"][0]["tiers"]["64x32"]["motion_vectors"]["row_order"], "top_first")
+
     def test_yh_4channel_non_burst_and_compare_source(self):
         import argparse
         import shlex
@@ -956,7 +995,7 @@ class YhReleasePipelineTests(unittest.TestCase):
         import unittest.mock as mock
         import yh_replay
 
-        def run_non_burst(root, *, compare_source=False, drop_tone=False):
+        def run_non_burst(root, *, compare_source=False, drop_tone=False, drop_src_keys=()):
             dev_root = root / "fake_dev"
             dev_root.mkdir(exist_ok=True)
             out = root / "fedcba987654" / "yh_replay"
@@ -985,11 +1024,13 @@ class YhReleasePipelineTests(unittest.TestCase):
                         (sdir / tname).write_bytes(_make_top_bright_tone(w, h))
                         rfiles.append(tname)
                     if compare_source:
-                        for sname, data in [
-                            (f"f{fnum:010d}_replay_s_a0_{w}x{h}.raw", _make_top_bright_hdr(w, h)),
-                            (f"f{fnum:010d}_replay_T_a0_{w}x{h}.raw", _make_top_bright_tone(w, h)),
-                            (f"f{fnum:010d}_replay_V_a0_{w}x{h}.raw", _make_top_dynamic_mv(w, h)),
+                        for skey, sname, data in [
+                            ("0", f"f{fnum:010d}_replay_s_a0_{w}x{h}.raw", _make_top_bright_hdr(w, h)),
+                            ("t0", f"f{fnum:010d}_replay_T_a0_{w}x{h}.raw", _make_top_bright_tone(w, h)),
+                            ("v0", f"f{fnum:010d}_replay_V_a0_{w}x{h}.raw", _make_top_dynamic_mv(w, h)),
                         ]:
+                            if skey in drop_src_keys:
+                                continue
                             (sdir / sname).write_bytes(data)
                             rfiles.append(sname)
                 (sdir / "replay.json").write_text(json.dumps({"frame": fnum, "fence_ok": True, "files": rfiles}), encoding="utf-8")
@@ -1105,6 +1146,24 @@ class YhReleasePipelineTests(unittest.TestCase):
             rc, _, dev_base = run_non_burst(root, compare_source=False, drop_tone=True)
             self.assertNotEqual(rc, 0)
             self.assertTrue(dev_base.exists())
+
+        # 3. --compare-source missing expected source reference (e.g. s_a0 dropped while T_a0/V_a0 exist)
+        #    must fail capture, preserve device segment dir, and be refused by release.py manifest.
+        for missing_key in ("0", "t0", "v0"):
+            with self.subTest(drop_src=missing_key), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                rc, out, dev_base = run_non_burst(root, compare_source=True, drop_src_keys=(missing_key,))
+                self.assertNotEqual(rc, 0)
+                self.assertTrue(dev_base.exists())
+                rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
+                self.assertIn("missing expected source reference", rep["error"])
+                tpl = self._template(root)
+                done = subprocess.run([
+                    sys.executable, str(HERE / "release.py"), "manifest",
+                    "--template", str(tpl), "--job", str(out.parent), "--out", str(root / "pub" / "m.json"),
+                ], capture_output=True, text=True)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("refusing to publish failed capture", done.stderr)
 
     def test_yh_cli_chain_and_knob_validation(self):
         script = str(HERE / "yh_replay.py")
