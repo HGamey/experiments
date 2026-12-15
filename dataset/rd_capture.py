@@ -164,10 +164,23 @@ def _parse_rdtool_caps(stdout_data):
     return caps, text
 
 
-def _format_cat_repull(remote_path, local_path):
+def _format_cat_repull(remote_path, local_path, *, expected_sha256=None):
+    """Format a safe repull command that writes to a non-overlapping `*_repull` path via a temp sibling,
+    never truncates an existing verified local file on adb failure or re-run, and verifies sha256 when known."""
+    root, ext = os.path.splitext(local_path)
+    repull_path = f"{root}_repull{ext}" if ext else f"{local_path}_repull"
+    q_dst = shlex.quote(repull_path)
+    q_remote_cmd = shlex.quote(f"su -c {shlex.quote(f'cat {shlex.quote(remote_path)}')}")
+    verify_step = ""
+    if isinstance(expected_sha256, str) and len(expected_sha256) == 64:
+        verify_step = f' && printf "%s  %s\\n" {shlex.quote(expected_sha256.lower())} "$tmp" | sha256sum -c -'
     return (
-        f"adb -s <SERIAL> exec-out 'su -c '\"'\"'cat {shlex.quote(remote_path)}'\"'\"''"
-        f" > {shlex.quote(local_path)}"
+        f'dst={q_dst}; '
+        f'if [ -e "$dst" ]; then echo "refusing to overwrite existing $dst" >&2; exit 2; fi; '
+        f'tmp="${{dst}}.tmp.$$"; '
+        f'if adb -s <SERIAL> exec-out {q_remote_cmd} > "$tmp" && [ -s "$tmp" ]{verify_step}; then '
+        f'mv -n "$tmp" "$dst"; '
+        f'else rc=$?; rm -f "$tmp"; exit "${{rc:-1}}"; fi'
     )
 
 
@@ -310,18 +323,43 @@ def main():
         for k, c in enumerate(rec["captures"]):
             dst = f"{rd_dir}/cap{k}.rdc"
             src_sz = int(dev.su(f"stat -c %s {shlex.quote(c['path'])}").strip() or 0)
+            src_sha_parts = dev.su(f"sha256sum {shlex.quote(c['path'])}", timeout=600).split()
+            src_sha = src_sha_parts[0].lower() if src_sha_parts else ""
+            if len(src_sha) != 64 or any(ch not in "0123456789abcdef" for ch in src_sha) or src_sz <= 0:
+                raise RuntimeError(f"source RDC invalid for cap{k}: src_sha={src_sha!r} src_size={src_sz}")
+            c["source_sha256"] = src_sha
+            c["rdc_repull_command"] = _format_cat_repull(
+                c["path"], os.path.join(out, f"cap{k}.rdc"), expected_sha256=src_sha
+            )
+            rec["preserved_rdcs"][k] = {
+                "index": k, "device_path": c["path"], "sha256": src_sha, "repull_command": c["rdc_repull_command"],
+            }
+            if k == 0:
+                rec["rdc_repull_command"] = c["rdc_repull_command"]
+            _write_report()
             dev.su(f"cp {shlex.quote(c['path'])} {shlex.quote(dst)}")
             sha_parts = dev.su(f"sha256sum {shlex.quote(dst)}", timeout=600).split()
             sha = sha_parts[0].lower() if sha_parts else ""
             sz = int(dev.su(f"stat -c %s {shlex.quote(dst)}").strip() or 0)
-            if len(sha) != 64 or any(ch not in "0123456789abcdef" for ch in sha) or src_sz <= 0 or sz != src_sz:
-                raise RuntimeError(f"staged RDC invalid for cap{k}: sha={sha!r} size={sz} src_size={src_sz}")
+            if (
+                len(sha) != 64
+                or any(ch not in "0123456789abcdef" for ch in sha)
+                or sz != src_sz
+                or sha != src_sha
+            ):
+                raise RuntimeError(
+                    f"staged RDC mismatch for cap{k}: sha={sha!r} src_sha={src_sha!r} size={sz} src_size={src_sz}"
+                )
             c["phone_path"] = dst
             c["sha256"] = sha
             c["size"] = sz
             c["preserved_rdc"] = dst
-            c["rdc_repull_command"] = _format_cat_repull(dst, os.path.join(out, f"cap{k}.rdc"))
-            rec["preserved_rdcs"][k] = {"index": k, "device_path": dst, "repull_command": c["rdc_repull_command"]}
+            c["rdc_repull_command"] = _format_cat_repull(
+                dst, os.path.join(out, f"cap{k}.rdc"), expected_sha256=sha
+            )
+            rec["preserved_rdcs"][k] = {
+                "index": k, "device_path": dst, "sha256": sha, "repull_command": c["rdc_repull_command"],
+            }
             if k == 0:
                 rec["rdc_repull_command"] = c["rdc_repull_command"]
             _write_report()
@@ -412,12 +450,18 @@ def main():
                     "seconds": round(time.time() - t, 1),
                 }
                 c["preserved_rdc"] = c["phone_path"]
-                c["rdc_repull_command"] = _format_cat_repull(c["phone_path"], local_rdc)
+                c["rdc_repull_command"] = _format_cat_repull(
+                    c["phone_path"], local_rdc, expected_sha256=c.get("sha256")
+                )
         step(f"cap{k} 导出完成: pulled={c['pulled']} rdc_ok={(c.get('rdc_pulled') or {}).get('ok')} {c.get('info')} {c.get('passes', '')}")
     cap_complete = rec.get("cap_exit") == 0 and len(rec["captures"]) == a.frames and len(rec["captures"]) > 0
+    all_staged_ok = bool(rec["captures"]) and all(
+        c.get("phone_path") and c.get("source_sha256") and c.get("sha256") == c.get("source_sha256")
+        for c in rec["captures"]
+    )
     all_tar_ok = bool(rec["captures"]) and all(c.get("pulled") for c in rec["captures"])
     all_rdc_ok = a.no_pull_rdc or (bool(rec["captures"]) and all((c.get("rdc_pulled") or {}).get("ok") for c in rec["captures"]))
-    ok = ("error" not in rec) and cap_complete and all_tar_ok and all_rdc_ok
+    ok = ("error" not in rec) and cap_complete and all_staged_ok and all_tar_ok and all_rdc_ok
     if ok:
         if a.clean:
             run_cleanup("clean_rd", lambda: dev.su(f"rm -rf {shlex.quote(rd_dir)}"))

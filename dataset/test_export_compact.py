@@ -171,7 +171,24 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(rebuild_raw(item, folder), layer.tobytes())
         for source in (frame, folder):
             self.assertEqual(load_frame(source)["8x4"]["ui_layer"].tobytes(), layer.tobytes())
-        self.assertIn("ui_layer.png", (self.work / "out" / "README.md").read_text(encoding="utf-8"))
+        readme = (self.work / "out" / "README.md").read_text(encoding="utf-8")
+        self.assertIn("ui_layer.png", readme)
+        self.assertNotIn("= ui.png", readme)   # the composite is checked against ui.png in the limitations, not promised
+        # a frame converted by an earlier version keeps its PNG on a later run, and its description is the current one:
+        # whether the later run is given only new frames or this one again
+        meta = json.loads((folder / "frame.json").read_text(encoding="utf-8"))
+        kept = dict(meta["tiers"]["8x4"]["ui_layer"])
+        png = (folder / "8x4" / "ui_layer.png").read_bytes()
+        new = write_frame(self.work / "in" / "ds-test-123456ab-41", {(8, 4): {"tonemapped": self.rgba(8, 4).tobytes()}},
+                          "123456ab-41")
+        for source in (new, frame):
+            meta["tiers"]["8x4"]["ui_layer"]["meaning"] = "只有界面的一层: A=255-(叠在白底上-叠在黑底上) 三通道之和除以 3 向下取整"
+            (folder / "frame.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+            code, out = run(source, "--out", self.work / "out", "--workers", 1)
+            self.assertEqual(code, 0, out)
+            again = exported(self.work / "out", "ds-test-123456ab-40")[1]["tiers"]["8x4"]["ui_layer"]
+            self.assertEqual(again, kept)
+            self.assertEqual((folder / "8x4" / "ui_layer.png").read_bytes(), png)
 
     def test_previous_frames_are_explained_while_the_output_has_one(self):
         plain = write_frame(self.work / "in" / "ds-test-123456ab-39", {(8, 4): {"tonemapped": self.rgba(8, 4).tobytes()}}, "123456ab-39")

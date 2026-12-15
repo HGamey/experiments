@@ -587,6 +587,10 @@ def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, ve
                     supersedes=None, expect_tiers=4, mindiff=1.5, make_sheets=True, jobsub=None, run_dir=None):
     effective_run_dir, report_doc = _resolve_manifest_run_dir(replay_dir, run_dir)
     staged = committed_frames(replay_dir)
+    if staged is None and effective_run_dir is not None:
+        run_replay_dir = os.path.join(effective_run_dir, "replay")
+        if os.path.isdir(run_replay_dir) or ((report_doc or {}).get("batch") or {}).get("staged"):
+            staged = committed_frames(run_replay_dir)
     rel_by_path = None
     verified_meta = None
     root, digests = replay_dir, None

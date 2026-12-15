@@ -568,13 +568,15 @@ class ReleaseTests(unittest.TestCase):
             name = f"f0000000040_replay_{key}_32x16.raw"
             (replay / name).write_bytes(np.ascontiguousarray(pixels).tobytes())
             names.append(name)
-        save(replay / "b0_replay.json", {"frame": 40, "files": names, "fence_ok": True})
+        # the layer records how it measured each layer's alpha: white reached 255 on every channel, alpha from ui
+        save(replay / "b0_replay.json", {"frame": 40, "files": names, "fence_ok": True, "ui_matte": {
+            "f0000000040_replay_h_a0_32x16.raw": {"translucent": 64, "white_clipped": 16, "from_ui": 8}}})
         with patch("release_manifest.beauty.qc_frame", side_effect=lambda *args: (True, {"reasons": []}, {})):
             frames, *_ = capture(root, "com.miHoYo.Yuanshen", None, False)
         tier = frames[0]["tiers"]["32x16"]
         self.assertEqual(list(tier), ["tonemapped", "ui", "ui_layer"])
         self.assertEqual((tier["ui_layer"]["format"], tier["ui_layer"]["row_order"]), ("R8G8B8A8_UNORM(37)", "top_first"))
-        self.assertIn("RGB=B", tier["ui_layer"]["encoding"])
+        self.assertIn("premultiplied", tier["ui_layer"]["encoding"])
         row = frames[0]["qc"]["ui_layer"]["32x16"]
         self.assertEqual((row["opaque"], row["opaque_exact"]), (32, 32))
         self.assertEqual((row["translucent"], row["translucent_within"]), (64, 64))
@@ -582,7 +584,41 @@ class ReleaseTests(unittest.TestCase):
         note = ui_layer_note(frames)
         self.assertEqual(note["measured"]["opaque_exact"], 1.0)
         self.assertIn("A = 255 的像素逐字节一样 100%", note["limitation"])
-        self.assertIn("向下取整", note["limitation"])
+        self.assertIn("界面的不透明度", note["limitation"])
+        self.assertNotIn("不可信", note["limitation"])
+        self.assertEqual((row["white_clipped"], row["from_ui"]), (16, 8))
+        self.assertIn("有记录的 64 个半透明像素里，白底三个通道均达到 255 的 16 个（25%），A 由 ui 反推", note["limitation"])
+        self.assertIn("的 8 个（12.500%），这些像素贴回和 ui 比不是独立的检查", note["limitation"])
+        self.assertEqual((note["measured"]["white_clipped"], note["measured"]["from_ui"]), (0.25, 0.125))
+        # a layer that did not record it (an older layer): nothing said about it, rather than guessed from the pixels
+        self.assertNotIn("反推", ui_layer_note([{"qc": {"ui_layer": {"t": {k: v for k, v in row.items()
+                                                                          if k not in ("white_clipped", "from_ui")}}}}])["limitation"])
+        # pixels off by more than 3 (12-15 wave 10: glow clipped on the white redraw, up to 79) are written out as not to
+        # be trusted, not put down to rounding; opaque pixels that differ likewise
+        bad = {**row, "translucent_within": row["translucent"] - 2, "translucent_max_diff": 79, "max_diff": 79}
+        worse = {**bad, "opaque_exact": row["opaque"] - 1}
+        # one bad pixel in two million: counted, never rounded to 0% or 100%
+        big = 2097152
+        rare = {**bad, "pixels": 2 * big, "ui_pixels": 2 * big, "opaque": big, "opaque_exact": big - 1, "translucent": big,
+                "translucent_within": big - 1, "exact": 2 * big - 2, "within_1": 2 * big - 2, "white_clipped": 1, "from_ui": 1}
+        for rows, says in (([row, bad], ["另有 2 个（1.562%）半透明像素差 >3（最大 79）"]),
+                           ([worse], ["A = 255 的像素有 1 个（3.125%）和 ui 不一样", "另有 2 个（3.125%）半透明像素差 >3（最大 79）"]),
+                           ([rare], ["A = 255 的像素逐字节一样 >99.999%", "差 ≤3 的 >99.999%",
+                                     "A = 255 的像素有 1 个（<0.001%）和 ui 不一样", "另有 1 个（<0.001%）半透明像素差 >3（最大 79）",
+                                     "白底三个通道均达到 255 的 1 个（<0.001%）", "反推（ui = RGB + tonemapped ×（255 − A）/ 255）的 1 个（<0.001%）"])):
+            said_note = ui_layer_note([{"qc": {"ui_layer": {f"t{i}": r for i, r in enumerate(rows)}}}])
+            text = said_note["limitation"]
+            for said in says:
+                self.assertIn(said, text)
+            self.assertIn("在这些像素上 ui_layer 贴回不可信。半透明处差在 3 以内的是舍入", text)
+        # the machine-readable summary keeps the counts and does not round the one pixel away either
+        counts, measured = said_note["measured"]["counts"], said_note["measured"]
+        self.assertEqual((counts["recorded_translucent"], counts["white_clipped"], counts["from_ui"]), (big, 1, 1))
+        self.assertEqual((counts["opaque"] - counts["opaque_exact"], counts["translucent"] - counts["translucent_within"]), (1, 1))
+        for share in ("white_clipped", "from_ui"):
+            self.assertTrue(0 < measured[share] < 1e-5)
+        for share in ("opaque_exact", "translucent_within_3"):
+            self.assertTrue(1 - 1e-5 < measured[share] < 1)
         # the preview puts the layer over a checkerboard: the opaque box keeps its colour, the rest shows the board
         shown = np.asarray(pictures(frames[0], {root.name: root})["32x16"]["ui_layer"])
         self.assertEqual(shown[0, 0].tolist(), hud(black, draws)[0, 0].tolist())

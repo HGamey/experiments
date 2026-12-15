@@ -7659,8 +7659,9 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                     def su(self, cmd, timeout=30, **_kw):
                         if "grep -c " in cmd:
                             return "0" if "ls /data/app/pkg/lib/arm64" in cmd else "2"
-                        if "sha256sum " in cmd and "/cap0.rdc" in cmd:
-                            return f"{rdc_sha}  {cmd.split()[-1]}"
+                        if "sha256sum " in cmd and (".rdc" in cmd or "/cap0.rdc" in cmd):
+                            target_tok = cmd.split()[-1].strip("'\"")
+                            return f"{rdc_sha}  {target_tok}"
                         if "stat -c %s" in cmd:
                             return str(len(rdc_bytes))
                         if "find . -type f -exec sha256sum" in cmd:
@@ -8859,7 +8860,13 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                 def kill(self):
                     self.returncode = -9
 
-            for scenario in ("up_timeout_offline", "cap_timeout_with_stdout", "partial_frames_exit5", "rdtool_passes_fails"):
+            for scenario in (
+                "up_timeout_offline",
+                "cap_timeout_with_stdout",
+                "partial_frames_exit5",
+                "rdtool_passes_fails",
+                "staged_bitflip",
+            ):
                 rd_out = root / f"rd_{scenario}"
                 rd_out.mkdir()
                 rd_rm = []
@@ -8916,8 +8923,12 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                             return ""
                         if "grep -c " in cmd:
                             return "0" if "ls /data/app/pkg/lib/arm64" in cmd else "2"
-                        if "sha256sum " in cmd and "/cap0.rdc" in cmd:
-                            return f"{rdc_sha}  {cmd.split()[-1]}"
+                        if "sha256sum " in cmd and (".rdc" in cmd or "/cap0.rdc" in cmd):
+                            target_tok = cmd.split()[-1].strip("'\"")
+                            if scenario == "staged_bitflip" and "/cap0.rdc" in target_tok:
+                                flipped_sha = hashlib.sha256(b"X" + rdc_bytes[1:]).hexdigest()
+                                return f"{flipped_sha}  {target_tok}"
+                            return f"{rdc_sha}  {target_tok}"
                         if "stat -c %s" in cmd:
                             return str(len(rdc_bytes))
                         if "find . -type f -exec sha256sum" in cmd:
@@ -9000,6 +9011,51 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                     self.assertEqual(rd_rm, [], f"--clean deleted originals on cap_exit=5 partial frames: {rd_rm}")
                     self.assertEqual(rep.get("preserved_device_dir"), rd_dir_used)
                     self.assertEqual(cap0.get("preserved_game_path"), game_rdc_path)
+
+                    # Running the emitted rdc_repull_command when adb fails MUST NOT truncate verified cap0.rdc!
+                    repull_cmd = cap0["rdc_repull_command"].replace("<SERIAL>", "TESTSER")
+                    bin_fail = root / "bin_adb_fail"
+                    bin_fail.mkdir()
+                    adb_fail = bin_fail / "adb"
+                    adb_fail.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+                    adb_fail.chmod(0o755)
+                    env_fail = dict(os.environ, PATH=f"{bin_fail}:{os.environ.get('PATH', '')}")
+                    res_fail = subprocess.run(["/bin/sh", "-c", repull_cmd], env=env_fail, capture_output=True, text=True)
+                    self.assertNotEqual(res_fail.returncode, 0)
+                    self.assertEqual((run_dir / "cap0.rdc").read_bytes(), rdc_bytes, "verified cap0.rdc must not be truncated")
+                    self.assertFalse((run_dir / "cap0_repull.rdc").exists())
+                    self.assertEqual(list(run_dir.glob("cap0_repull.rdc.tmp.*")), [])
+
+                    # Running the emitted rdc_repull_command with working adb writes to cap0_repull.rdc with sha256 check,
+                    # leaving cap0.rdc intact, and a second run refuses to overwrite cap0_repull.rdc!
+                    bin_ok = root / "bin_adb_ok"
+                    bin_ok.mkdir()
+                    payload_file = root / "rdc_payload.bin"
+                    payload_file.write_bytes(rdc_bytes)
+                    adb_ok = bin_ok / "adb"
+                    adb_ok.write_text(f"#!/bin/sh\ncat {shlex.quote(str(payload_file))}\n", encoding="utf-8")
+                    adb_ok.chmod(0o755)
+                    env_ok = dict(os.environ, PATH=f"{bin_ok}:{os.environ.get('PATH', '')}")
+                    res_ok = subprocess.run(["/bin/sh", "-c", repull_cmd], env=env_ok, capture_output=True, text=True)
+                    self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+                    self.assertEqual((run_dir / "cap0_repull.rdc").read_bytes(), rdc_bytes)
+                    self.assertEqual((run_dir / "cap0.rdc").read_bytes(), rdc_bytes)
+                    res_dup = subprocess.run(["/bin/sh", "-c", repull_cmd], env=env_fail, capture_output=True, text=True)
+                    self.assertEqual(res_dup.returncode, 2)
+                    self.assertEqual((run_dir / "cap0_repull.rdc").read_bytes(), rdc_bytes)
+                    self.assertEqual((run_dir / "cap0.rdc").read_bytes(), rdc_bytes)
+                elif scenario == "staged_bitflip":
+                    # Device cp flips 1 bit in staged copy (same length) -> MUST reject, preserve game original,
+                    # keep repull pointing at game original, and NEVER run --clean rm!
+                    self.assertEqual(rc_rd, 1)
+                    self.assertTrue(rep["restore"]["ok"])
+                    self.assertIn("staged RDC mismatch", rep.get("error", ""))
+                    self.assertNotIn("phone_path", cap0)
+                    self.assertEqual(cap0.get("source_sha256"), rdc_sha)
+                    self.assertEqual(cap0.get("preserved_rdc"), game_rdc_path)
+                    self.assertIn(game_rdc_path, cap0.get("rdc_repull_command", ""))
+                    self.assertIn(rdc_sha, cap0.get("rdc_repull_command", ""))
+                    self.assertEqual(rd_rm, [], f"--clean deleted game original after staged bitflip: {rd_rm}")
                 else:
                     # rdtool_passes_fails: non-zero exit not masked by tail; rc=1 & originals preserved
                     self.assertEqual(rc_rd, 1)
@@ -9009,6 +9065,84 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                     self.assertEqual(rd_rm, [], f"--clean deleted originals on rdtool passes failure: {rd_rm}")
                     self.assertEqual(rep.get("preserved_device_dir"), rd_dir_used)
                     self.assertEqual(cap0.get("preserved_game_path"), game_rdc_path)
+
+    def test_beauty_batch_run_dir_enforces_staged_report_sha256_verification(self):
+        import beauty_batch
+        import copy
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            job_dir = root / "aa11bb22cc77"
+            run_dir = job_dir / "gi_replay_staged_qc_test"
+            run = capture_run.CaptureRun.open(
+                run_dir=str(run_dir),
+                prefix="gi_replay",
+                script="gi_replay.py",
+                package="com.miHoYo.Yuanshen",
+            )
+            seg_dir = run_dir / "replay" / "b0"
+            seg_dir.mkdir(parents=True)
+            chans = ("t_a0", "l_a0", "g_a3", "g_a1")
+            raw_files = []
+            raw_paths = []
+            seg_evidence = {}
+            for ch in chans:
+                name = f"f0000000041_replay_{ch}_32x16.raw"
+                data = _make_gi_raw(32, 16, 41)
+                p = seg_dir / name
+                p.write_bytes(data)
+                sha = hashlib.sha256(data).hexdigest()
+                raw_files.append(name)
+                raw_paths.append(str(p))
+                seg_evidence[name] = {"bytes": len(data), "sha256": sha}
+            replay_json = json.dumps({
+                "frame": 41, "fence_ok": True, "files": raw_files,
+                "passes": {"gbuf": True, "light": True, "tone": True},
+            }).encode("utf-8")
+            rp = seg_dir / "b0_replay.json"
+            rp.write_bytes(replay_json)
+            run.record_frame(41, segment="b0", replay_path=str(rp), raw_paths=raw_paths)
+            report_doc = {
+                "run_id": run.run_id,
+                "pkg": "com.miHoYo.Yuanshen",
+                "scene": "轮次目录双重核验",
+                "heights": "16",
+                "props": {},
+                "batch": {
+                    "staged": True,
+                    "frames": [{
+                        "label": "b0", "frame": 41, "committed": True, "files": seg_evidence,
+                    }],
+                },
+            }
+            run.finalize(ok=True)
+            report_doc = run.write_report(report_doc)
+            run.close()
+
+            # Baseline: passing run_dir directly to beauty_batch.qc_and_manifest succeeds!
+            qc_ok = root / "qc_ok"
+            beauty_batch.qc_and_manifest(
+                str(run_dir), str(qc_ok), "aa11bb22cc77", "轮次目录双重核验",
+                "ds-staged-qc-ok", "ds-staged-qc", "v1", expect_tiers=1, make_sheets=False,
+            )
+            self.assertTrue((qc_ok / "qc_summary.json").is_file())
+
+            # Tamper ONLY report.json's sha256 for one raw in committed segment b0 (capture_manifest.json & raw untouched):
+            # Passing run_dir directly MUST fail closed just like replay/ and release_manifest!
+            tampered = copy.deepcopy(report_doc)
+            first_raw = raw_files[0]
+            tampered["batch"]["frames"][0]["files"][first_raw]["sha256"] = "0" * 64
+            (run_dir / "report.json").write_text(json.dumps(tampered), encoding="utf-8")
+            with self.assertRaises(ValueError) as ctx_run:
+                beauty_batch.qc_and_manifest(
+                    str(run_dir), str(root / "qc_fail_run"), "aa11bb22cc77", "轮次目录双重核验",
+                    "ds-staged-qc-fail", "ds-staged-qc", "v1", expect_tiers=1, make_sheets=False,
+                )
+            self.assertIn("capture digest mismatch", str(ctx_run.exception).lower())
+            with self.assertRaises(ValueError):
+                beauty_batch.qc_and_manifest(
+                    str(run_dir / "replay"), str(root / "qc_fail_replay"), "aa11bb22cc77", "轮次目录双重核验",
+                    "ds-staged-qc-fail2", "ds-staged-qc", "v1", expect_tiers=1, make_sheets=False,
+                )
 
 
 if __name__ == "__main__":

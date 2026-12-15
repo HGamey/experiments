@@ -28,7 +28,7 @@ from capture_checks import committed_frames  # noqa: E402
 RAW = re.compile(r"f(\d{10})_replay_([tuh])_a0_(\d+)x(\d+)\.raw\Z")
 TRANSLUCENT_MAX = 3   # 验收: 不透明处逐字节一样, 半透明处差不超过 3 (8 位)
 WHY_NOT_EXACT = ("游戏每画一个半透明 draw 都把结果舍入成 8 位再画下一个，单独一层只有一个 8 位的预乘颜色和 α，"
-                 "少了中间每一步的舍入，所以半透明处贴回会差几个色阶；不透明处不用底，逐字节一样")
+                 "少了中间每一步的舍入，所以半透明处贴回会差几个色阶")   # 只解释差在 TRANSLUCENT_MAX 以内的
 
 
 def matte(black, white):
@@ -66,8 +66,16 @@ def summarize(rows):
     total = {k: sum(r[k] for r in rows) for k in ("pixels", "ui_pixels", "opaque", "opaque_exact", "translucent",
                                                    "translucent_within", "exact", "within_1", "premult_over_alpha",
                                                    "no_ui_differs")}
-    frac = lambda n, d: round(n / d, 6) if d else None
+    frac = lambda n, d: n / d if d else None   # 不取整: 大分母下存在的像素也不会变成 0 或 1 (原始计数见 counts)
+    recorded = [r for r in rows if "from_ui" in r]   # 层记下了 A 怎么测的档 (replay.json 的 ui_matte; white_clipped = 白底三个通道均达到 255)
+    measured = {k: sum(r[k] for r in recorded) for k in ("translucent", "white_clipped", "from_ui")}
     return {
+        "counts": {**total, "translucent_max_diff": max((r["translucent_max_diff"] for r in rows), default=0),   # 判断用整数
+                   **({"recorded_translucent": measured["translucent"], "white_clipped": measured["white_clipped"],
+                       "from_ui": measured["from_ui"]} if recorded else {})},
+        "white_clipped": frac(measured["white_clipped"], measured["translucent"]) if recorded else None,
+        "from_ui": frac(measured["from_ui"], measured["translucent"]) if recorded else None,
+        "from_ui_tiers": len(recorded),
         "tiers": len(rows), "ui_pixels": frac(total["ui_pixels"], total["pixels"]),
         "opaque_exact": frac(total["opaque_exact"], total["opaque"]),
         "translucent_share_of_ui": frac(total["translucent"], total["ui_pixels"]),

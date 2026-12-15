@@ -20,13 +20,24 @@ import ui_matte
 
 YH_PACKAGE = "com.hottagames.yh.laohu"
 YH_DEFAULT_ATT_ROLES = {"0": "lit_hdr", "4": "depth"}
+YH_CHANNEL_FORMATS = {
+    "lit_hdr": beauty.CHAN_FMT["lit_hdr"],
+    "depth": beauty.CHAN_FMT["depth"],
+    "tonemapped": beauty.TONE_FMT,
+    "motion_vectors": "R16G16_UNORM(77)",
+}
+UE5_MV_ENCODING = (
+    "UE5 SceneVelocity v_a0 (R16G16_UNORM, top_first): (u,v)=(0,0) is static background sentinel; "
+    "dynamic objects encode zero-velocity at 32768 (0.5*65535), screen-space pixel displacement "
+    "dx=+(u-32768)/65535*2W, dy=-(v-32768)/65535*2H (prev = curr - mv), dynamic mask = (u>0)|(v>0)"
+)
 CHANNEL_ENCODINGS = {
     "normal": "G-buffer g_a0 (R8G8B8A8_UNORM): RGB=world unit normal (N*0.5+0.5, decode N=RGB/255*2-1), A=smoothness (0..255)",
     "material": "G-buffer g_a2 (R8G8B8A8_SRGB): RGB=specular F0 (terrain const 56~0.04 linear) / foliage tint / character lit toon color, A=discrete shading model ID (0=PBR terrain, 2=foliage, 4=character toon, 5=character outline)",
     "albedo": "G-buffer g_a1 (R8G8B8A8_SRGB): RGB=BaseColor/Albedo (sRGB), A=entity/material group tag (0=terrain, 1=foliage, 57..60=character)",
-    "ui_layer": "UI only (R8G8B8A8_UNORM, top_first): B = the UI over transparent black, W = over opaque white; "
-                "RGB=B (UI colour premultiplied by alpha), A=255-(W-B) summed over RGB, divided by 3 rounded down, clamped to 255; "
-                "composite over tonemapped S: out = RGB + round(S*(255-A)/255)",
+    "ui_layer": "UI only (R8G8B8A8_UNORM, top_first): RGB = UI colour premultiplied by alpha (the UI over transparent black), "
+                "A = UI opacity (measured against a redraw over opaque white); composite over tonemapped S: "
+                "out = RGB + round(S*(255-A)/255)",
 }
 
 
@@ -152,7 +163,7 @@ def job_roots(paths):
     return roots
 
 
-def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_id=None, roles=None, top_first=False, samples=None, require_evidence=False):
+def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_id=None, roles=None, top_first=False, samples=None, require_evidence=False, channel_formats=None, explicit_row_order=False):
     job = job_id or root.name
     tiers, paths = {}, {}
     # 原神 tone-check 诊断段在游戏渲染尺寸多画一档, 和游戏的成品 T 比字节 (带 ui 时界面按送显尺寸画, 和送显比);
@@ -191,12 +202,19 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_
         if channel in members:
             raise ValueError(f"{path}: duplicate {tier}/{channel}")
         display_color = channel in ("ui", "ui_layer") or (not beauty_pass and channel == "tonemapped")
-        if beauty_pass and channel in ("ui", "ui_layer"):
+        if channel_formats and channel in channel_formats:
+            fmt = channel_formats[channel]
+        elif beauty_pass and channel in ("ui", "ui_layer"):
             fmt = beauty.TONE_FMT  # Genshin presents the tonemapped RGBA8 UNORM image
         else:
             fmt = "R8G8B8A8_SRGB(43)" if display_color else beauty.CHAN_FMT[channel]
-        if not beauty_pass and channel == "depth" and (samples is None or samples > 1):
+        if not beauty_pass and channel == "depth" and (samples is None or samples > 1) and ", sample 0" not in fmt:
             fmt += ", sample 0"
+        if channel == "motion_vectors":
+            if fmt.startswith("R16G16_UNORM") and not top_first:
+                raise ValueError(f"{path}: R16G16_UNORM motion_vectors requires row_order=top_first")
+            if top_first and not fmt.startswith("R16G16_UNORM"):
+                raise ValueError(f"{path}: top_first motion_vectors requires R16G16_UNORM format, got {fmt!r}")
         members[channel] = {
             "path": f"job:{job}:{source.relative_to(root).as_posix()}",
             "size": [w, h],
@@ -206,8 +224,11 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_
         }
         if beauty_pass and channel in ("normal", "material", "ui_layer"):
             members[channel]["encoding"] = CHANNEL_ENCODINGS[channel]
-        if display_color or top_first:
-            # Top-first offscreen renderers (e.g. UE5) and final presentation passes do not need vertical flip.
+        elif channel == "motion_vectors" and fmt.startswith("R16G16_UNORM"):
+            members[channel]["encoding"] = UE5_MV_ENCODING
+        if (channel in ("ui", "ui_layer")) or (display_color and not explicit_row_order) or top_first:
+            # Top-first offscreen renderers (e.g. UE5) and final presentation passes do not need vertical flip;
+            # an explicit report row_order (e.g. bottom_first) is respected for offscreen tonemapped channels.
             members[channel]["row_order"] = "top_first"
         paths.setdefault(channel, {})[w, h] = source
     sizes = sorted((tuple(next(iter(t.values()))["size"]) for t in tiers.values()), key=lambda s: s[1])
@@ -258,6 +279,11 @@ def beauty_qc(path, replay, paths, heights, burst=False, warmup=False, segment_f
         if (w, h) in paths.get("tonemapped", {}) and (w, h) in paths.get("ui", {}):
             load = lambda c: ui_matte.load(paths[c][w, h], w, h)
             layer[f"{w}x{h}"] = ui_matte.check_tier(load("tonemapped")[::-1], load("ui"), load("ui_layer"))
+            # 层记下的 A 怎么测的 (replay.json 的 ui_matte, 新版层才有): 白底三个通道均达到 255 的 (被夹的上限, 纯白
+            # 半透明界面也算在内)、A 取自 ui 反推的
+            measured = (replay.get("ui_matte") or {}).get(paths["ui_layer"][w, h].name)
+            if measured:
+                layer[f"{w}x{h}"].update(white_clipped=measured["white_clipped"], from_ui=measured["from_ui"])
     out = {
         **stats,
         "keep": keep and not stats["reasons"],
@@ -280,21 +306,47 @@ UI_LAYER_NOTE = "ui_layer（只有界面的一层）："   # 工具生成的那�
 
 
 def ui_layer_note(frames):
-    """有界面层的版本: 这一版的帧贴回实测 (ui_matte.summarize) 和写进 limitations 的一条 (编码、贴回公式、实测、为什么不能逐字节)。"""
+    """有界面层的版本: 这一版的帧贴回实测 (ui_matte.summarize) 和写进 limitations 的一条 (编码、贴回公式、实测)。舍入只解释
+    半透明处差在 ui_matte.TRANSLUCENT_MAX 以内的; 不透明处不一样、半透明处差得更多的单独写出来, 说这些像素上贴回不可信,
+    不归到舍入 (12-15 波 10: 差到 79 的是发光界面在白底上被夹, 写成舍入误导了需求方)。"""
     compared = [f for f in frames if (f.get("qc") or {}).get("ui_layer")]
     rows = [r for f in compared for r in f["qc"]["ui_layer"].values()]
     if not rows:
         return None
     m = ui_matte.summarize(rows)
+    n = m["counts"]
     pct = lambda x: "无" if x is None else f"{x * 100:.3f}%".replace(".000%", "%")
-    text = (f"{UI_LAYER_NOTE}RGBA8，从上往下。RGB = 界面叠在透明黑底上的结果（预乘过 α 的界面颜色），"
-            f"A = 255 −（叠在不透明白底上的结果 − 叠在黑底上的结果），三通道之和除以 3 向下取整，夹到 255；"
-            f"贴回：out = RGB + round(tonemapped ×（255 − A）/ 255)。本版有界面层的 {len(compared)} 帧（{m['tiers']} 档）贴回和 ui 比："
-            f"A = 255 的像素逐字节一样 {pct(m['opaque_exact'])}，半透明像素（占界面 {pct(m['translucent_share_of_ui'])}）"
-            f"差 ≤{ui_matte.TRANSLUCENT_MAX} 的 {pct(m[f'translucent_within_{ui_matte.TRANSLUCENT_MAX}'])}、最大差 {m['translucent_max_diff']}；"
-            f"全画面逐字节一样 {pct(m['exact'])}、差 ≤1 的 {pct(m['within_1'])}、最大差 {m['max_diff']}（8 位）。"
-            f"{ui_matte.WHY_NOT_EXACT}。")
-    return {"frames": len(compared), "measured": m, "limitation": text}
+
+    def share(part, whole):   # 不是正好 0 或全部的, 不显示成 0% 或 100%
+        if not whole:
+            return "无"
+        x = part / whole
+        return ("100%" if part == whole else "0%" if not part else ">99.999%" if x > 0.99999 else "<0.001%" if x < 0.00001
+                else pct(x))
+    text = (f"{UI_LAYER_NOTE}RGBA8，从上往下。RGB = 预乘过 α 的界面颜色（界面叠在透明黑底上的结果），A = 界面的不透明度"
+            f"（和叠在不透明白底上的那次重画对比测得）；贴回：out = RGB + round(tonemapped ×（255 − A）/ 255)。"
+            f"本版有界面层的 {len(compared)} 帧（{m['tiers']} 档）贴回和 ui 比："
+            f"A = 255 的像素逐字节一样 {share(n['opaque_exact'], n['opaque'])}，半透明像素（占界面 {share(n['translucent'], n['ui_pixels'])}）"
+            f"差 ≤{ui_matte.TRANSLUCENT_MAX} 的 {share(n['translucent_within'], n['translucent'])}、最大差 {n['translucent_max_diff']}；"
+            f"全画面逐字节一样 {share(n['exact'], n['pixels'])}、差 ≤1 的 {share(n['within_1'], n['pixels'])}、最大差 {m['max_diff']}（8 位）。")
+    if m["from_ui"] is not None:
+        whole = n["recorded_translucent"]
+        text += (f"有记录的 {whole} 个半透明像素"
+                 + ("" if m["from_ui_tiers"] == m["tiers"] else f"（{m['from_ui_tiers']}/{m['tiers']} 档有记录）")
+                 + f"里，白底三个通道均达到 255 的 {n['white_clipped']} 个（{share(n['white_clipped'], whole)}），"
+                 f"A 由 ui 反推（ui = RGB + tonemapped ×（255 − A）/ 255）的 {n['from_ui']} 个（{share(n['from_ui'], whole)}），"
+                 f"这些像素贴回和 ui 比不是独立的检查。")
+    untrusted = []
+    if n["opaque_exact"] < n["opaque"]:
+        bad = n["opaque"] - n["opaque_exact"]
+        untrusted.append(f"A = 255 的像素有 {bad} 个（{share(bad, n['opaque'])}）和 ui 不一样")
+    if n["translucent_within"] < n["translucent"]:
+        over = n["translucent"] - n["translucent_within"]
+        untrusted.append(f"另有 {over} 个（{share(over, n['translucent'])}）半透明像素差 >{ui_matte.TRANSLUCENT_MAX}"
+                         f"（最大 {n['translucent_max_diff']}）")
+    if untrusted:
+        text += "；".join(untrusted) + "，在这些像素上 ui_layer 贴回不可信。半透明处差在 3 以内的是舍入："
+    return {"frames": len(compared), "measured": m, "limitation": f"{text}{ui_matte.WHY_NOT_EXACT}。"}
 
 
 def with_ui_layer_note(limitations, note):
@@ -313,7 +365,7 @@ def burst_times(base, captured, count, *, csv_path=None):
         raise ValueError(str(exc)) from exc
 
 
-def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst, scene, times, first, job_id=None, roles=None, top_first=False, samples=None, require_evidence=False):
+def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst, scene, times, first, job_id=None, roles=None, top_first=False, samples=None, require_evidence=False, channel_formats=None, explicit_row_order=False):
     """One replay record: inventory (sizes and digests) and, for beauty, the per-frame QC decision."""
     job, number = job_id or root.name, replay["frame"]
     if replay.get("fence_ok") is not True:
@@ -330,6 +382,7 @@ def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst
     tiers, paths = inventory(
         root, path, replay, channels, heights, is_beauty, evidence if isinstance(evidence, dict) else None,
         job_id=job, roles=roles, top_first=top_first, samples=samples, require_evidence=require_evidence,
+        channel_formats=channel_formats, explicit_row_order=explicit_row_order,
     )
     segment = path.name.removesuffix("_replay.json") if path.name.endswith("_replay.json") else path.parent.name
     frame = {"job": job, "frame": number, "scene": scene, "segment": segment, "tiers": tiers}
@@ -554,7 +607,9 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None,
     render = None
     roles = None
     top_first = False
+    explicit_row_order = False
     samples = None
+    channel_formats = None
     if is_beauty:
         if not beauty.HAVE_NP:
             raise ValueError("beauty QC requires NumPy and Pillow")
@@ -562,6 +617,11 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None,
         channels = beauty_channels(report["props"])   # 层按 framedump_beauty_read 读回的通道
     burst = is_beauty and isinstance(report.get("burst"), dict)   # 原神连拍: 每帧的文件和 sha 在 burst_manifest.json
     if not is_beauty:
+        if package == YH_PACKAGE:
+            if report.get("error"):
+                raise ValueError(f"{report_file}: refusing to publish failed capture: {report['error']}")
+            if (report.get("burst") and report.get("restored") is not True) or report.get("restored") is False:
+                raise ValueError(f"{report_file}: refusing to publish capture without restored=true")
         heights = [int(h) for h in (report.get("height_tiers") or report["heights"])]
         if isinstance(report.get("attachment_roles"), dict):
             roles = {str(k): v for k, v in report["attachment_roles"].items()}
@@ -576,14 +636,38 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None,
                 for c, k in [("tonemapped", "tone"), ("ui", "ui"), ("lit_hdr", "hdr"), ("depth", "depth")]
                 if k in report.get("channels", ["hdr", "depth"])
             ]
-        top_first = report.get("row_order") == "top_first" or package == YH_PACKAGE
+        raw_row_order = report.get("row_order")
+        if raw_row_order is None:
+            top_first = (package == YH_PACKAGE)
+            explicit_row_order = False
+        elif raw_row_order in ("top_first", "bottom_first"):
+            top_first = (raw_row_order == "top_first")
+            explicit_row_order = True
+        else:
+            raise ValueError(f"{report_file}: unsupported row_order {raw_row_order!r}")
         samples = report.get("samples", 1 if package == YH_PACKAGE else None)
+        if package == YH_PACKAGE or "channel_formats" in report:
+            raw_cf = report.get("channel_formats")
+            if raw_cf is not None and (not isinstance(raw_cf, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in raw_cf.items())):
+                raise ValueError(f"{report_file}: channel_formats must be a string-to-string mapping")
+            channel_formats = dict(YH_CHANNEL_FORMATS) if package == YH_PACKAGE else {}
+            if raw_cf:
+                channel_formats.update(raw_cf)
+            for ch in channels:
+                fmt = channel_formats.get(ch)
+                if fmt is not None:
+                    expected = read_frame.FORMATS.get(ch)
+                    if expected and not fmt.startswith(expected):
+                        raise ValueError(f"{report_file}: unsupported format {fmt!r} for channel {ch}")
         render = {
             "signature": report.get("pass_signature") or report["sig"],
             "samples": samples if samples is not None else report.get("samples", 1),
         }
         if report.get("source_size"):
             render["source_size"] = report["source_size"]
+        chain = report.get("chain")
+        if isinstance(chain, dict) and any(chain.values()):
+            render["chain"] = {k: str(v) for k, v in chain.items() if v}
     if burst:
         if verified_run is not None:
             if "burst/burst_manifest.json" not in verified_run["files"]:
@@ -708,7 +792,7 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None,
         if not records or len(set(ids)) != len(ids) or (captured and set(ids) != set(reported)):
             raise ValueError(f"{base}: replay records missing, duplicated or inconsistent with report")
     work = [
-        (root, path, replay, reported.get(replay["frame"], {}), channels, heights, is_beauty, burst, scene, times, first, job, roles, top_first, samples, require_evidence)
+        (root, path, replay, reported.get(replay["frame"], {}), channels, heights, is_beauty, burst, scene, times, first, job, roles, top_first, samples, require_evidence, channel_formats, explicit_row_order)
         for replay, path in records
     ]
     if workers > 1:   # 长连拍上千帧: 逐帧核对 sha 和 QC 分到多个进程, 结果按帧号顺序
@@ -754,7 +838,8 @@ def near_duplicates(frames, roots, threshold):
         w, h = art["size"]
         raw = (roots[job] / rel).read_bytes()
         if ch == "tonemapped":
-            rgb = np.frombuffer(raw, np.uint8).reshape(h, w, 4)
+            arr = np.frombuffer(raw, np.uint8).reshape(h, w, 4)
+            rgb = arr if art.get("row_order") == "top_first" else arr[::-1]
         else:
             lit = beauty.decode_lit(raw, w, h)
             rgb = beauty.tonemap_png(lit[::-1] if art.get("row_order") == "top_first" else lit)
