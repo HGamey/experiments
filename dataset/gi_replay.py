@@ -1054,6 +1054,14 @@ def ui_present_check(dev, seg, raws, frame):
             "diff_bytes": int(diff.group(1)) if diff else None, "bytes": session["w"] * session["h"] * 4}
 
 
+def segment_previous(record):
+    """--segment-pairs: 一段收的那一帧的前一帧帧号; 段里只有一帧、最后两帧不连续或是诊断段时 None (这一段不成对)。"""
+    segment = record.get("segment") or [record["frame"]]
+    if "tone_check" in record or len(segment) < 2 or int(segment[-2]) != int(segment[-1]) - 1:
+        return None
+    return segment[-2]
+
+
 def segment_frame(names):
     """一段收尾后的文件名 → (收的帧号, 它的重画清单名, 它的 raw, 这一段的各帧); 没出文件返回 None。
     批量每段一帧时清单是 replay.json。--segment-frames N 时这一段是 N 帧的连拍, 清单是 f<帧>.replay.json, 只收最后一帧:
@@ -1103,7 +1111,8 @@ def run_batch(a, dev, out, base, step, rec):
     rng = random.Random(a.nav_seed) if a.nav_seed else None
     bat = {"planned": a.batch, "gap_s": a.batch_gap, "scene": a.scene, "n": a.n,
            "nav": (f"roam{'-far' if a.roam_far else ''}(seed={a.nav_seed})" if a.roam else f"varied(seed={a.nav_seed})") if rng else "cam_turn(0.10)+short_run",
-           "frames": [], "roam": {"legs": 0, "run_s": 0.0, "jumps": 0, "drops": 0, "swims": 0}, "revives": 0}
+           "frames": [], "roam": {"legs": 0, "run_s": 0.0, "jumps": 0, "drops": 0, "swims": 0}, "revives": 0,
+           **({"segment_pairs": True} if a.segment_pairs else {})}
     far = {} if a.roam_far else None   # --roam-far: 段间走动在一局里保持大致朝向
     rec["batch"] = bat
     try:
@@ -1251,7 +1260,9 @@ def run_batch(a, dev, out, base, step, rec):
         # 每段连拍时前面的帧只给本档攒时域历史, 不拉回 (帧号记在 report 的 segment 里); --segment-pairs 拉回紧挨着的前一帧,
         # 清单 <段>_prev_replay.json, 发布时标成这一帧的前一帧 (使用方拿这一帧的运动矢量对这一对)。诊断段不拉
         record = next(r for r in bat["frames"] if r["label"] == label)
-        previous = record["segment"][-2] if a.segment_pairs and "tone_check" not in record else None
+        previous = segment_previous(record) if a.segment_pairs else None
+        if a.segment_pairs:   # 发布按这里核对: 这一段该有哪一帧前一帧, 它是不是段首 (段首读游戏原生的上一帧)
+            record.update(previous=previous, previous_is_segment_first=previous is not None and previous == record["segment"][0])
         pull_replay_segment(serial, seg, frame, sdir_out, present=bool(checked), manifest=manifest, previous=previous)
         names = [(manifest, "replay.json"), ("summary.json", "summary.json"), ("index.csv", "index.csv")]
         if previous:
@@ -1463,8 +1474,9 @@ def main():
         if a.burst:
             props["debug.knobs.framedump_replay_burst"] = str(a.burst)
             props["debug.knobs.framedump_beauty_read"] = a.burst_read
-        elif a.ui:
-            props["debug.knobs.framedump_beauty_read"] = "albedo,depth,light,tone,mv,ui" + (",uimatte" if a.ui_layer else "")
+        elif a.ui or a.segment_pairs:   # 成对要运动矢量: 明写 mv, 这一帧没抓到运动矢量 pass 层就算失败
+            props["debug.knobs.framedump_beauty_read"] = ("albedo,depth,light,tone,mv" + (",ui" if a.ui else "")
+                                                          + (",uimatte" if a.ui_layer else ""))
         else:
             props["debug.knobs.framedump_replay"] = a.sig
         if a.segment_frames > 1:   # 层的连拍在每段里按 N 帧走; 诊断段要和送显比界面时每帧读回送显

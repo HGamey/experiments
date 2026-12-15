@@ -62,6 +62,13 @@ class BatchFrameMeansTests(unittest.TestCase):
 
 
 class SegmentFrameTests(unittest.TestCase):
+    def test_segment_previous_is_the_frame_right_before_or_none(self):
+        from gi_replay import segment_previous
+        self.assertEqual(segment_previous({"frame": "0000000051", "segment": ["0000000049", "0000000050", "0000000051"]}), "0000000050")
+        self.assertIsNone(segment_previous({"frame": "0000000041"}))   # the segment came back with one frame only
+        self.assertIsNone(segment_previous({"frame": "0000000051", "segment": ["0000000048", "0000000051"]}))
+        self.assertIsNone(segment_previous({"frame": "0000000041", "segment": ["0000000040", "0000000041"], "tone_check": True}))
+
     def test_single_frame_segment(self):
         names = ["session.json", "f0000000040_replay_t_a0_32x16.raw", "f0000000040.raw", "replay.json", "summary.json",
                  "index.csv"]

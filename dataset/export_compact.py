@@ -66,7 +66,7 @@ hud    = layer[..., :3] + (rgb[..., :3] * (255 - layer[..., 3:]) + 127) // 255  
 """
 CAMERA_LINE = "若采集层支持，每帧 `frame.json` 另带"
 PREVIOUS_FRAMES = """
-带 `previous_of: N` 的帧是同一段里帧 N 的前一次呈现（连续两帧），帧 N 的 `frame.json` 记 `previous`。用帧 N 的 motion_vectors 可以把它对到前一帧：像素 (x, y) 在前一帧的位置是 (x − R, y − G)。前一帧是段里的第一帧，画质不按单独样本的标准（`qc.native_history`），只用来和帧 N 成对。
+带 `previous_of: N` 的帧是同一段里帧 N 的前一次呈现（连续两帧），帧 N 的 `frame.json` 记 `previous`。用帧 N 的 motion_vectors 可以把它对到前一帧：像素 (x, y) 在前一帧的位置是 (x − R, y − G)。前一帧只用来和帧 N 成对，不当单独的样本；它是段首时画质不按单独样本的标准（`qc.native_history`）。
 """
 README = """\
 # 原神多分辨率帧（无损转换版）
