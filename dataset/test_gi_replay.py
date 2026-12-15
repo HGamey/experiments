@@ -184,7 +184,8 @@ class BurstClimbTests(unittest.TestCase):
 
         with patch.object(gi_replay, "Mover") as mock_mover, \
                 patch.object(gi_replay.subprocess, "run", side_effect=fake_run):
-            mock_mover.return_value.__enter__.return_value = None
+            mock_mover.return_value.error = None
+            mock_mover.return_value.__enter__.return_value = mock_mover.return_value
             mock_mover.return_value.__exit__.return_value = False
             gi_replay.burst_climb(a, None, bur, stop, "burst", "/tmp")
         return bur, cmds
@@ -256,7 +257,8 @@ class BurstClimbTests(unittest.TestCase):
         stop1 = threading.Event()
         with patch.object(gi_replay, "Mover") as mock_mover, \
                 patch.object(gi_replay.subprocess, "run", side_effect=run_nonzero):
-            mock_mover.return_value.__enter__.return_value = None
+            mock_mover.return_value.error = None
+            mock_mover.return_value.__enter__.return_value = mock_mover.return_value
             mock_mover.return_value.__exit__.return_value = False
             stop1.wait = lambda _s: False
             gi_replay.burst_climb(make_args(), None, bur1, stop1, "burst", "/tmp")
@@ -318,7 +320,8 @@ class BurstClimbTests(unittest.TestCase):
                 patch.object(gi_replay, "pull_bytes", return_value=json.dumps({"captured": 2, "err": ""}).encode()), \
                 patch.object(gi_replay.subprocess, "run", side_effect=run_timeout_on_sweep), \
                 patch.object(gi_replay.threading, "Event", FastEvent):
-            mock_mover.return_value.__enter__.return_value = None
+            mock_mover.return_value.error = None
+            mock_mover.return_value.__enter__.return_value = mock_mover.return_value
             mock_mover.return_value.__exit__.return_value = False
             rc = gi_replay.run_burst(a, FakeDev(), "/tmp", "/data/data/pkg/files/i3dump", steps.append, rec)
 
@@ -328,6 +331,102 @@ class BurstClimbTests(unittest.TestCase):
         self.assertEqual(rec["burst"]["climb"]["sweeps"], 0)
         self.assertNotIn("seg", rec["burst"])
         self.assertTrue(any("framedump_stop" in c for c in shell_calls), shell_calls)
+
+    def test_burst_climb_real_mover_move_failure_and_timeout_release_up_and_fail_closed(self):
+        import json
+        import subprocess
+        import threading
+        import types
+
+        def run_case(fail_mode, mid_burst):
+            adb_cmds = []
+            shell_calls = []
+            go_seen = threading.Event()
+            move_failed = threading.Event()
+
+            class FakeDev:
+                def shell(self, cmd):
+                    shell_calls.append(cmd)
+                    if "framedump_go" in cmd:
+                        go_seen.set()
+                    return "12345" if cmd.startswith("pidof ") else ""
+
+            def fake_run(cmd, **kw):
+                sh_cmd = cmd[-1]
+                adb_cmds.append(sh_cmd)
+                if "input motionevent MOVE" in sh_cmd:
+                    if mid_burst:
+                        go_seen.wait(2.0)
+                    move_failed.set()
+                    if fail_mode == "nonzero":
+                        return subprocess.CompletedProcess(cmd, 1)
+                    raise subprocess.TimeoutExpired(cmd, 60.0)
+                return subprocess.CompletedProcess(cmd, 0)
+
+            sample_calls = {"n": 0}
+
+            def fake_sample(_dev, _seg, _pid):
+                sample_calls["n"] += 1
+                if sample_calls["n"] == 1:
+                    return {"files": 0, "data_free": 10_000_000_000, "done": []}
+                if mid_burst and sample_calls["n"] == 2:
+                    self.assertTrue(move_failed.wait(2.0), "MOVE failure did not trigger")
+                    for _ in range(50):
+                        if rec.get("burst", {}).get("input_error"):
+                            break
+                        gi_replay.time.sleep(0.005)
+                    return {"files": 5, "data_free": 9_900_000_000, "battery_c": 32.0, "done": []}
+                done = ["summary.json"] if any("framedump_stop" in c for c in shell_calls) or sample_calls["n"] >= 3 else []
+                return {"files": 5, "data_free": 9_900_000_000, "battery_c": 32.0, "done": done}
+
+            a = types.SimpleNamespace(
+                serial="TESTSERIAL",
+                pkg="com.miHoYo.Yuanshen",
+                burst=5,
+                heights="540",
+                burst_read="tone,depth,mv",
+                burst_pan=0.20,
+                burst_pitch=0.18,
+                burst_pan_s=1.0,
+                burst_pan_lead=0.0 if mid_burst else 0.5,
+                nav_seed=0,
+                roam_far=False,
+                burst_at=0,
+                revive=False,
+                max_battery_c=40.0,
+                burst_pre_run=0,
+                burst_pre_angle=180,
+                burst_roam=False,
+                burst_combat=False,
+                burst_climb=True,
+                nav_run_prob=0.4,
+            )
+            rec = {}
+            steps = []
+            # Keep real Mover (do NOT mock Mover); only mock subprocess.run and device queries
+            with patch.object(gi_replay.ab, "batt_temp_c", return_value=32.0), \
+                    patch.object(gi_replay, "burst_sample", side_effect=fake_sample), \
+                    patch.object(gi_replay, "pull_bytes", return_value=json.dumps({"captured": 5, "err": ""}).encode()), \
+                    patch.object(subprocess, "run", side_effect=fake_run):
+                rc = gi_replay.run_burst(a, FakeDev(), "/tmp", "/data/data/pkg/files/i3dump", steps.append, rec)
+            return rc, rec, adb_cmds, shell_calls
+
+        for mode, err_sub in (("nonzero", "退出码 1"), ("timeout", "TimeoutExpired")):
+            for mid_burst in (False, True):
+                rc, rec, adb_cmds, shell_calls = run_case(mode, mid_burst)
+                self.assertEqual(rc, 1, (mode, mid_burst, rec))
+                self.assertIn("input_error", rec["burst"], (mode, mid_burst, rec))
+                self.assertIn("input motionevent MOVE", rec["burst"]["input_error"], (mode, mid_burst, rec))
+                self.assertIn(err_sub, rec["burst"]["input_error"], (mode, mid_burst, rec))
+                self.assertNotIn("seg", rec["burst"], (mode, mid_burst, rec))
+                self.assertEqual(rec["burst"]["climb"]["climb_up_s"], 0.0, (mode, mid_burst, rec))
+                down_idx = next((i for i, c in enumerate(adb_cmds) if c.startswith("input motionevent DOWN ")), None)
+                up_idx = next((i for i, c in enumerate(adb_cmds) if c.startswith("input motionevent UP ")), None)
+                self.assertIsNotNone(down_idx, (mode, mid_burst, adb_cmds))
+                self.assertIsNotNone(up_idx, (mode, mid_burst, adb_cmds))
+                self.assertGreater(up_idx, down_idx, (mode, mid_burst, adb_cmds))
+                if mid_burst:
+                    self.assertTrue(any("framedump_stop" in c for c in shell_calls), (mode, shell_calls))
 
     def test_burst_climb_cli_validation_and_help(self):
         import os

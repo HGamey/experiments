@@ -58,15 +58,32 @@ def pull_bytes(serial, path, timeout=300):
 class Mover:
     """后台按运动类型给输入, stop() 结束并松手。
     size: 当前逻辑横屏尺寸 (宽, 高)。input 注入用的是 wm size 覆盖后的逻辑坐标, 不传就按物理 2688x1216 算。"""
-    def __init__(self, serial, motion, size=None, angle=0.0):
+    def __init__(self, serial, motion, size=None, angle=0.0, on_error=None):
         self.serial, self.motion, self.stop_ev = serial, motion, threading.Event()
         self.w, self.h = size or (W, H)
         self.angle = math.radians(angle)   # run 的摇杆方向: 0 正前, 180 正后, 90 向右
+        self.on_error = on_error
+        self.error = None
         self.t = threading.Thread(target=self.run, daemon=True)
 
+    def _fail(self, msg):
+        if self.error is None:
+            self.error = msg
+        self.stop_ev.set()
+        if self.on_error:
+            self.on_error(msg)
+
     def sh(self, cmd):
-        subprocess.run(["adb", "-s", self.serial, "shell", cmd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       timeout=60, pass_fds=lock_fds())
+        try:
+            res = subprocess.run(["adb", "-s", self.serial, "shell", cmd], stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, timeout=60, pass_fds=lock_fds())
+        except (subprocess.SubprocessError, OSError) as exc:
+            self._fail(f"adb `{cmd}` 异常: {type(exc).__name__}: {exc}")
+            return False
+        if res.returncode != 0:
+            self._fail(f"adb `{cmd}` 退出码 {res.returncode}")
+            return False
+        return True
 
     def run(self):
         """run: 只按住摇杆往前跑, 每 3 秒在正前、左前 30°、右前 30° 之间换方向 (别一直顶着墙);
@@ -76,24 +93,36 @@ class Mover:
         x0, y0 = int(STICK[0] * W_), int(STICK[1] * H_)
         cy, cx = int(sum(CAM_Y) / 2 * H_), int(sum(CAM_X) / 2 * W_)
         r = int(0.13 * H_)
-        if self.motion == "run":
-            self.sh(f"input motionevent DOWN {x0} {y0}")
-            k = 0
+        try:
+            if self.motion == "run":
+                pressed = False
+                try:
+                    if not self.sh(f"input motionevent DOWN {x0} {y0}"):
+                        return
+                    pressed = True
+                    k = 0
+                    while not self.stop_ev.is_set():
+                        ang = self.angle + (0.0, -0.52, 0.0, 0.52)[k % 4]   # 弧度, 0 = 正前
+                        if not self.sh(f"input motionevent MOVE {x0 + int(r * math.sin(ang))} {y0 - int(r * math.cos(ang))}"):
+                            return
+                        k += 1
+                        self.stop_ev.wait(3)
+                finally:
+                    if pressed:
+                        self.sh(f"input motionevent UP {x0} {y0 - r}")
+                return
+            side = 1
             while not self.stop_ev.is_set():
-                ang = self.angle + (0.0, -0.52, 0.0, 0.52)[k % 4]   # 弧度, 0 = 正前
-                self.sh(f"input motionevent MOVE {x0 + int(r * math.sin(ang))} {y0 - int(r * math.cos(ang))}")
-                k += 1
-                self.stop_ev.wait(3)
-            self.sh(f"input motionevent UP {x0} {y0 - r}")
-            return
-        side = 1
-        while not self.stop_ev.is_set():
-            if self.motion == "turn":
-                self.sh(f"input swipe {cx} {cy} {cx + side * int(0.10 * W_)} {cy} 900")
-                side = -side
-            else:   # static: 不点游戏 30 帧左右; 点空白处 (摇杆和按键之外) 保持 60 帧
-                self.sh(f"input tap {int(0.55 * W_)} {int(0.25 * H_)}")
-                self.stop_ev.wait(2)
+                if self.motion == "turn":
+                    if not self.sh(f"input swipe {cx} {cy} {cx + side * int(0.10 * W_)} {cy} 900"):
+                        return
+                    side = -side
+                else:   # static: 不点游戏 30 帧左右; 点空白处 (摇杆和按键之外) 保持 60 帧
+                    if not self.sh(f"input tap {int(0.55 * W_)} {int(0.25 * H_)}"):
+                        return
+                    self.stop_ev.wait(2)
+        except Exception as exc:
+            self._fail(f"Mover 异常: {type(exc).__name__}: {exc}")
 
     def __enter__(self):
         self.t.start()
@@ -102,6 +131,8 @@ class Mover:
     def __exit__(self, *a):
         self.stop_ev.set()
         self.t.join(timeout=60)
+        if self.t.is_alive():
+            self._fail("Mover 线程停止超时")
 
 
 def main():

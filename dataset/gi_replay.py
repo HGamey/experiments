@@ -784,6 +784,16 @@ def burst_climb(a, dev, bur, stop, label, out):
         clb["sweeps"] += 1
         return True
 
+    def climb_move(seconds, angle):
+        mv = Mover(a.serial, "run", LAND, angle, on_error=record_error)
+        with mv:
+            stop.wait(seconds)
+        if getattr(mv, "error", None) or bur.get("input_error"):
+            record_error(getattr(mv, "error", None) or bur["input_error"])
+            return False
+        clb["climb_up_s"] = round(clb["climb_up_s"] + seconds, 1)
+        return True
+
     yaw_dir = 1
     try:
         while not stop.is_set():
@@ -791,10 +801,7 @@ def burst_climb(a, dev, bur, stop, label, out):
             # 1. 向上/斜上攀爬产生真实垂直位移 (+Y)
             up_s = rng.uniform(1.5, 2.0) if clb["cycles"] % 2 == 1 else rng.uniform(1.1, 1.5)
             ang = rng.uniform(-16.0, 16.0)
-            with Mover(a.serial, "run", LAND, ang):
-                stop.wait(up_s)
-            clb["climb_up_s"] = round(clb["climb_up_s"] + up_s, 1)
-            if stop.is_set():
+            if not climb_move(up_s, ang) or stop.is_set():
                 return
             # 奇数轮补一次攀爬跳跃，放大垂直瞬时位移
             if clb["cycles"] % 2 == 1:
@@ -811,10 +818,7 @@ def burst_climb(a, dev, bur, stop, label, out):
             if clb["cycles"] % 2 == 1:
                 diag_s = rng.uniform(1.2, 1.6)
                 diag_ang = yaw_dir * rng.uniform(15.0, 28.0)
-                with Mover(a.serial, "run", LAND, diag_ang):
-                    stop.wait(diag_s)
-                clb["climb_up_s"] = round(clb["climb_up_s"] + diag_s, 1)
-                if stop.is_set():
+                if not climb_move(diag_s, diag_ang) or stop.is_set():
                     return
                 if not sweep(-yaw_dir, 1):
                     return
@@ -830,9 +834,8 @@ def burst_climb(a, dev, bur, stop, label, out):
                 stop.wait(0.55)
                 if stop.is_set():
                     return
-                with Mover(a.serial, "run", LAND, 0.0):   # 向前重新贴墙起爬
-                    stop.wait(1.2)
-                clb["climb_up_s"] = round(clb["climb_up_s"] + 1.2, 1)
+                if not climb_move(1.2, 0.0):   # 向前重新贴墙起爬
+                    return
             yaw_dir = -yaw_dir
     except Exception as exc:
         record_error(f"burst_climb 异常: {type(exc).__name__}: {exc}")
