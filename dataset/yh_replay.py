@@ -667,9 +667,9 @@ def capture(args, out):
             existing_seg_nums = [
                 int(m.group(1))
                 for p in out.iterdir()
-                if p.is_dir() and (m := re.fullmatch(r"seg_(\d+)", p.name))
+                if (m := re.fullmatch(r"seg_(\d+)", p.name))
             ]
-            seg_base_idx = max(existing_seg_nums, default=0)
+            seg_base_idx = max(prior_frame_count, max(existing_seg_nums, default=0))
             for i in range(args.frames):
                 if i > 0:
                     if args.walk:

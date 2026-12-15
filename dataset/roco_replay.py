@@ -8,6 +8,7 @@ import math
 import mmap
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import signal
@@ -573,6 +574,13 @@ def capture(args, out):
             if not in_world:
                 raise RuntimeError("failed to confirm 3D scene entry (last_frame_draws never reached 120); saved ingame.png for diagnostics")
 
+        existing_seg_nums = [
+            int(m.group(1))
+            for p in out.iterdir()
+            if (m := re.fullmatch(r"seg_(\d+)", p.name))
+        ]
+        seg_base_idx = max(prior_frames, max(existing_seg_nums, default=0))
+
         for i in range(args.frames):
             if i > 0:
                 if args.walk:
@@ -597,7 +605,7 @@ def capture(args, out):
             if shell("pidof " + PACKAGE) != pid:
                 raise RuntimeError("game exited before capture segment")
 
-            segment = f"seg_{prior_frames + i + 1}"
+            segment = f"seg_{seg_base_idx + i + 1}"
             dev_label = run.device_segment_label(segment)
             local = run.reserve_segment_dir(segment)
             acquired_files = set()

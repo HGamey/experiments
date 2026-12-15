@@ -384,6 +384,33 @@ def _commit_staged_files(stage, dest):
     return committed
 
 
+def _commit_segment_dir(stage, sdir_out, run, label):
+    """Commit staged files into sdir_out; on resume, if an untracked file (e.g. preserved after salvage EIO)
+    collides in sdir_out, allocate an isolated segment directory instead of overwriting or failing."""
+    names = sorted(os.listdir(stage))
+    colliding = [
+        n for n in names
+        if os.path.exists(os.path.join(sdir_out, n)) or os.path.islink(os.path.join(sdir_out, n))
+    ]
+    if not colliding:
+        return sdir_out, _commit_staged_files(stage, sdir_out)
+    if run is not None and run.resumed_count > 0:
+        sdir_rel = os.path.relpath(os.path.realpath(sdir_out), str(run.run_dir)).replace(os.sep, "/")
+        if not sdir_rel.startswith("..") and not any(f"{sdir_rel}/{n}" in run.files for n in colliding):
+            alt_base = f"replay_r{run.resumed_count}_{label}"
+            alt_name = alt_base
+            idx = 2
+            while (
+                os.path.exists(os.path.join(str(run.run_dir), alt_name))
+                or os.path.islink(os.path.join(str(run.run_dir), alt_name))
+            ):
+                alt_name = f"{alt_base}_{idx}"
+                idx += 1
+            alt_dir = str(run.reserve_segment_dir(alt_name))
+            return alt_dir, _commit_staged_files(stage, alt_dir)
+    return sdir_out, _commit_staged_files(stage, sdir_out)
+
+
 def run_sessions(a, dev, out, base, step, rec, *, run=None):
     """单帧/会话 × N (已验证路径): 每次 force-stop 游戏 → 冷启动进世界 → 采前导航(变机位) → 开一段抓 1 帧 →
     拉回 → force-stop(丢弃该段状态, 规避多段 stall)。所有帧落 out/replay/。防发热靠单帧 + 会话间冷启动留白。"""
@@ -402,6 +429,14 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
         os.makedirs(sdir_out, exist_ok=True)
     captured = []
     prior_offset = len(run.frames) if run is not None else 0
+    if os.path.isdir(sdir_out):
+        existing_s = [
+            int(m.group(1))
+            for fn in os.listdir(sdir_out)
+            if (m := re.match(r"^s(\d+)_", fn))
+        ]
+        if existing_s:
+            prior_offset = max(prior_offset, max(existing_s) + 1)
     if run is not None and run.resumed_count > 0 and os.path.isfile(os.path.join(out, "report.json")):
         try:
             with open(os.path.join(out, "report.json"), encoding="utf-8") as _pf:
@@ -520,8 +555,8 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
                 raise
             kept_rj_stage = os.path.join(stage, f"{label}_replay.json")
             os.replace(rj, kept_rj_stage)
-            committed_paths = _commit_staged_files(stage, sdir_out)
-            kept_rj = os.path.join(sdir_out, f"{label}_replay.json")
+            seg_out_dir, committed_paths = _commit_segment_dir(stage, sdir_out, run, label)
+            kept_rj = os.path.join(seg_out_dir, f"{label}_replay.json")
             if run is not None:
                 for cp in committed_paths:
                     run.track_attempt_file(cp)
@@ -529,7 +564,7 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
                     rep_frame,
                     segment=label,
                     replay_path=kept_rj,
-                    raw_paths=[os.path.join(sdir_out, name) for name in listed_raws],
+                    raw_paths=[os.path.join(seg_out_dir, name) for name in listed_raws],
                     diagnostic=bool((rep_doc.get("passes") or {}).get("tone_check")),
                 )
                 run.write_manifest(status="in_progress")
@@ -1265,6 +1300,12 @@ def run_human_play(a, dev, out, base, step, rec, cancelled, *, run=None):
     play.update(handoff_at=time.time(), frames=[], captured=0)
     step("已进世界，现在可以操作。计时开始，结束或取消时会关闭游戏。")
     seen = set()
+    existing_play = [
+        int(m.group(1))
+        for fn in os.listdir(directory)
+        if (m := re.fullmatch(r"play(\d+)", fn))
+    ] if os.path.isdir(directory) else []
+    slot_offset = max(len(run.frames) if run is not None else 0, max(existing_play, default=0))
     slot = 1
     while not cancelled.is_set():
         due = start + slot * a.interval
@@ -1278,7 +1319,7 @@ def run_human_play(a, dev, out, base, step, rec, cancelled, *, run=None):
         if latest > slot:
             step(f"上次采集占用 {latest - slot} 个采集时点，跳过这些时点")
         slot = latest
-        label = f"play{slot:04d}"
+        label = f"play{slot_offset + slot:04d}"
         item = {"label": label, "scheduled_s": round(slot * a.interval, 3), "checked_at": time.time(),
                 "battery_c": None}
         play["frames"].append(item)
@@ -1406,9 +1447,19 @@ def run_batch(a, dev, out, base, step, rec, *, run=None):
     bat["missed"] = []
     captured = []
     prior_offset = len(run.frames) if run is not None else 0
+    replay_dir_existing = os.path.join(out, "replay")
+    if os.path.isdir(replay_dir_existing):
+        existing_b = [
+            int(m.group(1))
+            for fn in os.listdir(replay_dir_existing)
+            if (m := re.match(r"^b(\d+)_", fn))
+        ]
+        if existing_b:
+            prior_offset = max(prior_offset, max(existing_b) + 1)
     if run is not None and run.resumed_count > 0 and os.path.isfile(os.path.join(out, "report.json")):
         try:
-            prev_bat = json.load(open(os.path.join(out, "report.json"))).get("batch") or {}
+            with open(os.path.join(out, "report.json"), encoding="utf-8") as _pf:
+                prev_bat = json.load(_pf).get("batch") or {}
             if isinstance(prev_bat.get("frames"), list):
                 bat["frames"] = list(prev_bat["frames"])
         except (OSError, ValueError):
@@ -1558,6 +1609,7 @@ def run_batch(a, dev, out, base, step, rec, *, run=None):
     else:
         sdir_out = os.path.join(out, "replay")
         os.makedirs(sdir_out, exist_ok=True)
+    seg_dir_by_label = {}
     for label, dev_label, frame, manifest in captured:
         if run is not None and run.has_frame(int(frame)):
             run.fail_device_segment(label, f"duplicate frame {frame}")
@@ -1597,17 +1649,18 @@ def run_batch(a, dev, out, base, step, rec, *, run=None):
                 if run is not None:
                     run.fail_device_segment(label, str(exc))
                 raise
-            committed_paths = _commit_staged_files(stage, sdir_out)
+            seg_out_dir, committed_paths = _commit_segment_dir(stage, sdir_out, run, label)
+            seg_dir_by_label[label] = seg_out_dir
         if run is not None:
             for cp in committed_paths:
                 run.track_attempt_file(cp)
-            kept_rj = os.path.join(sdir_out, f"{label}_replay.json")
-            kept_sum = os.path.join(sdir_out, f"{label}_summary.json")
+            kept_rj = os.path.join(seg_out_dir, f"{label}_replay.json")
+            kept_sum = os.path.join(seg_out_dir, f"{label}_summary.json")
             file_digests = run.record_frame(
                 rep_frame,
                 segment=label,
                 replay_path=kept_rj,
-                raw_paths=[os.path.join(sdir_out, name) for name in listed_raws],
+                raw_paths=[os.path.join(seg_out_dir, name) for name in listed_raws],
                 summary_path=kept_sum if os.path.isfile(kept_sum) else None,
                 diagnostic=bool((rep_doc.get("passes") or {}).get("tone_check")),
             )
@@ -1625,7 +1678,7 @@ def run_batch(a, dev, out, base, step, rec, *, run=None):
         bytes_total = sum(os.path.getsize(os.path.join(sdir_out, f)) for f in pulled)
     bat.update({"captured": len(captured), "pulled_raw": len(pulled), "bytes": bytes_total, "replay_dir": sdir_out})
     for record in (r for r in bat["frames"] if "tone_check" in r):
-        record["light_check"] = light_check(sdir_out, record["frame"])
+        record["light_check"] = light_check(seg_dir_by_label.get(record.get("label"), sdir_out), record["frame"])
         step(f"{record['label']}: 诊断段, 原生档光照和游戏的光照差 {record['light_check']['diff_px']} 像素 ({record['light_check']['pct']}%)")
     try:
         bat["temps_after"] = temps(dev, "after")
@@ -1635,19 +1688,23 @@ def run_batch(a, dev, out, base, step, rec, *, run=None):
     bat["pid_end"] = game_pid()
     if a.beauty and a.beauty_stage == "full" and not a.probe:
         if not batch_frame_means(bat["frames"], {label for label, *_ in captured}, sdir_out,
-                                 sorted(map(int, a.heights.split(","))), step):
+                                 sorted(map(int, a.heights.split(","))), step,
+                                 dir_by_label=seg_dir_by_label):
             return 1
     return 0 if captured else 1
 
 
-def batch_frame_means(records, kept, replay_dir, heights, step):
+def batch_frame_means(records, kept, replay_dir, heights, step, dir_by_label=None):
     """批量拉回后逐帧核档位、字节数和成品色均值 (写进 record["rgb_mean"]); 有一帧不对就返回 False。
     诊断段 (tone-check) 多画了游戏渲染尺寸那一档, 已经和游戏成品比过字节, 不在这里核。"""
     from beauty_batch import group_frames
-    frames = group_frames(replay_dir)
+    frames_by_dir = {}
     for record in (r for r in records if r["label"] in kept and "tone_check" not in r):
         try:
-            record["rgb_mean"] = beauty_frame_means(frames.get(record["frame"], {}), heights)
+            d = (dir_by_label or {}).get(record["label"], replay_dir)
+            if d not in frames_by_dir:
+                frames_by_dir[d] = group_frames(d)
+            record["rgb_mean"] = beauty_frame_means(frames_by_dir[d].get(record["frame"], {}), heights)
         except ValueError as exc:
             step(f"{record['label']}: {exc}")
             return False
@@ -1807,11 +1864,20 @@ def main():
             p["debug.knobs.framedump_replay_atts"] = a.atts
         if a.att_rule:
             p["debug.knobs.framedump_att"] = a.att_rule
+        reserved_knobs = {"framedump_dir", "framedump_go"}
         for item in a.knob:
             if "=" not in item:
                 raise CaptureRunError(f"invalid --knob {item!r}; expected NAME=VALUE")
             name, value = item.split("=", 1)
-            p[f"debug.knobs.{name}"] = value
+            norm = name.strip()
+            bare = norm[len("debug.knobs."):] if norm.startswith("debug.knobs.") else norm
+            if not norm or any(c.isspace() for c in norm):
+                raise CaptureRunError(f"invalid --knob name {name!r}")
+            if bare in reserved_knobs:
+                raise CaptureRunError(
+                    f"--knob {bare} is managed exclusively by gi_replay.py for run isolation and cannot be overridden"
+                )
+            p[f"debug.knobs.{norm}"] = value
         return p
 
     try:
@@ -1918,7 +1984,10 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
     created_base = False
     try:
         props = _build_props(base)
-        base = props["debug.knobs.framedump_dir"]
+        if props.get("debug.knobs.framedump_dir") != base:
+            raise CaptureRunError(
+                f"framedump_dir ({props.get('debug.knobs.framedump_dir')!r}) does not match run device_base ({base!r})"
+            )
         if dev.su(f"test ! -e {shlex.quote(base)} && echo absent").strip() != "absent":
             raise RuntimeError(f"设备端采集目录已存在，拒绝复用: {base}")
         created_base = True

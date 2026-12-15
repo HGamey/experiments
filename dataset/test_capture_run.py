@@ -4273,6 +4273,225 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             self.assertEqual([f["frame"] for f in salvage_man["incomplete_frames"]], [60])
             self.assertIn(depth_rel, salvage_man["salvage_errors"])
 
+    def test_roco_main_retry_after_salvage_eio_allocates_fresh_segment_and_keeps_original(self):
+        import errno
+        import shutil
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            job_dir = root / "abcdef019901"
+            job_dir.mkdir()
+            dev_fs = root / "dev_fs"
+            dev_fs.mkdir()
+            fake_so = root / "libGLES_layer_refknobs.so"
+            fake_so.write_bytes(b"\x7fELF" + b"\x00" * 64)
+
+            def _dev_path(p):
+                return dev_fs / str(p).lstrip("/")
+
+            def _run_roco(frame_numbers, *, resume_id=None, eio_on_raw=None):
+                props = {}
+                seg_idx = [0]
+                expected_sha = {}
+
+                def fake_adb(_serial, *args, binary=False, timeout=90):
+                    if binary:
+                        return b"\x89PNGFAKE"
+                    cmd = args[1] if len(args) > 1 and args[0] == "shell" else " ".join(args)
+                    inner = shlex.split(cmd)[2] if cmd.startswith("su -c ") else cmd
+                    if capture_run._SEG_OK_TOKEN in inner:
+                        return _fake_probe_seg(
+                            inner,
+                            lambda d: [x.name for x in _dev_path(d).iterdir()] if _dev_path(d).is_dir() else None,
+                        )
+                    if "&& sha256sum " in inner:
+                        return _fake_sha256sum(inner, lambda d, n: (_dev_path(d) / n).read_bytes())
+                    if inner.startswith("rm -rf "):
+                        for t in shlex.split(inner)[2:]:
+                            shutil.rmtree(_dev_path(t), ignore_errors=True)
+                        return ""
+                    if "test ! -e " in inner and "echo absent" in inner:
+                        target = shlex.split(inner.split("test ! -e ", 1)[1].split("&&", 1)[0])[0]
+                        return "" if _dev_path(target).exists() else "absent"
+                    if cmd.startswith("getprop "):
+                        return props.get(cmd.split()[1], "")
+                    if "dumpsys package" in cmd:
+                        return "legacyNativeLibraryDir=/data/app/pkg/lib"
+                    if "resolve-activity" in cmd:
+                        return "com.tencent.nrc/com.example.Main"
+                    if "wm size" in cmd:
+                        return "Physical size: 1080x2376"
+                    if "cat " in cmd and "gles_layer_out.json" in cmd:
+                        return json.dumps({"frames": 60, "last_frame_draws": 150})
+                    if cmd.startswith("pidof "):
+                        return "4242" if props.get("debug.knobs.gles_replay") == "1" else ""
+                    if "setprop " in cmd:
+                        for part in cmd.split("&&"):
+                            toks = part.strip().split(None, 2)
+                            if len(toks) >= 2 and toks[0] == "setprop":
+                                k = toks[1]
+                                v = toks[2].strip("'\"") if len(toks) >= 3 else ""
+                                props[k] = v
+                                if k == "debug.knobs.gles_replay_go" and v:
+                                    fnum = frame_numbers[seg_idx[0]]
+                                    seg_idx[0] += 1
+                                    seg_d = _dev_path(f"{props['debug.knobs.gles_replay_base']}/{v}")
+                                    _write_roco_seg(seg_d, [(132, 64)], frame=fnum)
+                                    for rp in seg_d.glob("*.raw"):
+                                        expected_sha[(fnum, rp.name)] = hashlib.sha256(rp.read_bytes()).hexdigest()
+                        return ""
+                    if "ls " in inner and "2>/dev/null" in inner:
+                        target = shlex.split(inner.split("ls ", 1)[1])[0]
+                        p = _dev_path(target)
+                        return "\n".join(sorted(x.name for x in p.iterdir())) if p.is_dir() else ""
+                    return ""
+
+                def fake_pull(_serial, directory, local, names):
+                    src = _dev_path(directory)
+                    pulled = set()
+                    for n in names:
+                        (Path(local) / n).write_bytes((src / n).read_bytes())
+                        pulled.add(n)
+                    return pulled
+
+                argv = [
+                    "roco_replay.py", "TESTSER",
+                    "--direct-mount", "--so", str(fake_so),
+                    "--stay-title", "--heights", "64",
+                    "--frames", str(len(frame_numbers)),
+                    "--interval", "0", "--enter-wait", "0",
+                    "--scene", "EIO续采段号", "--out", str(job_dir),
+                    *(["--resume", resume_id] if resume_id else []),
+                ]
+                real_replace = os.replace
+
+                def maybe_eio(src, dst):
+                    if eio_on_raw and Path(src).name == eio_on_raw:
+                        raise OSError(errno.EIO, "Simulated I/O error on salvage move")
+                    return real_replace(src, dst)
+
+                with mock.patch.object(sys, "argv", argv), \
+                     mock.patch.object(roco_replay.replay, "lock_fds", return_value=[3]), \
+                     mock.patch.object(roco_replay, "adb", side_effect=fake_adb), \
+                     mock.patch.object(roco_replay, "pull_files", side_effect=fake_pull), \
+                     mock.patch("capture_run.os.replace", side_effect=maybe_eio), \
+                     mock.patch.object(roco_replay.time, "sleep", return_value=None):
+                    rc = roco_replay.main()
+                return rc, expected_sha
+
+            # Step 1: Capture frame 40 in seg_1
+            rc1, _ = _run_roco([40])
+            self.assertEqual(rc1, 0)
+            run_dir = next(job_dir.iterdir())
+            man1_before = (run_dir / capture_run.MANIFEST_FILE).read_bytes()
+            rep1_before = (run_dir / "report.json").read_bytes()
+            run_id = json.loads(rep1_before)["run_id"]
+            self.assertEqual([f["frame"] for f in capture_run.load_verified_run(run_dir)["frames"]], [40])
+
+            # Step 2: Resume requesting [60, 40]; frame 60 is accepted into seg_2 and device seg_2 deleted,
+            #         then duplicate 40 triggers rollback while depth raw hits EIO and stays in seg_2!
+            eio_name = "f0000000060_replay_g_a3_132x64.raw"
+            rc2, sha2 = _run_roco([60, 40], resume_id=run_id, eio_on_raw=eio_name)
+            self.assertEqual(rc2, 1)
+            self.assertEqual((run_dir / capture_run.MANIFEST_FILE).read_bytes(), man1_before)
+            self.assertEqual((run_dir / "report.json").read_bytes(), rep1_before)
+            failed_rep = json.loads((run_dir / "report.resume_r1.failed.json").read_text(encoding="utf-8"))
+            self.assertEqual(failed_rep["salvaged_frames"], [])
+            self.assertEqual(failed_rep["incomplete_salvage_frames"], [60])
+            err_info = failed_rep["salvage_errors"][f"seg_2/{eio_name}"]
+            orig_path = Path(err_info["original_path"])
+            self.assertTrue(orig_path.is_file())
+            self.assertEqual(hashlib.sha256(orig_path.read_bytes()).hexdigest(), sha2[(60, eio_name)])
+            self.assertEqual(err_info["expected_sha256"], sha2[(60, eio_name)])
+
+            # Step 3: Clear EIO fault and retry SAME run_id requesting [60] directly in the SAME run_dir
+            rc3, _ = _run_roco([60], resume_id=run_id, eio_on_raw=None)
+            self.assertEqual(rc3, 0)
+            verified = capture_run.load_verified_run(run_dir)
+            self.assertEqual([f["frame"] for f in verified["frames"]], [40, 60])
+            seg_by_frame = {f["frame"]: f["segment"] for f in verified["frames"]}
+            self.assertEqual(seg_by_frame, {40: "seg_1", 60: "seg_3"})
+            # Failed r1 report MUST STILL locate the intact original EIO-preserved file in seg_2!
+            self.assertTrue(orig_path.is_file())
+            self.assertEqual(hashlib.sha256(orig_path.read_bytes()).hexdigest(), err_info["expected_sha256"])
+            # Publisher MUST accept only seg_1 & seg_3 from the manifest and ignore leftover seg_2
+            tpl = root / "roco_tpl.json"
+            tpl.write_text(json.dumps({
+                "labels": {"game_id": roco_replay.PACKAGE},
+                "dataset": {"name": "洛克EIO续采", "version": "20261215", "purpose": "EIO回归"},
+                "limitations": ["test"],
+            }), encoding="utf-8")
+            man_out = root / "pub_roco_eio" / "dataset-manifest.json"
+            subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(job_dir), "--run", run_id,
+                "--out", str(man_out),
+            ], check=True)
+            out_man = json.loads(man_out.read_text(encoding="utf-8"))
+            self.assertEqual([f["frame"] for f in out_man["frames"]], [40, 60])
+            for fr in out_man["frames"]:
+                for tier_map in fr["tiers"].values():
+                    for item in tier_map.values():
+                        self.assertNotIn("/seg_2/", item["path"])
+
+    def test_gi_rejects_reserved_framedump_dir_and_go_knobs_before_device_access(self):
+        import io
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            job_dir = root / "aa11bb22cc99"
+            job_dir.mkdir()
+            fake_so = root / "libVkLayer_refknobs.so"
+            fake_so.write_bytes(b"\x7fELF" + b"\x00" * 64)
+
+            for bad_knob, expected_name in (
+                ("framedump_dir=/data/local/tmp/fixture_capture", "framedump_dir"),
+                ("debug.knobs.framedump_dir=/data/local/tmp/fixture_capture", "framedump_dir"),
+                ("framedump_go=custom_seg", "framedump_go"),
+                ("debug.knobs.framedump_go=custom_seg", "framedump_go"),
+            ):
+                err_buf = io.StringIO()
+                argv = [
+                    "gi_replay.py", "TESTSER", "--so", str(fake_so), "--beauty",
+                    "--heights", "16", "--batch", "2", "--batch-gap", "0", "--settle", "0",
+                    "--move", "none", "--scene", "保留旋钮拒绝", "--out", str(job_dir),
+                    "--knob", bad_knob,
+                ]
+                with mock.patch.object(sys, "argv", argv), \
+                     mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
+                     mock.patch.object(gi_replay.ab, "Dev", side_effect=AssertionError("device must not be accessed")), \
+                     mock.patch.object(sys, "stderr", err_buf):
+                    rc = gi_replay.main()
+                self.assertEqual(rc, 1, bad_knob)
+                self.assertIn(expected_name, err_buf.getvalue())
+                self.assertEqual(list(job_dir.iterdir()), [], f"must not create run dir for {bad_knob}")
+
+            # Also verify an existing completed run is NOT mutated or resumed when --knob framedump_dir is passed
+            existing_run = capture_run.CaptureRun.open(
+                job_dir, prefix="gi_replay", script="gi_replay.py", package="com.miHoYo.Yuanshen",
+                device_parent="/data/data/com.miHoYo.Yuanshen/files", device_prefix="i3d",
+                metadata={"scene": "保留旋钮拒绝"},
+            )
+            existing_run.finalize(ok=True)
+            existing_id, existing_dir = existing_run.run_id, existing_run.run_dir
+            existing_run.close()
+            owner_before = (existing_dir / capture_run.OWNERSHIP_FILE).read_bytes()
+
+            err_buf = io.StringIO()
+            argv_resume = [
+                "gi_replay.py", "TESTSER", "--so", str(fake_so), "--beauty",
+                "--heights", "16", "--batch", "2", "--batch-gap", "0", "--settle", "0",
+                "--move", "none", "--scene", "保留旋钮拒绝", "--out", str(job_dir),
+                "--resume", existing_id, "--knob", "framedump_dir=/data/local/tmp/fixture_capture",
+            ]
+            with mock.patch.object(sys, "argv", argv_resume), \
+                 mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
+                 mock.patch.object(gi_replay.ab, "Dev", side_effect=AssertionError("device must not be accessed")), \
+                 mock.patch.object(sys, "stderr", err_buf):
+                rc = gi_replay.main()
+            self.assertEqual(rc, 1)
+            self.assertIn("framedump_dir", err_buf.getvalue())
+            self.assertEqual((existing_dir / capture_run.OWNERSHIP_FILE).read_bytes(), owner_before)
+            self.assertEqual(list(existing_dir.glob("report.resume_*.failed.json")), [])
+
 
 if __name__ == "__main__":
     unittest.main()
