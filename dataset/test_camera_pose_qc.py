@@ -106,7 +106,7 @@ class TestCameraPoseQc(unittest.TestCase):
             record = {"label": label, "frame": f"{first + 1:010d}", "previous": f"{first:010d}"}
             for n, name, key in ((first, f"{label}_prev_replay.json", "previous_files"), (first + 1, f"{label}_replay.json", "files")):
                 raws = [f"f{n:010d}_replay_{tag}_8x4.raw" for tag in ("g_a3", "v_a0")]
-                (directory / name).write_text(json.dumps({**meta(n), "files": raws}) + "\n")
+                (directory / name).write_text(json.dumps({**meta(n), "files": raws, "fence_ok": True}) + "\n")
                 for raw in raws:
                     (directory / raw).write_bytes(bytes([n]) * 8 * 4 * 4)
                 record[key] = {r: {"bytes": 8 * 4 * 4, "sha256": hashlib.sha256(bytes([n]) * 8 * 4 * 4).hexdigest()} for r in raws}

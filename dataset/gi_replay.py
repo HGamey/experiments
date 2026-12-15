@@ -48,7 +48,7 @@ if __name__ == "__main__" and not os.environ.get("PF_LOCK_FDS") and not {"-h", "
 sys.path[:0] = [HERE, os.path.join(os.path.dirname(HERE), "selfsr")]
 import selfsr_ab as ab  # noqa: E402
 import gi_enter  # noqa: E402
-from capture_checks import burst_times, frame_channels, read_channels, repeated_frames, times_differ  # noqa: E402
+from capture_checks import beauty_channels, burst_times, frame_channels, frame_problem, read_channels, repeated_frames, times_differ  # noqa: E402
 from cruise import BUTTON_POINTS, CAM_X, CAM_Y, RED_POINTS, REVIVE_TAP, STICK, lock_fds  # noqa: E402
 from framedump_probe import game_layer  # noqa: E402
 from fd_att_probe import MOVER_CMD_TIMEOUT_S, MOVER_UP_TIMEOUT_S, Mover, pull_bytes  # noqa: E402
@@ -1403,9 +1403,28 @@ def take_failed(record, bat, stage, out, label, error, step):
     bat.setdefault("broken_frames", []).append(label)
 
 
-def stage_segment(a, seg, label, frame, manifest, record, out, present, bat, step):
+def accept_segment(stage, label, check, heights, channels):
+    """和设备核对过的这一段能不能交付 (frame_problem: 栅栏、实际要的档位和通道, 和发布同一条)。收的那一帧不能交付: 整段
+    没收成。成对的前一帧不能交付: 这一帧不成对, 前一帧的文件不留, 设备上的就是这样, 原件留着。"""
+    def problem(name):
+        with open(os.path.join(stage, name)) as f:
+            return frame_problem(json.load(f), heights, channels)
+    why = problem(f"{label}_replay.json")
+    if why:
+        return {**check, "broken": True, "verified": False, "error": f"收的那一帧不能交付: {why}"}
+    if "previous_files" in check:
+        why = problem(f"{label}_prev_replay.json")
+        if why:
+            for name in [*check["previous_files"], f"{label}_prev_replay.json"]:
+                os.remove(os.path.join(stage, name))
+            return {**{k: v for k, v in check.items() if k != "previous_files"}, "verified": False, "error": f"前一帧不能交付: {why}"}
+    return check
+
+
+def stage_segment(a, seg, label, frame, manifest, record, out, present, bat, step, accept=None):
     """批量的一段: 拉到这一段自己的暂存目录 <out>/staging/<段>, 核对收的那一帧是谁 (segment_identity), 再和设备上的原件
-    逐个核对 sha256 (check_pair_segment; --segment-pairs 时连前一帧)。列目录、拉取、解包、身份、核对任何一步不成, 这一段
+    逐个核对 sha256 (check_pair_segment; --segment-pairs 时连前一帧), accept=(档位, 通道) 时再核能不能交付 (accept_segment,
+    和发布同一条)。列目录、拉取、解包、身份、核对任何一步不成, 这一段
     就算没收成 (broken: 采集返回失败, 发布不收), 暂存的整个挪到 <out>/broken/<段> (QC 和发布都不读那里), 设备上的原件留着
     (收尾挪到 KEEP_ROOT, 报告记位置)。返回核对结果; 没 broken 的留在暂存目录, 等全批核过帧号再提交 (commit_segment)。"""
     stage = os.path.join(out, "staging", label)
@@ -1423,6 +1442,8 @@ def stage_segment(a, seg, label, frame, manifest, record, out, present, bat, ste
             previous = segment_previous(record)
             record.update(previous=previous, previous_is_segment_first=previous is not None and previous == record["segment"][0])
         check = check_pair_segment(a.serial, seg, frame, previous, stage, label, manifest=manifest, present=present)
+        if accept and not check["broken"]:
+            check = accept_segment(stage, label, check, *accept)
     except (RuntimeError, OSError, ValueError, KeyError, csv.Error, subprocess.SubprocessError) as exc:
         check = {"error": f"收的那一帧没收成: {exc}", "broken": True, "verified": False}
         if a.segment_pairs:
@@ -1657,11 +1678,13 @@ def run_batch(a, dev, out, base, step, rec):
                      f" (差 {check.get('diff_bytes')} / {check.get('bytes')} 字节)")
     sdir_out = os.path.join(out, "replay")
     os.makedirs(sdir_out, exist_ok=True)
-    staged = []
+    staged, accept = [], None
+    if a.beauty and a.beauty_stage == "full" and not a.probe:   # 交付的批量: 收下、删原件前按发布的规则核 (实际下发的档位和通道)
+        accept = ([int(h) for h in str(rec["heights"]).split(",")], beauty_channels(rec["props"]))
     for label, frame, manifest in captured:
         checked = next((r for r in bat["frames"] if r["label"] == label and r.get("ui_present", {}).get("ui")), None)
         record = next(r for r in bat["frames"] if r["label"] == label)
-        check = stage_segment(a, f"{base}/{label}", label, frame, manifest, record, out, bool(checked), bat, step)
+        check = stage_segment(a, f"{base}/{label}", label, frame, manifest, record, out, bool(checked), bat, step, accept)
         if not check["broken"]:
             staged.append((label, record, check))
     # 全批各段 (不论收没收成) 的帧和前一帧, 帧号不能重复: 重复说明有段拿错了帧, 分不清哪份是真的。整批不收, 暂存的都挪到

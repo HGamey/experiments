@@ -89,7 +89,7 @@ class UiMatteTests(unittest.TestCase):
                 names = [f"f{number:010d}_replay_{role}_a0_8x6.raw" for role in files]
                 for name, image in zip(names, files.values()):
                     (replay / label / name).write_bytes(image.tobytes())
-                (replay / label / f"{label}_replay.json").write_text(json.dumps({"frame": number, "files": names}) + "\n")
+                (replay / label / f"{label}_replay.json").write_text(json.dumps({"frame": number, "files": names, "fence_ok": True}) + "\n")
                 return {"label": label, "frame": f"{number:010d}", "files": {
                     n: {"bytes": 8 * 6 * 4, "sha256": hashlib.sha256((replay / label / n).read_bytes()).hexdigest()} for n in names}}
             segmented, flat = Path(work, "seg", "replay"), Path(work, "flat", "replay")

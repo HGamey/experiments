@@ -598,9 +598,10 @@ class SegmentFrameTests(unittest.TestCase):
         self.assertFalse([c for c in commands if c.startswith("rm -rf")])
         self.assertEqual(rec["burst"]["kept_on_device"]["state"], "已核实")
 
-    def batch(self, phone, pairs=False, unlisted=()):
+    def batch(self, phone, pairs=False, unlisted=(), deliver=False):
         """run_batch over the phone's segments (/data/run/b0, b1, ...: name -> bytes), everything off the phone stubbed;
-        the segments in unlisted never list (partial output, exit 1). Returns the exit code, the batch report, what happened
+        the segments in unlisted never list (partial output, exit 1); deliver: a full beauty batch at 16 px reading what
+        --segment-pairs asks for (albedo, depth, light, tone, mv). Returns the exit code, the batch report, what happened
         in order (("phone", command) and ("report", {label: committed}) each time the report is written) and the job dir."""
         import fnmatch
         import hashlib
@@ -621,8 +622,10 @@ class SegmentFrameTests(unittest.TestCase):
         clock = iter(range(0, 10 ** 6, 5))
         a = types.SimpleNamespace(serial="S", pkg="pkg", nav_seed=0, batch=len(phone), batch_gap=0, scene="s", n=16, roam=False,
                                   roam_far=False, segment_pairs=pairs, max_battery_c=99, seg_at=None, revive=False,
-                                  tone_check=0, tone_check_at=None, segment_run=False, beauty=False, probe=False)
-        rec, out = {"session_pid": "123"}, tempfile.mkdtemp()
+                                  tone_check=0, tone_check_at=None, segment_run=False, beauty=deliver, beauty_stage="full",
+                                  heights="16", probe=False)
+        rec, out = {"session_pid": "123", "heights": "16",
+                    "props": {"debug.knobs.framedump_beauty_read": "albedo,depth,light,tone,mv"}}, tempfile.mkdtemp()
         self.addCleanup(__import__("shutil").rmtree, out, True)
         step = lambda _m: events.append(("report", {r["label"]: r.get("committed") for r in rec["batch"]["frames"]}))
         with patch("framedump_probe.temps", return_value={}), patch.object(gi_replay.ab, "batt_temp_c", return_value=30), \
@@ -635,13 +638,14 @@ class SegmentFrameTests(unittest.TestCase):
         return rc, rec["batch"], events, Path(out)
 
     @staticmethod
-    def pair(prev, main, shade, width=32):
-        """A two-frame segment (--segment-frames 2) as the layer leaves it on the phone."""
+    def pair(prev, main, shade, width=32, keys=("t_a0", "v_a0", "g_a0", "l_a0", "d_a0"), unfenced=()):
+        """A two-frame segment (--segment-frames 2) as the layer leaves it on the phone; the frames in unfenced failed the
+        readback fence."""
         files = {}
         for n in (prev, main):
-            raws = {f"f{n:010d}_replay_{k}_a0_{width}x16.raw": bytes([shade, i]) * width * 32 for i, k in enumerate("tvgld")}
+            raws = {f"f{n:010d}_replay_{k}_{width}x16.raw": bytes([shade, i + 1]) * width * 32 for i, k in enumerate(keys)}
             files.update(raws)
-            files[f"f{n:010d}.replay.json"] = json.dumps({"frame": n, "files": sorted(raws)}).encode() + b"\n"
+            files[f"f{n:010d}.replay.json"] = json.dumps({"frame": n, "files": sorted(raws), "fence_ok": n not in unfenced}).encode() + b"\n"
         files["summary.json"] = f'{{"last_frame":{main}}}\n'.encode()
         files["index.csv"] = f"seq,frame,t_ns,dt_ns,gap_before,file,write_us\n0,{prev},1,0,0,a,1\n1,{main},2,1,0,b,1\n".encode()
         return files
@@ -679,6 +683,31 @@ class SegmentFrameTests(unittest.TestCase):
                 for name in (n for n in phone[f"/data/run/{label}"] if n.startswith("f0000000041_replay_")):
                     self.assertEqual((out / "broken" / label / name).read_bytes(), phone[f"/data/run/{label}"][name])
                 self.assertIn("帧号重复", bat["frames"][int(label[1])]["previous_error"])
+
+    def test_a_frame_that_cannot_be_delivered_is_not_taken_and_stays_on_the_phone(self):
+        # the rule the release refuses a frame by (readback fence, the tiers and channels the layer was asked for) is
+        # checked before a segment is committed and its phone copy deleted
+        keys = ("t_a0", "l_a0", "g_a3", "g_a1", "v_a0")   # tone, light, depth, albedo, mv
+        good = {"/data/run/b0": self.pair(40, 41, 1, keys=keys), "/data/run/b1": self.pair(50, 51, 2, keys=keys)}
+        removed = lambda events: [cmd for kind, cmd in events if kind == "phone"]
+        rc, bat, events, out = self.batch(good, pairs=True, deliver=True)
+        self.assertEqual((rc, [r.get("committed") for r in bat["frames"]], removed(events)),
+                         (0, [True, True], ["rm -rf /data/run/b0", "rm -rf /data/run/b1"]))
+        for why, b0 in (("failed readback fence", self.pair(40, 41, 1, keys=keys, unfenced={41})),
+                        ("motion_vectors", self.pair(40, 41, 1, keys=keys[:4]))):   # both frames without the mv asked for
+            rc, bat, events, out = self.batch({**good, "/data/run/b0": b0}, pairs=True, deliver=True)
+            self.assertEqual((rc, bat["broken_frames"], [r.get("committed") for r in bat["frames"]], removed(events)),
+                             (1, ["b0"], [None, True], ["rm -rf /data/run/b1"]), why)
+            self.assertIn(why, bat["frames"][0]["previous_error"])
+            self.assertEqual(bat["frames"][0]["set_aside"], str(out / "broken" / "b0"))
+            self.assertFalse((out / "replay" / "b0").exists())
+        # only the previous frame failed its fence: 41 is delivered unpaired, nothing of 40 is kept, b0 stays on the phone
+        rc, bat, events, out = self.batch({**good, "/data/run/b0": self.pair(40, 41, 1, keys=keys, unfenced={40})},
+                                          pairs=True, deliver=True)
+        b0 = bat["frames"][0]
+        self.assertEqual((rc, b0.get("committed"), b0["previous"], removed(events)), (0, True, None, ["rm -rf /data/run/b1"]))
+        self.assertIn("前一帧不能交付: failed readback fence", b0["previous_error"])
+        self.assertEqual(sorted(p.name for p in (out / "replay" / "b0").iterdir() if "0000000040" in p.name or "prev" in p.name), [])
 
     def test_a_segment_whose_listing_never_succeeds_fails_the_batch(self):
         def segment(n):

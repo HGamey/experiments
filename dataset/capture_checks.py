@@ -94,6 +94,16 @@ def frame_channels(files, frame, heights, channels, roles=None, beauty=True):
     return None
 
 
+def frame_problem(manifest, heights, channels):
+    """一帧重画清单能不能交付, 采集删手机上的原件前、发布前、节点 QC 同一条: 读回的 GPU 栅栏要过 (fence_ok); 列的读回要是
+    实际要的档位和通道 (frame_channels; tone-check 诊断段不进数据集, 不核读回)。能交付返回 None, 不能返回原因。"""
+    if manifest.get("fence_ok") is not True:
+        return "failed readback fence"
+    if (manifest.get("passes") or {}).get("tone_check"):
+        return None
+    return frame_channels(manifest["files"], manifest["frame"], heights, channels)
+
+
 def repeated_frames(records):
     """批量各段要收的帧和它的前一帧 (frame、previous) 里, 出现在不止一处的帧号 → 用到它的段 (帧号按 10 位)。
     采集提交前和发布前同一条规则: 有重复就整批不收。"""
@@ -109,7 +119,7 @@ def committed_frames(replay_dir):
     """gi_replay 分段暂存的批量 (报告 batch.staged) 里收下的重画清单。发布、节点 QC 和别的读回目录的工具都从这里取, 规则只有
     这一份。按实际路径 (解开符号链接) 找所属那一轮的报告: replay_dir 是 <轮>/replay (各段) 或 <轮>/replay/<段> (只这一段,
     没提交就是空)。全批帧号不能重复; 每个已提交段读 <轮>/replay/<段>/<段>_replay.json, 有前一帧时 <段>_prev_replay.json,
-    帧号要等于报告记的, 列的读回要是报告的档位和通道, 每个读回的字节数和 sha256 要等于报告里采集时和设备核对过的
+    帧号要等于报告记的, 要能交付 (frame_problem: 栅栏、报告的档位和通道), 每个读回的字节数和 sha256 要等于报告里采集时和设备核对过的
     (files / previous_files 里要有它; tone-check 诊断段不进数据集, 采集途中就能删它的 raw, 不核读回)。不对抛 ValueError。
     读回目录的工具只用这里的清单和清单列的读回, 不再扫目录。
     返回 (<轮>/replay, [{"path": 清单, "manifest": 清单内容, "previous": 是不是前一帧, "sha256": {读回路径: 摘要}}]);
@@ -146,11 +156,11 @@ def committed_frames(replay_dir):
                 manifest = json.load(f)
             if manifest["frame"] != int(number):
                 raise ValueError(f"{manifest_path}: frame {manifest['frame']} is not the reported {int(number)}")
+            why = frame_problem(manifest, heights, channels)
+            if why:
+                raise ValueError(f"{manifest_path}: {why}")
             sums = {}
             if not (manifest.get("passes") or {}).get("tone_check"):
-                why = frame_channels(manifest["files"], manifest["frame"], heights, channels)
-                if why:
-                    raise ValueError(f"{manifest_path}: {why}")
                 for raw in manifest["files"]:
                     match = RAW.fullmatch(raw)
                     if not match:

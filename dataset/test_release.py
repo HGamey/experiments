@@ -372,7 +372,8 @@ class ReleaseTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "没有读回的帧"):
                     qc(where)
             # what the release refuses in a committed segment, the node QC refuses too, with the same check: its record
-            # gone, its frame number not the reported one, a channel left out of it, a readback not what was captured
+            # gone, its frame number not the reported one, its readback fence failed, a channel left out of it, a
+            # readback not what was captured
             record = replay / "b0" / "b0_replay.json"
             kept = record.read_text()
             raw = replay / "b0" / "f0000000041_replay_t_a0_32x16.raw"
@@ -380,6 +381,8 @@ class ReleaseTests(unittest.TestCase):
             for why, change, undo in (
                     ("b0_replay.json: committed segment record missing", lambda: record.unlink(), lambda: record.write_text(kept)),
                     ("b0_replay.json: frame 410 is not the reported 41", lambda: save(record, {**read(record), "frame": 410}),
+                     lambda: record.write_text(kept)),
+                    ("b0_replay.json: failed readback fence", lambda: save(record, {**read(record), "fence_ok": False}),
                      lambda: record.write_text(kept)),
                     ("b0_replay.json: expected heights", lambda: save(record, {**read(record), "files": [
                         n for n in read(record)["files"] if "_t_" not in n]}), lambda: record.write_text(kept)),
