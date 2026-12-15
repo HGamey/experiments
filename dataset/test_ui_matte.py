@@ -1,8 +1,15 @@
 """ui_matte on synthetic tiers: HUD drawn the way a GPU blends into an 8-bit target (each draw rounded once)."""
+import hashlib
+import json
+import sys
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
+import ui_matte
 from ui_matte import check_tier, composite, matte, summarize
 
 
@@ -60,6 +67,53 @@ class UiMatteTests(unittest.TestCase):
     def test_composite_of_an_empty_layer_is_the_scene(self):
         empty = np.zeros(self.scene.shape[:2] + (4,), np.uint8)
         self.assertTrue((composite(empty, self.scene) == self.scene).all())
+
+
+    def test_reads_each_committed_segment_as_it_read_the_flat_directory(self):
+        # gi_replay batches keep each segment in replay/<label>/ and say in the report which are committed: the check
+        # reads those, finds the tiers the flat layout of the same files gives, and leaves an uncommitted one out
+        rgba = lambda a: np.dstack([a[..., :3], np.full(a.shape[:2], 255, np.uint8)]) if a.shape[2] == 3 else a
+        draws = [(1, 3, 1, 4, (0.9, 0.2, 0.1), 1.0, False), (4, 6, 2, 7, (0.1, 0.8, 0.6), 0.5, False)]
+        black, white = np.zeros_like(self.scene), np.full_like(self.scene, 255)
+        files = {"t": rgba(self.scene)[::-1], "u": rgba(frame(self.scene, draws)), "h": matte(frame(black, draws), frame(white, draws))}
+        with tempfile.TemporaryDirectory() as work:
+            def run(replay):
+                out = Path(work, "out.json")
+                with patch.object(sys, "argv", ["ui_matte.py", str(replay), "--json", str(out)]), patch("builtins.print"):
+                    ui_matte.main()
+                return json.loads(out.read_text())
+
+            def lay(replay, label, number):
+                """One segment as gi_replay commits it: the readbacks, its record, and the report entry with their digests."""
+                (replay / label).mkdir(parents=True, exist_ok=True)
+                names = [f"f{number:010d}_replay_{role}_a0_8x6.raw" for role in files]
+                for name, image in zip(names, files.values()):
+                    (replay / label / name).write_bytes(image.tobytes())
+                (replay / label / f"{label}_replay.json").write_text(json.dumps({"frame": number, "files": names, "fence_ok": True}) + "\n")
+                return {"label": label, "frame": f"{number:010d}", "files": {
+                    n: {"bytes": 8 * 6 * 4, "sha256": hashlib.sha256((replay / label / n).read_bytes()).hexdigest()} for n in names}}
+            segmented, flat = Path(work, "seg", "replay"), Path(work, "flat", "replay")
+            records = [lay(segmented, label, number) for label, number in (("b0", 41), ("b1", 51), ("b2", 61))]
+            report = {"heights": "6", "props": {"debug.knobs.framedump_beauty_read": "tone,ui,uimatte"},
+                      "batch": {"staged": True, "frames": [{**r, "committed": r["label"] != "b2"} for r in records]}}
+            Path(work, "seg", "report.json").write_text(json.dumps(report))
+            for label in ("b0", "b1"):
+                for raw in (segmented / label).glob("*.raw"):
+                    flat.mkdir(parents=True, exist_ok=True)
+                    (flat / raw.name).write_bytes(raw.read_bytes())
+            for role, image in files.items():   # readbacks of a frame no record lists, left in a committed segment
+                (segmented / "b0" / f"f0000000077_replay_{role}_a0_8x6.raw").write_bytes(image.tobytes())
+            (segmented / "b0" / "b0_w1_replay.json").write_text(json.dumps({"frame": 77, "files": []}) + "\n")
+            rows = run(segmented)
+            self.assertEqual([(r["frame"], r["tier"]) for r in rows["tiers"]], [(41, "8x6"), (51, "8x6")])
+            self.assertEqual(rows, run(flat))
+            self.assertEqual(run(segmented / "b1")["tiers"], rows["tiers"][1:])   # one committed segment given on its own
+            with self.assertRaises(SystemExit) as stop:   # an uncommitted one has nothing to check, and that is not a pass
+                run(segmented / "b2")
+            self.assertIn("没有可查的档", str(stop.exception.code))
+            (segmented / "b0" / "f0000000041_replay_u_a0_8x6.raw").write_bytes(bytes(8 * 6 * 4))   # not what was captured
+            with self.assertRaisesRegex(ValueError, "capture digest mismatch"):
+                run(segmented)
 
 
 if __name__ == "__main__":

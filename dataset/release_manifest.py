@@ -11,21 +11,14 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import beauty_batch as beauty
+from capture_checks import (BEAUTY_CHANNELS, BURST_READ, CHANNELS, GAME_TONE, RAW, ROLES, beauty_channels, burst_times,  # noqa: F401
+                            committed_frames, frame_channels, read_channels, repeated_frames, times_differ)
 import read_frame
 import translucent_qc
 import ui_matte
 
-RAW = re.compile(r"f(\d+)_replay_(?:(g|l|t|u|v|h)_)?a(\d+)_(\d+)x(\d+)\.raw")
-GAME_TONE = re.compile(r"f\d+_replay_T_a0_\d+x\d+\.raw")   # tone-check: 游戏自己的成品, 在游戏渲染尺寸
-ROLES = {"t0": "tonemapped", "l0": "lit_hdr", "g3": "depth", "g1": "albedo", "g0": "normal", "g2": "material",
-         "u0": "ui", "h0": "ui_layer", "v0": "motion_vectors", "1": "lit_hdr", "0": "depth"}
 YH_PACKAGE = "com.hottagames.yh.laohu"
 YH_DEFAULT_ATT_ROLES = {"0": "lit_hdr", "4": "depth"}
-BEAUTY_CHANNELS = ("tonemapped", "lit_hdr", "depth", "albedo")
-CHANNELS = (*BEAUTY_CHANNELS, "normal", "material", "ui", "ui_layer", "motion_vectors")
-# gi_replay 连拍的 --burst-read 通道名
-BURST_READ = {"tone": "tonemapped", "light": "lit_hdr", "depth": "depth", "albedo": "albedo",
-              "normal": "normal", "material": "material", "mv": "motion_vectors", "ui": "ui", "uimatte": "ui_layer"}
 CHANNEL_ENCODINGS = {
     "normal": "G-buffer g_a0 (R8G8B8A8_UNORM): RGB=world unit normal (N*0.5+0.5, decode N=RGB/255*2-1), A=smoothness (0..255)",
     "material": "G-buffer g_a2 (R8G8B8A8_SRGB): RGB=specular F0 (terrain const 56~0.04 linear) / foliage tint / character lit toon color, A=discrete shading model ID (0=PBR terrain, 2=foliage, 4=character toon, 5=character outline)",
@@ -77,6 +70,9 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_
     # 这几个尺寸没要的话不算进档位
     check = any(GAME_TONE.fullmatch(n) for n in replay["files"])
     active_roles = roles if roles is not None else (ROLES if beauty_pass else {"0": "depth", "1": "lit_hdr", "t1": "tonemapped", "u1": "ui"})
+    why = frame_channels(replay["files"], replay["frame"], heights, channels, active_roles, beauty_pass)   # 和采集验收同一条规则
+    if why:
+        raise ValueError(f"{path}: {why}")
     for name in replay["files"]:
         match = RAW.fullmatch(name)
         if not match:  # e.g. the optional native-size source comparison
@@ -216,26 +212,6 @@ def with_ui_layer_note(limitations, note):
     return [*kept, note["limitation"]] if note else kept
 
 
-def burst_times(base, captured, count):
-    if isinstance(count, dict):   # 原神连拍的报告: burst 是汇总
-        count = count["captured"]
-    csv_path = base / "burst" / "index.csv"
-    with csv_path.open() as f:
-        rows = sorted(csv.DictReader(f), key=lambda row: int(row["frame"]))
-    numbers = [int(r["frame"]) for r in rows]
-    if not rows or numbers != list(captured) or len(rows) != count:
-        raise ValueError(f"{csv_path}: incomplete burst")
-    times = {}
-    for i, (number, row) in enumerate(zip(numbers, rows)):
-        ts, dt = int(row["t_ns"]), int(row["dt_ns"])
-        if int(row["gap_before"]) or (
-            i and (number != numbers[i - 1] + 1 or dt <= 0 or ts - times[numbers[i - 1]][0] != dt)
-        ):
-            raise ValueError(f"{csv_path}: discontinuity at {number}")
-        times[number] = (ts, dt)
-    return csv_path, times
-
-
 def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst, scene, times, first, job_id=None, roles=None, top_first=False, samples=None):
     """One replay record: inventory (sizes and digests) and, for beauty, the per-frame QC decision."""
     job, number = job_id or root.name, replay["frame"]
@@ -258,7 +234,7 @@ def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst
     frame = {"job": job, "frame": number, "scene": scene, "segment": segment, "tiers": tiers}
     if times:
         ts, dt = times[number]
-        if any((obj["present_ns"], obj["interval_ns"]) != (ts, dt) for obj in (replay, entry)):
+        if times_differ(times, number, replay, entry):
             raise ValueError(f"{path}: present time differs from report or index.csv")
         frame.update(present_ns=ts, interval_ns=dt, elapsed_ns=ts - first)
     for key in ("engine_dt_s", "engine_smooth_dt_s", "engine_time_s"):
@@ -333,10 +309,7 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
         if not beauty.HAVE_NP:
             raise ValueError("beauty QC requires NumPy and Pillow")
         heights = [int(h) for h in str(report["heights"]).split(",")]
-        # 层按 framedump_beauty_read 读回的通道: 连拍是 --burst-read, 批量带 --ui 时是六个全读; 没设就是默认四个
-        layer_read = report["props"].get("debug.knobs.framedump_beauty_read")
-        channels = (tuple(c for c in CHANNELS if c in {BURST_READ[r] for r in layer_read.split(",")}) if layer_read
-                    else BEAUTY_CHANNELS)
+        channels = beauty_channels(report["props"])   # 层按 framedump_beauty_read 读回的通道
     burst = is_beauty and isinstance(report.get("burst"), dict)   # 原神连拍: 每帧的文件和 sha 在 burst_manifest.json
     if not is_beauty:
         if package == YH_PACKAGE and report.get("burst"):
@@ -370,9 +343,16 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
         captured = read(base / "burst" / "burst_manifest.json")["frames"]
     else:
         captured = report.get("frames", report.get("batch", {}).get("frames", []))
-    # A missed batch segment has a null frame and no replay sidecar.
+    # gi_replay 批量每段先拉到 staging/<段>, 核对过才整个改名成 replay/<段>/ 并在报告里记 committed; 没收成的挪到
+    # broken/<段>。这样的报告 (batch.staged) 只收已提交的段 (收的那一帧和它的前一帧), staging/ 和 broken/ 都不读
+    staged = bool((report.get("batch") or {}).get("staged"))
+    if report.get("batch"):   # 和采集提交前同一条规则: 全批 (不论收没收成) 有两段用到同一帧号, 分不清哪份是真的, 整批不发
+        repeated = repeated_frames(captured)
+        if repeated:
+            raise ValueError(f"{report_file}: frames taken by more than one segment {repeated}")
+    # A missed batch segment has a null frame and no replay sidecar. 分段暂存的报告只按已提交的段建索引
     reported = {}
-    for f in captured:
+    for f in (f for f in captured if f.get("committed")) if staged else captured:
         fnum = f.get("frame")
         if fnum is None and isinstance(f.get("replay"), dict):
             fnum = f["replay"].get("frame")
@@ -391,7 +371,13 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
         csv_path, times = burst_times(base, reported, report["burst"])
         clock = f"job:{job}:{csv_path.relative_to(root).as_posix()}"
         first = next(iter(times.values()))[0]
-    records = sorted(((read(p), p) for p in base.rglob("*replay.json")), key=lambda item: item[0]["frame"])
+    if staged:   # 已提交段的清单和读回由 committed_frames 按报告核过 (节点 QC 用同一个); 别的目录、别的段的同帧清单不参与
+        replay, items = committed_frames(base / "replay")
+        records = sorted(((item["manifest"], base / "replay" / Path(item["path"]).relative_to(replay)) for item in items),
+                         key=lambda item: item[0]["frame"])
+    else:
+        records = sorted(((read(p), p) for p in base.rglob("*replay.json") if "broken" not in p.relative_to(base).parts[:-1]),
+                         key=lambda item: item[0]["frame"])
     # gi_replay --segment-frames 拉回的段里前面的帧 (攒历史用): 清单 b<i>_w<k>_replay.json, 质检标 segment warm-up 不收。
     # 按拉回的文件认, 不按 report 的 segment: 12-08 第 4 局那一版只拉了每段最后一帧
     for replay, path in records:
@@ -405,7 +391,7 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
         if "motion_vectors" not in channels:
             raise ValueError(f"{report_file}: segment pairs need motion vectors, the capture did not read mv")
         for f in captured:
-            if f.get("previous") is None:
+            if f.get("previous") is None or (staged and not f.get("committed")):
                 continue
             prev, main = named.get(f"{f['label']}_prev_replay.json"), int(f["frame"])
             if prev is None or prev["frame"] != int(f["previous"]) or prev["frame"] != main - 1:

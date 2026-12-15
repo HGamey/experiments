@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """beauty_batch.py — 批量 beauty 数据集的逐帧 QC + 登记清单生成。
 
-输入 <replay_dir> 里是多帧 (多个 framedump_go 段) 的严格配对读回文件:
+输入 <replay_dir> 里是多帧 (多个 framedump_go 段) 的严格配对读回文件。gi_replay 批量每段在 <轮>/replay/<段>/ 里
+(<replay_dir> 是 replay/ 或其中一段): 只用报告记了 committed 的段, 按 capture_checks.committed_frames 读清单、核对读回,
+和发布同一份规则, 不对就报错。早先的采集是平铺的, 读目录本身。一帧都没有也报错:
   f<帧>_replay_t_a0_<W>x<H>.raw   原生 tonemapped 成片 (RGBA8; TAA 旁路/bloom 近似)   [主通道]
   f<帧>_replay_g_a3_<W>x<H>.raw   深度 (D24S8, reverse-Z)                               [主通道]
   f<帧>_replay_l_a0_<W>x<H>.raw   原生 lit-HDR 场景色 (B10G11R11_UFLOAT_PACK32)        [附带]
@@ -30,6 +32,9 @@ import json
 import os
 import re
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # python3 -I 不把脚本所在目录放进 sys.path
+from capture_checks import committed_frames  # noqa: E402
 
 try:                       # 节点作业环境可能没有 numpy/PIL: 没有就只出 sha256/尺寸/结构清单, 解码类 QC(对齐/深度/亮度/锐度/sheet)本地做
     import numpy as np
@@ -163,8 +168,13 @@ def sheet(tiers, path):
 
 def group_frames(replay_dir):
     """返回 {frame -> {chan -> {(w,h) -> path}}}; chan in tonemapped/depth/lit_hdr/albedo。"""
+    return group_files(sorted(glob.glob(os.path.join(replay_dir, "f*_replay_*_a*_*x*.raw"))))
+
+
+def group_files(paths):
+    """读回文件 → {frame -> {chan -> {(w,h) -> path}}}。"""
     frames = {}
-    for f in sorted(glob.glob(os.path.join(replay_dir, "f*_replay_*_a*_*x*.raw"))):
+    for f in paths:
         m = re.search(r"f(\d+)_replay_([glt])_a(\d+)_(\d+)x(\d+)\.raw$", os.path.basename(f))
         if not m:
             continue
@@ -388,31 +398,47 @@ def native_history(manifest):
     return sorted(found)
 
 
+def manifest_flag(manifest):
+    """一帧 replay.json 里质检要看的: unreplayed (没重放的光照 draw 数), native_history, tone_check (诊断段)。"""
+    return {"unreplayed": unreplayed_draws(manifest), "native_history": native_history(manifest),
+            "tone_check": bool((manifest.get("passes") or {}).get("tone_check"))}
+
+
 def manifest_flags(replay_dir):
-    """{帧 -> 这一帧 replay.json 里质检要看的: unreplayed (没重放的光照 draw 数), native_history, tone_check (诊断段)}"""
+    """{帧 -> manifest_flag}, 平铺目录里的每个清单。"""
     flags = {}
     for path in glob.glob(os.path.join(replay_dir, "*replay.json")):
         with open(path) as f:
             manifest = json.loads(f.readline())
-        flags[f"{manifest['frame']:010d}"] = {"unreplayed": unreplayed_draws(manifest), "native_history": native_history(manifest),
-                                             "tone_check": bool((manifest.get("passes") or {}).get("tone_check"))}
+        flags[f"{manifest['frame']:010d}"] = manifest_flag(manifest)
     return flags
 
 
 def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, version,
                     supersedes=None, expect_tiers=4, mindiff=1.5, make_sheets=True, jobsub=None):
     os.makedirs(out_dir, exist_ok=True)
-    frames = group_frames(replay_dir)
-    jobsub = jobsub or "/".join(replay_dir.rstrip("/").split("/")[-2:])   # gi_replay_<时间>/replay
-    # --segment-pairs 拉回的前一帧不是单独的样本 (成对只在 release_manifest 发版时收): 这里不质检、不登记、不参与去重
-    previous = set()
-    for path in glob.glob(os.path.join(replay_dir, "*_prev_replay.json")):
-        with open(path) as f:
-            previous.add(f"{json.loads(f.readline())['frame']:010d}")
+    staged = committed_frames(replay_dir)
+    if staged is None:   # 平铺的采集: 目录里的读回和清单
+        root, digests = replay_dir, None
+        frames, flags = group_frames(replay_dir), manifest_flags(replay_dir)
+        # --segment-pairs 拉回的前一帧不是单独的样本 (成对只在 release_manifest 发版时收): 这里不质检、不登记、不参与去重
+        previous = set()
+        for path in glob.glob(os.path.join(replay_dir, "*_prev_replay.json")):
+            with open(path) as f:
+                previous.add(f"{json.loads(f.readline())['frame']:010d}")
+    else:   # gi_replay 分段暂存的批量: 只用已提交段收的那一帧的清单和它列的读回, 和发布同一份核对 (前一帧不质检、不登记)
+        root, items = staged
+        mains = [item for item in items if not item["previous"]]
+        frames = group_files(path for item in mains for name in item["manifest"]["files"]
+                             if os.path.isfile(path := os.path.join(os.path.dirname(item["path"]), name)))
+        flags = {f"{item['manifest']['frame']:010d}": manifest_flag(item["manifest"]) for item in mains}
+        previous, digests = set(), {path: sha for item in items for path, sha in item["sha256"].items()}
+    if not frames:
+        raise ValueError(f"{replay_dir}: 没有读回的帧")
+    jobsub = jobsub or "/".join(os.path.abspath(root).rstrip("/").split("/")[-2:])   # gi_replay_<时间>/replay
     fr_order = sorted((fr for fr in frames if fr not in previous), key=lambda s: int(s))
     kept, per_frame, prev_small = [], [], None
     sharp_evidence = []
-    flags = manifest_flags(replay_dir)
     for fr in fr_order:
         keep, info, tone_rgb = qc_frame(fr, frames[fr], expect_tiers)
         flag = flags.get(fr, {})
@@ -470,10 +496,10 @@ def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, ve
             for chan in frames[fr]:
                 p = frames[fr][chan].get((w, h))
                 if p:
-                    sz = os.path.getsize(p)
+                    sz, sha = os.path.getsize(p), sha256_of(p) if digests is None else digests[p]
                     size_bytes += sz
-                    cell[chan] = {"path": f"{jobsub}/{os.path.basename(p)}", "size": [w, h],
-                                  "format": CHAN_FMT.get(chan), "bytes": sz, "sha256": sha256_of(p)}
+                    cell[chan] = {"path": f"{jobsub}/{os.path.relpath(p, root)}", "size": [w, h],
+                                  "format": CHAN_FMT.get(chan), "bytes": sz, "sha256": sha}
             ftiers[t] = cell
         ds_frames.append({"frame": f"f{fr}", "align_dx_dy": [0.0, 0.0], "tiers": ftiers})
 

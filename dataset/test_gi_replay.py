@@ -1,6 +1,9 @@
 """File-only checks for gi_replay: the burst manifest's native-size comparisons and the batch frame check."""
 
+import json
+import os
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 from pathlib import Path
@@ -44,21 +47,26 @@ if __name__ == "__main__":
 
 class BatchFrameMeansTests(unittest.TestCase):
     def test_tone_check_segment_has_the_game_sized_tier_too(self):
-        with tempfile.TemporaryDirectory() as work:
-            sizes = {"0000000001": [(16, 8), (24, 12), (32, 16)], "0000000002": [(16, 8), (32, 16)]}
-            for frame, tiers in sizes.items():
+        with tempfile.TemporaryDirectory() as work:   # each segment in its own replay/<label>/
+            sizes = {("b0", "0000000001"): [(16, 8), (24, 12), (32, 16)], ("b1", "0000000002"): [(16, 8), (32, 16)]}
+            for (label, frame), tiers in sizes.items():
+                Path(work, label).mkdir()
                 for w, h in tiers:
                     for key in ("t_a0", "l_a0", "g_a1", "g_a3"):
-                        Path(work, f"f{frame}_replay_{key}_{w}x{h}.raw").write_bytes(bytes([90, 90, 90, 255]) * w * h)
-            Path(work, "f0000000001_replay_T_a0_24x12.raw").write_bytes(bytes(24 * 12 * 4))
-            records = [{"label": "b0", "frame": "0000000001", "tone_check": True},
-                       {"label": "b1", "frame": "0000000002"}]
+                        Path(work, label, f"f{frame}_replay_{key}_{w}x{h}.raw").write_bytes(bytes([90, 90, 90, 255]) * w * h)
+            Path(work, "b0", "f0000000001_replay_T_a0_24x12.raw").write_bytes(bytes(24 * 12 * 4))
+            records = [{"label": "b0", "frame": "0000000001", "tone_check": True, "committed": True},
+                       {"label": "b1", "frame": "0000000002", "committed": True}]
             steps = []
-            self.assertTrue(batch_frame_means(records, {"b0", "b1"}, work, [8, 16], steps.append), steps)
+            self.assertTrue(batch_frame_means(records, work, [8, 16], steps.append), steps)
             self.assertEqual(records[1]["rgb_mean"], {"16x8": 90.0, "32x16": 90.0})
             self.assertNotIn("rgb_mean", records[0])
-            Path(work, "f0000000002_replay_t_a0_24x12.raw").write_bytes(bytes(24 * 12 * 4))   # a data frame with a stray tier
-            self.assertFalse(batch_frame_means(records, {"b0", "b1"}, work, [8, 16], steps.append))
+            Path(work, "b1", "f0000000002_replay_t_a0_24x12.raw").write_bytes(bytes(24 * 12 * 4))   # a data frame with a stray tier
+            self.assertFalse(batch_frame_means(records, work, [8, 16], steps.append))
+
+
+META = {"summary.json": b'{"first_frame":40,"last_frame":41}\n',
+        "index.csv": b"seq,frame,t_ns,dt_ns,gap_before,file,write_us\n0,40,1,0,0,a,1\n1,41,2,1,0,b,1\n"}
 
 
 class SegmentFrameTests(unittest.TestCase):
@@ -71,15 +79,17 @@ class SegmentFrameTests(unittest.TestCase):
             """device: the segment's files on the phone; local: what the kept frame's pull brought back (its record renamed to
             b0_replay.json); pulls: one entry per pull of the previous frame (None = transfer interrupted, else what it brings);
             sums_fail: frames whose sha256sum on the phone exits non-zero."""
+            renamed = {"f0000000041.replay.json": "b0_replay.json", "summary.json": "b0_summary.json", "index.csv": "b0_index.csv"}
+            device, local = {**META, **device}, {**META, **local}
             with tempfile.TemporaryDirectory() as work:
                 for name, data in local.items():
-                    Path(work, "b0_replay.json" if name == "f0000000041.replay.json" else name).write_bytes(data)
+                    Path(work, renamed.get(name, name)).write_bytes(data)
                 attempts = iter(pulls or [])
 
-                def sums(serial, seg, frame):
+                def sums(serial, seg, frame, manifest=None, extra=()):
                     if frame in sums_fail:
                         raise RuntimeError("设备上 sha256sum 退出码 1")
-                    return {n: hashlib.sha256(d).hexdigest() for n, d in device.items() if n.startswith(f"f{frame}")}
+                    return {n: hashlib.sha256(d).hexdigest() for n, d in device.items() if n.startswith(f"f{frame}") or n in extra}
 
                 def pull(serial, seg, members, directory, timeout):
                     got = next(attempts)
@@ -97,7 +107,8 @@ class SegmentFrameTests(unittest.TestCase):
             return {**raws, f"f00000000{n}.replay.json": record}
         prev_files = lambda phone: {n: d for n, d in phone.items() if n.startswith("f0000000040")}
         device = {**frame(40), **frame(41)}
-        main = sorted(["b0_replay.json", "f0000000041_replay_t_a0_32x16.raw", "f0000000041_replay_v_a0_32x16.raw"])
+        main = sorted(["b0_replay.json", "b0_summary.json", "b0_index.csv", "f0000000041_replay_t_a0_32x16.raw",
+                       "f0000000041_replay_v_a0_32x16.raw"])
         # a pull interrupted once comes back on the next try: paired, verified (the segment may be deleted), digests recorded
         result, files = run(device, frame(41), [None, prev_files(device)])
         self.assertEqual((result["error"], result["broken"], result["verified"]), (None, False, True))
@@ -211,18 +222,18 @@ class SegmentFrameTests(unittest.TestCase):
             else:
                 self.assertEqual((entry["path"], "if" in down), (None, True), (down, mv))
                 self.assertTrue(entry["reason"])
-        # each pairs run writes into its own directory, which the other captures (they clear i3dump) never touch
-        a = types.SimpleNamespace(pkg="pkg", segment_pairs=True)
+        # each batch or burst run writes into its own directory, which the other captures (they clear i3dump) never touch
         with patch.dict("os.environ", {"PF_JOB_ID": "abc"}):
-            self.assertTrue(dump_base(a).startswith("/data/data/pkg/files/i3dump-abc-"))
-        self.assertEqual(dump_base(types.SimpleNamespace(pkg="pkg", segment_pairs=False)), "/data/data/pkg/files/i3dump")
+            for a in (types.SimpleNamespace(pkg="pkg", batch=4, burst=0), types.SimpleNamespace(pkg="pkg", batch=1, burst=240)):
+                self.assertTrue(dump_base(a).startswith("/data/data/pkg/files/i3dump-abc-"))
+        self.assertEqual(dump_base(types.SimpleNamespace(pkg="pkg", batch=1, burst=0)), "/data/data/pkg/files/i3dump")
 
     def test_a_phone_that_stays_down_still_gets_a_full_report_naming_where_the_frames_are(self):
         import json as jsonlib
         import subprocess
         import threading
         import types
-        from gi_replay import finish_device, keep_dir, note_pair_dirs, restore_check
+        from gi_replay import finish_device, keep_dir, note_dump_dirs, restore_check
 
         base = "/data/data/pkg/files/i3dump-job-1"
         half = {f"f0000000041_replay_{k}_a0_32x16.raw" for k in "tvgld"}   # five raws, no summary.json: never verified
@@ -262,7 +273,7 @@ class SegmentFrameTests(unittest.TestCase):
                     rec["steps"].append(msg)
                     Path(out, "report.json").write_text(jsonlib.dumps(rec, ensure_ascii=False))
 
-                note_pair_dirs(rec, base, step)
+                note_dump_dirs(rec, base, step)
                 with patch("gi_replay.time.sleep"):
                     finish_device(a, phone, out, base, rec, step, "/sys/fan")
                     restore_check(a, phone, base, rec, "/sys/fan", threading.Event())
@@ -271,7 +282,7 @@ class SegmentFrameTests(unittest.TestCase):
             self.assertIn("TimeoutExpired", report["cleanup_error"] if "cleanup_error" in report else report["restore"]["error"])
             self.assertEqual((report["restore"]["ok"], "TimeoutExpired" in report["restore"]["error"]), (False, True))
             kept = report["batch"].get("kept_on_device")
-            places = [kept["path"]] if kept and kept["state"] == "已核实" else report["pair_dirs"]
+            places = [kept["path"]] if kept and kept["state"] == "已核实" else report["dump_dirs"]
             self.assertIn(phone.where()[0], places)   # the five raws are at a place the report names
 
     def test_restore_is_ok_only_when_the_phone_answers(self):
@@ -280,7 +291,7 @@ class SegmentFrameTests(unittest.TestCase):
         import subprocess
         import threading
         import types
-        from gi_replay import ab, finish_device, keep_dir, note_pair_dirs, restore_check
+        from gi_replay import ab, finish_device, keep_dir, note_dump_dirs, restore_check
 
         base = "/data/data/pkg/files/i3dump-job-1"
 
@@ -328,7 +339,7 @@ class SegmentFrameTests(unittest.TestCase):
             dev = ab.Dev("SERIAL")
             with patch("gfrc_ab.subprocess.run", side_effect=adb), patch("gi_replay.gi_enter.focus", return_value=""), \
                     patch("gi_replay.time.sleep"):
-                note_pair_dirs(rec, base, step)
+                note_dump_dirs(rec, base, step)
                 finish_device(a, dev, "/tmp", base, rec, step, "/sys/fan")
                 restore_check(a, dev, base, rec, "/sys/fan", threading.Event())
             return rec, state
@@ -340,10 +351,393 @@ class SegmentFrameTests(unittest.TestCase):
             self.assertFalse(rec["restore"]["ok"], fail_at)
             self.assertIn("设备没回话", rec["restore"]["error"])
             kept = rec["batch"].get("kept_on_device")
-            self.assertEqual(kept["path"] if kept else rec["pair_dirs"][0], keep_dir(base) if state["moved"] else base)
+            self.assertEqual(kept["path"] if kept else rec["dump_dirs"][0], keep_dir(base) if state["moved"] else base)
         rec, _ = run("getprop")   # the phone answers, but the property listing failed: not read, so not restored
         self.assertFalse(rec["restore"]["ok"])
         self.assertIn("getprop 退出码 1", rec["restore"]["error"])
+
+    def test_a_partly_listed_segment_is_not_taken(self):
+        import shlex
+        import subprocess
+        from gi_replay import ab, list_segment
+
+        names = ["index.csv", "summary.json", "f0000000040.replay.json", "f0000000040_replay_t_a0_32x16.raw"]
+
+        def adb(listing, code, marker=True):
+            def run(cmd, **kw):
+                argv = shlex.split(cmd)
+                remote = shlex.split(argv[6])[0]
+                mark = remote.rsplit("; echo ", 1)[1].replace("$?", "")
+                return subprocess.CompletedProcess(cmd, code, "\n".join(listing) + "\n" + (f"{mark}{code}\n" if marker else ""), "")
+            return run
+        for listing, code, marker, want in ((names, 0, True, names),   # listed in full
+                                            (names, 1, True, None),    # ls printed part of it, then failed
+                                            (names, 0, False, None)):  # adb gave back part of the output and no end mark
+            with patch("gfrc_ab.subprocess.run", side_effect=adb(listing, code, marker)):
+                self.assertEqual(list_segment(ab.Dev("SERIAL"), "/data/seg/b0"), want)
+
+    def test_the_kept_frame_is_the_segment_last_frame_or_the_segment_stays_on_the_phone(self):
+        import fnmatch
+        import hashlib
+        import json as jsonlib
+        import types
+        from gi_replay import commit_segment, stage_segment
+
+        def frame(n, manifest=None, number=None):
+            raws = {f"f{n:010d}_replay_{k}_a0_32x16.raw": bytes([n, i]) * 1024 for i, k in enumerate("tvgld")}
+            record = jsonlib.dumps({"frame": number or n, "files": sorted(raws)}).encode() + b"\n"
+            return {**raws, manifest or f"f{n:010d}.replay.json": record}
+
+        def index(frames, last=None):
+            rows = "".join(f"{i},{n},{i + 1},1,0,f,1\n" for i, n in enumerate(frames))
+            return {"summary.json": f'{{"first_frame":{frames[0]},"last_frame":{last or frames[-1]}}}\n'.encode(),
+                    "index.csv": b"seq,frame,t_ns,dt_ns,gap_before,file,write_us\n" + rows.encode()}
+
+        def run(device, frame_no, manifest, pairs, segment, present=False, pulled=None):
+            """device: the phone's segment; pulled: what the transfer writes when it differs from the phone (name -> bytes,
+            None = left out)."""
+            removed = []
+            dev = types.SimpleNamespace(su=lambda cmd: removed.append(cmd) or "")
+
+            def pull(serial, seg, members, directory, timeout):
+                for name, data in device.items():
+                    if any(fnmatch.fnmatch(name, m) for m in members.split()):
+                        data = (pulled or {}).get(name, data)
+                        if data is not None:
+                            Path(directory, name).write_bytes(data)
+
+            def sums(serial, seg, f, manifest=None, extra=()):
+                if any(n not in device for n in extra):
+                    raise RuntimeError("设备上 sha256sum 退出码 1")
+                return {n: hashlib.sha256(d).hexdigest() for n, d in device.items()
+                        if n.startswith(f"f{f}_replay_") or n == (manifest or f"f{f}.replay.json") or n in extra}
+            with tempfile.TemporaryDirectory() as out:
+                replay = Path(out, "replay")
+                replay.mkdir()
+                record, bat = {"label": "b0", "frame": frame_no, "segment": segment}, {}
+                a = types.SimpleNamespace(serial="SERIAL", segment_pairs=pairs)
+                with patch("gi_replay.pull_tar", side_effect=pull), patch("gi_replay.device_sums", side_effect=sums):
+                    check = stage_segment(a, "/data/seg/b0", "b0", f"{frame_no:010d}", manifest, record, out, present, bat,
+                                          lambda _m: None)
+                    if not check["broken"]:
+                        commit_segment(dev, "/data/seg/b0", "b0", record, check, str(replay), out, bat, lambda _m: None)
+                kept = sorted(p.name for p in (replay / "b0").iterdir()) if (replay / "b0").exists() else []
+                self.assertEqual([p.name for p in replay.iterdir()], ["b0"] if kept else [])   # nothing loose in replay/
+                aside = sorted(p.name for p in Path(out, "broken", "b0").iterdir()) if Path(out, "broken").exists() else []
+            return record, bat, removed, kept, aside
+
+        def failed(result, why):
+            record, bat, removed, kept, aside = result
+            self.assertEqual((record.get("broken"), bat.get("broken_frames"), removed, kept), (True, ["b0"], [], []), why)
+            self.assertIn("b0_replay.json", aside, why)
+            return record
+
+        def taken(result, why):
+            record, bat, removed, kept, aside = result
+            self.assertEqual((record.get("broken"), removed, aside), (None, ["rm -rf /data/seg/b0"], []), why)
+            return record, kept
+
+        phone = {**frame(40), **frame(41), **index([40, 41])}
+        # the listing came back with 40 only: 40 is not the segment's last frame (41 in the summary and the index)
+        record = failed(run(phone, 40, "f0000000040.replay.json", True, ["0000000040"]), "40 taken for 41")
+        self.assertIn("不是这一段的末帧", record["previous_error"])
+        # listed in full: 41 with 40 as its previous frame, checked against the phone, then the segment is deleted
+        record, kept = taken(run(phone, 41, "f0000000041.replay.json", True, ["0000000040", "0000000041"]), "pair")
+        self.assertEqual((record["previous"], len(record["files"]), record["committed"]), ("0000000040", 5, True))
+        self.assertIn("b0_prev_replay.json", kept)
+        # the listing (complete as far as ls could tell) left 40 out: the index says the segment is 40, 41, so 40 is still
+        # pulled and paired, not lost
+        record, kept = taken(run(phone, 41, "f0000000041.replay.json", True, ["0000000041"]), "index has 40")
+        self.assertEqual((record["previous"], record["segment"]), ("0000000040", ["0000000040", "0000000041"]))
+        self.assertIn("b0_prev_replay.json", kept)
+        # a record whose frame inside is not its file name's: the kept one fails; a previous one is not paired, and the
+        # segment stays on the phone
+        failed(run({**phone, **frame(41, number=39)}, 41, "f0000000041.replay.json", True, ["0000000040", "0000000041"]), "main 39")
+        record, bat, removed, kept, aside = run({**phone, **frame(40, number=39)}, 41, "f0000000041.replay.json", True,
+                                                ["0000000040", "0000000041"])
+        self.assertEqual((record.get("broken"), record["previous"], removed), (None, None, []))
+        self.assertIn("帧号不对", record["previous_error"])
+        # the phone's previous record is not readable ("{"): 41 is delivered unpaired, nothing of 40 is left in replay/
+        # (the release would stop on it), and the segment stays on the phone
+        record, bat, removed, kept, aside = run({**phone, "f0000000040.replay.json": b"{\n"}, 41, "f0000000041.replay.json", True,
+                                                ["0000000040", "0000000041"])
+        self.assertEqual((record.get("broken"), record["previous"], removed, aside), (None, None, [], []))
+        self.assertEqual(kept, sorted(["b0_replay.json", "b0_summary.json", "b0_index.csv",
+                                       *(n for n in phone if n.startswith("f0000000041_replay_"))]))
+        # the segment's directory cannot be renamed into replay/ (I/O error): nothing of it is in replay/, the segment is
+        # not committed and stays on the phone
+        real_rename = os.rename
+
+        def flaky(src, dst):
+            if str(dst).endswith("/replay/b0"):
+                raise OSError(5, "Input/output error")
+            return real_rename(src, dst)
+        with patch("gi_replay.os.rename", side_effect=flaky):
+            record = failed(run(phone, 41, "f0000000041.replay.json", True, ["0000000040", "0000000041"]), "commit EIO")
+        self.assertNotIn("committed", record)
+        self.assertIn("没提交成", record["previous_error"])
+        # default batch (no --segment-frames): --n presents, the replay is the first hit, not the segment's last present
+        window = {**frame(41, "replay.json"), **index(list(range(41, 57)))}
+        record, kept = taken(run(window, 41, "replay.json", False, ["0000000041"]), "first hit of 41-56")
+        self.assertEqual(len(record["files"]), 5)
+        self.assertEqual(record["segment"], ["0000000041"])   # the --n presents of the window are not frames of the segment
+        # everything pulled is checked against the phone: the present-sized original (--ui --tone-check), the summary and
+        # the index, not only the readbacks and the record
+        shown = {**window, "f0000000041.raw": bytes(64)}
+        taken(run(shown, 41, "replay.json", False, ["0000000041"], present=True), "with present")
+        for name, data, why in (("f0000000041.raw", bytes([1]) + bytes(63), "present flipped"),
+                                ("f0000000041.raw", None, "present left out"),
+                                ("index.csv", window["index.csv"].replace(b",1,0,f,1", b",9,0,f,1", 1), "index time changed")):
+            failed(run(shown, 41, "replay.json", False, ["0000000041"], present=True, pulled={name: data}), why)
+
+    def test_a_burst_is_deleted_on_the_phone_only_after_every_file_matches(self):
+        import hashlib
+        import json as jsonlib
+        import types
+        from gi_replay import burst_pull, finish_device
+
+        def burst(raw=2048, gap=0, with_index=True, mv=False, no_mv=(), shift=0, narrow_mv=(), twice_mv=()):
+            phone = {"summary.json": b'{"first_frame":500,"last_frame":502}\n'}
+            rows = "seq,frame,t_ns,dt_ns,gap_before\n"
+            for i, n in enumerate(range(500, 503)):
+                v = f"f{n:010d}_replay_v_a0_{30 if n in narrow_mv else 32}x16.raw"
+                names = [f"f{n:010d}_replay_t_a0_32x16.raw"] + ([v] if mv and n not in no_mv else [])
+                for name in names:
+                    phone[name] = bytes([i]) * (raw * 30 // 32 if "_30x16" in name else raw)
+                names += [v] if n in twice_mv else []
+                phone[f"f{n:010d}.replay.json"] = jsonlib.dumps({"frame": n, "present_ns": 1000 * (i + 1), "interval_ns": 1000,
+                                                                 "fence_ok": True, "err": "", "files": names}).encode() + b"\n"
+                rows += f"{i},{n},{1000 * (i + 1) + shift},1000,{gap if i == 1 else 0}\n"
+            if with_index:
+                phone["index.csv"] = rows.encode()
+            return phone
+
+        def run(phone, pull="same", device=None, read="tone"):
+            """pull: what the transfer brings back ("same" = the phone's files, None = it breaks off); device: the phone's
+            sha256 listing ("same" = of its files), or an exception when find/sha256sum does not finish."""
+            sums = {n: hashlib.sha256(d).hexdigest() for n, d in phone.items()}
+            pull = phone if pull == "same" else pull
+            removed = []
+            dev = types.SimpleNamespace(su=lambda cmd: removed.append(cmd) or "")
+
+            def tar(serial, seg, members, directory, timeout):
+                if pull is None:
+                    raise RuntimeError("设备归档失败")
+                for name, data in pull.items():
+                    Path(directory, name).write_bytes(data)
+
+            def listing(serial, seg, timeout=600):
+                if isinstance(device, Exception):
+                    raise device
+                return device if device is not None else sums
+            a = types.SimpleNamespace(serial="SERIAL", burst=3, heights="16", burst_read=read)
+            with tempfile.TemporaryDirectory() as out:
+                bur = {"seg": "/data/seg/burst", "summary": jsonlib.loads(phone["summary.json"]), "pid_changed": False}
+                # the acceptance runs on a capture node with the standard library only: nothing on the way needs NumPy
+                blocked = dict.fromkeys(("numpy", "read_frame", "release_manifest"))
+                with patch("gi_replay.pull_tar", side_effect=tar), patch("gi_replay.segment_sums", side_effect=listing), \
+                        patch.dict("sys.modules", blocked):
+                    try:
+                        burst_pull(a, dev, out, bur, lambda _m: None)
+                        error = None
+                    except Exception as exc:
+                        error = exc
+            return bur, removed, error, sums
+
+        phone = burst()
+        bur, removed, error, sums = run(phone)   # everything matches and passes: deleted, the run counts as finished
+        self.assertEqual((error, removed, bur["pull_verified_files"], bur["finish_rc"]), (None, ["rm -rf /data/seg/burst"], 8, 0))
+        short = {n: d for n, d in phone.items() if not n.startswith("f0000000502")}
+        bent = {**phone, "f0000000501_replay_t_a0_32x16.raw": bytes(2048)}
+        cases = [(phone, None, None, "transfer breaks off"), (phone, short, None, "a file did not come back"),
+                 (phone, bent, None, "a file came back different"),
+                 (phone, "same", RuntimeError("手机上列文件或 sha256sum 退出码 1"), "the phone's listing failed part way"),
+                 (phone, "same", {n: s for n, s in sums.items() if "502" not in n}, "the phone listed fewer files"),
+                 # the copy is faithful, but what is on the phone does not pass: checked before it is deleted
+                 (burst(raw=5), "same", None, "readbacks 5 bytes instead of 2048"),
+                 (burst(with_index=False), "same", None, "no index.csv"),
+                 (burst(gap=1), "same", None, "index has gap_before=1")]
+        for phone_, pull, device, why in cases:
+            bur, removed, error, _ = run(phone_, pull, device)
+            self.assertIsNotNone(error, why)
+            self.assertEqual((removed, bur["finish_rc"]), ([], 1), why)
+        # the index says every frame was shown 1 ms later than the frames themselves say; a channel asked for (mv) is
+        # missing in one frame: the release would refuse both, so the phone's copy stays
+        bur, removed, error, _ = run(burst(shift=1))
+        self.assertEqual((removed, bur["finish_rc"]), ([], 1))
+        self.assertIn("送显时间和索引对不上", str(error) + str(bur["problems"]))
+        bur, removed, error, _ = run(burst(mv=True), read="tone,mv")
+        self.assertEqual((error, removed, bur["finish_rc"]), (None, ["rm -rf /data/seg/burst"], 0))
+        bur, removed, error, _ = run(burst(mv=True, no_mv=(501,)), read="tone,mv")
+        self.assertEqual((removed, bur["finish_rc"]), ([], 1))
+        self.assertTrue(any("f501" in p and "motion_vectors" in p for p in bur["problems"]), bur["problems"])
+        # tiers are full sizes, as in the release: an mv at 30x16 next to the 32x16 others, or an mv listed twice, is not
+        # a complete 16-high tier
+        for kw in ({"narrow_mv": (501,)}, {"twice_mv": (501,)}):
+            bur, removed, error, _ = run(burst(mv=True, **kw), read="tone,mv")
+            self.assertEqual((removed, bur["finish_rc"]), ([], 1), kw)
+        # --knob framedump_beauty_read= overrides --burst-read on the phone: the acceptance takes what was set there
+        from gi_replay import apply_knobs
+        a = types.SimpleNamespace(knob=["framedump_beauty_read=tone"], burst=3, burst_read="tone,mv", heights="16")
+        props, rec = {"debug.knobs.framedump_beauty_read": "tone,mv", "debug.knobs.framedump_replay_heights": "16"}, {}
+        apply_knobs(a, props, rec)
+        self.assertEqual((a.burst_read, props["debug.knobs.framedump_beauty_read"]), ("tone", "tone"))
+        bur, removed, error, _ = run(burst(), read=a.burst_read)
+        self.assertEqual((error, bur["finish_rc"]), (None, 0))
+        # a burst that could not be pulled stays on the phone: the run's directory is moved aside, never rm -rf
+        commands = []
+
+        def su(cmd):
+            commands.append(cmd)
+            return "moved\n" if " mv " in cmd else "burst\n" if cmd.startswith("ls ") else ""
+        a = types.SimpleNamespace(pkg="pkg", serial="SERIAL", segment_pairs=False, fan=False)
+        rec = {"before": {}, "burst": {"seg": "/data/data/pkg/files/i3dump-abc-1/burst", "summary": {}}, "steps": []}
+        with tempfile.TemporaryDirectory() as out, patch("gi_replay.pull_tar", side_effect=RuntimeError("设备归档失败")):
+            finish_device(a, types.SimpleNamespace(su=su, shell=su), out, "/data/data/pkg/files/i3dump-abc-1", rec, lambda _m: None, "/sys/fan")
+        self.assertIn("设备归档失败", rec["burst"]["pull_error"])
+        self.assertFalse([c for c in commands if c.startswith("rm -rf")])
+        self.assertEqual(rec["burst"]["kept_on_device"]["state"], "已核实")
+
+    def batch(self, phone, pairs=False, unlisted=(), deliver=False, heights="16"):
+        """run_batch over the phone's segments (/data/run/b0, b1, ...: name -> bytes), everything off the phone stubbed;
+        the segments in unlisted never list (partial output, exit 1); deliver: a full beauty batch at heights reading what
+        --segment-pairs asks for (albedo, depth, light, tone, mv). Returns the exit code, the batch report, what happened
+        in order (("phone", command) and ("report", {label: committed}) each time the report is written) and the job dir."""
+        import fnmatch
+        import hashlib
+        import gi_replay
+        events = []
+        dev = types.SimpleNamespace(shell=lambda cmd: "123" if cmd.startswith("pidof") else "",
+                                    su=lambda cmd: events.append(("phone", cmd)) or "")
+        listing = lambda dev_, seg: None if seg.rsplit("/", 1)[1] in unlisted else sorted(phone[seg])
+
+        def pull(serial, seg, members, directory, timeout):
+            for name, data in phone[seg].items():
+                if any(fnmatch.fnmatch(name, m) for m in members.split()):
+                    Path(directory, name).write_bytes(data)
+
+        def sums(serial, seg, f, manifest=None, extra=()):
+            return {n: hashlib.sha256(d).hexdigest() for n, d in phone[seg].items()
+                    if n.startswith(f"f{f}_replay_") or n == (manifest or f"f{f}.replay.json") or n in extra}
+        clock = iter(range(0, 10 ** 6, 5))
+        a = types.SimpleNamespace(serial="S", pkg="pkg", nav_seed=0, batch=len(phone), batch_gap=0, scene="s", n=16, roam=False,
+                                  roam_far=False, segment_pairs=pairs, max_battery_c=99, seg_at=None, revive=False,
+                                  tone_check=0, tone_check_at=None, segment_run=False, beauty=deliver, beauty_stage="full",
+                                  heights=heights, probe=False)
+        rec, out = {"session_pid": "123", "heights": heights,
+                    "props": {"debug.knobs.framedump_beauty_read": "albedo,depth,light,tone,mv"}}, tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, out, True)
+        step = lambda _m: events.append(("report", {r["label"]: r.get("committed") for r in rec["batch"]["frames"]}))
+        with patch("framedump_probe.temps", return_value={}), patch.object(gi_replay.ab, "batt_temp_c", return_value=30), \
+                patch.object(gi_replay, "lenient_in_world", return_value=(True, 1, 1.0)), \
+                patch.object(gi_replay, "navigate_between"), patch.object(gi_replay.time, "sleep"), \
+                patch.object(gi_replay.time, "monotonic", side_effect=lambda: next(clock)), \
+                patch.object(gi_replay, "list_segment", side_effect=listing), patch.object(gi_replay, "pull_bytes", return_value=b""), \
+                patch("gi_replay.pull_tar", side_effect=pull), patch("gi_replay.device_sums", side_effect=sums):
+            rc = gi_replay.run_batch(a, dev, out, "/data/run", step, rec)
+        return rc, rec["batch"], events, Path(out)
+
+    @staticmethod
+    def pair(prev, main, shade, width=32, keys=("t_a0", "v_a0", "g_a0", "l_a0", "d_a0"), unfenced=(), height=16):
+        """A two-frame segment (--segment-frames 2) as the layer leaves it on the phone; the frames in unfenced failed the
+        readback fence."""
+        files = {}
+        for n in (prev, main):
+            raws = {f"f{n:010d}_replay_{k}_{width}x{height}.raw": bytes([shade, i + 1]) * width * height * 2 for i, k in enumerate(keys)}
+            files.update(raws)
+            files[f"f{n:010d}.replay.json"] = json.dumps({"frame": n, "files": sorted(raws), "fence_ok": n not in unfenced}).encode() + b"\n"
+        files["summary.json"] = f'{{"last_frame":{main}}}\n'.encode()
+        files["index.csv"] = f"seq,frame,t_ns,dt_ns,gap_before,file,write_us\n0,{prev},1,0,0,a,1\n1,{main},2,1,0,b,1\n".encode()
+        return files
+
+    def test_each_segment_is_committed_into_its_own_directory_before_the_phone_copy_goes(self):
+        phone = {"/data/run/b0": self.pair(40, 41, 1), "/data/run/b1": self.pair(50, 51, 2)}
+        rc, bat, events, out = self.batch(phone, pairs=True)
+        self.assertEqual((rc, bat.get("broken_frames"), [r.get("committed") for r in bat["frames"]]), (0, None, [True, True]))
+        for i, (prev, main) in enumerate(((40, 41), (50, 51))):
+            here = out / "replay" / f"b{i}"
+            self.assertEqual(sorted(p.name for p in here.iterdir()),
+                             sorted([f"b{i}_replay.json", f"b{i}_prev_replay.json", f"b{i}_summary.json", f"b{i}_index.csv",
+                                     *(n for n in phone[f"/data/run/b{i}"] if n.endswith(".raw"))]))
+            for name in (n for n in phone[f"/data/run/b{i}"] if n.endswith(".raw")):
+                self.assertEqual((here / name).read_bytes(), phone[f"/data/run/b{i}"][name])
+            # the report on disk says committed before the phone copy is deleted
+            deleted = events.index(("phone", f"rm -rf /data/run/b{i}"))
+            self.assertTrue(any(kind == "report" and r.get(f"b{i}") for kind, r in events[:deleted]))
+        self.assertEqual(sorted(p.name for p in (out / "replay").iterdir()), ["b0", "b1"])
+
+    def test_a_frame_number_two_segments_both_take_fails_the_whole_batch(self):
+        # two segments take the same frame number with different bytes: b1's previous frame is b0's kept 41, or b1 is
+        # 40/41 again (same file names, or other ones because b1's width differs). Neither copy can be told to be the right
+        # one: nothing is committed, every segment stays on the phone, and the pulled copies lie in broken/ as they came off
+        # the phone
+        for b1, repeated in ((self.pair(41, 42, 2), {"0000000041": ["b0", "b1"]}),
+                             (self.pair(40, 41, 2), {"0000000040": ["b0", "b1"], "0000000041": ["b0", "b1"]}),
+                             (self.pair(40, 41, 2, width=30), {"0000000040": ["b0", "b1"], "0000000041": ["b0", "b1"]})):
+            phone = {"/data/run/b0": self.pair(40, 41, 1), "/data/run/b1": b1, "/data/run/b2": self.pair(50, 51, 3)}
+            rc, bat, events, out = self.batch(phone, pairs=True)
+            self.assertEqual((rc, bat["repeated_frames"], bat["broken_frames"]), (1, repeated, ["b0", "b1", "b2"]))
+            self.assertEqual([e for e in events if e[0] == "phone"], [])
+            self.assertEqual((list((out / "replay").iterdir()), [r.get("committed") for r in bat["frames"]]), ([], [None] * 3))
+            for label in ("b0", "b1"):
+                for name in (n for n in phone[f"/data/run/{label}"] if n.startswith("f0000000041_replay_")):
+                    self.assertEqual((out / "broken" / label / name).read_bytes(), phone[f"/data/run/{label}"][name])
+                self.assertIn("帧号重复", bat["frames"][int(label[1])]["previous_error"])
+
+    def test_a_frame_that_cannot_be_delivered_is_not_taken_and_stays_on_the_phone(self):
+        # the rule the release refuses a frame by (readback fence, the tiers and channels the layer was asked for) is
+        # checked before a segment is committed and its phone copy deleted
+        keys = ("t_a0", "l_a0", "g_a3", "g_a1", "v_a0")   # tone, light, depth, albedo, mv
+        good = {"/data/run/b0": self.pair(40, 41, 1, keys=keys), "/data/run/b1": self.pair(50, 51, 2, keys=keys)}
+        removed = lambda events: [cmd for kind, cmd in events if kind == "phone"]
+        rc, bat, events, out = self.batch(good, pairs=True, deliver=True)
+        self.assertEqual((rc, [r.get("committed") for r in bat["frames"]], removed(events)),
+                         (0, [True, True], ["rm -rf /data/run/b0", "rm -rf /data/run/b1"]))
+        for why, b0 in (("failed readback fence", self.pair(40, 41, 1, keys=keys, unfenced={41})),
+                        ("motion_vectors", self.pair(40, 41, 1, keys=keys[:4]))):   # both frames without the mv asked for
+            rc, bat, events, out = self.batch({**good, "/data/run/b0": b0}, pairs=True, deliver=True)
+            self.assertEqual((rc, bat["broken_frames"], [r.get("committed") for r in bat["frames"]], removed(events)),
+                             (1, ["b0"], [None, True], ["rm -rf /data/run/b1"]), why)
+            self.assertIn(why, bat["frames"][0]["previous_error"])
+            self.assertEqual(bat["frames"][0]["set_aside"], str(out / "broken" / "b0"))
+            self.assertFalse((out / "replay" / "b0").exists())
+        # only the previous frame failed its fence: 41 is delivered unpaired, nothing of 40 is kept, b0 stays on the phone
+        rc, bat, events, out = self.batch({**good, "/data/run/b0": self.pair(40, 41, 1, keys=keys, unfenced={40})},
+                                          pairs=True, deliver=True)
+        b0 = bat["frames"][0]
+        self.assertEqual((rc, b0.get("committed"), b0["previous"], removed(events)), (0, True, None, ["rm -rf /data/run/b1"]))
+        self.assertIn("前一帧不能交付: failed readback fence", b0["previous_error"])
+        self.assertEqual(sorted(p.name for p in (out / "replay" / "b0").iterdir() if "0000000040" in p.name or "prev" in p.name), [])
+
+    def test_tiers_set_by_knob_are_what_the_batch_takes_and_reports(self):
+        # --heights 16 --knob framedump_replay_heights=32: the phone draws 32, so the acceptance and the report say 32,
+        # and the batch delivers as --heights 32 does
+        from gi_replay import apply_knobs
+        for heights, knob in (("32", []), ("16", ["framedump_replay_heights=32"])):
+            a = types.SimpleNamespace(knob=knob, burst=0, heights=heights)
+            props, rec = {"debug.knobs.framedump_replay_heights": heights}, {"heights": heights}
+            apply_knobs(a, props, rec)
+            self.assertEqual((a.heights, rec["heights"], rec["props"]["debug.knobs.framedump_replay_heights"]), ("32", "32", "32"))
+        keys = ("t_a0", "l_a0", "g_a3", "g_a1", "v_a0")
+        phone = {"/data/run/b0": self.pair(40, 41, 1, keys=keys, height=32), "/data/run/b1": self.pair(50, 51, 2, keys=keys, height=32)}
+        rc, bat, events, out = self.batch(phone, pairs=True, deliver=True, heights=rec["heights"])
+        self.assertEqual((rc, [r.get("committed") for r in bat["frames"]]), (0, [True, True]))
+        rc, bat, events, out = self.batch(phone, pairs=True, deliver=True, heights="16")   # what the report said before
+        self.assertEqual((rc, bat["broken_frames"]), (1, ["b0", "b1"]))
+
+    def test_a_segment_whose_listing_never_succeeds_fails_the_batch(self):
+        def segment(n):
+            raws = {f"f{n:010d}_replay_{k}_a0_32x16.raw": bytes([i]) * 2048 for i, k in enumerate("tvgld")}
+            index = f"seq,frame,t_ns,dt_ns,gap_before,file,write_us\n0,{n},1,0,0,a,1\n".encode()
+            return {**raws, "replay.json": json.dumps({"frame": n, "files": sorted(raws)}).encode() + b"\n",
+                    "summary.json": f'{{"last_frame":{n}}}\n'.encode(), "index.csv": index}
+        phone = {"/data/run/b0": segment(41), "/data/run/b1": segment(51)}
+        removed = lambda events: [cmd for kind, cmd in events if kind == "phone"]
+        rc, bat, events, _ = self.batch(phone)   # both listed: both taken, both deleted after the check
+        self.assertEqual((rc, bat.get("broken_frames"), bat["missed"], len(removed(events))), (0, None, [], 2))
+        rc, bat, events, _ = self.batch(phone, unlisted={"b0"})   # b0 never listed: not a miss, the batch fails, b0 stays
+        self.assertEqual((rc, bat["broken_frames"], bat["missed"], removed(events)), (1, ["b0"], [], ["rm -rf /data/run/b1"]))
+        self.assertEqual(bat["frames"][0]["error"], "列目录一直没成功")
 
     def test_segment_previous_is_the_frame_right_before_or_none(self):
         from gi_replay import segment_previous
@@ -974,6 +1368,11 @@ class BurstClimbTests(unittest.TestCase):
                              capture_output=True, text=True, env={**os.environ, "PF_LOCK_FDS": "1"})
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("--segment-pairs 要 --segment-frames 2", res.stderr)
+        for argv in (["--burst-read", "tone,light,depth,"], ["--knob", "framedump_beauty_read=tone,light,depth,"]):
+            res = subprocess.run([sys.executable, script, "SERIAL", "--so", "/tmp/dummy.so", "--beauty", "--burst", "2", *argv],
+                                 capture_output=True, text=True, env={**os.environ, "PF_LOCK_FDS": "1"})
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("空项或不认识的通道", res.stderr)
 
     def test_burst_climb_cli_validation_and_help(self):
         import os
