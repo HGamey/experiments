@@ -603,6 +603,30 @@ def validate_segment(segment, local, heights, compare_source, acquired_files=Non
 
 def capture(args, out):
     out = Path(out)
+    burst = int(getattr(args, "burst", 0) or 0)
+    burst_motion = getattr(args, "burst_motion", "pan") or "pan"
+    pre_walk = int(getattr(args, "pre_walk", 0) or 0)
+    if burst == 1 and burst_motion != "static":
+        print(
+            json.dumps(
+                {
+                    "error": "--burst 1 requires --burst-motion static (motion burst needs --burst >= 2)",
+                    "restored": True,
+                },
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
+        return 1
+    if burst > 0 and getattr(args, "compare_source", False):
+        print(
+            json.dumps(
+                {"error": "--burst cannot be combined with --compare-source", "restored": True},
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
+        return 1
     if out.exists() and any(out.iterdir()):
         print(
             json.dumps(
@@ -632,10 +656,6 @@ def capture(args, out):
 
     def root(cmd, timeout=90):
         return shell("su -c " + shlex.quote(cmd), timeout=timeout)
-
-    burst = int(getattr(args, "burst", 0) or 0)
-    burst_motion = getattr(args, "burst_motion", "pan") or "pan"
-    pre_walk = int(getattr(args, "pre_walk", 0) or 0)
 
     if burst > 0:
         base = f"/data/data/{PACKAGE}/files/rb_{os.getpid()}_{time.time_ns() % 1000000000}"
@@ -1464,6 +1484,8 @@ def main():
         ap.error("invalid --burst count")
     if args.burst and args.compare_source:
         ap.error("--burst cannot be combined with --compare-source")
+    if args.burst == 1 and args.burst_motion != "static":
+        ap.error("--burst 1 requires --burst-motion static (motion burst needs --burst >= 2)")
     if args.pre_walk < 0 or args.pre_walk > 100:
         ap.error("invalid --pre-walk count")
 

@@ -1441,6 +1441,40 @@ class RocoReleasePipelineTests(unittest.TestCase):
             ], capture_output=True, text=True)
             self.assertNotEqual(res.returncode, 0)
 
+    def test_burst_single_frame_requires_static_before_touching_device(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. CLI main() rejects --burst 1 with default pan and explicit walk/run BEFORE lease/device access
+            for extra in ([], ["--burst-motion", "walk"], ["--burst-motion", "run"]):
+                res = subprocess.run(
+                    [sys.executable, str(HERE / "roco_replay.py"), "TESTSER", "--burst", "1", *extra],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 2)
+                self.assertIn("--burst-motion static", res.stderr)
+
+            # 2. Programmatic capture() rejects burst=1 + motion BEFORE any adb / phonefarm call
+            adb_calls = []
+            popen_calls = []
+            out = root / "out_b1_pan"
+            with mock.patch.object(roco_replay, "adb", side_effect=lambda *_a, **_kw: adb_calls.append(_a) or ""), \
+                 mock.patch.object(roco_replay.subprocess, "Popen", side_effect=lambda *_a, **_kw: popen_calls.append(_a)):
+                rc = roco_replay.capture(_base_args(None, direct_mount=False, burst=1, burst_motion="pan"), out)
+            self.assertEqual(rc, 1)
+            self.assertEqual(adb_calls, [])
+            self.assertEqual(popen_calls, [])
+            self.assertFalse(out.exists())
+
+            # 3. burst=1 + static succeeds cleanly and cleans device dir
+            rc_s, rep_s, _, base_s, _, _ = self._run_simulated_burst_fs(
+                root, "single_frame_static", frames=(1000,), burst_motion="static"
+            )
+            self.assertEqual(rc_s, 0)
+            self.assertTrue(rep_s["restored"])
+            self.assertEqual(len(rep_s["frames"]), 1)
+            self.assertFalse(base_s.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
