@@ -75,8 +75,9 @@ def decode(channel, item, data):
         lit = decode_lit(data, w, h)
         return (lit if top_first else lit[::-1]).astype(np.float32).copy()
     if channel == "motion_vectors":
-        mv = mv_pixels(data, w, h).astype(np.float32)
-        return mv[::-1].copy() if top_first else mv
+        if top_first:
+            raise ValueError("motion_vectors 暂不支持 row_order=top_first（当前解码仅适用于 Unity A2R10G10B10 编码）")
+        return mv_pixels(data, w, h).astype(np.float32)
     if channel in RGBA8_KEEP_ALPHA:
         arr = np.frombuffer(data, np.uint8).reshape(h, w, 4)
         return (arr if top_first else arr[::-1]).copy()

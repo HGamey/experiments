@@ -102,9 +102,9 @@ def display(tiers, read, hide=None):
                 if array:
                     mv = data.astype(np.float64)
                 else:
-                    mv = mv_pixels(data, w, h)
                     if top_first:
-                        mv = mv[::-1]
+                        raise ValueError("motion_vectors 暂不支持 row_order=top_first（当前解码仅适用于 Unity A2R10G10B10 编码）")
+                    mv = mv_pixels(data, w, h)
                 decoded[tier][channel] = Image.fromarray(motion_png(mv, h))
             elif array or top_first:
                 if array:

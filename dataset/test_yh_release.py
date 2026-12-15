@@ -178,6 +178,23 @@ class YhReleasePipelineTests(unittest.TestCase):
             doc = json.loads(manifest.read_text(encoding="utf-8"))
             self.assertEqual(len(doc["frames"]), 1)
 
+    def test_top_first_motion_vectors_rejected(self):
+        import export_compact
+
+        item = {
+            "file": "4x2/motion_vectors.raw",
+            "size": [4, 2],
+            "format": "A2R10G10B10_UNORM(64)",
+            "row_order": "top_first",
+        }
+        raw = bytes(4 * 2 * 4)
+        with self.assertRaises(ValueError):
+            read_frame.decode("motion_vectors", item, raw)
+        with self.assertRaises(ValueError):
+            release_images.display({"4x2": {"motion_vectors": item}}, lambda _t, _c: raw)
+        with self.assertRaises(export_compact.ExportError):
+            export_compact.motion_vectors(item, raw)
+
 
 if __name__ == "__main__":
     unittest.main()
