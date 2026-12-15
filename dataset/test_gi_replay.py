@@ -286,7 +286,8 @@ class SegmentFrameTests(unittest.TestCase):
 
         def run(fail_at):
             """The real Dev over a stand-in adb. fail_at: None (stays online, game stopped, nothing left), "force-stop" (that
-            times out, then adb says offline), or "mv" (the move goes through, then adb says offline)."""
+            times out, then adb says offline), "mv" (the move goes through, then adb says offline), or "getprop" (online, but
+            listing the properties exits 1 while a framedump knob is still set)."""
             state = {"offline": False, "moved": False}
 
             def adb(cmd, **kw):
@@ -294,9 +295,10 @@ class SegmentFrameTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 1, "", "adb: device offline\n")
                 argv = shlex.split(cmd)   # adb -s SERIAL shell <command>, or adb -s SERIAL shell su -c <quoted command>
                 remote = shlex.split(argv[6])[0] if argv[4:6] == ["su", "-c"] else argv[4]
-                mark = re.search(r"; echo (\S+)$", remote)
+                mark = re.search(r"; echo (\S+)\$\?$", remote)
                 if mark:
                     remote = remote[:mark.start()]
+                code = 0
                 if "force-stop" in remote and fail_at == "force-stop":
                     state["offline"] = True
                     raise subprocess.TimeoutExpired(cmd, 120)
@@ -310,13 +312,15 @@ class SegmentFrameTests(unittest.TestCase):
                     out = "moved\n"
                 elif remote.startswith("ls -d /data/app"):
                     out = "/data/app/x/pkg-1/lib/arm64\n"
-                elif "grep -c libVkLayer" in remote:
-                    out = "0\n"
+                elif remote.startswith("ls /data/app"):
+                    out = "libgenshin.so\n"
+                elif remote.startswith("pidof "):
+                    code = 1   # the game is stopped
                 elif remote == "wm size":
                     out = "Physical size: 1216x2688\n"
                 elif remote == "getprop":
-                    out = "[ro.product.model]: [NX809J]\n"
-                return subprocess.CompletedProcess(cmd, 0, out + (mark.group(1) + "\n" if mark else ""), "")
+                    out, code = ("", 1) if fail_at == "getprop" else ("[ro.product.model]: [NX809J]\n", 0)
+                return subprocess.CompletedProcess(cmd, code if not mark else 0, out + (f"{mark.group(1)}{code}\n" if mark else ""), "")
 
             a = types.SimpleNamespace(pkg="pkg", serial="SERIAL", segment_pairs=True, human_play=False, fan=False)
             rec = {"before": {"wakefulness": "Awake"}, "batch": {"missed": []}, "steps": []}
@@ -337,6 +341,9 @@ class SegmentFrameTests(unittest.TestCase):
             self.assertIn("设备没回话", rec["restore"]["error"])
             kept = rec["batch"].get("kept_on_device")
             self.assertEqual(kept["path"] if kept else rec["pair_dirs"][0], keep_dir(base) if state["moved"] else base)
+        rec, _ = run("getprop")   # the phone answers, but the property listing failed: not read, so not restored
+        self.assertFalse(rec["restore"]["ok"])
+        self.assertIn("getprop 退出码 1", rec["restore"]["error"])
 
     def test_segment_previous_is_the_frame_right_before_or_none(self):
         from gi_replay import segment_previous

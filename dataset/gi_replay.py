@@ -588,24 +588,27 @@ def finish_device(a, dev, out, base, rec, step, fan_path):
 
 
 class Answered:
-    """恢复核对用的设备读数: 每条命令后面跟一个设备端的完成标记。adb 掉线时退出码 1、stdout 为空, 读回里没有标记就算设备
-    没响应 (抛 RuntimeError), 不当成「什么都没有残留」。"""
+    """恢复核对用的设备读数: 每条命令后面跟一个设备端的完成标记, 标记里带这条命令的退出码。读回里没有标记 (adb 掉线时
+    退出码 1、stdout 为空) 就算设备没响应; 退出码不在这条查询认可的范围里就算没读成 (都抛 RuntimeError), 不当成「什么都
+    没有残留」。"""
     MARK = "__hgamey_done__"
 
     def __init__(self, dev):
         self.dev = dev
 
-    def _ask(self, run, cmd):
-        out = run(f"{cmd}; echo {self.MARK}").rstrip()
-        if not out.endswith(self.MARK):
+    def _ask(self, run, cmd, ok):
+        head, sep, code = run(f"{cmd}; echo {self.MARK}$?").rstrip().rpartition(self.MARK)
+        if not sep or not code.isdigit():
             raise RuntimeError(f"设备没回话: {cmd}")
-        return out[:-len(self.MARK)]
+        if int(code) not in ok:
+            raise RuntimeError(f"设备上 {cmd} 退出码 {code}")
+        return head
 
-    def su(self, cmd):
-        return self._ask(self.dev.su, cmd)
+    def su(self, cmd, ok=(0,)):
+        return self._ask(self.dev.su, cmd, ok)
 
-    def shell(self, cmd):
-        return self._ask(self.dev.shell, cmd)
+    def shell(self, cmd, ok=(0,)):
+        return self._ask(self.dev.shell, cmd, ok)
 
     def prop(self, name):
         return self.shell(f"getprop {name}").strip()
@@ -623,14 +626,17 @@ def restore_check(a, dev, base, rec, fan_path, cancelled):
             dev.shell("cmd power sleep" if a.human_play else "input keyevent KEYCODE_SLEEP")
         if not a.human_play or rec["before"]["wakefulness"] != "Awake":
             time.sleep(2)
-        chk = Answered(dev)
-        layer_ok, info = ab.layer_absent(chk, a.pkg)
+        chk = Answered(dev)   # 和 ab.layer_absent 查的一样, 但不经 grep -c (没找到时退出码 1, 和 ls 失败分不开)
+        libs = chk.su(f"ls -d /data/app/*/{a.pkg}-*/lib/arm64").split()
+        has_so = any("libVkLayer_refknobs" in n for d in libs for n in chk.su(f"ls {shlex.quote(d)}").split())
+        info = {"so_present": has_so, "debug.vulkan.layers": chk.prop("debug.vulkan.layers")}
+        layer_ok = not has_so and info["debug.vulkan.layers"] == ""
         rec["restore"] = {"focus": gi_enter.focus(a.serial)[-160:], "wm_size": chk.shell("wm size").strip(),
                           "layer_removed": layer_ok, "layer_info": info,
                           "knobs_left": re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", chk.shell("getprop"), re.M),
-                          "output_dir_left": chk.su(f"ls -d {base} 2>/dev/null").strip(),
+                          "output_dir_left": chk.su(f"if [ -e {base} ]; then echo {base}; fi").strip(),
                           "kept_on_device": (rec.get("batch") or {}).get("kept_on_device"),
-                          "game_running": bool(chk.shell(f"pidof {a.pkg}").strip())}
+                          "game_running": bool(chk.shell(f"pidof {a.pkg}", ok=(0, 1)).strip())}
         if a.fan:
             rec["restore"]["fan"] = chk.su(f"cat {fan_path} 2>/dev/null").strip()
         rec["restore"]["ok"] = bool(layer_ok and not rec["restore"]["knobs_left"] and not rec["restore"]["output_dir_left"]
