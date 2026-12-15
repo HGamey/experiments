@@ -517,12 +517,22 @@ def dump_base(a):
     return base
 
 
+def keep_dir(base):
+    return f"{KEEP_ROOT}/{os.path.basename(base)}"
+
+
+def note_pair_dirs(rec, base, step):
+    """没核对过的段只会在这两处: 开工就落盘, 之后设备一直断线也能照报告去找。"""
+    rec["pair_dirs"] = [base, keep_dir(base)]
+    step(f"本轮的段写在 {base}, 收尾时没核对过的挪到 {keep_dir(base)}")
+
+
 def pair_cleanup(dev, base, bat, step):
     """--segment-pairs 收尾: base 是本轮独占的目录 (别的采集和 restore 只删 i3dump, 碰不到它)。核对过的段已经当场删了;
     没命中的段只删空目录, 有东西的 (比如缺 summary 的半段) 和没核对上的段一样没核对过。目录空了 (或根本没建) 就算干净;
     否则整个挪到 KEEP_ROOT, 报告记实际位置。只用 rmdir 删, 设备命令失败时什么也不删。
     动手前先把原位置和要挪去的位置落盘 (step 写报告); 挪的回执丢了或超时就到设备上看哪边在, 还看不到就两个都留着, 记待核实和原因。"""
-    kept = f"{KEEP_ROOT}/{os.path.basename(base)}"
+    kept = keep_dir(base)
     bat["kept_on_device"] = {"path": None, "candidates": [base, kept], "state": "待核实"}
     step(f"收尾: 本轮目录 {base}, 没核对过的段会挪到 {kept}")
     try:
@@ -550,6 +560,64 @@ def pair_cleanup(dev, base, bat, step):
     else:
         entry["reason"] = reason
         step(f"没核对过的段的位置待核实: {base} 或 {kept} ({reason})")
+
+
+def finish_device(a, dev, out, base, rec, step, fan_path):
+    """收尾里碰设备的部分: 关游戏、拉连拍、清段、清 knobs、还原风扇。设备一直没响应就记下来停手, 本地报告照样写完
+    (配对采集没核对过的段在哪, 开工时已经落盘在 pair_dirs)。"""
+    try:
+        dev.shell(f"am force-stop {a.pkg}")
+        if rec.get("burst", {}).get("seg"):   # 连拍段在会话结束、游戏关掉之后才拉回
+            try:
+                burst_pull(a, dev, out, rec["burst"], step)
+            except Exception as e:
+                rec["burst"]["pull_error"] = f"{type(e).__name__}: {e}"
+                step(f"连拍拉回失败: {rec['burst']['pull_error']}")
+        if a.segment_pairs and rec.get("batch"):
+            pair_cleanup(dev, base, rec["batch"], step)
+        else:
+            dev.su(f"rm -rf {base}")
+        active_knobs = re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M)
+        if active_knobs:
+            dev.shell("; ".join(f"setprop {shlex.quote(k)} ''" for k in active_knobs))
+        if a.fan and rec["before"].get("fan") in ("0", "1"):
+            dev.su(f"echo {rec['before']['fan']} > {fan_path}")
+    except (subprocess.SubprocessError, OSError) as exc:
+        rec["cleanup_error"] = f"{type(exc).__name__}: {exc}"
+        step(f"收尾时设备没响应, 没做完: {rec['cleanup_error']}")
+
+
+def restore_check(a, dev, base, rec, fan_path, cancelled):
+    """回桌面并核对设备还原了没有, 写 rec["restore"]。设备一直没响应时没法核对: ok=false, 记原因。"""
+    if a.human_play:
+        rec["human_play"].setdefault("end_reason", "cancelled" if cancelled.is_set() else "error")
+    try:
+        if not a.human_play:
+            dev.shell("input keyevent KEYCODE_HOME")
+        if rec["before"]["wakefulness"] != "Awake":
+            dev.shell("cmd power sleep" if a.human_play else "input keyevent KEYCODE_SLEEP")
+        if not a.human_play or rec["before"]["wakefulness"] != "Awake":
+            time.sleep(2)
+        layer_ok, info = ab.layer_absent(dev, a.pkg)
+        rec["restore"] = {"focus": gi_enter.focus(a.serial)[-160:], "wm_size": dev.shell("wm size").strip(),
+                          "layer_removed": layer_ok, "layer_info": info,
+                          "knobs_left": re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M),
+                          "output_dir_left": dev.su(f"ls -d {base} 2>/dev/null").strip(),
+                          "kept_on_device": (rec.get("batch") or {}).get("kept_on_device"),
+                          "game_running": bool(dev.shell(f"pidof {a.pkg}").strip())}
+        if a.fan:
+            rec["restore"]["fan"] = dev.su(f"cat {fan_path} 2>/dev/null").strip()
+        rec["restore"]["ok"] = bool(layer_ok and not rec["restore"]["knobs_left"] and not rec["restore"]["output_dir_left"]
+                                    and "Override" not in rec["restore"]["wm_size"] and not rec["restore"]["game_running"]
+                                    and (rec["restore"]["kept_on_device"] or {}).get("state") != "待核实")
+        if a.human_play:
+            after = re.search(r"mWakefulness=(\w+)", dev.shell("dumpsys power"))
+            rec["restore"]["wakefulness"] = after.group(1) if after else None
+            rec["restore"]["ok"] &= (bool(after) and (after.group(1) == "Awake") == (rec["before"]["wakefulness"] == "Awake")
+                                     and (not a.fan or rec["restore"]["fan"] == rec["before"]["fan"]))
+    except (subprocess.SubprocessError, OSError) as exc:
+        rec["restore"] = {**rec.get("restore", {}), "ok": False, "error": f"{type(exc).__name__}: {exc}",
+                          "kept_on_device": (rec.get("batch") or {}).get("kept_on_device")}
 
 
 def pull_tar(serial, seg, members, directory, timeout):
@@ -1607,6 +1675,8 @@ def main():
             step("无法读取风扇原状态，结束真人作业")
             return 1
     base = dump_base(a)
+    if a.segment_pairs:
+        note_pair_dirs(rec, base, step)
     proc, sdir = None, os.path.join(out, "session")
     if cancelled.is_set():
         return 130
@@ -1841,47 +1911,8 @@ def main():
             except subprocess.TimeoutExpired:
                 proc.terminate()
                 proc.wait(timeout=60)
-        dev.shell(f"am force-stop {a.pkg}")
-        if rec.get("burst", {}).get("seg"):   # 连拍段在会话结束、游戏关掉之后才拉回
-            try:
-                burst_pull(a, dev, out, rec["burst"], step)
-            except Exception as e:
-                rec["burst"]["pull_error"] = f"{type(e).__name__}: {e}"
-                step(f"连拍拉回失败: {rec['burst']['pull_error']}")
-        if a.segment_pairs and rec.get("batch"):
-            pair_cleanup(dev, base, rec["batch"], step)
-        else:
-            dev.su(f"rm -rf {base}")
-        active_knobs = re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M)
-        if active_knobs:
-            dev.shell("; ".join(f"setprop {shlex.quote(k)} ''" for k in active_knobs))
-        if a.fan and rec["before"].get("fan") in ("0", "1"):
-            dev.su(f"echo {rec['before']['fan']} > {fan_path}")
-    if not a.human_play:
-        dev.shell("input keyevent KEYCODE_HOME")
-    if rec["before"]["wakefulness"] != "Awake":
-        dev.shell("cmd power sleep" if a.human_play else "input keyevent KEYCODE_SLEEP")
-    if not a.human_play or rec["before"]["wakefulness"] != "Awake":
-        time.sleep(2)
-    layer_ok, info = ab.layer_absent(dev, a.pkg)
-    rec["restore"] = {"focus": gi_enter.focus(a.serial)[-160:], "wm_size": dev.shell("wm size").strip(),
-                      "layer_removed": layer_ok, "layer_info": info,
-                      "knobs_left": re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M),
-                      "output_dir_left": dev.su(f"ls -d {base} 2>/dev/null").strip(),
-                      "kept_on_device": (rec.get("batch") or {}).get("kept_on_device"),
-                      "game_running": bool(dev.shell(f"pidof {a.pkg}").strip())}
-    if a.fan:
-        rec["restore"]["fan"] = dev.su(f"cat {fan_path} 2>/dev/null").strip()
-    rec["restore"]["ok"] = bool(layer_ok and not rec["restore"]["knobs_left"] and not rec["restore"]["output_dir_left"]
-                                and "Override" not in rec["restore"]["wm_size"] and not rec["restore"]["game_running"]
-                                and (rec["restore"]["kept_on_device"] or {}).get("state") != "待核实")
-    if a.human_play:
-        play = rec["human_play"]
-        play.setdefault("end_reason", "cancelled" if cancelled.is_set() else "error")
-        after = re.search(r"mWakefulness=(\w+)", dev.shell("dumpsys power"))
-        rec["restore"]["wakefulness"] = after.group(1) if after else None
-        rec["restore"]["ok"] &= (bool(after) and (after.group(1) == "Awake") == (rec["before"]["wakefulness"] == "Awake")
-                                 and (not a.fan or rec["restore"]["fan"] == rec["before"]["fan"]))
+        finish_device(a, dev, out, base, rec, step, fan_path)
+    restore_check(a, dev, base, rec, fan_path, cancelled)
     step("收尾完成")
     print(json.dumps(rec["restore"], ensure_ascii=False))
     burst_dir = os.path.join(out, "burst")

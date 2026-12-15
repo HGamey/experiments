@@ -217,6 +217,63 @@ class SegmentFrameTests(unittest.TestCase):
             self.assertTrue(dump_base(a).startswith("/data/data/pkg/files/i3dump-abc-"))
         self.assertEqual(dump_base(types.SimpleNamespace(pkg="pkg", segment_pairs=False)), "/data/data/pkg/files/i3dump")
 
+    def test_a_phone_that_stays_down_still_gets_a_full_report_naming_where_the_frames_are(self):
+        import json as jsonlib
+        import subprocess
+        import threading
+        import types
+        from gi_replay import finish_device, keep_dir, note_pair_dirs, restore_check
+
+        base = "/data/data/pkg/files/i3dump-job-1"
+        half = {f"f0000000041_replay_{k}_a0_32x16.raw" for k in "tvgld"}   # five raws, no summary.json: never verified
+
+        class Phone:
+            """Answers like a phone until `dead`, then every command times out. mv_then_dead: the move happens, its answer
+            never comes, and the phone stays down."""
+            def __init__(self, dead=False, mv_then_dead=False):
+                self.dirs = {base: set(), f"{base}/b0": set(half)}
+                self.dead, self.mv_then_dead = dead, mv_then_dead
+
+            def where(self):
+                return [d for d in (base, keep_dir(base)) if self.dirs.get(f"{d}/b0") == half]
+
+            def su(self, cmd):
+                if self.dead:
+                    raise subprocess.TimeoutExpired(cmd, 120)
+                if "mv " in cmd:
+                    src, dst = base, keep_dir(base)
+                    self.dirs = {(dst + k[len(src):] if k == src or k.startswith(src + "/") else k): v for k, v in self.dirs.items()}
+                    if self.mv_then_dead:
+                        self.dead = True
+                        raise subprocess.TimeoutExpired(cmd, 120)
+                    return "moved\n"
+                if cmd.startswith("ls "):
+                    return "b0\n"
+                return ""
+
+            shell = su
+
+        a = types.SimpleNamespace(pkg="pkg", serial="SERIAL", segment_pairs=True, human_play=False, fan=False)
+        for phone in (Phone(dead=True), Phone(mv_then_dead=True)):   # down from the force-stop on, or right after the move
+            with tempfile.TemporaryDirectory() as out:
+                rec = {"before": {"wakefulness": "Awake"}, "batch": {"missed": ["b0"]}, "steps": []}
+
+                def step(msg):
+                    rec["steps"].append(msg)
+                    Path(out, "report.json").write_text(jsonlib.dumps(rec, ensure_ascii=False))
+
+                note_pair_dirs(rec, base, step)
+                with patch("gi_replay.time.sleep"):
+                    finish_device(a, phone, out, base, rec, step, "/sys/fan")
+                    restore_check(a, phone, base, rec, "/sys/fan", threading.Event())
+                Path(out, "report.json").write_text(jsonlib.dumps(rec, ensure_ascii=False))
+                report = jsonlib.loads(Path(out, "report.json").read_text())
+            self.assertIn("TimeoutExpired", report["cleanup_error"] if "cleanup_error" in report else report["restore"]["error"])
+            self.assertEqual((report["restore"]["ok"], "TimeoutExpired" in report["restore"]["error"]), (False, True))
+            kept = report["batch"].get("kept_on_device")
+            places = [kept["path"]] if kept and kept["state"] == "已核实" else report["pair_dirs"]
+            self.assertIn(phone.where()[0], places)   # the five raws are at a place the report names
+
     def test_segment_previous_is_the_frame_right_before_or_none(self):
         from gi_replay import segment_previous
         self.assertEqual(segment_previous({"frame": "0000000051", "segment": ["0000000049", "0000000050", "0000000051"]}), "0000000050")
