@@ -274,6 +274,29 @@ def validate_segment(segment, local, heights, compare_source, acquired_files=Non
 
 
 def capture(args, out):
+    out = Path(out)
+    if out.exists() and any(out.iterdir()):
+        print(
+            json.dumps(
+                {"error": f"output directory already exists and is non-empty: {out}", "restored": True},
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
+        return 1
+    use_session = (not args.direct_mount) and phonefarm_supports_gles_api()
+    ctrl_path = out.parent / f"{out.name}_control"
+    if use_session and ctrl_path.exists() and any(ctrl_path.iterdir()):
+        print(
+            json.dumps(
+                {"error": f"control directory already exists and is non-empty: {ctrl_path}", "restored": True},
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
+        return 1
+    out.mkdir(parents=True, exist_ok=True)
+
     serial = args.serial
 
     def shell(cmd):
@@ -285,8 +308,7 @@ def capture(args, out):
     label = "roco_replay_" + str(time.time_ns())
     base = f"/storage/emulated/0/Android/data/{PACKAGE}/files/{label}"
     heights = (720,) if args.compare_source else args.heights
-    ctrl = str(out / "control")
-    use_session = (not args.direct_mount) and phonefarm_supports_gles_api()
+    ctrl = str(ctrl_path)
 
     props = {
         "debug.knobs.gles_target": PACKAGE,
@@ -351,7 +373,8 @@ def capture(args, out):
 
     try:
         if use_session:
-            with (out / "control.log").open("w") as log:
+            ctrl_path.mkdir(parents=True, exist_ok=True)
+            with (ctrl_path / "control.log").open("w") as log:
                 sess_cmd = [
                     replay.PF, "gray-layer", "session",
                     "--api", "gles",
@@ -530,7 +553,7 @@ def capture(args, out):
             local.mkdir(parents=True, exist_ok=False)
             acquired_files = set()
             if use_session:
-                req_path = out / f"action_{segment}.json"
+                req_path = ctrl_path / f"action_{segment}.json"
                 request_id = f"replay-{segment}"
                 ctrl_meta = session_info.get("controller") or {}
                 req_doc = {
@@ -551,12 +574,16 @@ def capture(args, out):
                 act_code, act_res = run_managed_action(ctrl, req_path, request_id, proc=proc, timeout=180.0)
                 if act_code != 0 or act_res.get("status") != "completed":
                     raise RuntimeError(f"{segment}: managed replay action failed: code={act_code} res={act_res}")
-                art_dir = Path(ctrl) / "gray-control" / "artifacts" / f"replay-{segment}"
+                art_dir = ctrl_path / "gray-control" / "artifacts" / f"replay-{segment}"
                 if not art_dir.is_dir():
                     raise RuntimeError(f"{segment}: managed replay artifact directory missing: {art_dir}")
                 for item in sorted(art_dir.iterdir()):
                     if item.is_file() and (item.name in ("replay.json", "replay_summary.json") or item.name.endswith(".raw")):
-                        shutil.move(str(item), str(local / item.name))
+                        dst = local / item.name
+                        try:
+                            os.link(item, dst)
+                        except OSError:
+                            shutil.copy2(item, dst)
                         acquired_files.add(item.name)
             else:
                 seg_dir = base + "/" + segment
@@ -705,7 +732,11 @@ def main():
     if not out_root:
         ap.error("--out or PF_JOB_OUT is required")
     out = Path(out_root) / "roco_replay"
-    out.mkdir(parents=True, exist_ok=True)
+    try:
+        out.mkdir(parents=True, exist_ok=False)
+    except FileExistsError:
+        print(f"ERROR: output directory already exists: {out}", file=sys.stderr)
+        return 1
 
     def stop(_signum, _frame):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)

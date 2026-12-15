@@ -419,10 +419,33 @@ class RocoReleasePipelineTests(unittest.TestCase):
                         if n == 1:
                             return 0, {"status": "accepted", "request_id": rid}
                         art_dir = ctrl_dir / "gray-control" / "artifacts" / rid
-                        _write_seg_files(art_dir, [(44, 20), (88, 40)], frame=950, gl_errors=0)
-                        (art_dir / "replay-manifest.json").write_text(json.dumps({"schema": "phonefarm/gray-control-replay@1"}))
+                        replay_doc, _checks, file_digests = _write_seg_files(art_dir, [(44, 20), (88, 40)], frame=950, gl_errors=0)
+                        manifest_files = []
+                        for fname in ("replay.json", "replay_summary.json", *replay_doc["files"]):
+                            p = art_dir / fname
+                            manifest_files.append({
+                                "name": fname,
+                                "path": f"gray-control/artifacts/{rid}/{fname}",
+                                "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
+                                "bytes": p.stat().st_size,
+                            })
+                        (art_dir / "replay-manifest.json").write_text(json.dumps({
+                            "schema": "phonefarm/gray-control-replay@1",
+                            "label": "seg_1",
+                            "path": f"gray-control/artifacts/{rid}",
+                            "summary_path": f"gray-control/artifacts/{rid}/replay_summary.json",
+                            "replay_manifest_path": f"gray-control/artifacts/{rid}/replay.json",
+                            "files": manifest_files,
+                        }))
                         (art_dir / "marker.json").write_text(json.dumps({"layer_loaded": True}))
-                        return 0, {"status": "completed", "request_id": rid}
+                        return 0, {
+                            "status": "completed",
+                            "request_id": rid,
+                            "result": {
+                                "summary_path": f"gray-control/artifacts/{rid}/replay_summary.json",
+                                "replay_manifest_path": f"gray-control/artifacts/{rid}/replay.json",
+                            },
+                        }
                     return 0, {"phase": "ready", "session_id": "gray-sess-1", "controller": {"actor_id": "agent", "epoch": 1}}
                 if args[1] == "session-action":
                     req_file = Path(args[args.index("--request") + 1])
@@ -476,12 +499,22 @@ class RocoReleasePipelineTests(unittest.TestCase):
             self.assertEqual(len(rep["frames"]), 1)
             self.assertEqual(rep["frames"][0]["frame"], 950)
 
-            # Control receipts remain intact; only one replay.json exists under job_dir
-            art_dir = out / "control" / "gray-control" / "artifacts" / "replay-seg_1"
-            self.assertTrue((art_dir / "replay-manifest.json").is_file())
+            # Control dir lives outside roco_replay; every receipt path & hash stays readable,
+            # while roco_replay itself has exactly one replay.json for release.py.
+            ctrl_root = job_dir / "roco_replay_control"
+            art_dir = ctrl_root / "gray-control" / "artifacts" / "replay-seg_1"
+            rm = json.loads((art_dir / "replay-manifest.json").read_text())
             self.assertTrue((art_dir / "marker.json").is_file())
-            self.assertFalse((art_dir / "replay.json").exists())
-            self.assertEqual(len(list(job_dir.rglob("replay.json"))), 1)
+            self.assertTrue((ctrl_root / rm["summary_path"]).is_file())
+            self.assertTrue((ctrl_root / rm["replay_manifest_path"]).is_file())
+            for entry in rm["files"]:
+                fp = ctrl_root / entry["path"]
+                self.assertTrue(fp.is_file(), f"receipt artifact missing: {fp}")
+                self.assertEqual(hashlib.sha256(fp.read_bytes()).hexdigest(), entry["sha256"])
+                seg_fp = out / "seg_1" / entry["name"]
+                self.assertTrue(seg_fp.is_file())
+                self.assertEqual(hashlib.sha256(seg_fp.read_bytes()).hexdigest(), entry["sha256"])
+            self.assertEqual(len(list(out.rglob("replay.json"))), 1)
 
             # Release manifest + previews succeed directly on the managed capture output
             tpl = root / "template.json"
@@ -646,51 +679,73 @@ class RocoReleasePipelineTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, f"not acquired in this run: {missing_one}"):
                 roco_replay.validate_segment("seg_stale", seg, (20, 40), False, acquired_files=acquired_incomplete)
 
-            # 2. capture rejects pre-existing seg_1 directory instead of mixing stale files
+            # 2. capture rejects non-empty output dir BEFORE writing report.json or title.png,
+            #    preserving prior capture's report, screenshots, and release.py manifest scene.
+            job_dir = root / "c3d4e5f6a1b2"
+            out = job_dir / "roco_replay"
+            seg1 = out / "seg_1"
+            replay_doc1, checks1, digests1 = _write_seg_files(seg1, [(44, 20), (88, 40)], frame=902)
+            orig_title = b"\x89PNG_ORIG_TITLE"
+            (out / "title.png").write_bytes(orig_title)
+            orig_report = {
+                "package": roco_replay.PACKAGE,
+                "sig": roco_replay.DEFAULT_SIG,
+                "pass_signature": roco_replay.DEFAULT_SIG,
+                "api": "gles",
+                "samples": 4,
+                "row_order": "top_first",
+                "attachment_roles": dict(roco_replay.ATTACHMENT_ROLES),
+                "height_tiers": [20, 40],
+                "heights": [20, 40],
+                "scene": "新手湖",
+                "frames": [{
+                    "segment": "seg_1",
+                    "frame": 902,
+                    "replay": replay_doc1,
+                    "files": digests1,
+                    "checks": checks1,
+                }],
+                "restored": True,
+            }
+            orig_report_bytes = json.dumps(orig_report, ensure_ascii=False, indent=2).encode("utf-8")
+            (out / "report.json").write_bytes(orig_report_bytes)
+
             fake_so = root / "libGLES_layer_refknobs.so"
             fake_so.write_bytes(b"\x7fELF")
-            out = root / "out_reuse"
-            (out / "seg_1").mkdir(parents=True)
-            (out / "seg_1" / "stale.raw").write_bytes(b"OLD")
-            props = {}
+            adb_calls = []
 
-            def fake_adb(_serial, *args, binary=False, timeout=90):
-                if binary:
-                    return b"\x89PNGFAKE"
-                cmd = args[1] if len(args) > 1 and args[0] == "shell" else " ".join(args)
-                if cmd.startswith("getprop "):
-                    return props.get(cmd.split()[1], "")
-                if "dumpsys package" in cmd:
-                    return "legacyNativeLibraryDir=/data/app/pkg/lib"
-                if "test ! -e" in cmd:
-                    return "absent"
-                if "resolve-activity" in cmd:
-                    return "com.tencent.nrc/com.example.Main"
-                if "setprop " in cmd:
-                    for part in cmd.split("&&"):
-                        toks = part.strip().split()
-                        if len(toks) >= 2 and toks[0] == "setprop":
-                            props[toks[1]] = toks[2].strip("'\"") if len(toks) >= 3 else ""
-                    return ""
-                if "cat " in cmd and "gles_layer_out.json" in cmd:
-                    return json.dumps({"frames": 50, "last_frame_draws": 150})
-                if cmd.startswith("pidof "):
-                    return "" if "am force-stop" in props else "12345"
-                if "am force-stop" in cmd:
-                    props["am force-stop"] = "1"
-                    return ""
-                if "am start" in cmd:
-                    props.pop("am force-stop", None)
-                    return ""
-                return ""
-
-            with mock.patch.object(roco_replay, "adb", side_effect=fake_adb), \
-                 mock.patch.object(roco_replay.time, "sleep", return_value=None):
-                rc = roco_replay.capture(_base_args(fake_so, stay_title=True), out)
+            with mock.patch.object(roco_replay, "adb", side_effect=lambda *_a, **_kw: adb_calls.append(_a) or ""):
+                rc = roco_replay.capture(_base_args(fake_so, scene="错误新场景", stay_title=True), out)
             self.assertEqual(rc, 1)
-            rep = json.loads((out / "report.json").read_text())
-            self.assertIn("segment output directory already exists", rep["error"])
-            self.assertTrue((out / "seg_1" / "stale.raw").is_file())
+            self.assertEqual(adb_calls, [])
+            self.assertEqual((out / "report.json").read_bytes(), orig_report_bytes)
+            self.assertEqual((out / "title.png").read_bytes(), orig_title)
+
+            # main() also refuses reusing an existing --out directory exclusively
+            with mock.patch.object(roco_replay.replay, "lock_fds", return_value=[3]), \
+                 mock.patch.object(sys, "argv", ["roco_replay.py", "TESTSER", "--direct-mount", "--so", str(fake_so), "--scene", "错误新场景", "--out", str(job_dir)]):
+                rc_main = roco_replay.main()
+            self.assertEqual(rc_main, 1)
+            self.assertEqual((out / "report.json").read_bytes(), orig_report_bytes)
+            self.assertEqual((out / "title.png").read_bytes(), orig_title)
+
+            # release.py manifest still publishes the original capture with original scene
+            tpl = root / "template_retry.json"
+            tpl.write_text(json.dumps({
+                "result_id": "roco-retry-test-v1",
+                "title": "洛克王国重试保护测试",
+                "labels": {"game_id": "com.tencent.nrc"},
+                "dataset": {"name": "洛克王国世界新手湖", "version": "20261215", "purpose": "重试保护"},
+                "limitations": ["测试"],
+            }), encoding="utf-8")
+            manifest = root / "pub_retry" / "dataset-manifest.json"
+            subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(job_dir), "--out", str(manifest),
+            ], check=True)
+            doc = json.loads(manifest.read_text(encoding="utf-8"))
+            self.assertEqual(len(doc["frames"]), 1)
+            self.assertEqual(doc["frames"][0]["scene"], "新手湖")
 
 
 if __name__ == "__main__":
