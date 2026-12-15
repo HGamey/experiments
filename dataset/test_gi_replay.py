@@ -547,6 +547,13 @@ class SegmentFrameTests(unittest.TestCase):
         phone = burst()
         bur, removed, error, sums = run(phone)   # everything matches and passes: deleted, the run counts as finished
         self.assertEqual((error, removed, bur["pull_verified_files"], bur["finish_rc"]), (None, ["rm -rf /data/seg/burst"], 8, 0))
+        # stopped early (battery at its limit): 2 of 3 frames, each pulled and checked, so the phone's copy goes; the run is
+        # still not a full one
+        early = {n: d for n, d in phone.items() if not n.startswith("f0000000502")}
+        early.update({"summary.json": b'{"first_frame":500,"last_frame":501,"err":"stopped_by_request"}\n',
+                      "index.csv": b"\n".join(phone["index.csv"].split(b"\n")[:3]) + b"\n"})
+        bur, removed, error, _ = run(early)
+        self.assertEqual((error, removed, bur["problems"], bur["finish_rc"]), (None, ["rm -rf /data/seg/burst"], [], 1))
         short = {n: d for n, d in phone.items() if not n.startswith("f0000000502")}
         bent = {**phone, "f0000000501_replay_t_a0_32x16.raw": bytes(2048)}
         cases = [(phone, None, None, "transfer breaks off"), (phone, short, None, "a file did not come back"),

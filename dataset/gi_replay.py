@@ -1120,7 +1120,8 @@ def burst_climb(a, dev, bur, stop, label, out):
 def burst_pull(a, dev, out, bur, step):
     """灰层会话结束、游戏关掉之后, 把手机上的连拍段打包拉回 out/burst, 和手机上的原件逐个核对 (文件一个不多一个不少、sha256
     相同, 长度随 sha256 一起), 再做逐帧验收 (burst_finish: 字节数、档位和通道、帧号连续、送显时间) 和发布用的索引时钟核对
-    (capture_checks: 索引连续, 每帧送显时间和索引一致), 全都过了才记 finish_rc=0、删手机上的 (TEAM.md 合并规则第 3 条)。
+    (capture_checks: 索引连续, 每帧送显时间和索引一致), 拉回的这些帧都过了就删手机上的 (TEAM.md 合并规则第 3 条)。
+    采满、没出错才记 finish_rc=0; 提前收尾 (电池到上限等) 的段帧数不够, finish_rc 是 1, 但拉回的帧核对过照样删。
     哪一步不成就抛异常、不删 (finish_rc 是 1, 采集算失败); 手机上的原件收尾时挪到 KEEP_ROOT, 报告记位置。"""
     bur["finish_rc"] = 1
     local = os.path.join(out, "burst")
@@ -1136,7 +1137,7 @@ def burst_pull(a, dev, out, bur, step):
     bur["pull_s"] = round(time.monotonic() - started, 1)
     bur["pull_bytes"] = sum(os.path.getsize(os.path.join(local, n)) for n in device)
     bur["pull_verified_files"] = len(device)
-    rc = burst_finish(a, out, bur, step)
+    rc = burst_finish(a, out, bur, step)   # 没采满也是 1; 拉回的帧有没有问题看 problems
     try:
         with open(os.path.join(local, "burst_manifest.json")) as f:
             frames = json.load(f)["frames"]
@@ -1146,10 +1147,9 @@ def burst_pull(a, dev, out, bur, step):
             raise ValueError(f"送显时间和索引对不上的帧 {late[:5]}")
     except (OSError, ValueError, KeyError, TypeError) as exc:
         bur["problems"] = [*bur.get("problems", []), f"索引时钟: {exc}"][:20]
-        rc = 1
-    if rc:
-        raise RuntimeError(f"连拍验收没过, 手机上的原件留着: {bur.get('problems', [])[:3]}")
-    bur["finish_rc"] = 0
+    if bur["problems"]:
+        raise RuntimeError(f"连拍验收没过, 手机上的原件留着: {bur['problems'][:3]}")
+    bur["finish_rc"] = rc
     dev.su(f"rm -rf {bur['seg']}")
     step(f"连拍拉回: {bur['pull_bytes'] / 1e9:.2f} GB, {len(device)} 个文件和手机上的核对过, {bur['pull_s']} 秒")
 
