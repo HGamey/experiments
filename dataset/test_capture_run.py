@@ -8829,7 +8829,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             info_sha = hashlib.sha256(info_bytes).hexdigest()
             passes_bytes = b'[{"pass":0}]\n'
             passes_sha = hashlib.sha256(passes_bytes).hexdigest()
-            cap_json_line = json.dumps({"capture_id": 0, "frame": 41, "path": game_rdc_path}) + "\n"
+            cap_json_line = json.dumps({"capture_id": 0, "frame": 41, "path": game_rdc_path, "bytes": len(rdc_bytes)}) + "\n"
 
             class FakeTarP:
                 def __init__(self, payload_dict, rc=0):
@@ -8997,8 +8997,73 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                     self.assertIn(game_rdc_path, cap0.get("rdc_repull_command", ""))
                     self.assertIn(game_rdc_path, rep.get("rdc_repull_command", ""))
                     self.assertEqual(rep["preserved_rdcs"][0]["device_path"], game_rdc_path)
+                    self.assertEqual(rep["preserved_rdcs"][0]["bytes"], len(rdc_bytes))
                     self.assertNotIn("preserved_device_dir", rep)
                     self.assertIn("TimeoutExpired", rep.get("error", ""))
+
+                    if scenario == "cap_timeout_with_stdout":
+                        # Verify early-disconnect repull command (pre-SHA):
+                        # (1) truncated transfer exiting 0 MUST fail & NOT occupy cap0_repull.rdc
+                        # (2) same-length bit-flipped transfer exiting 0 MUST fail device sha256sum check
+                        # (3) device sha256sum failure MUST fail closed
+                        # (4) once device recovers, retrying the EXACT SAME command succeeds and commits cap0_repull.rdc!
+                        repull_early = cap0["rdc_repull_command"].replace("<SERIAL>", "TESTSER")
+                        self.assertIn(str(len(rdc_bytes)), repull_early)
+                        self.assertIn("sha256sum", repull_early)
+                        p_trunc = root / "early_trunc.bin"
+                        p_corrupt = root / "early_corrupt.bin"
+                        p_full = root / "early_full.bin"
+                        p_trunc.write_bytes(rdc_bytes[:10])
+                        p_corrupt.write_bytes(b"X" + rdc_bytes[1:])
+                        p_full.write_bytes(rdc_bytes)
+                        for mode_name, cat_file, sha_ok in (
+                            ("truncated_exit0", p_trunc, True),
+                            ("same_len_corrupt", p_corrupt, True),
+                            ("device_sha_fail", p_full, False),
+                        ):
+                            bdir = root / f"bin_early_{mode_name}"
+                            bdir.mkdir()
+                            sha_branch = (
+                                f'printf "%s  %s\\n" {shlex.quote(rdc_sha)} {shlex.quote(game_rdc_path)}; exit 0'
+                                if sha_ok else "exit 1"
+                            )
+                            (bdir / "adb").write_text(
+                                "#!/bin/sh\n"
+                                'if [ "$3" = "exec-out" ]; then '
+                                f"cat {shlex.quote(str(cat_file))}; exit 0; fi\n"
+                                'if [ "$3" = "shell" ]; then '
+                                f"{sha_branch}; fi\n"
+                                "exit 9\n",
+                                encoding="utf-8",
+                            )
+                            (bdir / "adb").chmod(0o755)
+                            env_m = dict(os.environ, PATH=f"{bdir}:{os.environ.get('PATH', '')}")
+                            res_m = subprocess.run(["/bin/sh", "-c", repull_early], env=env_m, capture_output=True, text=True)
+                            self.assertNotEqual(res_m.returncode, 0, (mode_name, res_m.stdout, res_m.stderr))
+                            self.assertFalse((run_dir / "cap0_repull.rdc").exists(), f"{mode_name} occupied final path")
+                            self.assertEqual(list(run_dir.glob("cap0_repull.rdc.tmp.*")), [], mode_name)
+
+                        # Direct retry after recovery succeeds cleanly!
+                        bdir_ok = root / "bin_early_recover"
+                        bdir_ok.mkdir()
+                        (bdir_ok / "adb").write_text(
+                            "#!/bin/sh\n"
+                            'if [ "$3" = "exec-out" ]; then '
+                            f"cat {shlex.quote(str(p_full))}; exit 0; fi\n"
+                            'if [ "$3" = "shell" ]; then '
+                            f'printf "%s  %s\\n" {shlex.quote(rdc_sha)} {shlex.quote(game_rdc_path)}; exit 0; fi\n'
+                            "exit 9\n",
+                            encoding="utf-8",
+                        )
+                        (bdir_ok / "adb").chmod(0o755)
+                        env_ok_e = dict(os.environ, PATH=f"{bdir_ok}:{os.environ.get('PATH', '')}")
+                        res_rec = subprocess.run(["/bin/sh", "-c", repull_early], env=env_ok_e, capture_output=True, text=True)
+                        self.assertEqual(res_rec.returncode, 0, (res_rec.stdout, res_rec.stderr))
+                        self.assertEqual((run_dir / "cap0_repull.rdc").read_bytes(), rdc_bytes)
+                        # Subsequent duplicate run refuses to overwrite!
+                        res_dup_e = subprocess.run(["/bin/sh", "-c", repull_early], env=env_ok_e, capture_output=True, text=True)
+                        self.assertEqual(res_dup_e.returncode, 2)
+                        self.assertEqual((run_dir / "cap0_repull.rdc").read_bytes(), rdc_bytes)
                 elif scenario == "partial_frames_exit5":
                     # partial_frames_exit5: cap0 pulled & verified locally, BUT rc=1 & NO --clean deletion!
                     self.assertEqual(rc_rd, 1)

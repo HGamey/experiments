@@ -164,21 +164,32 @@ def _parse_rdtool_caps(stdout_data):
     return caps, text
 
 
-def _format_cat_repull(remote_path, local_path, *, expected_sha256=None):
+def _format_cat_repull(remote_path, local_path, *, expected_sha256=None, expected_bytes=None):
     """Format a safe repull command that writes to a non-overlapping `*_repull` path via a temp sibling,
-    never truncates an existing verified local file on adb failure or re-run, and verifies sha256 when known."""
+    never truncates an existing verified local file on adb failure or re-run, checks recorded byte size
+    when known, and ALWAYS verifies SHA-256 (using pre-recorded digest or fetching it from the device)."""
     root, ext = os.path.splitext(local_path)
     repull_path = f"{root}_repull{ext}" if ext else f"{local_path}_repull"
     q_dst = shlex.quote(repull_path)
     q_remote_cmd = shlex.quote(f"su -c {shlex.quote(f'cat {shlex.quote(remote_path)}')}")
-    verify_step = ""
+    size_step = ""
+    if isinstance(expected_bytes, int) and not isinstance(expected_bytes, bool) and expected_bytes > 0:
+        size_step = f' && got_sz=$(wc -c < "$tmp" | tr -d "[:space:]") && [ "$got_sz" = "{expected_bytes}" ]'
     if isinstance(expected_sha256, str) and len(expected_sha256) == 64:
-        verify_step = f' && printf "%s  %s\\n" {shlex.quote(expected_sha256.lower())} "$tmp" | sha256sum -c -'
+        sha_step = f' && printf "%s  %s\\n" {shlex.quote(expected_sha256.lower())} "$tmp" | sha256sum -c -'
+    else:
+        q_sha_cmd = shlex.quote(f"su -c {shlex.quote(f'sha256sum {shlex.quote(remote_path)}')}")
+        sha_step = (
+            f' && sha_out=$(adb -s <SERIAL> shell {q_sha_cmd})'
+            f' && exp_sha=$(printf "%s\\n" "$sha_out" | awk \'NR==1{{print $1}}\' | tr -d "\\r\\n")'
+            f' && printf "%s" "$exp_sha" | grep -Eq \'^[0-9a-fA-F]{{64}}$\''
+            f' && printf "%s  %s\\n" "$exp_sha" "$tmp" | sha256sum -c -'
+        )
     return (
         f'dst={q_dst}; '
         f'if [ -e "$dst" ]; then echo "refusing to overwrite existing $dst" >&2; exit 2; fi; '
         f'tmp="${{dst}}.tmp.$$"; '
-        f'if adb -s <SERIAL> exec-out {q_remote_cmd} > "$tmp" && [ -s "$tmp" ]{verify_step}; then '
+        f'if adb -s <SERIAL> exec-out {q_remote_cmd} > "$tmp" && [ -s "$tmp" ]{size_step}{sha_step}; then '
         f'mv -n "$tmp" "$dst"; '
         f'else rc=$?; rm -f "$tmp"; exit "${{rc:-1}}"; fi'
     )
@@ -302,13 +313,20 @@ def main():
         # 在下一次设备调用 (如 motionevent UP / cp) 之前，先将已收到的游戏目录原件路径与重拉命令落盘
         for k, c in enumerate(caps):
             local_rdc = os.path.join(out, f"cap{k}.rdc")
+            cap_bytes = c.get("bytes")
+            cap_bytes = cap_bytes if isinstance(cap_bytes, int) and not isinstance(cap_bytes, bool) and cap_bytes > 0 else None
             c["preserved_game_path"] = c["path"]
             c["preserved_rdc"] = c["path"]
-            c["rdc_repull_command"] = _format_cat_repull(c["path"], local_rdc)
+            c["rdc_repull_command"] = _format_cat_repull(c["path"], local_rdc, expected_bytes=cap_bytes)
             rec["captures"].append(c)
         if caps:
             rec["preserved_rdcs"] = [
-                {"index": k, "device_path": c["path"], "repull_command": c["rdc_repull_command"]}
+                {
+                    "index": k,
+                    "device_path": c["path"],
+                    **({"bytes": c["bytes"]} if isinstance(c.get("bytes"), int) and not isinstance(c.get("bytes"), bool) and c["bytes"] > 0 else {}),
+                    "repull_command": c["rdc_repull_command"],
+                }
                 for k, c in enumerate(caps)
             ]
             rec["rdc_repull_command"] = caps[0]["rdc_repull_command"]
@@ -329,10 +347,11 @@ def main():
                 raise RuntimeError(f"source RDC invalid for cap{k}: src_sha={src_sha!r} src_size={src_sz}")
             c["source_sha256"] = src_sha
             c["rdc_repull_command"] = _format_cat_repull(
-                c["path"], os.path.join(out, f"cap{k}.rdc"), expected_sha256=src_sha
+                c["path"], os.path.join(out, f"cap{k}.rdc"), expected_sha256=src_sha, expected_bytes=src_sz
             )
             rec["preserved_rdcs"][k] = {
-                "index": k, "device_path": c["path"], "sha256": src_sha, "repull_command": c["rdc_repull_command"],
+                "index": k, "device_path": c["path"], "bytes": src_sz, "sha256": src_sha,
+                "repull_command": c["rdc_repull_command"],
             }
             if k == 0:
                 rec["rdc_repull_command"] = c["rdc_repull_command"]
@@ -355,10 +374,11 @@ def main():
             c["size"] = sz
             c["preserved_rdc"] = dst
             c["rdc_repull_command"] = _format_cat_repull(
-                dst, os.path.join(out, f"cap{k}.rdc"), expected_sha256=sha
+                dst, os.path.join(out, f"cap{k}.rdc"), expected_sha256=sha, expected_bytes=sz
             )
             rec["preserved_rdcs"][k] = {
-                "index": k, "device_path": dst, "sha256": sha, "repull_command": c["rdc_repull_command"],
+                "index": k, "device_path": dst, "bytes": sz, "sha256": sha,
+                "repull_command": c["rdc_repull_command"],
             }
             if k == 0:
                 rec["rdc_repull_command"] = c["rdc_repull_command"]
@@ -451,7 +471,10 @@ def main():
                 }
                 c["preserved_rdc"] = c["phone_path"]
                 c["rdc_repull_command"] = _format_cat_repull(
-                    c["phone_path"], local_rdc, expected_sha256=c.get("sha256")
+                    c["phone_path"],
+                    local_rdc,
+                    expected_sha256=c.get("sha256"),
+                    expected_bytes=c.get("size") or c.get("bytes"),
                 )
         step(f"cap{k} 导出完成: pulled={c['pulled']} rdc_ok={(c.get('rdc_pulled') or {}).get('ok')} {c.get('info')} {c.get('passes', '')}")
     cap_complete = rec.get("cap_exit") == 0 and len(rec["captures"]) == a.frames and len(rec["captures"]) > 0
