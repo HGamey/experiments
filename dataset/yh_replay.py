@@ -15,6 +15,7 @@ import statistics
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 HERE = Path(__file__).resolve().parent
@@ -37,23 +38,49 @@ def adb(serial, *args, binary=False, timeout=90):
     return result.stdout if binary else result.stdout.decode(errors="replace").strip()
 
 
-def pull_files(serial, directory, local, names):
+def pull_files(serial, directory, local, names, fast=False):
     if not names:
         return
-    command = shlex.join(["tar", "-cf", "-", "-C", directory, *names]) + " | gzip -1"
+    tar_cmd = shlex.join(["tar", "-cf", "-", "-C", directory, *names])
+    command = tar_cmd if fast else (tar_cmd + " | gzip -1")
+    extract_args = ["tar", "-C", str(local), "-xf", "-"] if fast else ["tar", "-C", str(local), "-xzf", "-"]
     with subprocess.Popen(
         ["adb", "-s", serial, "exec-out", "su -c " + shlex.quote(command)],
         stdout=subprocess.PIPE,
         pass_fds=replay.lock_fds(),
     ) as source:
         try:
-            subprocess.run(["tar", "-C", str(local), "-xzf", "-"], stdin=source.stdout, check=True, timeout=240)
+            subprocess.run(extract_args, stdin=source.stdout, check=True, timeout=240)
             if source.wait(timeout=15):
                 raise RuntimeError("device archive failed")
         finally:
             source.stdout.close()
             if source.poll() is None:
                 source.kill()
+
+
+def interval_stats(times_ns):
+    deltas_ms = [(b - a) / 1e6 for a, b in zip(times_ns, times_ns[1:])]
+    if not deltas_ms:
+        return None
+    s = sorted(deltas_ms)
+    span_s = (times_ns[-1] - times_ns[0]) / 1e9
+    return {
+        "frames": len(times_ns),
+        "span_s": round(span_s, 3),
+        "fps": round((len(times_ns) - 1) / span_s, 2) if span_s > 0 else 0.0,
+        "median_ms": round(statistics.median(s), 2),
+        "p95_ms": round(s[min(len(s) - 1, int(0.95 * len(s)))], 2),
+        "max_ms": round(s[-1], 2),
+    }
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with path.open("rb") as src:
+        for chunk in iter(lambda: src.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def landscape_size(serial):
@@ -156,7 +183,7 @@ def capture(args, out):
     props = {
         "framedump": "1",
         "framedump_dir": base,
-        "framedump_n": str(args.n),
+        "framedump_n": str(args.burst if args.burst else args.n),
         "framedump_slots": "2",
         "framedump_go": "",
         "framedump_replay": args.sig,
@@ -164,6 +191,7 @@ def capture(args, out):
         "framedump_replay_atts": args.atts,
         "framedump_replay_probe": "1" if args.probe else "0",
         "framedump_replay_ref": "1" if args.compare_source else "0",
+        "framedump_replay_burst": str(args.burst) if args.burst else "0",
         "framedump_replay_beauty": "0",
         "framedump_forward_tone": "0",
         "framedump_att": "",
@@ -196,6 +224,8 @@ def capture(args, out):
         "frames": [],
         "steps": [],
     }
+    if args.burst:
+        report["burst"] = args.burst
 
     def step(msg):
         report["steps"].append({"t": round(time.time(), 1), "msg": msg})
@@ -256,118 +286,134 @@ def capture(args, out):
             (out / "ingame.png").write_bytes(adb(serial, "exec-out", "screencap -p", binary=True))
             step("in-game screen captured")
 
-        for i in range(args.frames):
-            if i > 0:
-                if args.walk:
-                    w, h = landscape_size(serial)
-                    # Alternate joystick movement directions and periodic gentle right-side camera pan
-                    # so multi-frame city captures cover diverse viewpoints without walking straight into walls.
-                    jx, jy = int(w * 0.185), int(h * 0.75)
-                    dirs = [
-                        (0.0, -0.18),
-                        (0.08, -0.16),
-                        (-0.08, -0.16),
-                        (0.0, -0.18),
-                        (-0.10, -0.14),
-                        (0.10, -0.14),
-                    ]
-                    dx, dy = dirs[(i - 1) % len(dirs)]
-                    shell(f"input swipe {jx} {jy} {int(jx + w * dx)} {int(jy + h * dy)} 800")
-                    if i % 2 == 0:
-                        px, py = int(w * 0.68), int(h * 0.45)
-                        pan = 0.14 if (i // 2) % 2 == 1 else -0.12
-                        shell(f"input swipe {px} {py} {int(px + w * pan)} {py} 450")
-                time.sleep(args.interval)
-            if shell("pidof " + PACKAGE) != pid:
-                raise RuntimeError("game exited before capture segment")
+        if args.pre_walk > 0:
+            w, h = landscape_size(serial)
+            jx, jy = int(w * 0.185), int(h * 0.75)
+            for k in range(args.pre_walk):
+                shell(f"input swipe {jx} {jy} {jx} {int(h * 0.56)} 900")
+                if k % 2 == 1:
+                    px, py = int(w * 0.65), int(h * 0.45)
+                    shell(f"input swipe {px} {py} {int(px + w * 0.15)} {py} 500")
+                time.sleep(0.5)
+            step(f"pre-walk completed ({args.pre_walk} steps)")
 
-            segment = f"seg_{i + 1}"
-            seg_dir = base + "/" + segment
-            shell("setprop debug.knobs.framedump_go " + segment)
-            step(f"triggered {segment}")
-
-            seg_deadline = time.monotonic() + 90
-            files = []
-            while time.monotonic() < seg_deadline:
-                files = root(f"ls {shlex.quote(seg_dir)} 2>/dev/null || true").split()
-                if "refused.json" in files:
-                    raise RuntimeError(f"{segment} refused: " + root(f"cat {shlex.quote(seg_dir)}/refused.json"))
-                if "summary.json" in files:
-                    if args.probe or "replay.json" in files:
-                        break
-                    # Wait briefly in case replay.json is finishing flush right after summary.json
-                    time.sleep(2)
-                    files = root(f"ls {shlex.quote(seg_dir)} 2>/dev/null || true").split()
-                    break
-                if shell("pidof " + PACKAGE) != pid:
-                    raise RuntimeError(f"game exited during {segment}")
-                time.sleep(1)
-            else:
-                raise RuntimeError(f"{segment} timed out; files={files}")
-
-            local = out / segment
+        if args.burst:
+            bdir = base + "/burst"
+            local = out / "burst"
             local.mkdir(exist_ok=True)
-            if args.probe or args.keep_presents:
-                want_pull = files
-            else:
-                want_pull = [
-                    f for f in files
-                    if not (f.startswith("f") and f.endswith(".raw") and "_replay_" not in f)
-                ]
-            pull_files(serial, seg_dir, local, want_pull)
-            summary = json.loads((local / "summary.json").read_text()) if (local / "summary.json").exists() else {}
-            entry = {"segment": segment, "files": sorted(want_pull), "summary": summary}
+            stop_move = threading.Event()
+            move_err = []
 
-            if not args.probe:
-                if not (local / "replay.json").exists():
-                    raise RuntimeError(f"{segment}: missing replay.json; summary={summary}")
-                manifest = json.loads((local / "replay.json").read_text())
-                entry["frame"] = int(manifest["frame"])
-                entry["replay"] = manifest
-                if not manifest.get("fence_ok"):
-                    raise RuntimeError(f"{segment}: fence_ok is false: {manifest}")
-                raw_files = [f for f in manifest.get("files", []) if f.endswith(".raw")]
+            def motion_worker():
+                try:
+                    w, h = landscape_size(serial)
+                    jx, jy = int(w * 0.185), int(h * 0.75)
+                    px0, px1, py = int(w * 0.54), int(w * 0.80), int(h * 0.45)
+                    k = 0
+                    while not stop_move.is_set():
+                        if args.burst_motion == "pan":
+                            a, b = (px0, px1) if k % 2 == 0 else (px1, px0)
+                            shell(f"input swipe {a} {py} {b} {py} 950")
+                        elif args.burst_motion == "walk":
+                            if k % 3 == 2:
+                                a, b = (px0, px1) if (k // 3) % 2 == 0 else (px1, px0)
+                                shell(f"input swipe {a} {py} {b} {py} 700")
+                            else:
+                                dx = 0.07 if k % 2 == 0 else -0.07
+                                shell(f"input swipe {jx} {jy} {int(jx + w * dx)} {int(h * 0.57)} 850")
+                        elif args.burst_motion == "combat":
+                            if k % 4 == 0:
+                                shell(f"input tap {int(w * 0.665)} {int(h * 0.78)}")
+                            elif k % 4 == 2:
+                                a, b = (px0, px1) if (k // 4) % 2 == 0 else (px1, px0)
+                                shell(f"input swipe {a} {py} {b} {py} 650")
+                            else:
+                                shell(f"input tap {int(w * 0.795)} {int(h * 0.77)}")
+                        k += 1
+                        stop_move.wait(0.25)
+                except Exception as exc:
+                    move_err.append(str(exc))
+
+            mover = None
+            if args.burst_motion != "static":
+                mover = threading.Thread(target=motion_worker, daemon=True)
+                mover.start()
+            try:
+                shell("setprop debug.knobs.framedump_go burst")
+                step(f"triggered continuous burst ({args.burst} frames, motion={args.burst_motion})")
+                b_deadline = time.monotonic() + max(120, 4 * args.burst)
+                while time.monotonic() < b_deadline:
+                    if root(f"test -e {shlex.quote(bdir)}/refused.json && echo yes || true") == "yes":
+                        raise RuntimeError("burst refused: " + root(f"cat {shlex.quote(bdir)}/refused.json"))
+                    if root(f"test -e {shlex.quote(bdir)}/summary.json && echo yes || true") == "yes":
+                        break
+                    if shell("pidof " + PACKAGE + " || true") != pid:
+                        raise RuntimeError("game exited during burst")
+                    time.sleep(0.5)
+                else:
+                    raise RuntimeError("burst timed out waiting for summary.json")
+            finally:
+                stop_move.set()
+                if mover is not None:
+                    mover.join(timeout=5)
+            if move_err:
+                report["motion_warnings"] = move_err
+
+            summary = json.loads(root(f"cat {shlex.quote(bdir)}/summary.json"))
+            report["capture_summary"] = summary
+            if summary.get("err") or summary["last_frame"] - summary["first_frame"] + 1 != args.burst:
+                raise RuntimeError(f"incomplete burst: {summary}")
+            step(f"GPU burst completed ({summary['first_frame']}..{summary['last_frame']}, written={summary.get('replay_frames_written')})")
+
+            all_names = root(f"ls {shlex.quote(bdir)}").split()
+            meta_names = [n for n in all_names if n.endswith((".json", ".csv"))]
+            pull_files(serial, bdir, local, meta_names, fast=True)
+            with (local / "index.csv").open(encoding="utf-8") as f:
+                rows = sorted(csv.DictReader(f), key=lambda r: int(r["frame"]))
+            expected_frames = list(range(summary["first_frame"], summary["last_frame"] + 1))
+            if [int(r["frame"]) for r in rows] != expected_frames:
+                raise RuntimeError("burst index.csv frame numbers have a gap")
+            times = [int(r["t_ns"]) for r in rows]
+            report["timing"] = interval_stats(times)
+            previous = {}
+            raw_bytes = 0
+            min_h = min(heights)
+            for idx, row in enumerate(rows):
+                fnum = int(row["frame"])
+                ts, dt = int(row["t_ns"]), int(row["dt_ns"])
+                if idx and dt != ts - times[idx - 1]:
+                    raise RuntimeError(f"burst interval mismatch at frame {fnum}")
+                mpath = local / f"f{fnum:010d}.replay.json"
+                manifest = json.loads(mpath.read_text(encoding="utf-8"))
+                if (
+                    not manifest.get("fence_ok")
+                    or manifest.get("frame") != fnum
+                    or manifest.get("present_ns") != ts
+                    or manifest.get("interval_ns") != dt
+                ):
+                    raise RuntimeError(f"invalid burst replay manifest for frame {fnum}: {manifest}")
+                raw_files = [n for n in manifest.get("files", []) if n.endswith(".raw")]
                 if not raw_files:
-                    raise RuntimeError(f"{segment}: replay.json listed no raw files: {manifest}")
-
-                grids = {}
-                checks = {}
+                    raise RuntimeError(f"frame {fnum}: replay manifest listed no raw files")
+                pull_files(serial, bdir, local, raw_files, fast=True)
+                # Remove pulled raw files from device incrementally to keep storage footprint bounded.
+                root("rm -f " + " ".join(shlex.quote(f"{bdir}/{n}") for n in raw_files))
                 file_digests = {}
+                grids = {}
                 for name in raw_files:
                     rw, rh = parse_raw_dims(name)
                     is_depth = "_a4_" in name
                     p = local / name
-                    check_raw(p, rw, rh, depth=is_depth)
-                    sha = hashlib.sha256(p.read_bytes()).hexdigest()
                     sz = p.stat().st_size
-                    checks[name] = {"w": rw, "h": rh, "bytes": sz, "sha256": sha}
-                    file_digests[name] = {"bytes": sz, "sha256": sha}
-                    if "_replay_s_" not in name:
-                        grids[(rh, "depth" if is_depth else "hdr")] = preview_grid(p, rw, rh, depth=is_depth)
-                entry["checks"] = checks
-                entry["files"] = file_digests
-
-                if args.compare_source:
-                    for name in raw_files:
-                        if "_replay_s_" in name:
-                            rep = name.replace("_replay_s_", "_replay_")
-                            if (local / rep).exists():
-                                b_src = (local / name).read_bytes()
-                                b_rep = (local / rep).read_bytes()
-                                exact = (b_src == b_rep)
-                                g_src = preview_grid(local / name, *parse_raw_dims(name), depth=False)
-                                g_rep = preview_grid(local / rep, *parse_raw_dims(rep), depth=False)
-                                rmse = math.sqrt(statistics.mean((a - b) ** 2 for a, b in zip(g_src, g_rep))) / 255.0
-                                entry["source_compare"] = {
-                                    "source": name,
-                                    "replay": rep,
-                                    "byte_identical": exact,
-                                    "normalized_rmse": round(rmse, 6),
-                                }
-
-                alignment = {}
-                offsets = {}
-                min_h = min(heights)
+                    if sz != rw * rh * 4:
+                        raise RuntimeError(f"{name}: expected {rw * rh * 4} bytes, got {sz}")
+                    g = preview_grid(p, rw, rh, depth=is_depth)
+                    if min(g) == max(g):
+                        raise RuntimeError(f"{name}: constant channel")
+                    grids[(rh, "depth" if is_depth else "hdr")] = g
+                    file_digests[name] = {"bytes": sz, "sha256": sha256_file(p)}
+                    raw_bytes += sz
+                alignment, offsets, adjacent = {}, {}, {}
                 for (rh, ch), g in grids.items():
                     if rh != min_h and (min_h, ch) in grids:
                         ref = grids[(min_h, ch)]
@@ -375,12 +421,155 @@ def capture(args, out):
                         rmse = math.sqrt(statistics.mean((a - b) ** 2 for a, b in zip(ref, g))) / peak
                         alignment[f"{rh}_{ch}_rmse"] = round(rmse, 6)
                         offsets[f"{rh}_{ch}"] = list(best_grid_offset(ref, g, depth=(ch == "depth")))
-                entry["cross_tier_normalized_rmse"] = alignment
-                entry["best_grid_offset_xy"] = offsets
+                    elif (rh, ch) in previous:
+                        adjacent[ch] = round(statistics.mean(abs(a - b) for a, b in zip(g, previous[(rh, ch)])), 4)
+                previous = grids
+                report["frames"].append({
+                    "frame": fnum,
+                    "present_ns": ts,
+                    "interval_ns": dt,
+                    "files": file_digests,
+                    "adjacent_mae": adjacent,
+                    "cross_tier_normalized_rmse": alignment,
+                    "best_grid_offset_xy": offsets,
+                })
+                if (idx + 1) % 25 == 0 or idx + 1 == len(rows):
+                    step(f"verified burst {idx + 1}/{len(rows)} (frame {fnum})")
+            report["raw_bytes"] = raw_bytes
+            if (
+                summary.get("replay_frames_written") != args.burst
+                or summary.get("replay_bytes_written") != raw_bytes
+            ):
+                raise RuntimeError(
+                    f"burst writer totals differ from verified raw files: summary={summary}, verified={raw_bytes}"
+                )
+            root(f"rm -rf {shlex.quote(bdir)}")
+        else:
+            for i in range(args.frames):
+                if i > 0:
+                    if args.walk:
+                        w, h = landscape_size(serial)
+                        # Alternate joystick movement directions and periodic gentle right-side camera pan
+                        # so multi-frame city captures cover diverse viewpoints without walking straight into walls.
+                        jx, jy = int(w * 0.185), int(h * 0.75)
+                        dirs = [
+                            (0.0, -0.18),
+                            (0.08, -0.16),
+                            (-0.08, -0.16),
+                            (0.0, -0.18),
+                            (-0.10, -0.14),
+                            (0.10, -0.14),
+                        ]
+                        dx, dy = dirs[(i - 1) % len(dirs)]
+                        shell(f"input swipe {jx} {jy} {int(jx + w * dx)} {int(jy + h * dy)} 800")
+                        if i % 2 == 0:
+                            px, py = int(w * 0.68), int(h * 0.45)
+                            pan = 0.14 if (i // 2) % 2 == 1 else -0.12
+                            shell(f"input swipe {px} {py} {int(px + w * pan)} {py} 450")
+                    time.sleep(args.interval)
+                if shell("pidof " + PACKAGE) != pid:
+                    raise RuntimeError("game exited before capture segment")
 
-            report["frames"].append(entry)
-            step(f"{segment} done (files={len(files)})")
-            root(f"rm -rf {shlex.quote(seg_dir)}")
+                segment = f"seg_{i + 1}"
+                seg_dir = base + "/" + segment
+                shell("setprop debug.knobs.framedump_go " + segment)
+                step(f"triggered {segment}")
+
+                seg_deadline = time.monotonic() + 90
+                files = []
+                while time.monotonic() < seg_deadline:
+                    files = root(f"ls {shlex.quote(seg_dir)} 2>/dev/null || true").split()
+                    if "refused.json" in files:
+                        raise RuntimeError(f"{segment} refused: " + root(f"cat {shlex.quote(seg_dir)}/refused.json"))
+                    if "summary.json" in files:
+                        if args.probe or "replay.json" in files:
+                            break
+                        # Wait briefly in case replay.json is finishing flush right after summary.json
+                        time.sleep(2)
+                        files = root(f"ls {shlex.quote(seg_dir)} 2>/dev/null || true").split()
+                        break
+                    if shell("pidof " + PACKAGE) != pid:
+                        raise RuntimeError(f"game exited during {segment}")
+                    time.sleep(1)
+                else:
+                    raise RuntimeError(f"{segment} timed out; files={files}")
+
+                local = out / segment
+                local.mkdir(exist_ok=True)
+                if args.probe or args.keep_presents:
+                    want_pull = files
+                else:
+                    want_pull = [
+                        f for f in files
+                        if not (f.startswith("f") and f.endswith(".raw") and "_replay_" not in f)
+                    ]
+                pull_files(serial, seg_dir, local, want_pull)
+                summary = json.loads((local / "summary.json").read_text()) if (local / "summary.json").exists() else {}
+                entry = {"segment": segment, "files": sorted(want_pull), "summary": summary}
+
+                if not args.probe:
+                    if not (local / "replay.json").exists():
+                        raise RuntimeError(f"{segment}: missing replay.json; summary={summary}")
+                    manifest = json.loads((local / "replay.json").read_text())
+                    entry["frame"] = int(manifest["frame"])
+                    entry["replay"] = manifest
+                    if not manifest.get("fence_ok"):
+                        raise RuntimeError(f"{segment}: fence_ok is false: {manifest}")
+                    raw_files = [f for f in manifest.get("files", []) if f.endswith(".raw")]
+                    if not raw_files:
+                        raise RuntimeError(f"{segment}: replay.json listed no raw files: {manifest}")
+
+                    grids = {}
+                    checks = {}
+                    file_digests = {}
+                    for name in raw_files:
+                        rw, rh = parse_raw_dims(name)
+                        is_depth = "_a4_" in name
+                        p = local / name
+                        check_raw(p, rw, rh, depth=is_depth)
+                        sha = sha256_file(p)
+                        sz = p.stat().st_size
+                        checks[name] = {"w": rw, "h": rh, "bytes": sz, "sha256": sha}
+                        file_digests[name] = {"bytes": sz, "sha256": sha}
+                        if "_replay_s_" not in name:
+                            grids[(rh, "depth" if is_depth else "hdr")] = preview_grid(p, rw, rh, depth=is_depth)
+                    entry["checks"] = checks
+                    entry["files"] = file_digests
+
+                    if args.compare_source:
+                        for name in raw_files:
+                            if "_replay_s_" in name:
+                                rep = name.replace("_replay_s_", "_replay_")
+                                if (local / rep).exists():
+                                    b_src = (local / name).read_bytes()
+                                    b_rep = (local / rep).read_bytes()
+                                    exact = (b_src == b_rep)
+                                    g_src = preview_grid(local / name, *parse_raw_dims(name), depth=False)
+                                    g_rep = preview_grid(local / rep, *parse_raw_dims(rep), depth=False)
+                                    rmse = math.sqrt(statistics.mean((a - b) ** 2 for a, b in zip(g_src, g_rep))) / 255.0
+                                    entry["source_compare"] = {
+                                        "source": name,
+                                        "replay": rep,
+                                        "byte_identical": exact,
+                                        "normalized_rmse": round(rmse, 6),
+                                    }
+
+                    alignment = {}
+                    offsets = {}
+                    min_h = min(heights)
+                    for (rh, ch), g in grids.items():
+                        if rh != min_h and (min_h, ch) in grids:
+                            ref = grids[(min_h, ch)]
+                            peak = 1.0 if ch == "depth" else 255.0
+                            rmse = math.sqrt(statistics.mean((a - b) ** 2 for a, b in zip(ref, g))) / peak
+                            alignment[f"{rh}_{ch}_rmse"] = round(rmse, 6)
+                            offsets[f"{rh}_{ch}"] = list(best_grid_offset(ref, g, depth=(ch == "depth")))
+                    entry["cross_tier_normalized_rmse"] = alignment
+                    entry["best_grid_offset_xy"] = offsets
+
+                report["frames"].append(entry)
+                step(f"{segment} done (files={len(files)})")
+                root(f"rm -rf {shlex.quote(seg_dir)}")
     except Exception as exc:
         report["error"] = str(exc)
         step(f"ERROR: {exc}")
@@ -420,7 +609,8 @@ def capture(args, out):
             )
             (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2))
     print(json.dumps({k: v for k, v in report.items() if k not in ("recovery", "steps")}, ensure_ascii=False), flush=True)
-    return 0 if report.get("restored") and not report.get("error") and len(report["frames"]) == args.frames else 1
+    expected_n = args.burst if args.burst else args.frames
+    return 0 if report.get("restored") and not report.get("error") and len(report["frames"]) == expected_n else 1
 
 
 def main():
@@ -438,7 +628,10 @@ def main():
     ap.add_argument("--enter-wait", type=float, default=70.0, help="Seconds to wait for title screen after launch")
     ap.add_argument("--enter-tap", default="0.5,0.896", help="Fractional landscape coordinates x,y for Enter Game button")
     ap.add_argument("--ingame-wait", type=float, default=22.0, help="Seconds to wait after tapping Enter Game")
-    ap.add_argument("--frames", type=int, default=1, help="Number of replay segments to capture")
+    ap.add_argument("--frames", type=int, default=1, help="Number of replay segments to capture (non-burst mode)")
+    ap.add_argument("--burst", type=int, default=0, help="Capture N consecutive frames in one continuous burst")
+    ap.add_argument("--burst-motion", choices=["pan", "walk", "combat", "static"], default="pan", help="Touch motion profile during continuous burst")
+    ap.add_argument("--pre-walk", type=int, default=0, help="Joystick walk steps to reposition before capture")
     ap.add_argument("--interval", type=float, default=6.0, help="Seconds between segments")
     ap.add_argument("--walk", action="store_true", help="Short joystick move between segments")
     ap.add_argument("--n", type=int, default=16, help="Framedump segment present budget")
@@ -455,6 +648,10 @@ def main():
         ap.error("invalid --heights range")
     if not 1 <= args.session_seconds <= 3600 or args.frames < 1:
         ap.error("invalid --session-seconds or --frames")
+    if args.burst < 0 or args.burst > 36000:
+        ap.error("invalid --burst count")
+    if args.burst and (args.probe or args.compare_source):
+        ap.error("--burst cannot be combined with --probe or --compare-source")
 
     if not replay.lock_fds():
         os.execv(

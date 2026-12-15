@@ -195,6 +195,71 @@ class YhReleasePipelineTests(unittest.TestCase):
         with self.assertRaises(export_compact.ExportError):
             export_compact.motion_vectors(item, raw)
 
+    def test_yh_burst_manifest_and_timing(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            job_dir = root / "abcdef012345"
+            burst = job_dir / "yh_replay" / "burst"
+            burst.mkdir(parents=True)
+            tiers = [(32, 16), (64, 32)]
+            csv_lines = ["seq,frame,t_ns,dt_ns,gap_before,file,write_us"]
+            frames_report = []
+            t0 = 1_000_000_000
+            dt = 200_000_000
+            for idx, fnum in enumerate([500, 501, 502]):
+                ts = t0 + idx * dt
+                rfiles, digests = [], {}
+                for w, h in tiers:
+                    for att, data in [("0", _make_top_bright_hdr(w, h)), ("4", _make_top_near_depth(w, h))]:
+                        name = f"f{fnum:010d}_replay_a{att}_{w}x{h}.raw"
+                        (burst / name).write_bytes(data)
+                        rfiles.append(name)
+                        digests[name] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+                rdoc = {
+                    "frame": fnum,
+                    "fence_ok": True,
+                    "present_ns": ts,
+                    "interval_ns": dt,
+                    "wall_ns": 1797330000000000000 + idx * dt,
+                    "files": rfiles,
+                }
+                (burst / f"f{fnum:010d}.replay.json").write_text(json.dumps(rdoc), encoding="utf-8")
+                csv_lines.append(f"{idx},{fnum},{ts},{dt},0,f{fnum:010d}.replay.json,0")
+                frames_report.append({"frame": fnum, "present_ns": ts, "interval_ns": dt, "files": digests})
+            (burst / "index.csv").write_text("\n".join(csv_lines) + "\n", encoding="utf-8")
+            report = {
+                "package": "com.hottagames.yh.laohu",
+                "sig": "3c1aa2d4cfdfbccc",
+                "pass_signature": "3c1aa2d4cfdfbccc",
+                "samples": 1,
+                "row_order": "top_first",
+                "attachment_roles": {"0": "lit_hdr", "4": "depth"},
+                "height_tiers": [16, 32],
+                "heights": [16, 32],
+                "atts": "0,4",
+                "scene": "新手城连拍",
+                "burst": 3,
+                "frames": frames_report,
+            }
+            (job_dir / "yh_replay" / "report.json").write_text(json.dumps(report), encoding="utf-8")
+            tpl = self._template(root)
+            manifest = root / "pub" / "dataset-manifest.json"
+            subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(job_dir), "--out", str(manifest),
+            ], check=True)
+            doc = json.loads(manifest.read_text(encoding="utf-8"))
+            self.assertEqual(len(doc["frames"]), 3)
+            self.assertIn("timing", doc)
+            self.assertEqual(len(doc["segments"]), 1)
+            self.assertEqual([f["elapsed_ns"] for f in doc["frames"]], [0, dt, 2 * dt])
+            self.assertTrue(all(f["tiers"]["64x32"]["lit_hdr"]["row_order"] == "top_first" for f in doc["frames"]))
+
+    def test_yh_replay_cli_help_runs(self):
+        done = subprocess.run([sys.executable, "-I", str(HERE / "yh_replay.py"), "--help"], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("--burst", done.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
