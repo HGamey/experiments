@@ -142,6 +142,80 @@ def list_device_dir(run_root_fn, device_dir):
     return [tok for tok in out.split() if tok]
 
 
+_GI_RAW_RE = re.compile(r"f(\d+)_replay_(?:(g|l|t|u|v|h)_)?a(\d+)_(\d+)x(\d+)\.raw")
+_GI_GAME_TONE_RE = re.compile(r"f\d+_replay_T_a0_\d+x\d+\.raw")
+GI_REPLAY_ROLES = {
+    "t0": "tonemapped",
+    "l0": "lit_hdr",
+    "g3": "depth",
+    "g1": "albedo",
+    "g0": "normal",
+    "g2": "material",
+    "u0": "ui",
+    "h0": "ui_layer",
+    "v0": "motion_vectors",
+    "1": "lit_hdr",
+    "0": "depth",
+}
+BURST_READ_CHANNELS = {
+    "tone": "tonemapped",
+    "light": "lit_hdr",
+    "depth": "depth",
+    "albedo": "albedo",
+    "normal": "normal",
+    "material": "material",
+    "mv": "motion_vectors",
+    "ui": "ui",
+    "uimatte": "ui_layer",
+}
+
+
+def parse_burst_read_channels(value):
+    """Parse --burst-read comma-separated channel tokens into canonical channel names.
+
+    Raises ValueError on empty or unknown tokens so capture and release use identical validation.
+    """
+    names = str(value).split(",")
+    unknown = [n for n in names if n not in BURST_READ_CHANNELS]
+    if unknown:
+        raise ValueError(f"读回通道串 {value!r} 里有空项或不认识的通道 {unknown}")
+    return {BURST_READ_CHANNELS[n] for n in names}
+
+
+def verify_frame_tiers_and_channels(files, frame, heights, channels, *, roles=None, beauty=True):
+    """Verify a frame's replay raw files cover exact requested heights and channels without duplicates.
+
+    Uses full (width, height) keys so mismatched widths or duplicate channels at a tier are rejected.
+    Ignores tone-check native game tone files (T_a0) and non-requested UI reference files (u_a0 when
+    'ui' is not requested), as well as non-replay files. Returns an error string or None if complete.
+    """
+    role_map = GI_REPLAY_ROLES if roles is None else roles
+    want_heights = sorted(int(h) for h in heights)
+    want_channels = set(channels)
+    has_tone_check = any(_GI_GAME_TONE_RE.fullmatch(n) for n in files)
+    tiers = {}
+    for name in files:
+        m = _GI_RAW_RE.fullmatch(name)
+        if not m:
+            continue
+        number, stage, att, width, height = m.groups()
+        w_i, h_i = int(width), int(height)
+        if (has_tone_check and h_i not in want_heights) or (stage == "u" and "ui" not in want_channels):
+            continue
+        channel = role_map.get((stage or "") + att)
+        if channel not in want_channels or (beauty and not stage) or int(number) != int(frame):
+            return f"unexpected attachment {name}"
+        tier = tiers.setdefault((w_i, h_i), set())
+        if channel in tier:
+            return f"duplicate {w_i}x{h_i}/{channel}"
+        tier.add(channel)
+    sizes = sorted(tiers, key=lambda size: size[1])
+    if [h for _, h in sizes] != want_heights or any(tiers[size] != want_channels for size in sizes):
+        got = {f"{w}x{h}": sorted(tiers[w, h]) for w, h in sizes}
+        return f"expected heights {want_heights} and channels {sorted(want_channels)}, got {got}"
+    return None
+
+
 def verify_segment_metadata(
     stage_dir,
     label,
@@ -149,6 +223,7 @@ def verify_segment_metadata(
     *,
     dev_label=None,
     require_last_frame=False,
+    require_summary_fields=False,
     require_index=True,
     expect_previous=None,
     check_previous_present=False,
@@ -165,10 +240,15 @@ def verify_segment_metadata(
         raise CaptureRunError(f"{label}: failed to parse summary.json: {exc}") from exc
     if not isinstance(sum_doc, dict):
         raise CaptureRunError(f"{label}: summary.json must be a JSON object")
+    if require_summary_fields and "err" not in sum_doc:
+        raise CaptureRunError(f"{label}: summary.json missing required 'err' field")
     if sum_doc.get("err"):
         raise CaptureRunError(f"{label}: summary.json reports error {sum_doc['err']!r}")
-    if dev_label is not None and "label" in sum_doc and sum_doc["label"] != dev_label:
-        raise CaptureRunError(f"{label}: summary.json label {sum_doc['label']!r} != expected {dev_label!r}")
+    if dev_label is not None:
+        if require_summary_fields and "label" not in sum_doc:
+            raise CaptureRunError(f"{label}: summary.json missing required 'label' field")
+        if "label" in sum_doc and sum_doc["label"] != dev_label:
+            raise CaptureRunError(f"{label}: summary.json label {sum_doc['label']!r} != expected {dev_label!r}")
 
     sum_first = sum_doc.get("first_frame")
     if sum_first is not None:
@@ -176,6 +256,8 @@ def verify_segment_metadata(
             raise CaptureRunError(f"{label}: summary.json invalid first_frame {sum_first!r}")
         if expected_frame < sum_first:
             raise CaptureRunError(f"{label}: picked frame {expected_frame} < summary.json first_frame {sum_first}")
+    elif require_summary_fields:
+        raise CaptureRunError(f"{label}: summary.json missing required 'first_frame' field")
 
     sum_last = sum_doc.get("last_frame")
     if sum_last is not None:
@@ -188,7 +270,7 @@ def verify_segment_metadata(
                 )
         elif expected_frame > sum_last:
             raise CaptureRunError(f"{label}: picked frame {expected_frame} > summary.json last_frame {sum_last}")
-    elif require_last_frame:
+    elif require_last_frame or require_summary_fields:
         raise CaptureRunError(f"{label}: summary.json missing required last_frame")
 
     sum_frame = sum_doc.get("frame")

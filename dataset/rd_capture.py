@@ -40,6 +40,7 @@ if __name__ == "__main__" and not os.environ.get("PF_LOCK_FDS"):   # 整个脚�
                   sys.executable, "-I", os.path.abspath(__file__), *sys.argv[1:]])
 sys.path[:0] = [HERE, os.path.join(os.path.dirname(HERE), "selfsr")]   # -I 不带脚本目录
 import selfsr_ab as ab  # noqa: E402
+from capture_run import format_repull_command, sha256_file  # noqa: E402
 from cruise import CAM_X, CAM_Y, STICK, lock_fds  # noqa: E402
 import gi_enter  # noqa: E402
 
@@ -53,28 +54,96 @@ def adb(serial, *args, timeout=600, check=True, **kw):
 
 
 def pull_tar(serial, remote_dir, local_dir):
-    """手机目录经 tar 流到节点 (root 读), 返回字节数。"""
+    """手机目录经 tar 流到节点 (root 读), 发送端与接收端均退出 0 才返回 True。"""
     os.makedirs(local_dir, exist_ok=True)
-    p = subprocess.Popen(["adb", "-s", serial, "exec-out", f"su -c {shlex.quote(f'tar -C {remote_dir} -cf - .')}"],
-                         stdout=subprocess.PIPE, pass_fds=lock_fds())
-    t = subprocess.run(["tar", "-C", local_dir, "-xf", "-"], stdin=p.stdout, timeout=3600)
-    p.wait(timeout=60)
-    return t.returncode == 0 and p.returncode == 0
+    p = subprocess.Popen(
+        ["adb", "-s", serial, "exec-out", f"su -c {shlex.quote(f'tar -C {shlex.quote(remote_dir)} -cf - .')}"],
+        stdout=subprocess.PIPE, pass_fds=lock_fds(),
+    )
+    try:
+        t = subprocess.run(["tar", "-C", local_dir, "-xf", "-"], stdin=p.stdout, timeout=3600)
+        p_rc = p.wait(timeout=60)
+    finally:
+        if p.stdout is not None:
+            p.stdout.close()
+        if p.poll() is None:
+            p.kill()
+            p.wait(timeout=10)
+    return t.returncode == 0 and p_rc == 0
 
 
-def pull_file(serial, remote, local):
+def _verify_pulled_tree(dev, remote_dir, local_dir, required_files=("info.json",)):
+    """核对本地解包目录与设备原目录的每个文件 sha256 一致，且必需文件均存在。"""
+    out = dev.su(f"cd {shlex.quote(remote_dir)} && find . -type f -exec sha256sum {{}} +", timeout=600)
+    dev_sums = {}
+    for line in (out or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2 or len(parts[0]) != 64:
+            raise RuntimeError(f"unexpected sha256sum output for {remote_dir}: {line!r}")
+        rel = os.path.normpath(parts[1].strip().lstrip("*"))
+        if rel in (".", "..") or rel.startswith("../") or os.path.isabs(rel):
+            raise RuntimeError(f"unsafe relative path in sha256sum output: {rel!r}")
+        dev_sums[rel] = parts[0].lower()
+    if not dev_sums:
+        raise RuntimeError(f"device directory {remote_dir} has no regular files")
+    for req in required_files:
+        if os.path.normpath(req) not in dev_sums:
+            raise RuntimeError(f"device directory {remote_dir} missing required file {req}")
+    for rel, expected_sha in dev_sums.items():
+        lp = os.path.join(local_dir, rel)
+        if os.path.islink(lp) or not os.path.isfile(lp):
+            raise RuntimeError(f"missing pulled file {rel} in {local_dir}")
+        _, got_sha = sha256_file(lp)
+        if got_sha != expected_sha:
+            raise RuntimeError(f"sha256 mismatch for {rel}: device={expected_sha} local={got_sha}")
+    return dev_sums
+
+
+def pull_file(serial, remote, local, *, expected_sha256=None, expected_size=None):
+    """拉回单个文件；adb 非零退出、字节数或 sha256 不符时清理半件并抛 RuntimeError。"""
+    os.makedirs(os.path.dirname(os.path.abspath(local)), exist_ok=True)
+    tmp = f"{local}.part.{os.getpid()}.{time.time_ns()}"
     h = hashlib.sha256()
-    with open(local, "wb") as f:
-        p = subprocess.Popen(["adb", "-s", serial, "exec-out", f"su -c {shlex.quote('cat ' + shlex.quote(remote))}"],
-                             stdout=subprocess.PIPE, pass_fds=lock_fds())
-        while True:
-            b = p.stdout.read(1 << 20)
-            if not b:
-                break
-            h.update(b)
-            f.write(b)
-        p.wait(timeout=60)
-    return h.hexdigest()
+    written = 0
+    p = subprocess.Popen(
+        ["adb", "-s", serial, "exec-out", f"su -c {shlex.quote('cat ' + shlex.quote(remote))}"],
+        stdout=subprocess.PIPE, pass_fds=lock_fds(),
+    )
+    try:
+        with open(tmp, "wb") as f:
+            while True:
+                b = p.stdout.read(1 << 20)
+                if not b:
+                    break
+                h.update(b)
+                written += len(b)
+                f.write(b)
+        p_rc = p.wait(timeout=60)
+        if p_rc != 0:
+            raise RuntimeError(f"pull_file failed for {remote}: adb exit {p_rc}")
+        got_sha = h.hexdigest()
+        if expected_size is not None and written != expected_size:
+            raise RuntimeError(f"pull_file size mismatch for {remote}: expected={expected_size} got={written}")
+        if expected_sha256 is not None and got_sha != expected_sha256:
+            raise RuntimeError(f"pull_file sha256 mismatch for {remote}: expected={expected_sha256} got={got_sha}")
+        os.replace(tmp, local)
+        return got_sha
+    except BaseException:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        raise
+    finally:
+        if p.stdout is not None:
+            p.stdout.close()
+        if p.poll() is None:
+            p.kill()
+            p.wait(timeout=10)
 
 
 def main():
@@ -187,6 +256,7 @@ def main():
     # 回放导出: 游戏已停, 手机内存够 (回放一帧约 1.2 GB)
     for k, c in enumerate(rec["captures"]):
         d = f"{RD}/out/cap{k}"
+        local_cap = os.path.join(out, f"cap{k}")
         dev.su(f"mkdir -p {d}/passes")
         t = time.time()
         r = dev.su(f"cd {RD} && ./rdtool info cap{k}.rdc {d}/info.json 2>&1 | tail -5", timeout=1800)
@@ -195,19 +265,67 @@ def main():
             t = time.time()
             r = dev.su(f"cd {RD} && ./rdtool passes cap{k}.rdc {d}/passes {a.minw} 2>&1 | tail -3", timeout=3600)
             c["passes"] = {"seconds": round(time.time() - t, 1), "out": r.strip()[-500:]}
-        c["pulled"] = pull_tar(a.serial, d, os.path.join(out, f"cap{k}"))
+        tar_ok = pull_tar(a.serial, d, local_cap)
+        if tar_ok:
+            try:
+                _verify_pulled_tree(dev, d, local_cap, required_files=("info.json",))
+            except Exception as exc:
+                tar_ok = False
+                c["pull_error"] = str(exc)
+        else:
+            c["pull_error"] = f"pull_tar failed for {d}"
+        c["pulled"] = bool(tar_ok)
+        if not c["pulled"]:
+            c["preserved_device_dir"] = d
+            c["repull_command"] = format_repull_command(d, local_dir=f"{local_cap}_repull")
         if not a.no_pull_rdc:
             t = time.time()
-            got = pull_file(a.serial, c["phone_path"], os.path.join(out, f"cap{k}.rdc"))
-            c["rdc_pulled"] = {"sha_ok": got == c["sha256"], "seconds": round(time.time() - t, 1)}
-        step(f"cap{k} 导出完成: {c.get('info')} {c.get('passes', '')}")
-        ok = bool(c["pulled"])
+            local_rdc = os.path.join(out, f"cap{k}.rdc")
+            try:
+                got = pull_file(
+                    a.serial,
+                    c["phone_path"],
+                    local_rdc,
+                    expected_sha256=c["sha256"],
+                    expected_size=c["size"],
+                )
+                c["rdc_pulled"] = {
+                    "ok": got == c["sha256"],
+                    "sha_ok": got == c["sha256"],
+                    "seconds": round(time.time() - t, 1),
+                }
+            except Exception as exc:
+                c["rdc_pulled"] = {
+                    "ok": False,
+                    "sha_ok": False,
+                    "error": str(exc),
+                    "seconds": round(time.time() - t, 1),
+                }
+                c["preserved_rdc"] = c["phone_path"]
+                c["rdc_repull_command"] = (
+                    f"adb -s <SERIAL> exec-out 'su -c '\"'\"'cat {shlex.quote(c['phone_path'])}'\"'\"''"
+                    f" > {shlex.quote(local_rdc)}"
+                )
+        step(f"cap{k} 导出完成: pulled={c['pulled']} rdc_ok={(c.get('rdc_pulled') or {}).get('ok')} {c.get('info')} {c.get('passes', '')}")
+    all_tar_ok = bool(rec["captures"]) and all(c.get("pulled") for c in rec["captures"])
+    all_rdc_ok = a.no_pull_rdc or (bool(rec["captures"]) and all((c.get("rdc_pulled") or {}).get("ok") for c in rec["captures"]))
+    ok = ("error" not in rec) and all_tar_ok and all_rdc_ok
     if a.clean:
-        dev.su(f"rm -rf {RD}")
+        if ok:
+            dev.su(f"rm -rf {RD}")
+        else:
+            rec["preserved_device_dir"] = RD
     else:
-        dev.su(f"rm -rf {RD}/out")
-    for c in rec["captures"]:   # 游戏自己目录里的原件
-        dev.su(f"rm -f {shlex.quote(c['path'])}")
+        if all_tar_ok:
+            dev.su(f"rm -rf {RD}/out")
+        else:
+            rec["preserved_device_dir"] = f"{RD}/out"
+    for c in rec["captures"]:   # 仅在本地完整核验通过后删游戏目录原件
+        cap_rdc_ok = a.no_pull_rdc or bool((c.get("rdc_pulled") or {}).get("ok"))
+        if c.get("pulled") and cap_rdc_ok:
+            dev.su(f"rm -f {shlex.quote(c['path'])}")
+        else:
+            c.setdefault("preserved_game_path", c["path"])
     dev.shell("input keyevent KEYCODE_HOME")   # 清掉游戏空间、弹窗等残留界面
     if rec["before"]["wakefulness"] != "Awake":
         dev.shell("input keyevent KEYCODE_SLEEP")

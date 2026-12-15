@@ -53,8 +53,10 @@ from capture_run import (  # noqa: E402
     device_sha256_files,
     has_device_capture_files,
     list_device_dir,
+    parse_burst_read_channels,
     probe_device_segment_files,
     verify_burst_clock,
+    verify_frame_tiers_and_channels,
     verify_pulled_files,
     verify_segment_metadata,
 )
@@ -556,7 +558,7 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
         mover.__exit__()
         if frame is None:
             dev.shell(f"am force-stop {a.pkg}")
-            probe_ok, seg_ls = probe_device_segment_files(lambda c: _dev_su(dev, c, check=False, timeout=60), seg)
+            probe_ok, seg_ls = probe_device_segment_files(lambda c: _dev_su(dev, c, timeout=60), seg)
             if run is not None:
                 if probe_ok and not has_device_capture_files(seg_ls):
                     run.defer_unwritten_device_segment(label, "missed session segment; awaiting post-stop confirmation")
@@ -572,7 +574,7 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
             continue
         time.sleep(2)
         try:
-            confirmed_ls = list_device_dir(lambda c: _dev_su(dev, c, check=False, timeout=60), seg)
+            confirmed_ls = list_device_dir(lambda c: _dev_su(dev, c, timeout=60), seg)
         except CaptureRunError as exc:
             if run is not None:
                 run.fail_device_segment(label, str(exc))
@@ -926,8 +928,8 @@ class Answered:
     def _ask(self, run, cmd, ok):
         wrapped = f"{cmd}; echo {self.MARK}$?"
         try:
-            out = run(wrapped, check=False) if isinstance(self.dev, ab.Dev) else run(wrapped)
-        except RuntimeError as exc:
+            out = run(wrapped)
+        except (RuntimeError, subprocess.SubprocessError) as exc:
             raise RuntimeError(f"设备没回话: {cmd} ({exc})") from exc
         head, sep, code = out.rstrip().rpartition(self.MARK)
         if not sep or not code.isdigit():
@@ -1038,7 +1040,7 @@ def capture_play_segment(a, dev, out, base, label, deadline, cancelled, seen, *,
             names = set(_dev_su(dev, f"ls {seg} 2>/dev/null", check=False).split())
             if "refused.json" in names:
                 reason = pull_bytes(a.serial, seg + "/refused.json").decode().strip()
-                probe_ok, probed = probe_device_segment_files(lambda c: _dev_su(dev, c, check=False, timeout=60), seg)
+                probe_ok, probed = probe_device_segment_files(lambda c: _dev_su(dev, c, timeout=60), seg)
                 if run is not None:
                     if probe_ok and not has_device_capture_files(probed) and not has_device_capture_files(names):
                         run.defer_unwritten_device_segment(label, f"refused: {reason}")
@@ -1046,7 +1048,7 @@ def capture_play_segment(a, dev, out, base, label, deadline, cancelled, seen, *,
                         run.fail_device_segment(label, f"refused with unconfirmed/present capture files: {reason}")
                 raise ValueError(f"层拒绝采集：{reason}")
             if {"summary.json", "replay.json"} <= names:
-                confirmed = set(list_device_dir(lambda c: _dev_su(dev, c, check=False, timeout=60), seg))
+                confirmed = set(list_device_dir(lambda c: _dev_su(dev, c, timeout=60), seg))
                 if {"summary.json", "replay.json"} <= confirmed:
                     names = confirmed
                     ls_confirmed = True
@@ -1056,7 +1058,7 @@ def capture_play_segment(a, dev, out, base, label, deadline, cancelled, seen, *,
             raise InterruptedError("作业取消")
         if not ls_confirmed or not {"replay.json", "summary.json"} <= names:
             if run is not None:
-                probe_ok, probed = probe_device_segment_files(lambda c: _dev_su(dev, c, check=False, timeout=60), seg)
+                probe_ok, probed = probe_device_segment_files(lambda c: _dev_su(dev, c, timeout=60), seg)
                 if probe_ok and not has_device_capture_files(probed) and not has_device_capture_files(names):
                     run.defer_unwritten_device_segment(label, "timed out empty; awaiting post-stop confirmation")
                 else:
@@ -1101,6 +1103,7 @@ def capture_play_segment(a, dev, out, base, label, deadline, cancelled, seen, *,
                 number,
                 dev_label=dev_label,
                 require_last_frame=False,
+                require_summary_fields=True,
                 require_index=True,
                 dir_names=names,
                 expected_files=raw,
@@ -1250,7 +1253,7 @@ def run_burst(a, dev, out, base, step, rec, *, run=None):
         step("连拍中人物死了 (复苏页), 截图 stopped_burst.png, 层已提前收尾")
     if "refused.json" in names:
         if run is not None:
-            probe_ok, probed = probe_device_segment_files(lambda c: _dev_su(dev, c, check=False, timeout=60), seg)
+            probe_ok, probed = probe_device_segment_files(lambda c: _dev_su(dev, c, timeout=60), seg)
             if probe_ok and not has_device_capture_files(probed) and not has_device_capture_files(names):
                 rec["_preserve_device_files"] = False
                 run.defer_unwritten_device_segment("burst", "burst refused; awaiting post-stop confirmation")
@@ -1504,7 +1507,7 @@ def burst_pull(a, dev, out, bur, step, *, run=None):
     if os.path.exists(dest) or os.path.islink(dest):
         raise CaptureRunError(f"burst segment directory already exists: {dest}")
     started = time.monotonic()
-    bur["device_files"] = list_device_dir(lambda c: _dev_su(dev, c, check=False, timeout=120), bur["seg"])
+    bur["device_files"] = list_device_dir(lambda c: _dev_su(dev, c, timeout=120), bur["seg"])
     archive = f"cd {shlex.quote(bur['seg'])} && tar -cf - ."
     with tempfile.TemporaryDirectory(prefix=".stage_burst_", dir=out) as stage:
         with subprocess.Popen(["adb", "-s", a.serial, "exec-out", f"su -c {shlex.quote(archive)}"],
@@ -1599,6 +1602,12 @@ def burst_finish(a, out, bur, step, *, run=None, dev=None):
                     problems.append(f"{mname} sha256 不一致 (device={dev_sha.get(mname)}, local={ab_sha256(mp)})")
         except Exception as exc:
             problems.append(f"device sha256sum failed: {exc}")
+    want_heights = [int(h) for h in str(a.heights).split(",") if h.strip()]
+    want_channels = None
+    try:
+        want_channels = parse_burst_read_channels(a.burst_read)
+    except ValueError as exc:
+        problems.append(str(exc))
     for path, manifest in manifest_docs:
         entry = {"frame": manifest["frame"], "present_ns": manifest.get("present_ns"), "interval_ns": manifest.get("interval_ns"),
                  "fence_ok": manifest.get("fence_ok"), "err": manifest.get("err"), "files": {},
@@ -1618,6 +1627,12 @@ def burst_finish(a, out, bur, step, *, run=None, dev=None):
                 problems.append(f"{name} sha256 不一致 (device={dev_sha.get(name)}, local={digest})")
                 continue
             entry["files"][name] = {"bytes": size, "sha256": digest}
+        if want_channels is not None:
+            ch_err = verify_frame_tiers_and_channels(
+                list(entry["files"]), entry["frame"], want_heights, want_channels, beauty=True,
+            )
+            if ch_err:
+                problems.append(f"f{entry['frame']}: {ch_err}")
         entry.update(native_checks(local, manifest, entry["files"]))
         if not entry["fence_ok"] or entry["err"] or entry["unreplayed"]:
             problems.append(f"f{entry['frame']}: fence_ok={entry['fence_ok']} err={entry['err']} unreplayed={entry['unreplayed']}")
@@ -1988,7 +2003,7 @@ def run_batch(a, dev, out, base, step, rec, *, run=None):
                 polled_raw = _dev_su(dev, f"ls {seg} 2>/dev/null", check=False).split()
                 if ("summary.json" in polled_raw and any(n.endswith("replay.json") for n in polled_raw)) or "refused.json" in polled_raw:
                     try:
-                        confirmed = list_device_dir(lambda c: _dev_su(dev, c, check=False, timeout=60), seg)
+                        confirmed = list_device_dir(lambda c: _dev_su(dev, c, timeout=60), seg)
                     except Exception as exc:
                         confirm_fails += 1
                         ls_err = f"{type(exc).__name__}: {exc}"
@@ -2015,7 +2030,7 @@ def run_batch(a, dev, out, base, step, rec, *, run=None):
                         diag[fn] = json.loads(b.decode("utf-8", "replace"))
                     except Exception:
                         diag[fn] = b.decode("utf-8", "replace")[:300]
-            probe_ok, ls = probe_device_segment_files(lambda c: _dev_su(dev, c, check=False, timeout=60), seg)
+            probe_ok, ls = probe_device_segment_files(lambda c: _dev_su(dev, c, timeout=60), seg)
             if run is not None:
                 if ls_err is None and probe_ok and not has_device_capture_files(ls) and not has_device_capture_files(names):
                     run.defer_unwritten_device_segment(label, "missed segment; awaiting post-stop confirmation")
@@ -2335,6 +2350,11 @@ def main():
         a.burst_read += ",ui"
     if a.ui_layer and a.burst and "uimatte" not in a.burst_read.split(","):
         a.burst_read += ",uimatte"
+    if a.burst:
+        try:
+            parse_burst_read_channels(a.burst_read)
+        except ValueError as exc:
+            ap.error(str(exc))
     if a.att_rule is None:
         a.att_rule = "" if a.human_play else "noui=ac24d328:0"
     if a.human_play:
@@ -2633,7 +2653,7 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
         time.sleep(2)
         if mover:
             mover.__exit__()
-        probe_ok, allf = probe_device_segment_files(lambda c: _dev_su(dev, c, check=False, timeout=120), seg)
+        probe_ok, allf = probe_device_segment_files(lambda c: _dev_su(dev, c, timeout=120), seg)
         if not probe_ok:
             run.fail_device_segment(label, "cannot confirm device segment contents (ls probe failed)")
             raise RuntimeError(f"{label}: failed to list device segment {seg}")
@@ -2851,7 +2871,7 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
             run_cleanup("force_stop", lambda: dev.shell(f"am force-stop {a.pkg}"))
             writer_stopped = session_stopped and not cleanup_errors
         run.reconcile_deferred_unwritten_segments(
-            lambda c: _dev_su(dev, c, check=False, timeout=60),
+            lambda c: _dev_su(dev, c, timeout=60),
             writer_stopped=writer_stopped,
         )
         burst_finished = None
