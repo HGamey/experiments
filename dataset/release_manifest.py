@@ -78,15 +78,20 @@ def parse_job_specs(paths, run_selectors=None):
                 jid = root.name
             elif root.is_dir() and root.name == "out" and re.fullmatch(r"[0-9a-f]{12}", root.parent.name):
                 jid = root.parent.name
-            elif root.is_dir() and re.fullmatch(r"[0-9a-f]{12}", root.parent.name) and has_run_marker:
-                jid, run_hint, root = root.parent.name, root.name, root.parent
-            elif (
-                root.is_dir()
-                and root.parent.name == "out"
-                and re.fullmatch(r"[0-9a-f]{12}", root.parent.parent.name)
-                and has_run_marker
-            ):
-                jid, run_hint, root = root.parent.parent.name, root.name, root.parent
+            elif root.is_dir() and has_run_marker:
+                found_job = None
+                cur = root.parent
+                while cur != cur.parent:
+                    if cur.name == "out" and re.fullmatch(r"[0-9a-f]{12}", cur.parent.name):
+                        found_job = (cur.parent.name, root.relative_to(cur).as_posix(), cur)
+                        break
+                    if re.fullmatch(r"[0-9a-f]{12}", cur.name):
+                        found_job = (cur.name, root.relative_to(cur).as_posix(), cur)
+                        break
+                    cur = cur.parent
+                if found_job is None:
+                    raise ValueError(f"expected a downloaded job directory named by its 12-digit hex ID: {path}")
+                jid, run_hint, root = found_job
             else:
                 raise ValueError(f"expected a downloaded job directory named by its 12-digit hex ID: {path}")
         if jid in roots:
@@ -350,12 +355,40 @@ def _is_capture_report_doc(report):
     )
 
 
+def _discover_run_dirs(root):
+    """Recursively enumerate capture run directories under root without following symlinks or descending into runs."""
+    found = []
+    if not root.is_dir():
+        return found
+
+    def _walk(parent):
+        for child in sorted(parent.iterdir()):
+            if child.is_symlink() or not child.is_dir() or child.name.startswith("."):
+                continue
+            if (child / capture_run.OWNERSHIP_FILE).exists() or (child / capture_run.MANIFEST_FILE).exists():
+                found.append(child)
+                continue
+            rpath = child / "report.json"
+            if rpath.is_file():
+                try:
+                    doc = read(rpath)
+                except (OSError, ValueError):
+                    doc = None
+                if _is_capture_report_doc(doc):
+                    found.append(child)
+                    continue
+            _walk(child)
+
+    _walk(root)
+    return found
+
+
 def _select_capture_report(root, run_id=None, run_dir_name=None):
     root = Path(root).resolve()
     if isinstance(run_id, dict):
         run_dir_name = run_id.get("dir", run_dir_name)
         run_id = run_id.get("id")
-    subdirs = sorted(p for p in root.iterdir() if p.is_dir()) if root.is_dir() else []
+    subdirs = _discover_run_dirs(root)
 
     def _has_run_markers(d):
         return (d / capture_run.OWNERSHIP_FILE).exists() or (d / capture_run.MANIFEST_FILE).exists()
@@ -371,8 +404,16 @@ def _select_capture_report(root, run_id=None, run_dir_name=None):
             return None
 
     if run_dir_name is not None:
-        chosen = root / run_dir_name
-        if not chosen.is_dir():
+        rel_p = Path(run_dir_name)
+        if rel_p.is_absolute() or not rel_p.parts or any(part in ("", ".", "..") for part in rel_p.parts):
+            raise ValueError(f"{root}: invalid capture directory selector: {run_dir_name!r}")
+        cur = root
+        for part in rel_p.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f"{root}: symlink not allowed in capture directory selector: {run_dir_name!r}")
+        chosen = cur.resolve()
+        if not chosen.is_relative_to(root) or not chosen.is_dir():
             raise ValueError(f"{root}: selected capture directory not found: {run_dir_name!r}")
         if run_id is not None:
             if _has_run_markers(chosen):
@@ -381,7 +422,7 @@ def _select_capture_report(root, run_id=None, run_dir_name=None):
                     raise ValueError(
                         f"{chosen}: directory belongs to run_id {owner_rid!r}, not requested --run {run_id!r}"
                     )
-            elif chosen.name != run_id:
+            elif chosen.name != run_id and run_dir_name != run_id:
                 raise ValueError(f"{chosen}: legacy directory name does not match --run {run_id!r}")
         report_file = chosen / "report.json"
         if not report_file.is_file():
@@ -399,7 +440,8 @@ def _select_capture_report(root, run_id=None, run_dir_name=None):
                 if _try_owner_run_id(d) == run_id:
                     matched.append(d)
             else:
-                if d.name == run_id:
+                rel_name = d.relative_to(root).as_posix()
+                if d.name == run_id or rel_name == run_id:
                     matched.append(d)
                     continue
                 rpath = d / "report.json"
@@ -413,7 +455,7 @@ def _select_capture_report(root, run_id=None, run_dir_name=None):
                     matched.append(d)
         if len(matched) != 1:
             found = [
-                f"{d.name}(run_id={_try_owner_run_id(d)})"
+                f"{d.relative_to(root).as_posix()}(run_id={_try_owner_run_id(d)})"
                 for d in subdirs
                 if _has_run_markers(d) or (d / "report.json").is_file()
             ]
@@ -442,7 +484,7 @@ def _select_capture_report(root, run_id=None, run_dir_name=None):
             cached_reports[d] = (rpath, doc)
 
     if len(candidates) != 1:
-        found = [d.name for d in candidates]
+        found = [d.relative_to(root).as_posix() for d in candidates]
         hint = "; pass --run <run_id> or a specific run directory" if len(candidates) > 1 else ""
         raise ValueError(f"{root}: expected one replay capture run, found {len(candidates)} ({found}){hint}")
     chosen = candidates[0]

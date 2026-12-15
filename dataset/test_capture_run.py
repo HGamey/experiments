@@ -4749,19 +4749,39 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             cli_ok_ds = json.loads((cli_ok_out / "cli-ok-dataset.json").read_text(encoding="utf-8"))
             self.assertEqual([f["frame"] for f in cli_ok_ds["frames"]], ["f0000000040", "f0000000041", "f0000000060", "f0000000061"])
 
-            # (b) Move capture_manifest.json away (capture_run.json + report.json remain) -> MUST fail closed & write nothing!
+            # (a2) Entering the exact same replay/ via an external symlink MUST ALSO resolve the managed run,
+            #      keep ONLY [40, 41, 60(from replay_r2_b2), 61], and NEVER include unregistered frame 99!
+            latest_link = root / "latest-replay"
+            latest_link.symlink_to(run_dir / "replay")
+            cli_sym_out = root / "cli_qc_symlink"
+            res_cli_sym = subprocess.run([
+                sys.executable, str(HERE / "beauty_batch.py"), str(latest_link),
+                "--out", str(cli_sym_out), "--job", "SELF", "--scene", "QC一致性",
+                "--result-id", "cli-sym", "--expect-tiers", "1", "--mindiff", "0",
+            ], capture_output=True, text=True)
+            self.assertEqual(res_cli_sym.returncode, 0, res_cli_sym.stderr)
+            cli_sym_ds = json.loads((cli_sym_out / "cli-sym-dataset.json").read_text(encoding="utf-8"))
+            self.assertEqual([f["frame"] for f in cli_sym_ds["frames"]], ["f0000000040", "f0000000041", "f0000000060", "f0000000061"])
+            sym_f60 = next(f for f in cli_sym_ds["frames"] if f["frame"] == "f0000000060")["tiers"]["32x16"]
+            self.assertIn("/replay_r2_b2/", sym_f60["tonemapped"]["path"])
+            self.assertEqual(sym_f60["tonemapped"]["sha256"], sha3[(60, eio_raw)])
+            self.assertTrue((job_dir / sym_f60["tonemapped"]["path"]).is_file())
+
+            # (b) Move capture_manifest.json away (capture_run.json + report.json remain) -> MUST fail closed & write nothing
+            #     both via direct path and via symlink!
             man_path = run_dir / capture_run.MANIFEST_FILE
             man_backup = root / "capture_manifest.json.bak"
             os.replace(man_path, man_backup)
-            cli_bad1_out = root / "cli_qc_missing_manifest"
-            res_cli_bad1 = subprocess.run([
-                sys.executable, str(HERE / "beauty_batch.py"), str(run_dir / "replay"),
-                "--out", str(cli_bad1_out), "--job", "SELF", "--scene", "QC一致性",
-                "--result-id", "cli-bad1", "--expect-tiers", "1", "--mindiff", "0",
-            ], capture_output=True, text=True)
-            self.assertNotEqual(res_cli_bad1.returncode, 0)
-            self.assertIn(capture_run.MANIFEST_FILE, res_cli_bad1.stderr)
-            self.assertFalse(cli_bad1_out.exists(), "must not create output directory or dataset on missing manifest")
+            for tag, in_path in (("direct", run_dir / "replay"), ("symlink", latest_link)):
+                cli_bad1_out = root / f"cli_qc_missing_manifest_{tag}"
+                res_cli_bad1 = subprocess.run([
+                    sys.executable, str(HERE / "beauty_batch.py"), str(in_path),
+                    "--out", str(cli_bad1_out), "--job", "SELF", "--scene", "QC一致性",
+                    "--result-id", f"cli-bad1-{tag}", "--expect-tiers", "1", "--mindiff", "0",
+                ], capture_output=True, text=True)
+                self.assertNotEqual(res_cli_bad1.returncode, 0, tag)
+                self.assertIn(capture_run.MANIFEST_FILE, res_cli_bad1.stderr)
+                self.assertFalse(cli_bad1_out.exists(), f"must not create output directory on missing manifest ({tag})")
 
             # (c) Also move capture_run.json away (only report.json referencing manifest remains) -> MUST still fail closed!
             owner_path = run_dir / capture_run.OWNERSHIP_FILE
@@ -4820,6 +4840,219 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                     f60_live = next(f for f in live_ds["frames"] if f["frame"] == "f0000000060")["tiers"]["32x16"]
                     self.assertEqual(f60_live["tonemapped"]["sha256"], sha3[(60, eio_raw)])
                     self.assertIn("/replay_r2_b2/", f60_live["tonemapped"]["path"])
+
+    def test_nested_run_dir_qc_and_release_disambiguation_and_no_nesting_inside_run(self):
+        import shutil
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            job_dir = root / "aa11bb22ee02"
+            job_dir.mkdir()
+            dev_fs = root / "dev_fs"
+            dev_fs.mkdir()
+            fake_so = root / "libVkLayer_refknobs.so"
+            fake_so.write_bytes(b"\x7fELF" + b"\x00" * 64)
+            chans = ("t_a0", "l_a0", "g_a3", "g_a1")
+            chan_to_tag = {"tonemapped": "t_a0", "lit_hdr": "l_a0", "depth": "g_a3", "albedo": "g_a1"}
+
+            def _dev_path(p):
+                return dev_fs / str(p).lstrip("/")
+
+            def _run_into(run_dir_path, *, seed_bias, result_id):
+                props = {}
+                frames_list = [40, 41]
+                idx = [0]
+                expected_sha = {}
+
+                class NestedDev:
+                    def __init__(self, _s):
+                        pass
+                    def prop(self, name):
+                        return props.get(name, "")
+                    def shell(self, cmd):
+                        if "dumpsys package" in cmd:
+                            return "versionName=5.0"
+                        if cmd == "wm size":
+                            return "Physical size: 1216x2688"
+                        if "getprop |" in cmd:
+                            return ""
+                        if cmd == "getprop":
+                            return "\n".join(f"[{k}]: [{v}]" for k, v in props.items() if v)
+                        if "dumpsys power" in cmd:
+                            return "mWakefulness=Awake"
+                        if cmd.startswith("pidof "):
+                            return "7777" if props.get("debug.knobs.framedump") == "1" else ""
+                        if "setprop " in cmd:
+                            for part in cmd.split(";"):
+                                toks = part.strip().split(None, 2)
+                                if len(toks) >= 2 and toks[0] == "setprop":
+                                    k, v = toks[1], (toks[2].strip("'\"") if len(toks) >= 3 else "")
+                                    props[k] = v
+                                    if k == "debug.knobs.framedump_go" and v:
+                                        fnum = frames_list[idx[0]]
+                                        idx[0] += 1
+                                        seg_d = _dev_path(f"{props['debug.knobs.framedump_dir']}/{v}")
+                                        seg_d.mkdir(parents=True, exist_ok=True)
+                                        raw_names = []
+                                        for ci, ch in enumerate(chans):
+                                            rn = f"f{fnum:010d}_replay_{ch}_32x16.raw"
+                                            raw_bytes = _make_gi_raw(32, 16, (fnum + ci + seed_bias) % 15 + 1)
+                                            (seg_d / rn).write_bytes(raw_bytes)
+                                            expected_sha[(fnum, rn)] = hashlib.sha256(raw_bytes).hexdigest()
+                                            raw_names.append(rn)
+                                        (seg_d / "replay.json").write_text(json.dumps({
+                                            "frame": fnum, "fence_ok": True, "files": raw_names,
+                                            "passes": {"gbuf": True, "light": True, "tone": True},
+                                        }), encoding="utf-8")
+                                        (seg_d / "summary.json").write_text(json.dumps({
+                                            "label": v, "err": "", "first_frame": fnum, "last_frame": fnum,
+                                        }), encoding="utf-8")
+                                        (seg_d / "index.csv").write_text(
+                                            f"frame,t_ns,dt_ns,gap_before\n{fnum},1000,16,0\n",
+                                            encoding="utf-8",
+                                        )
+                        return ""
+                    def su(self, cmd, timeout=30):
+                        if capture_run._SEG_OK_TOKEN in cmd:
+                            return _fake_probe_seg(
+                                cmd,
+                                lambda d: [x.name for x in _dev_path(d).iterdir()] if _dev_path(d).is_dir() else None,
+                            )
+                        if "&& sha256sum " in cmd:
+                            return _fake_sha256sum(cmd, lambda d, n: (_dev_path(d) / n).read_bytes())
+                        if "test ! -e " in cmd and "echo absent" in cmd:
+                            target = shlex.split(cmd.split("test ! -e ", 1)[1].split("&&", 1)[0])[0]
+                            return "" if _dev_path(target).exists() else "absent"
+                        if cmd.startswith("rm -rf "):
+                            for t in shlex.split(cmd)[2:]:
+                                shutil.rmtree(_dev_path(t), ignore_errors=True)
+                            return ""
+                        if cmd.startswith("ls -d "):
+                            t = shlex.split(cmd)[2]
+                            return t if _dev_path(t).exists() else ""
+                        if cmd.startswith("ls "):
+                            t = shlex.split(cmd)[1]
+                            p = _dev_path(t)
+                            return "\n".join(sorted(x.name for x in p.iterdir())) if p.is_dir() else ""
+                        return ""
+
+                class FakeProcN:
+                    def poll(self):
+                        return None
+                    def wait(self, timeout=None):
+                        props.clear()
+                        return 0
+
+                argv = [
+                    "gi_replay.py", "TESTSER", "--so", str(fake_so), "--beauty",
+                    "--heights", "16", "--batch", "2", "--batch-gap", "0", "--settle", "0",
+                    "--move", "none", "--scene", f"嵌套目录_{result_id}",
+                    "--run-dir", str(run_dir_path),
+                    "--qc", "--expect-tiers", "1", "--mindiff", "0", "--result-id", result_id,
+                ]
+                with mock.patch.object(sys, "argv", argv), \
+                     mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3", "PF_JOB_OUT": str(job_dir), "PF_JOB_ID": job_dir.name}, clear=False), \
+                     mock.patch.object(gi_replay.ab, "Dev", NestedDev), \
+                     mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                     mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
+                     mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
+                     mock.patch.object(gi_replay.ab, "batt_temp_c", return_value=30.0), \
+                     mock.patch.object(gi_replay.subprocess, "Popen", return_value=FakeProcN()), \
+                     mock.patch.object(gi_replay.gi_enter, "enter_world", return_value=(True, 1.0, 0)), \
+                     mock.patch.object(gi_replay.gi_enter, "save_png", return_value=None), \
+                     mock.patch.object(gi_replay.gi_enter, "focus", return_value="com.miHoYo.Yuanshen"), \
+                     mock.patch.object(gi_replay, "lenient_in_world", return_value=(True, 4, 80.0)), \
+                     mock.patch.object(gi_replay, "navigate_between", return_value=None), \
+                     mock.patch.object(gi_replay, "pull_replay_segment", side_effect=lambda _s, seg, _fr, d, **_kw: [
+                         (Path(d) / p.name).write_bytes(p.read_bytes()) for p in _dev_path(seg).iterdir()
+                     ]), \
+                     mock.patch.object(gi_replay.time, "sleep", return_value=None):
+                    rc = gi_replay.main()
+                return rc, expected_sha
+
+            run1_dir = job_dir / "take"
+            run2_dir = job_dir / "round2" / "take"
+            rc1, sha1 = _run_into(run1_dir, seed_bias=0, result_id="res-r1")
+            rc2, sha2 = _run_into(run2_dir, seed_bias=5, result_id="res-r2")
+            self.assertEqual(rc1, 0)
+            self.assertEqual(rc2, 0)
+            self.assertNotEqual(sha1, sha2)
+
+            run1_id = json.loads((run1_dir / "report.json").read_text(encoding="utf-8"))["run_id"]
+            run2_id = json.loads((run2_dir / "report.json").read_text(encoding="utf-8"))["run_id"]
+            self.assertNotEqual(run1_id, run2_id)
+
+            # Verify Run 2 QC dataset & result point strictly to round2/take/ and all 8 raws match sha2 on disk!
+            ds2 = json.loads((run2_dir / "batch_qc" / "res-r2-dataset.json").read_text(encoding="utf-8"))
+            self.assertEqual(ds2["source_job"], f"job:{job_dir.name}:round2/take/replay/")
+            checked_raws = 0
+            for fr in ds2["frames"]:
+                fnum = int(fr["frame"][1:])
+                for chan, item in fr["tiers"]["32x16"].items():
+                    self.assertTrue(item["path"].startswith("round2/take/replay/"), item["path"])
+                    fpath = job_dir / item["path"]
+                    self.assertTrue(fpath.is_file(), item["path"])
+                    exp_sha = sha2[(fnum, f"f{fnum:010d}_replay_{chan_to_tag[chan]}_32x16.raw")]
+                    self.assertEqual(item["sha256"], exp_sha)
+                    self.assertEqual(hashlib.sha256(fpath.read_bytes()).hexdigest(), exp_sha)
+                    checked_raws += 1
+            self.assertEqual(checked_raws, 8)
+
+            res2 = json.loads((run2_dir / "batch_qc" / "res-r2-result.json").read_text(encoding="utf-8"))
+            self.assertEqual(res2["dataset"]["location"], f"job:{job_dir.name}:round2/take/replay/")
+            src_by_name = {s["name"]: s["path"] for s in res2["sources"]}
+            self.assertEqual(src_by_name["job-report"], "round2/take/report.json")
+            self.assertEqual(src_by_name["qc-summary"], "round2/take/batch_qc/qc_summary.json")
+            self.assertEqual(json.loads((job_dir / src_by_name["job-report"]).read_text(encoding="utf-8"))["run_id"], run2_id)
+
+            # Verify release.py manifest: default fails closed on 2 runs; --run <run2_id> and --job <run2_dir> both select Run 2!
+            tpl = root / "nested_tpl.json"
+            tpl.write_text(json.dumps({
+                "labels": {"game_id": "com.miHoYo.Yuanshen"},
+                "dataset": {"name": "嵌套测试", "version": "20261215", "purpose": "嵌套目录回归"},
+                "limitations": ["test"],
+            }), encoding="utf-8")
+
+            ambig = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(job_dir),
+                "--out", str(root / "pub_ambig" / "dataset-manifest.json"),
+            ], capture_output=True, text=True)
+            self.assertNotEqual(ambig.returncode, 0)
+            self.assertIn("round2/take", ambig.stderr)
+            self.assertIn("take", ambig.stderr)
+
+            for tag, extra_cli in (
+                ("by_run_id", ["--job", str(job_dir), "--run", run2_id]),
+                ("by_nested_dir", ["--job", str(run2_dir)]),
+            ):
+                pub_out = root / f"pub_{tag}" / "dataset-manifest.json"
+                res_pub = subprocess.run([
+                    sys.executable, str(HERE / "release.py"), "manifest",
+                    "--template", str(tpl), *extra_cli, "--out", str(pub_out),
+                ], capture_output=True, text=True)
+                self.assertEqual(res_pub.returncode, 0, f"{tag}: {res_pub.stderr}")
+                pub_doc = json.loads(pub_out.read_text(encoding="utf-8"))
+                self.assertEqual([f["frame"] for f in pub_doc["frames"]], [40, 41])
+                pub_raws = 0
+                for fr in pub_doc["frames"]:
+                    fnum = fr["frame"]
+                    for chan, item in fr["tiers"]["32x16"].items():
+                        rel = item["path"].split(":", 2)[2]
+                        self.assertTrue(rel.startswith("round2/take/replay/"), f"{tag}: {item['path']}")
+                        exp_sha = sha2[(fnum, f"f{fnum:010d}_replay_{chan_to_tag[chan]}_32x16.raw")]
+                        self.assertEqual(item["sha256"], exp_sha)
+                        self.assertEqual(hashlib.sha256((job_dir / rel).read_bytes()).hexdigest(), exp_sha)
+                        pub_raws += 1
+                self.assertEqual(pub_raws, 8)
+
+            # Nesting a new capture run INSIDE an existing capture run directory MUST be rejected before creating anything!
+            nested_inside = run1_dir / "nested_bad" / "sub"
+            with self.assertRaises(capture_run.CaptureRunError):
+                capture_run.CaptureRun.open(
+                    job_dir, prefix="gi_replay", script="gi_replay.py", package="com.miHoYo.Yuanshen",
+                    run_dir=nested_inside,
+                )
+            self.assertFalse((run1_dir / "nested_bad").exists())
 
 
 if __name__ == "__main__":

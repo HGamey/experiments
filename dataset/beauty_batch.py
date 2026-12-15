@@ -495,19 +495,55 @@ def _resolve_manifest_run_dir(replay_dir, run_dir):
     import capture_run
 
     if run_dir is not None:
-        resolved = os.path.abspath(str(run_dir))
+        resolved = os.path.realpath(str(run_dir))
         return resolved, _read_optional_report(resolved, capture_run)
 
+    real_replay = os.path.realpath(str(replay_dir))
     abs_replay = os.path.abspath(str(replay_dir))
-    parent = os.path.dirname(abs_replay)
-    candidates = [abs_replay]
-    if parent and parent != abs_replay:
-        candidates.append(parent)
+    candidates = []
+    for base in (real_replay, abs_replay):
+        parent = os.path.dirname(base)
+        for cand in (base, parent):
+            if cand and cand not in candidates:
+                candidates.append(cand)
     for cand in candidates:
         rep = _read_optional_report(cand, capture_run)
         if _has_managed_run_markers(cand, rep, capture_run):
             return cand, rep
     return None, None
+
+
+def _infer_run_job_prefix(effective_run_dir, replay_dir, explicit_jobsub):
+    """Return the job-relative prefix for effective_run_dir (preserving nested paths like 'round2/take')."""
+    real_run = os.path.realpath(effective_run_dir)
+    if explicit_jobsub:
+        js = explicit_jobsub.rstrip("/")
+        real_replay = os.path.realpath(str(replay_dir))
+        sub_suffix = "/" + os.path.basename(real_replay) if real_replay != real_run else "/replay"
+        if js.endswith(sub_suffix):
+            return js[:-len(sub_suffix)]
+        if js.endswith("/replay"):
+            return js[:-len("/replay")]
+        return js
+    pf_job_out = os.environ.get("PF_JOB_OUT")
+    if pf_job_out:
+        real_job_out = os.path.realpath(pf_job_out)
+        try:
+            rel = os.path.relpath(real_run, real_job_out).replace(os.sep, "/")
+        except ValueError:
+            rel = None
+        if rel and rel != "." and rel != ".." and not rel.startswith("../"):
+            return rel
+    cur = os.path.dirname(real_run)
+    while cur and cur != os.path.dirname(cur):
+        base = os.path.basename(cur)
+        parent_base = os.path.basename(os.path.dirname(cur))
+        if base == "out" and re.fullmatch(r"[0-9a-f]{12}", parent_base):
+            return os.path.relpath(real_run, cur).replace(os.sep, "/")
+        if re.fullmatch(r"[0-9a-f]{12}", base):
+            return os.path.relpath(real_run, cur).replace(os.sep, "/")
+        cur = os.path.dirname(cur)
+    return os.path.basename(real_run)
 
 
 def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, version,
@@ -524,19 +560,7 @@ def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, ve
     explicit_jobsub = jobsub
     jobsub = jobsub or "/".join(replay_dir.rstrip("/").split("/")[-2:])   # gi_replay_<时间>/replay
     if effective_run_dir is not None:
-        run_name = os.path.basename(effective_run_dir)
-        if explicit_jobsub:
-            js = explicit_jobsub.rstrip("/")
-            abs_replay = os.path.abspath(str(replay_dir))
-            sub_suffix = "/" + os.path.basename(abs_replay) if abs_replay != effective_run_dir else "/replay"
-            if js.endswith(sub_suffix):
-                run_job_prefix = js[:-len(sub_suffix)]
-            elif js.endswith("/replay"):
-                run_job_prefix = js[:-len("/replay")]
-            else:
-                run_job_prefix = js
-        else:
-            run_job_prefix = run_name
+        run_job_prefix = _infer_run_job_prefix(effective_run_dir, replay_dir, explicit_jobsub)
     else:
         run_job_prefix = "/".join(jobsub.rstrip("/").split("/")[:-1])
     fr_order = sorted(frames.keys(), key=lambda s: int(s))

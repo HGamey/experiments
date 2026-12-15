@@ -2454,7 +2454,22 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
             import beauty_batch, shutil as _shutil
             rdir = _rdir
             jobid = os.environ.get("PF_JOB_ID") or "SELF"
-            jobsub = f"{os.path.basename(os.path.abspath(out))}/replay"
+            real_out = os.path.realpath(out)
+            run_rel = None
+            for cand_root in (os.environ.get("PF_JOB_OUT"), a.out):
+                if not cand_root:
+                    continue
+                real_root = os.path.realpath(cand_root)
+                try:
+                    rel = os.path.relpath(real_out, real_root).replace(os.sep, "/")
+                except ValueError:
+                    rel = None
+                if rel and rel != "." and rel != ".." and not rel.startswith("../"):
+                    run_rel = rel
+                    break
+            if run_rel is None:
+                run_rel = beauty_batch._infer_run_job_prefix(real_out, rdir, None)
+            jobsub = f"{run_rel}/replay"
             # 写到 $PF_JOB_OUT/batch_qc (已知顶层路径, 便于 `pf-node out <job> batch_qc` 只下这一小块)
             qc_out = os.path.join(out, "batch_qc")
             qc_stage = tempfile.mkdtemp(prefix=".batch_qc_stage_", dir=out)

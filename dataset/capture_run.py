@@ -548,11 +548,34 @@ class CaptureRun:
             )
 
         now = time.time()
+
+        def _assert_no_enclosing_run(dest_path):
+            for anc in dest_path.parents:
+                if anc == anc.parent:
+                    break
+                if (anc / OWNERSHIP_FILE).exists() or (anc / MANIFEST_FILE).exists():
+                    raise CaptureRunError(
+                        f"refusing to create capture run {dest_path} inside existing capture run {anc}"
+                    )
+                rep_p = anc / "report.json"
+                if rep_p.is_file():
+                    try:
+                        rep_doc = _read_json(rep_p)
+                    except (OSError, ValueError):
+                        rep_doc = None
+                    if isinstance(rep_doc, dict) and (
+                        rep_doc.get("capture_manifest") or rep_doc.get("capture_run") or rep_doc.get("run_id")
+                    ):
+                        raise CaptureRunError(
+                            f"refusing to create capture run {dest_path} inside existing capture run {anc}"
+                        )
+
         if run_dir is not None:
             raw_target = Path(run_dir)
             if raw_target.is_symlink():
                 raise CaptureRunError(f"target run_dir must not be a symlink: {raw_target}")
             target = raw_target.resolve()
+            _assert_no_enclosing_run(target)
             rid = str(run_id) if run_id is not None else generate_run_id()
             if target.exists():
                 if not target.is_dir():
@@ -575,6 +598,7 @@ class CaptureRun:
             if out_root is None:
                 raise CaptureRunError("either out_root or run_dir is required")
             root = Path(out_root).resolve()
+            _assert_no_enclosing_run(root)
             if root.exists():
                 if not root.is_dir():
                     raise CaptureRunError(f"output root exists and is not a directory: {root}")
@@ -694,6 +718,35 @@ class CaptureRun:
                     expected_run_id = resume_str
 
         target = next((c.resolve() for c in candidates if c.is_dir()), None)
+        if target is None and expected_run_id is not None and out_root is not None and run_dir is None:
+            root = Path(out_root).resolve()
+            if root.is_dir():
+                nested_matches = []
+
+                def _scan_nested(parent):
+                    for child in sorted(parent.iterdir()):
+                        if child.is_symlink() or not child.is_dir() or child.name.startswith("."):
+                            continue
+                        own = child / OWNERSHIP_FILE
+                        if own.is_file():
+                            try:
+                                doc = _read_json(own)
+                                if isinstance(doc, dict) and doc.get("run_id") == expected_run_id:
+                                    nested_matches.append(child.resolve())
+                            except (OSError, ValueError):
+                                pass
+                            continue
+                        if (child / MANIFEST_FILE).exists():
+                            continue
+                        _scan_nested(child)
+
+                _scan_nested(root)
+                if len(nested_matches) == 1:
+                    target = nested_matches[0]
+                elif len(nested_matches) > 1:
+                    raise CaptureRunError(
+                        f"cannot resume: run_id {expected_run_id!r} matched multiple directories under {root}: {nested_matches}"
+                    )
         if target is None:
             raise CaptureRunError(f"cannot resume: capture run directory not found for {resume!r}")
         owner_path = target / OWNERSHIP_FILE
