@@ -48,6 +48,23 @@ def _make_top_near_depth(w, h):
     return words.tobytes()
 
 
+def _make_top_bright_tone(w, h):
+    """Top half bright RGBA8 (220, 140, 80, 255), bottom half dark (20, 30, 40, 255) in top-first order."""
+    arr = np.zeros((h, w, 4), dtype=np.uint8)
+    arr[: h // 2, :, :] = [220, 140, 80, 255]
+    arr[h // 2 :, :, :] = [20, 30, 40, 255]
+    return arr.tobytes()
+
+
+def _make_top_dynamic_mv(w, h, *, static_only=False):
+    """UE5 R16G16_UNORM SceneVelocity: top half dynamic (u=32768+2048, v=32768-1024), bottom half static (0,0)."""
+    arr = np.zeros((h, w, 2), dtype="<u2")
+    if not static_only:
+        arr[: h // 2, :, 0] = 32768 + 2048
+        arr[: h // 2, :, 1] = 32768 - 1024
+    return arr.tobytes()
+
+
 class YhReleasePipelineTests(unittest.TestCase):
     def _write_yh_job(self, root, job_id, legacy_report=False):
         job_dir = root / job_id
@@ -288,6 +305,17 @@ class YhReleasePipelineTests(unittest.TestCase):
         fail_read_summary=False,
         disconnect_from_summary=False,
         bad_writer_bytes=0,
+        ue5_chain=False,
+        chain_mv="",
+        chain_taa="",
+        chain_tone="",
+        knob=(),
+        drop_tone=False,
+        drop_mv=False,
+        corrupt_tone_const=False,
+        corrupt_mv_const_nonzero=False,
+        static_zero_mv=False,
+        initial_props=None,
     ):
         """Drive real yh_replay.capture() against a local fake device directory and return (rc, out_dir, dev_burst_dir, meta)."""
         import argparse
@@ -302,7 +330,8 @@ class YhReleasePipelineTests(unittest.TestCase):
         out.mkdir(parents=True, exist_ok=True)
         state = {
             "base": None,
-            "props": {},
+            "props": dict(initial_props or {}),
+            "set_history": [],
             "stopped": False,
             "input_calls": 0,
             "input_windows": [],
@@ -340,6 +369,27 @@ class YhReleasePipelineTests(unittest.TestCase):
                         (bdir / name).write_bytes(bytes(data))
                         total_bytes += len(data)
                         rfiles.append(name)
+                    eff_tone = chain_tone or ("2a13d474" if ue5_chain else "")
+                    eff_mv = chain_mv or ("013c2ea7" if ue5_chain else "")
+                    w = h * 2
+                    if eff_tone and not (drop_tone and h == max(heights)):
+                        if corrupt_tone_const and idx == 0 and h == min(heights):
+                            tdata = bytes([42, 42, 42, 255]) * (w * h)
+                        else:
+                            tdata = _make_top_bright_tone(w, h)
+                        tname = f"f{fnum:010d}_replay_t_a0_{w}x{h}.raw"
+                        (bdir / tname).write_bytes(tdata)
+                        total_bytes += len(tdata)
+                        rfiles.append(tname)
+                    if eff_mv and not (drop_mv and h == max(heights)):
+                        if corrupt_mv_const_nonzero and idx == 0 and h == min(heights):
+                            vdata = struct.pack("<HH", 32768, 32768) * (w * h)
+                        else:
+                            vdata = _make_top_dynamic_mv(w, h, static_only=static_zero_mv)
+                        vname = f"f{fnum:010d}_replay_v_a0_{w}x{h}.raw"
+                        (bdir / vname).write_bytes(vdata)
+                        total_bytes += len(vdata)
+                        rfiles.append(vname)
                 rdoc = {
                     "frame": fnum,
                     "fence_ok": True,
@@ -389,6 +439,7 @@ class YhReleasePipelineTests(unittest.TestCase):
                             k = toks[1]
                             v = toks[2].strip("'\"") if len(toks) > 2 else ""
                             state["props"][k] = v
+                            state["set_history"].append((k, v))
                             if k == "debug.knobs.framedump_dir" and v:
                                 state["base"] = v
                             if k == "debug.knobs.framedump_go" and v == "burst":
@@ -501,6 +552,11 @@ class YhReleasePipelineTests(unittest.TestCase):
             sig="3c1aa2d4cfdfbccc",
             heights=heights,
             atts=atts,
+            ue5_chain=ue5_chain,
+            chain_mv=chain_mv,
+            chain_taa=chain_taa,
+            chain_tone=chain_tone,
+            knob=list(knob),
             probe=False,
             compare_source=False,
             keep_presents=False,
@@ -722,6 +778,356 @@ class YhReleasePipelineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             rc, _, _, _ = self._run_fake_burst_capture(Path(td), burst=2, motion="pan", fail_motion=True, summary_after_setprop=0.15, poll_sleep=0.03)
             self.assertNotEqual(rc, 0)
+
+    def test_yh_4channel_burst_capture_manifest_previews_and_compact(self):
+        import export_compact
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            init_props = {
+                "debug.knobs.framedump_replay_mv": "oldmv",
+                "debug.knobs.framedump_replay_tone": "oldtone",
+                "debug.knobs.test_flag": "orig",
+            }
+            rc, out, dev_bdir, state = self._run_fake_burst_capture(
+                root,
+                first_frame=700,
+                burst=2,
+                motion="static",
+                ue5_chain=True,
+                knob=["test_flag=1"],
+                initial_props=init_props,
+            )
+            self.assertEqual(rc, 0)
+            self.assertFalse(dev_bdir.parent.exists())
+            # Verify chain and custom knobs were applied during capture and restored afterward
+            self.assertIn(("debug.knobs.framedump_replay_mv", "013c2ea7"), state["set_history"])
+            self.assertIn(("debug.knobs.framedump_replay_taa", "be844f30"), state["set_history"])
+            self.assertIn(("debug.knobs.framedump_replay_tone", "2a13d474"), state["set_history"])
+            self.assertIn(("debug.knobs.test_flag", "1"), state["set_history"])
+            for k, orig in init_props.items():
+                self.assertEqual(state["props"][k], orig)
+
+            rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep["attachment_roles"], {
+                "0": "lit_hdr", "4": "depth", "t0": "tonemapped", "v0": "motion_vectors",
+            })
+            self.assertEqual(rep["channel_formats"], {
+                "lit_hdr": "B10G11R11_UFLOAT_PACK32(122)",
+                "depth": "D24_UNORM_S8_UINT(129) depth aspect",
+                "tonemapped": "R8G8B8A8_UNORM(37)",
+                "motion_vectors": "R16G16_UNORM(77)",
+            })
+            self.assertEqual(rep["chain"], {"mv": "013c2ea7", "taa": "be844f30", "tone": "2a13d474"})
+            self.assertIn("32_tone_rmse", rep["frames"][0]["cross_tier_normalized_rmse"])
+            self.assertEqual(rep["frames"][0]["best_grid_offset_xy"]["32_tone"], [0, 0])
+            self.assertIn("tone", rep["frames"][1]["adjacent_mae"])
+            self.assertAlmostEqual(rep["frames"][0]["mv_dynamic_frac"]["32"], 0.5, places=4)
+
+            # Full release.py manifest + previews pipeline
+            tpl = self._template(root)
+            out_dir = root / "pub"
+            manifest = out_dir / "dataset-manifest.json"
+            subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(out.parent), "--out", str(manifest),
+            ], check=True)
+            doc = json.loads(manifest.read_text(encoding="utf-8"))
+            self.assertEqual(doc["channels"], {
+                "tonemapped": "R8G8B8A8_UNORM(37)",
+                "lit_hdr": "B10G11R11_UFLOAT_PACK32(122)",
+                "depth": "D24_UNORM_S8_UINT(129) depth aspect",
+                "motion_vectors": "R16G16_UNORM(77)",
+            })
+            self.assertEqual(doc["render"]["chain"], {"mv": "013c2ea7", "taa": "be844f30", "tone": "2a13d474"})
+            frame0 = doc["frames"][0]
+            tier64 = frame0["tiers"]["64x32"]
+            for ch in ("tonemapped", "lit_hdr", "depth", "motion_vectors"):
+                self.assertEqual(tier64[ch]["row_order"], "top_first")
+            self.assertIn("UE5 SceneVelocity", tier64["motion_vectors"]["encoding"])
+
+            # Verify previews generation & top-first tonemapped orientation
+            subprocess.run([
+                sys.executable, str(HERE / "release.py"), "previews",
+                "--manifest", str(manifest), "--job", str(out.parent),
+            ], check=True)
+            prev_tone = np.asarray(Image.open(out_dir / "frames/abcdef01-700/64x32.tonemapped.original.png"))
+            self.assertGreater(prev_tone[:16].mean(), prev_tone[16:].mean() + 80.0)
+            prev_mv = np.asarray(Image.open(out_dir / "frames/abcdef01-700/64x32.motion_vectors.original.png"))
+            self.assertEqual(prev_mv.shape[:2], (32, 64))
+
+            # Verify read_frame & export_compact lossless decode on tonemapped and UE5 MV
+            mv_item = {**tier64["motion_vectors"], "file": "64x32/motion_vectors.raw"}
+            mv_rel = tier64["motion_vectors"]["path"].split(":", 2)[2]
+            mv_raw = (out.parent / mv_rel).read_bytes()
+            mv_arr = read_frame.decode("motion_vectors", mv_item, mv_raw)
+            self.assertGreater(mv_arr[:16, :, 0].mean(), 3.0)
+            self.assertGreater(mv_arr[:16, :, 1].mean(), 0.5)
+            np.testing.assert_array_equal(mv_arr[16:], 0.0)
+            dyn = read_frame.read_dynamic_mask(mv_item, out.parent / mv_rel)
+            self.assertTrue(dyn[:16].all())
+            self.assertFalse(dyn[16:].any())
+            mv_chans, mv_dtype, _ = export_compact.motion_vectors(mv_item, mv_raw)
+            self.assertEqual(mv_dtype, np.float32)
+            self.assertEqual(set(mv_chans), {"R", "G", "B"})
+            np.testing.assert_array_equal(mv_chans["B"][:16], 1.0)
+            np.testing.assert_array_equal(mv_chans["B"][16:], 0.0)
+
+            tone_item = {**tier64["tonemapped"], "file": "64x32/tonemapped.raw"}
+            tone_rel = tier64["tonemapped"]["path"].split(":", 2)[2]
+            tone_arr, _ = export_compact.rgba8("tonemapped", tone_item, (out.parent / tone_rel).read_bytes())
+            self.assertEqual(tone_arr.shape, (32, 64, 3))
+            self.assertGreater(tone_arr[:16].mean(), tone_arr[16:].mean() + 80.0)
+
+    def test_yh_4channel_failure_guards_and_static_zero_mv(self):
+        # 1. Pure static background (all-zero MV sentinel) is valid
+        with tempfile.TemporaryDirectory() as td:
+            rc, out, _, _ = self._run_fake_burst_capture(
+                Path(td), burst=2, ue5_chain=True, static_zero_mv=True,
+            )
+            self.assertEqual(rc, 0)
+            rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep["frames"][0]["mv_dynamic_frac"]["32"], 0.0)
+
+        # 2. Constant non-zero MV must fail & preserve device raw files
+        with tempfile.TemporaryDirectory() as td:
+            rc, out, dev_bdir, _ = self._run_fake_burst_capture(
+                Path(td), burst=2, ue5_chain=True, corrupt_mv_const_nonzero=True,
+            )
+            self.assertNotEqual(rc, 0)
+            self.assertTrue(dev_bdir.exists())
+            rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
+            self.assertIn("constant non-zero R16G16_UNORM", rep["error"])
+
+        # 3. Constant tonemapped RGBA8 must fail & preserve device raw files
+        with tempfile.TemporaryDirectory() as td:
+            rc, out, dev_bdir, _ = self._run_fake_burst_capture(
+                Path(td), burst=2, ue5_chain=True, corrupt_tone_const=True,
+            )
+            self.assertNotEqual(rc, 0)
+            self.assertTrue(dev_bdir.exists())
+            rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
+            self.assertIn("constant RGBA8 tonemapped", rep["error"])
+
+        # 4. Missing t_a0 or v_a0 at any tier must fail & preserve device raw files
+        for kw in ({"drop_tone": True}, {"drop_mv": True}):
+            with self.subTest(**kw), tempfile.TemporaryDirectory() as td:
+                rc, _, dev_bdir, _ = self._run_fake_burst_capture(Path(td), burst=2, ue5_chain=True, **kw)
+                self.assertNotEqual(rc, 0)
+                self.assertTrue(dev_bdir.exists())
+
+        # 5. release_manifest rejects bogus channel_formats
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            job_dir = self._write_yh_job(root, "1234567890ab")
+            rep_path = job_dir / "yh_replay" / "report.json"
+            rep = json.loads(rep_path.read_text(encoding="utf-8"))
+            rep["channel_formats"] = {"lit_hdr": "BOGUS_FORMAT(999)"}
+            rep_path.write_text(json.dumps(rep), encoding="utf-8")
+            tpl = self._template(root)
+            done = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(job_dir), "--out", str(root / "pub" / "m.json"),
+            ], capture_output=True, text=True)
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("unsupported format", done.stderr)
+
+        # 6. release_manifest rejects top_first motion_vectors with A2R10G10B10_UNORM format
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rc, out, _, _ = self._run_fake_burst_capture(root, burst=1, ue5_chain=True)
+            self.assertEqual(rc, 0)
+            rep_path = out / "report.json"
+            rep = json.loads(rep_path.read_text(encoding="utf-8"))
+            rep["channel_formats"]["motion_vectors"] = "A2R10G10B10_UNORM(64)"
+            rep_path.write_text(json.dumps(rep), encoding="utf-8")
+            tpl = self._template(root)
+            done = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(out.parent), "--out", str(root / "pub" / "m.json"),
+            ], capture_output=True, text=True)
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("top_first motion_vectors requires R16G16_UNORM", done.stderr)
+
+    def test_yh_4channel_non_burst_and_compare_source(self):
+        import argparse
+        import shlex
+        import shutil
+        import unittest.mock as mock
+        import yh_replay
+
+        def run_non_burst(root, *, compare_source=False, drop_tone=False):
+            dev_root = root / "fake_dev"
+            dev_root.mkdir(exist_ok=True)
+            out = root / "fedcba987654" / "yh_replay"
+            out.mkdir(parents=True, exist_ok=True)
+            state = {"base": None, "props": {}}
+
+            def map_dev(p):
+                return dev_root / p.lstrip("/")
+
+            def populate_seg(sdir):
+                sdir.mkdir(parents=True, exist_ok=True)
+                heights = (792,) if compare_source else (16, 32)
+                fnum = 900
+                rfiles = []
+                for h in heights:
+                    w = 1736 if h == 792 else h * 2
+                    for name, data in [
+                        (f"f{fnum:010d}_replay_a0_{w}x{h}.raw", _make_top_bright_hdr(w, h)),
+                        (f"f{fnum:010d}_replay_a4_{w}x{h}.raw", _make_top_near_depth(w, h)),
+                        (f"f{fnum:010d}_replay_v_a0_{w}x{h}.raw", _make_top_dynamic_mv(w, h)),
+                    ]:
+                        (sdir / name).write_bytes(data)
+                        rfiles.append(name)
+                    if not (drop_tone and h == max(heights)):
+                        tname = f"f{fnum:010d}_replay_t_a0_{w}x{h}.raw"
+                        (sdir / tname).write_bytes(_make_top_bright_tone(w, h))
+                        rfiles.append(tname)
+                    if compare_source:
+                        for sname, data in [
+                            (f"f{fnum:010d}_replay_s_a0_{w}x{h}.raw", _make_top_bright_hdr(w, h)),
+                            (f"f{fnum:010d}_replay_T_a0_{w}x{h}.raw", _make_top_bright_tone(w, h)),
+                            (f"f{fnum:010d}_replay_V_a0_{w}x{h}.raw", _make_top_dynamic_mv(w, h)),
+                        ]:
+                            (sdir / sname).write_bytes(data)
+                            rfiles.append(sname)
+                (sdir / "replay.json").write_text(json.dumps({"frame": fnum, "fence_ok": True, "files": rfiles}), encoding="utf-8")
+                (sdir / "summary.json").write_text(json.dumps({"label": "seg_1", "captured": 1}), encoding="utf-8")
+
+            def fake_adb(_serial, *cmd_args, binary=False, timeout=90):
+                if cmd_args[:2] == ("exec-out", "screencap -p"):
+                    return b"\x89PNG\r\n\x1a\n"
+                if cmd_args[0] == "logcat":
+                    return ""
+                cmd = cmd_args[1]
+                if cmd.startswith("getprop "):
+                    return state["props"].get(cmd.split()[1], "")
+                if cmd.startswith("pidof "):
+                    return "" if state.get("stopped") else "12345"
+                if cmd.startswith("setprop "):
+                    for part in cmd.split("&&"):
+                        toks = shlex.split(part.strip())
+                        state["props"][toks[1]] = toks[2] if len(toks) > 2 else ""
+                        if toks[1] == "debug.knobs.framedump_dir" and state["props"][toks[1]]:
+                            state["base"] = state["props"][toks[1]]
+                        if toks[1] == "debug.knobs.framedump_go" and toks[2]:
+                            populate_seg(map_dev(state["base"]) / toks[2])
+                    return ""
+                if cmd.startswith("su -c "):
+                    inner = shlex.split(cmd)[2]
+                    if inner.startswith("test ! -e "):
+                        toks = shlex.split(inner)
+                        exists = map_dev(toks[3]).exists()
+                        if "&& echo absent" in inner:
+                            return "" if exists else "absent"
+                        if exists:
+                            raise subprocess.CalledProcessError(1, ["adb", *cmd_args])
+                        return ""
+                    if inner.startswith("ls "):
+                        p = map_dev(shlex.split(inner)[1])
+                        if not p.exists():
+                            if "|| true" in inner:
+                                return ""
+                            raise subprocess.CalledProcessError(1, ["adb", *cmd_args])
+                        return "\n".join(sorted(x.name for x in p.iterdir()))
+                    if inner.startswith("rm -rf "):
+                        shutil.rmtree(map_dev(shlex.split(inner)[2]), ignore_errors=True)
+                        return ""
+                    if inner.startswith("cat "):
+                        return ""
+                return ""
+
+            def fake_pull(_serial, dev_dir, local, names, fast=False):
+                for n in names:
+                    shutil.copy2(map_dev(dev_dir) / n, local / n)
+
+            class FakeProc:
+                def __init__(self, ctrl_dir):
+                    self._done = False
+                    self.ctrl = Path(ctrl_dir)
+                def poll(self):
+                    return 0 if self._done else None
+                def send_signal(self, _sig):
+                    self._done = True
+                    state["stopped"] = True
+                    self.ctrl.mkdir(parents=True, exist_ok=True)
+                    (self.ctrl / "session-control.json").write_text(
+                        json.dumps({"recovery": {"status": "reported_complete"}}), encoding="utf-8"
+                    )
+                def wait(self, timeout=None):
+                    self._done = True
+                    state["stopped"] = True
+                    return 0
+
+            args = argparse.Namespace(
+                serial="FAKE", so=None, scene="对照测试", sig="3c1aa2d4cfdfbccc",
+                heights=(16, 32), atts="0,4", ue5_chain=True, chain_mv="", chain_taa="", chain_tone="",
+                knob=[], probe=False, compare_source=compare_source, keep_presents=False, stay_title=True,
+                enter_wait=0.0, enter_tap=(0.5, 0.9), ingame_wait=0.0, frames=1, burst=0,
+                burst_motion="static", pre_walk=0, interval=0.0, walk=False, n=6, session_seconds=120,
+            )
+            with (
+                mock.patch.object(yh_replay, "adb", side_effect=fake_adb),
+                mock.patch.object(yh_replay, "pull_files", side_effect=fake_pull),
+                mock.patch.object(yh_replay.subprocess, "Popen", side_effect=lambda cmd, **kw: FakeProc(cmd[cmd.index("--out") + 1])),
+                mock.patch.object(yh_replay.replay.ab, "pf_json", return_value=(0, {"phase": "ready"})),
+                mock.patch.object(yh_replay.time, "sleep", return_value=None),
+            ):
+                rc = yh_replay.capture(args, out)
+            return rc, out, map_dev(state["base"]) if state["base"] else None
+
+        # 1. --compare-source with 4 channels checks s_a0, T_a0, V_a0 byte-identical and publishes cleanly
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rc, out, dev_base = run_non_burst(root, compare_source=True)
+            self.assertEqual(rc, 0)
+            self.assertFalse(dev_base.exists())
+            rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
+            f0 = rep["frames"][0]
+            self.assertTrue(f0["source_compare"]["byte_identical"])
+            self.assertEqual(set(f0["source_compares"]), {"lit_hdr", "tonemapped", "motion_vectors"})
+            for ch in ("lit_hdr", "tonemapped", "motion_vectors"):
+                self.assertTrue(f0["source_compares"][ch]["byte_identical"])
+            tpl = self._template(root)
+            manifest = root / "pub" / "dataset-manifest.json"
+            subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(out.parent), "--out", str(manifest),
+            ], check=True)
+            doc = json.loads(manifest.read_text(encoding="utf-8"))
+            self.assertEqual(list(doc["tiers"]), ["1736x792"])
+            self.assertEqual(set(doc["channels"]), {"tonemapped", "lit_hdr", "depth", "motion_vectors"})
+
+        # 2. Missing tonemapped in non-burst mode must fail & preserve device files
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rc, _, dev_base = run_non_burst(root, compare_source=False, drop_tone=True)
+            self.assertNotEqual(rc, 0)
+            self.assertTrue(dev_base.exists())
+
+    def test_yh_cli_chain_and_knob_validation(self):
+        script = str(HERE / "yh_replay.py")
+        done = subprocess.run([sys.executable, "-I", script, "--help"], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0)
+        for flag in ("--ue5-chain", "--chain-mv", "--chain-taa", "--chain-tone", "--knob"):
+            self.assertIn(flag, done.stdout)
+
+        bad_cases = [
+            (["FAKE", "--knob", "no_equals"], "expected NAME=VALUE"),
+            (["FAKE", "--knob", "bad-name=1"], "invalid --knob name"),
+            (["FAKE", "--knob", "framedump_replay_mv=abc"], "collides with a managed property"),
+            (["FAKE", "--knob", "foo=1", "--knob", "foo=2"], "duplicate --knob"),
+            (["FAKE", "--chain-taa", "be844f30"], "--chain-taa requires --chain-tone"),
+            (["FAKE", "--chain-mv", "bad;rm"], "invalid --chain-mv"),
+            (["FAKE", "--atts", "0,9"], "unsupported attachment index"),
+            (["FAKE", "--atts", "", "--ue5-chain"], "--atts must specify at least one attachment"),
+        ]
+        for extra, expect in bad_cases:
+            with self.subTest(args=extra):
+                res = subprocess.run([sys.executable, "-I", script, *extra], capture_output=True, text=True)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn(expect, res.stderr)
 
 
 if __name__ == "__main__":

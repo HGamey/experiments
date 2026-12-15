@@ -9,6 +9,7 @@ import math
 import mmap
 import os
 from pathlib import Path
+import re
 import shlex
 import signal
 import statistics
@@ -24,7 +25,39 @@ import gi_replay as replay
 
 PACKAGE = "com.hottagames.yh.laohu"
 DEFAULT_SIG = "3c1aa2d4cfdfbccc"
+DEFAULT_CHAIN_MV = "013c2ea7"
+DEFAULT_CHAIN_TAA = "be844f30"
+DEFAULT_CHAIN_TONE = "2a13d474"
 DEFAULT_HEIGHTS = (540, 720, 1080, 1440)
+YH_CHANNEL_FORMATS = {
+    "lit_hdr": "B10G11R11_UFLOAT_PACK32(122)",
+    "depth": "D24_UNORM_S8_UINT(129) depth aspect",
+    "tonemapped": "R8G8B8A8_UNORM(37)",
+    "motion_vectors": "R16G16_UNORM(77)",
+}
+GRID_CH_NAMES = {"lit_hdr": "hdr", "depth": "depth", "tonemapped": "tone"}
+RAW_RE = re.compile(r"^f(\d+)_replay_(?:([sVTtvgluh])_)?a(\d+)_(\d+)x(\d+)\.raw$")
+MANAGED_KNOBS = frozenset({
+    "framedump",
+    "framedump_dir",
+    "framedump_n",
+    "framedump_slots",
+    "framedump_go",
+    "framedump_replay",
+    "framedump_replay_heights",
+    "framedump_replay_atts",
+    "framedump_replay_probe",
+    "framedump_replay_ref",
+    "framedump_replay_burst",
+    "framedump_replay_beauty",
+    "framedump_replay_mv",
+    "framedump_replay_taa",
+    "framedump_replay_tone",
+    "framedump_forward_tone",
+    "framedump_att",
+})
+KNOB_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
+SIG_VALUE_RE = re.compile(r"^[A-Za-z0-9_:,.-]+$")
 
 
 def adb(serial, *args, binary=False, timeout=90):
@@ -275,7 +308,26 @@ def landscape_size(serial):
     return (2800, 1272)
 
 
-def check_raw(path, width, height, depth=False):
+def _parse_extra_knobs(items):
+    parsed = {}
+    for item in items:
+        if "=" not in item:
+            raise ValueError(f"invalid --knob {item!r}: expected NAME=VALUE")
+        name, value = item.split("=", 1)
+        if not KNOB_NAME_RE.fullmatch(name):
+            raise ValueError(f"invalid --knob name {name!r}")
+        if name in MANAGED_KNOBS:
+            raise ValueError(f"--knob {name!r} collides with a managed property; use its dedicated CLI flag")
+        if name in parsed:
+            raise ValueError(f"duplicate --knob {name!r}")
+        parsed[name] = value
+    return parsed
+
+
+def check_raw(path, width, height, depth=False, channel=None):
+    if width <= 0 or height <= 0:
+        raise ValueError(f"{path.name}: invalid dimensions {width}x{height}")
+    ch = channel or ("depth" if depth else "lit_hdr")
     pixels = width * height
     if path.stat().st_size != pixels * 4:
         raise ValueError(f"{path.name}: expected {pixels*4} bytes, got {path.stat().st_size}")
@@ -287,11 +339,19 @@ def check_raw(path, width, height, depth=False):
         words = np.fromfile(path, dtype="<u4")
         if words.size != pixels:
             raise ValueError(f"{path.name}: expected {pixels} pixels, got {words.size}")
-        if depth:
+        if ch == "depth":
             d = words & np.uint32(0xFFFFFF)
             if int(d.min()) == int(d.max()):
                 raise ValueError(f"{path.name}: constant D24 depth {int(d[0])}")
-        else:
+        elif ch == "tonemapped":
+            rgb = words & np.uint32(0xFFFFFF)
+            if not np.any(rgb) or int(rgb.min()) == int(rgb.max()):
+                raise ValueError(f"{path.name}: constant RGBA8 tonemapped color")
+        elif ch == "motion_vectors":
+            first = int(words[0])
+            if first != 0 and int(words.min()) == int(words.max()):
+                raise ValueError(f"{path.name}: constant non-zero R16G16_UNORM motion vectors {first:#x}")
+        elif ch == "lit_hdr":
             if not np.any(words) or int(words.min()) == int(words.max()):
                 raise ValueError(f"{path.name}: constant HDR color")
             nonfinite = int(np.count_nonzero(
@@ -301,17 +361,27 @@ def check_raw(path, width, height, depth=False):
             ))
             if nonfinite:
                 raise ValueError(f"{path.name}: {nonfinite} nonfinite B10G11R11 HDR pixels")
+        else:
+            raise ValueError(f"{path.name}: unsupported channel {ch!r}")
         return
     words = array("I")
     with path.open("rb") as raw:
         words.fromfile(raw, pixels)
     if sys.byteorder != "little":
         words.byteswap()
-    if depth:
+    if ch == "depth":
         first = words[0] & 0xFFFFFF
         if all((v & 0xFFFFFF) == first for v in words):
             raise ValueError(f"{path.name}: constant D24 depth {first}")
-    else:
+    elif ch == "tonemapped":
+        first = words[0] & 0xFFFFFF
+        if not any(v & 0xFFFFFF for v in words) or all((v & 0xFFFFFF) == first for v in words):
+            raise ValueError(f"{path.name}: constant RGBA8 tonemapped color")
+    elif ch == "motion_vectors":
+        first = words[0]
+        if first != 0 and all(v == first for v in words):
+            raise ValueError(f"{path.name}: constant non-zero R16G16_UNORM motion vectors {first:#x}")
+    elif ch == "lit_hdr":
         if not any(words) or min(words) == max(words):
             raise ValueError(f"{path.name}: constant HDR color")
         if any(
@@ -319,10 +389,30 @@ def check_raw(path, width, height, depth=False):
             for v in words
         ):
             raise ValueError(f"{path.name}: nonfinite B10G11R11 HDR pixel")
+    else:
+        raise ValueError(f"{path.name}: unsupported channel {ch!r}")
 
 
-def preview_grid(path, width, height, depth=False):
-    """Sample a 128x58 normalized pixel grid with Reinhard+sRGB tone mapping for HDR."""
+def mv_dynamic_frac(path, width, height):
+    """Fraction of pixels with non-sentinel UE5 SceneVelocity ((u > 0) | (v > 0))."""
+    pixels = width * height
+    try:
+        import numpy as np
+    except ImportError:
+        np = None
+    if np is not None:
+        words = np.fromfile(path, dtype="<u4")
+        return float(np.count_nonzero(words)) / float(pixels) if pixels else 0.0
+    words = array("I")
+    with path.open("rb") as raw:
+        words.fromfile(raw, pixels)
+    return sum(1 for v in words if v) / float(pixels) if pixels else 0.0
+
+
+def preview_grid(path, width, height, depth=False, channel=None):
+    """Sample a 128x58 normalized pixel grid (Reinhard+sRGB for HDR, direct RGB for tonemapped)."""
+    ch = channel or ("depth" if depth else "lit_hdr")
+
     def tone(bits, mantissa):
         power, frac = bits >> mantissa, bits & ((1 << mantissa) - 1)
         if power == 31:
@@ -338,8 +428,10 @@ def preview_grid(path, width, height, depth=False):
             for i in range(128):
                 pos = 4 * (row + (2 * i + 1) * width // 256)
                 pixel = struct.unpack_from("<I", data, pos)[0]
-                if depth:
+                if ch == "depth":
                     values.append((pixel & 0xFFFFFF) / 0xFFFFFF)
+                elif ch == "tonemapped":
+                    values.extend((pixel & 0xFF, (pixel >> 8) & 0xFF, (pixel >> 16) & 0xFF))
                 else:
                     values.extend((
                         tone(pixel & 2047, 6),
@@ -363,22 +455,19 @@ def best_grid_offset(ref, obs, depth=False):
 
 
 def parse_raw_meta(name):
-    # f0000001234_replay_[s_]a0_1184x540.raw -> (frame_num, is_source, att_str, width, height)
-    stem = name.rsplit(".", 1)[0]
-    parts = stem.split("_")
-    if len(parts) < 4 or not parts[0].startswith("f") or parts[1] != "replay":
+    # f0000001234_replay_[s|V|T|t|v]_a0_1184x540.raw -> (frame_num, is_source, role_key, width, height)
+    m = RAW_RE.fullmatch(name)
+    if not m:
         raise ValueError(f"unexpected raw filename: {name}")
-    fnum = int(parts[0][1:])
-    idx = 2
-    is_src = False
-    if parts[idx] == "s":
-        is_src = True
-        idx += 1
-    if idx + 1 >= len(parts) or not parts[idx].startswith("a"):
-        raise ValueError(f"unexpected raw filename: {name}")
-    att = parts[idx][1:]
-    w, h = (int(x) for x in parts[idx + 1].split("x", 1))
-    return fnum, is_src, att, w, h
+    fnum_s, stage, att, w_s, h_s = m.groups()
+    is_src = stage in ("s", "V", "T")
+    if stage == "s":
+        key = att
+    elif stage in ("V", "T"):
+        key = stage.lower() + att
+    else:
+        key = (stage or "") + att
+    return int(fnum_s), is_src, key, int(w_s), int(h_s)
 
 
 def parse_raw_dims(name):
@@ -397,6 +486,33 @@ def capture(args, out):
     def root(cmd, timeout=90):
         return shell("su -c " + shlex.quote(cmd), timeout=timeout)
 
+    ue5_chain = bool(getattr(args, "ue5_chain", False))
+    chain_mv = (getattr(args, "chain_mv", "") or (DEFAULT_CHAIN_MV if ue5_chain else "")).strip()
+    chain_taa = (getattr(args, "chain_taa", "") or (DEFAULT_CHAIN_TAA if ue5_chain else "")).strip()
+    chain_tone = (getattr(args, "chain_tone", "") or (DEFAULT_CHAIN_TONE if ue5_chain else "")).strip()
+    for cname, cval in (("chain-mv", chain_mv), ("chain-taa", chain_taa), ("chain-tone", chain_tone)):
+        if cval and not SIG_VALUE_RE.fullmatch(cval):
+            raise ValueError(f"invalid --{cname} value: {cval!r}")
+    if chain_taa and not chain_tone:
+        raise ValueError("--chain-taa requires --chain-tone (or --ue5-chain)")
+    extra_knobs = _parse_extra_knobs(getattr(args, "knob", []) or [])
+
+    att_roles = {}
+    att_tokens = [a.strip() for a in args.atts.split(",") if a.strip()]
+    if not args.probe and not att_tokens:
+        raise ValueError("--atts must specify at least one attachment (0 and/or 4)")
+    for tok in att_tokens:
+        if tok == "0":
+            att_roles["0"] = "lit_hdr"
+        elif tok == "4":
+            att_roles["4"] = "depth"
+        elif not args.probe:
+            raise ValueError(f"unsupported attachment index in --atts: {tok!r} (expected 0 and/or 4)")
+    if chain_tone:
+        att_roles["t0"] = "tonemapped"
+    if chain_mv:
+        att_roles["v0"] = "motion_vectors"
+
     label = "yh_replay_" + str(time.time_ns())
     base = f"/data/data/{PACKAGE}/files/{label}"
     heights = (792,) if args.compare_source else args.heights
@@ -414,21 +530,20 @@ def capture(args, out):
         "framedump_replay_ref": "1" if args.compare_source else "0",
         "framedump_replay_burst": str(args.burst) if args.burst else "0",
         "framedump_replay_beauty": "0",
+        "framedump_replay_mv": chain_mv,
+        "framedump_replay_taa": chain_taa,
+        "framedump_replay_tone": chain_tone,
         "framedump_forward_tone": "0",
         "framedump_att": "",
     }
+    props.update(extra_knobs)
     props = {"debug.knobs." + k: v for k, v in props.items()}
     originals = {k: shell("getprop " + k) for k in props}
 
     def apply(values):
         shell(" && ".join(f"setprop {k} {shlex.quote(v)}" for k, v in values.items()))
 
-    att_roles = {}
-    for tok in (a.strip() for a in args.atts.split(",") if a.strip()):
-        if tok == "0":
-            att_roles["0"] = "lit_hdr"
-        elif tok == "4":
-            att_roles["4"] = "depth"
+    channel_formats = {ch: YH_CHANNEL_FORMATS[ch] for ch in att_roles.values() if ch in YH_CHANNEL_FORMATS}
     report = {
         "package": PACKAGE,
         "sig": args.sig,
@@ -436,6 +551,7 @@ def capture(args, out):
         "samples": 1,
         "row_order": "top_first",
         "attachment_roles": att_roles,
+        "channel_formats": channel_formats,
         "probe": args.probe,
         "compare_source": args.compare_source,
         "heights": list(heights),
@@ -445,6 +561,10 @@ def capture(args, out):
         "frames": [],
         "steps": [],
     }
+    if chain_mv or chain_taa or chain_tone:
+        report["chain"] = {"mv": chain_mv, "taa": chain_taa, "tone": chain_tone}
+    if extra_knobs:
+        report["extra_knobs"] = dict(extra_knobs)
     if args.burst:
         report["burst"] = args.burst
 
@@ -683,8 +803,8 @@ def capture(args, out):
                 raise RuntimeError("burst index.csv frame numbers have a gap")
             times = [int(r["t_ns"]) for r in rows]
             report["timing"] = interval_stats(times)
-            want_atts = {a.strip() for a in args.atts.split(",") if a.strip()}
-            want_pairs = {(a, h) for a in want_atts for h in heights}
+            want_keys = set(att_roles.keys())
+            want_pairs = {(k, h) for k in want_keys for h in heights}
             previous = {}
             raw_bytes = 0
             min_h = min(heights)
@@ -713,8 +833,8 @@ def capture(args, out):
                 parsed_meta = {}
                 tier_widths = {}
                 for name in raw_files:
-                    rfnum, is_src, ratt, rw, rh = parse_raw_meta(name)
-                    if is_src or rfnum != fnum or (ratt, rh) not in want_pairs or (ratt, rh) in seen_pairs:
+                    rfnum, is_src, rkey, rw, rh = parse_raw_meta(name)
+                    if is_src or rfnum != fnum or (rkey, rh) not in want_pairs or (rkey, rh) in seen_pairs:
                         raise RuntimeError(f"frame {fnum}: unexpected or duplicate raw attachment {name}")
                     if rw <= 0 or rh <= 0:
                         raise RuntimeError(f"frame {fnum}: invalid dimensions {rw}x{rh} in {name}")
@@ -722,8 +842,8 @@ def capture(args, out):
                     if prev_w is not None and prev_w != rw:
                         raise RuntimeError(f"frame {fnum}: mismatched width for height {rh}: {prev_w} vs {rw}")
                     tier_widths[rh] = rw
-                    seen_pairs.add((ratt, rh))
-                    parsed_meta[name] = (ratt, rw, rh)
+                    seen_pairs.add((rkey, rh))
+                    parsed_meta[name] = (rkey, rw, rh)
                 if seen_pairs != want_pairs:
                     missing = sorted(want_pairs - seen_pairs)
                     raise RuntimeError(f"frame {fnum}: missing expected attachments {missing}")
@@ -731,16 +851,20 @@ def capture(args, out):
                 pull_files(serial, bdir, local, raw_files)
                 file_digests = {}
                 grids = {}
+                mv_dyn = {}
                 for name in raw_files:
-                    ratt, rw, rh = parsed_meta[name]
-                    is_depth = (ratt == "4")
+                    rkey, rw, rh = parsed_meta[name]
+                    ch = att_roles[rkey]
                     p = local / name
-                    check_raw(p, rw, rh, depth=is_depth)
+                    check_raw(p, rw, rh, channel=ch)
                     sz = p.stat().st_size
-                    g = preview_grid(p, rw, rh, depth=is_depth)
-                    if min(g) == max(g):
-                        raise RuntimeError(f"{name}: constant preview grid")
-                    grids[(rh, "depth" if is_depth else "hdr")] = g
+                    if ch in GRID_CH_NAMES:
+                        g = preview_grid(p, rw, rh, channel=ch)
+                        if min(g) == max(g):
+                            raise RuntimeError(f"{name}: constant preview grid")
+                        grids[(rh, GRID_CH_NAMES[ch])] = g
+                    elif ch == "motion_vectors":
+                        mv_dyn[str(rh)] = round(mv_dynamic_frac(p, rw, rh), 6)
                     file_digests[name] = {"bytes": sz, "sha256": sha256_file(p)}
                     raw_bytes += sz
                 alignment, offsets, adjacent = {}, {}, {}
@@ -756,7 +880,7 @@ def capture(args, out):
                 previous = grids
                 # Only remove this frame's source raw files from device AFTER full local verification passed.
                 root("rm -f " + " ".join(shlex.quote(f"{bdir}/{n}") for n in raw_files))
-                report["frames"].append({
+                fentry = {
                     "frame": fnum,
                     "present_ns": ts,
                     "interval_ns": dt,
@@ -764,7 +888,10 @@ def capture(args, out):
                     "adjacent_mae": adjacent,
                     "cross_tier_normalized_rmse": alignment,
                     "best_grid_offset_xy": offsets,
-                })
+                }
+                if mv_dyn:
+                    fentry["mv_dynamic_frac"] = mv_dyn
+                report["frames"].append(fentry)
                 if idx == 0 or (idx + 1) % 5 == 0 or idx + 1 == len(rows):
                     dt_pull = max(0.001, time.monotonic() - pull_t0)
                     step(
@@ -860,40 +987,83 @@ def capture(args, out):
                     if not raw_files:
                         raise RuntimeError(f"{segment}: replay.json listed no raw files: {manifest}")
 
+                    fnum = int(manifest["frame"])
+                    want_keys = set(att_roles.keys())
+                    want_pairs = {(k, h) for k in want_keys for h in heights}
+                    seen_pairs = set()
+                    seen_src_pairs = set()
+                    tier_widths = {}
+                    src_files = {}
+                    rep_files = {}
                     grids = {}
+                    mv_dyn = {}
                     checks = {}
                     file_digests = {}
                     for name in raw_files:
-                        rw, rh = parse_raw_dims(name)
-                        is_depth = "_a4_" in name
+                        rfnum, is_src, rkey, rw, rh = parse_raw_meta(name)
+                        if rw <= 0 or rh <= 0 or rfnum != fnum or rkey not in want_keys:
+                            raise RuntimeError(f"{segment}: unexpected raw attachment {name}")
+                        ch = att_roles[rkey]
+                        if is_src:
+                            if not args.compare_source or rh not in heights or (rkey, rh) in seen_src_pairs:
+                                raise RuntimeError(f"{segment}: unexpected or duplicate source attachment {name}")
+                            seen_src_pairs.add((rkey, rh))
+                            src_files[(rkey, rh)] = (name, rw, rh)
+                        else:
+                            if (rkey, rh) not in want_pairs or (rkey, rh) in seen_pairs:
+                                raise RuntimeError(f"{segment}: unexpected or duplicate raw attachment {name}")
+                            prev_w = tier_widths.get(rh)
+                            if prev_w is not None and prev_w != rw:
+                                raise RuntimeError(f"{segment}: mismatched width for height {rh}: {prev_w} vs {rw}")
+                            tier_widths[rh] = rw
+                            seen_pairs.add((rkey, rh))
+                            rep_files[(rkey, rh)] = (name, rw, rh)
                         p = local / name
-                        check_raw(p, rw, rh, depth=is_depth)
+                        check_raw(p, rw, rh, channel=ch)
                         sha = sha256_file(p)
                         sz = p.stat().st_size
                         checks[name] = {"w": rw, "h": rh, "bytes": sz, "sha256": sha}
                         file_digests[name] = {"bytes": sz, "sha256": sha}
-                        if "_replay_s_" not in name:
-                            grids[(rh, "depth" if is_depth else "hdr")] = preview_grid(p, rw, rh, depth=is_depth)
+                        if not is_src:
+                            if ch in GRID_CH_NAMES:
+                                g = preview_grid(p, rw, rh, channel=ch)
+                                if min(g) == max(g):
+                                    raise RuntimeError(f"{name}: constant preview grid")
+                                grids[(rh, GRID_CH_NAMES[ch])] = g
+                            elif ch == "motion_vectors":
+                                mv_dyn[str(rh)] = round(mv_dynamic_frac(p, rw, rh), 6)
+                    if seen_pairs != want_pairs:
+                        missing = sorted(want_pairs - seen_pairs)
+                        raise RuntimeError(f"{segment}: missing expected attachments {missing}")
                     entry["checks"] = checks
                     entry["files"] = file_digests
+                    if mv_dyn:
+                        entry["mv_dynamic_frac"] = mv_dyn
 
                     if args.compare_source:
-                        for name in raw_files:
-                            if "_replay_s_" in name:
-                                rep = name.replace("_replay_s_", "_replay_")
-                                if (local / rep).exists():
-                                    b_src = (local / name).read_bytes()
-                                    b_rep = (local / rep).read_bytes()
-                                    exact = (b_src == b_rep)
-                                    g_src = preview_grid(local / name, *parse_raw_dims(name), depth=False)
-                                    g_rep = preview_grid(local / rep, *parse_raw_dims(rep), depth=False)
-                                    rmse = math.sqrt(statistics.mean((a - b) ** 2 for a, b in zip(g_src, g_rep))) / 255.0
-                                    entry["source_compare"] = {
-                                        "source": name,
-                                        "replay": rep,
-                                        "byte_identical": exact,
-                                        "normalized_rmse": round(rmse, 6),
-                                    }
+                        compares = {}
+                        for (rkey, rh), (sname, sw, sh) in sorted(src_files.items()):
+                            rep_item = rep_files.get((rkey, rh))
+                            if not rep_item:
+                                continue
+                            rname, rw, rh2 = rep_item
+                            ch = att_roles[rkey]
+                            b_src = (local / sname).read_bytes()
+                            b_rep = (local / rname).read_bytes()
+                            exact = (b_src == b_rep)
+                            cmp_entry = {"source": sname, "replay": rname, "byte_identical": exact}
+                            if ch in GRID_CH_NAMES:
+                                g_src = preview_grid(local / sname, sw, sh, channel=ch)
+                                g_rep = preview_grid(local / rname, rw, rh2, channel=ch)
+                                peak = 1.0 if ch == "depth" else 255.0
+                                rmse = math.sqrt(statistics.mean((a - b) ** 2 for a, b in zip(g_src, g_rep))) / peak
+                                cmp_entry["normalized_rmse"] = round(rmse, 6)
+                            compares[ch] = cmp_entry
+                        if not compares:
+                            raise RuntimeError(f"{segment}: --compare-source produced no source reference files")
+                        entry["source_compares"] = compares
+                        if "lit_hdr" in compares:
+                            entry["source_compare"] = compares["lit_hdr"]
 
                     alignment = {}
                     offsets = {}
@@ -975,6 +1145,11 @@ def main():
     ap.add_argument("--sig", default=DEFAULT_SIG, help="Target render-pass signature prefix or fmt rule")
     ap.add_argument("--heights", default="540,720,1080,1440", help="Comma-separated target heights")
     ap.add_argument("--atts", default="0,4", help="Comma-separated attachment indices to read back (0=Lit HDR, 4=Depth)")
+    ap.add_argument("--ue5-chain", action="store_true", help="Enable standard YH multi-pass chain (Velocity MV + TAA + UI-free Tonemap)")
+    ap.add_argument("--chain-mv", default="", help="Velocity/MV pass signature prefix (outputs v_a0 R16G16_UNORM)")
+    ap.add_argument("--chain-taa", default="", help="Intermediate TAA pass signature prefix for multi-pass chain")
+    ap.add_argument("--chain-tone", default="", help="Tonemap UI-free pass signature prefix (outputs t_a0 R8G8B8A8_UNORM)")
+    ap.add_argument("--knob", action="append", default=[], metavar="NAME=VALUE", help="Extra debug.knobs.<NAME> property (repeatable, restored on exit)")
     ap.add_argument("--probe", action="store_true", help="Read-only command-stream probe without injecting replay")
     ap.add_argument("--compare-source", action="store_true", help="Replay at native height and compare with same-frame source HDR")
     ap.add_argument("--keep-presents", action="store_true", help="Also pull raw swapchain present frames per segment")
@@ -1006,6 +1181,25 @@ def main():
         ap.error("invalid --burst count")
     if args.burst and (args.probe or args.compare_source):
         ap.error("--burst cannot be combined with --probe or --compare-source")
+    try:
+        _parse_extra_knobs(args.knob)
+        for cname, cval in (("chain-mv", args.chain_mv), ("chain-taa", args.chain_taa), ("chain-tone", args.chain_tone)):
+            if cval and not SIG_VALUE_RE.fullmatch(cval):
+                raise ValueError(f"invalid --{cname} value: {cval!r}")
+        eff_mv = args.chain_mv.strip() or (DEFAULT_CHAIN_MV if args.ue5_chain else "")
+        eff_taa = args.chain_taa.strip() or (DEFAULT_CHAIN_TAA if args.ue5_chain else "")
+        eff_tone = args.chain_tone.strip() or (DEFAULT_CHAIN_TONE if args.ue5_chain else "")
+        if eff_taa and not eff_tone:
+            raise ValueError("--chain-taa requires --chain-tone (or --ue5-chain)")
+        if not args.probe:
+            att_tokens = [a.strip() for a in args.atts.split(",") if a.strip()]
+            if not att_tokens:
+                raise ValueError("--atts must specify at least one attachment (0 and/or 4)")
+            bad = [a for a in att_tokens if a not in ("0", "4")]
+            if bad:
+                raise ValueError(f"unsupported attachment index in --atts: {bad!r} (expected 0 and/or 4)")
+    except ValueError as exc:
+        ap.error(str(exc))
 
     if not replay.lock_fds():
         os.execv(
