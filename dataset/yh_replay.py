@@ -26,6 +26,7 @@ from capture_run import (
     CaptureRunError,
     device_sha256_files,
     has_device_capture_files,
+    probe_device_segment_files,
     verify_pulled_files,
 )
 import gi_replay as replay
@@ -705,7 +706,8 @@ def capture(args, out):
                 while time.monotonic() < seg_deadline:
                     files = root(f"ls {shlex.quote(seg_dir)} 2>/dev/null || true").split()
                     if "refused.json" in files:
-                        if not has_device_capture_files(files):
+                        probe_ok, probed = probe_device_segment_files(lambda c: root(c, timeout=60), seg_dir)
+                        if probe_ok and not has_device_capture_files(probed) and not has_device_capture_files(files):
                             run.discard_unwritten_device_segment(segment)
                         raise RuntimeError(f"{segment} refused: " + root(f"cat {shlex.quote(seg_dir)}/refused.json"))
                     if "summary.json" in files:
@@ -760,7 +762,9 @@ def capture(args, out):
                         raise RuntimeError(f"{segment}: replay.json listed no raw files: {manifest}")
 
                     expected_sizes = {name: parse_raw_dims(name)[0] * parse_raw_dims(name)[1] * 4 for name in raw_files}
-                    verify_names = list(dict.fromkeys(raw_files + [n for n in ("replay.json", "summary.json") if n in want_pull]))
+                    verify_names = list(dict.fromkeys(
+                        raw_files + [n for n in ("replay.json", "summary.json", "index.csv") if n in want_pull]
+                    ))
                     seg_sha = device_sha256_files(lambda c: root(c, timeout=300), seg_dir, verify_names)
                     verify_pulled_files(local, verify_names, expected_sizes=expected_sizes, expected_sha256=seg_sha)
                     grids = {}

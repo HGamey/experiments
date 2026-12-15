@@ -53,6 +53,15 @@ def _fake_sha256sum(cmd, get_bytes_fn):
     return "\n".join(lines)
 
 
+def _fake_probe_seg(cmd, get_names_fn):
+    """Answer `probe_device_segment_files` shell probe in fake device mocks."""
+    seg_path = shlex.split(cmd.split("if [ ! -e ", 1)[1].split(" ];", 1)[0])[0]
+    names = get_names_fn(seg_path)
+    if names is None:
+        return capture_run._SEG_ABSENT_TOKEN
+    return "\n".join([*sorted(names), capture_run._SEG_OK_TOKEN])
+
+
 class CaptureRunUnitTests(unittest.TestCase):
     def test_exclusive_dirs_ownership_resume_and_tamper_detection(self):
         with tempfile.TemporaryDirectory() as td:
@@ -444,6 +453,8 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                 return ""
 
             def su(self, cmd, timeout=30):
+                if capture_run._SEG_OK_TOKEN in cmd:
+                    return _fake_probe_seg(cmd, lambda d: list(seg_payloads[d]) if d in seg_payloads else None)
                 if "&& sha256sum " in cmd:
                     return _fake_sha256sum(cmd, lambda d, n: seg_payloads[d][n])
                 if "test ! -e " in cmd:
@@ -2596,6 +2607,8 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                                     payloads_a[f"{props_a['debug.knobs.framedump_dir']}/{v}"] = fmap
                     return ""
                 def su(self, cmd, timeout=30):
+                    if capture_run._SEG_OK_TOKEN in cmd:
+                        return _fake_probe_seg(cmd, lambda d: list(payloads_a[d]) if d in payloads_a else None)
                     if "&& sha256sum " in cmd:
                         return _fake_sha256sum(cmd, lambda d, n: payloads_a[d][n])
                     if "test ! -e " in cmd and "echo absent" in cmd:
@@ -2816,6 +2829,322 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             self.assertNotEqual(res2.returncode, 0)
             self.assertEqual((repull_dir / "f0000000040_replay_t_a0_32x16.raw").read_bytes(), alt_f40)
             self.assertEqual((run_c_dir / "replay" / "f0000000040_replay_t_a0_32x16.raw").read_bytes(), orig_f40)
+
+    def test_gi_adb_probe_failure_single_frame_missing_meta_and_corrupt_probe_beauty(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_so = root / "libVkLayer_refknobs.so"
+            fake_so.write_bytes(b"\x7fELF" + b"\x00" * 64)
+            chans = ("t_a0", "l_a0", "g_a3", "g_a1")
+
+            # (a) Batch ADB failure on b0 (returns empty stdout for poll/ls/diag while device actually wrote 40)
+            #     and b1 succeeds -> MUST NOT delete base, MUST return 1, MUST record preserved b0 + repull_command.
+            job_a = root / "aa11bb22cc33"
+            job_a.mkdir()
+            props_a, bases_a, rm_a, payloads_a = {}, [], [], {}
+            idx_a = [0]
+            spec_a = [40, 41]
+            b0_seg = []
+
+            class FakeAdbDropDev:
+                def __init__(self, _s):
+                    pass
+                def prop(self, name):
+                    return props_a.get(name, "")
+                def shell(self, cmd):
+                    if "dumpsys package" in cmd:
+                        return "versionName=5.0"
+                    if cmd == "wm size":
+                        return "Physical size: 1216x2688"
+                    if "getprop |" in cmd:
+                        return ""
+                    if cmd == "getprop":
+                        return "\n".join(f"[{k}]: [{v}]" for k, v in props_a.items() if v)
+                    if "dumpsys power" in cmd:
+                        return "mWakefulness=Awake"
+                    if cmd.startswith("pidof "):
+                        return "7777" if props_a.get("debug.knobs.framedump") == "1" else ""
+                    if "setprop " in cmd:
+                        for part in cmd.split(";"):
+                            toks = part.strip().split(None, 2)
+                            if len(toks) >= 2 and toks[0] == "setprop":
+                                k, v = toks[1], (toks[2].strip("'\"") if len(toks) >= 3 else "")
+                                props_a[k] = v
+                                if k == "debug.knobs.framedump_dir" and v:
+                                    bases_a.append(v)
+                                if k == "debug.knobs.framedump_go" and v:
+                                    fnum = spec_a[idx_a[0]]
+                                    idx_a[0] += 1
+                                    fmap = {}
+                                    raw_names = []
+                                    for ch in chans:
+                                        rn = f"f{fnum:010d}_replay_{ch}_32x16.raw"
+                                        fmap[rn] = _make_gi_raw(32, 16, fnum)
+                                        raw_names.append(rn)
+                                    fmap["replay.json"] = json.dumps({
+                                        "frame": fnum, "fence_ok": True, "files": raw_names,
+                                        "passes": {"gbuf": True, "light": True, "tone": True},
+                                    }).encode("utf-8")
+                                    fmap["summary.json"] = json.dumps({"label": v, "err": "", "first_frame": fnum, "last_frame": fnum}).encode("utf-8")
+                                    fmap["index.csv"] = f"frame,t_ns,dt_ns,gap_before\n{fnum},1000,16,0\n".encode("utf-8")
+                                    seg_path = f"{props_a['debug.knobs.framedump_dir']}/{v}"
+                                    payloads_a[seg_path] = fmap
+                                    if fnum == 40:
+                                        b0_seg.append(seg_path)
+                    return ""
+                def su(self, cmd, timeout=30):
+                    # Simulate ADB outage returning empty stdout for EVERY command touching b0
+                    if b0_seg and b0_seg[0] in cmd and not cmd.startswith("rm -rf "):
+                        return ""
+                    if capture_run._SEG_OK_TOKEN in cmd:
+                        return _fake_probe_seg(cmd, lambda d: list(payloads_a[d]) if d in payloads_a else None)
+                    if "&& sha256sum " in cmd:
+                        return _fake_sha256sum(cmd, lambda d, n: payloads_a[d][n])
+                    if "test ! -e " in cmd and "echo absent" in cmd:
+                        return "absent"
+                    if cmd.startswith("rm -rf "):
+                        rm_a.append(cmd)
+                        return ""
+                    if cmd.startswith("ls -d "):
+                        return bases_a[-1] if (bases_a and not rm_a) else ""
+                    if cmd.startswith("ls "):
+                        target = cmd.split()[1].strip("'\"")
+                        return "\n".join(sorted(payloads_a.get(target, {})))
+                    return ""
+
+            class FakeProcSimple:
+                def __init__(self, props_map):
+                    self._props = props_map
+                def poll(self):
+                    return None
+                def wait(self, timeout=None):
+                    self._props.clear()
+                    return 0
+
+            t_mono = [0.0]
+            def mono_step():
+                t_mono[0] += 40.0
+                return t_mono[0]
+
+            with mock.patch.object(sys, "argv", [
+                "gi_replay.py", "TESTSER", "--so", str(fake_so), "--beauty",
+                "--heights", "16", "--batch", "2", "--batch-gap", "0", "--settle", "0",
+                "--move", "none", "--scene", "ADB故障保源", "--out", str(job_a),
+            ]), \
+                 mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
+                 mock.patch.object(gi_replay.ab, "Dev", FakeAdbDropDev), \
+                 mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                 mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
+                 mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
+                 mock.patch.object(gi_replay.ab, "batt_temp_c", return_value=30.0), \
+                 mock.patch.object(gi_replay.subprocess, "Popen", return_value=FakeProcSimple(props_a)), \
+                 mock.patch.object(gi_replay.gi_enter, "enter_world", return_value=(True, 1.0, 0)), \
+                 mock.patch.object(gi_replay.gi_enter, "save_png", return_value=None), \
+                 mock.patch.object(gi_replay.gi_enter, "focus", return_value="com.miHoYo.Yuanshen"), \
+                 mock.patch.object(gi_replay, "lenient_in_world", return_value=(True, 4, 80.0)), \
+                 mock.patch.object(gi_replay, "navigate_between", return_value=None), \
+                 mock.patch.object(gi_replay, "pull_bytes", return_value=b""), \
+                 mock.patch.object(gi_replay, "pull_replay_segment", side_effect=lambda _s, seg, _fr, d, **_kw: [
+                     (Path(d) / n).write_bytes(b) for n, b in payloads_a[seg].items()
+                 ]), \
+                 mock.patch.object(gi_replay.time, "monotonic", side_effect=mono_step), \
+                 mock.patch.object(gi_replay.time, "sleep", return_value=None):
+                rc_a = gi_replay.main()
+            self.assertEqual(rc_a, 1)
+            self.assertEqual(rm_a, [])
+            run_a = next(job_a.iterdir())
+            rep_a = json.loads((run_a / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual([s["segment"] for s in rep_a["preserved_device_segments"]], ["b0"])
+            self.assertIn("ls probe failed", rep_a["preserved_device_segments"][0]["reason"])
+            self.assertIn("adb -s <SERIAL> exec-out", rep_a["repull_command"])
+            self.assertNotEqual(json.loads((run_a / capture_run.MANIFEST_FILE).read_text(encoding="utf-8"))["status"], "completed")
+
+            # (b) Single-frame replay: device lists replay.json, summary.json, index.csv + 4 raws;
+            #     pull_bytes returns b"" for summary.json and index.csv -> MUST fail & preserve device originals.
+            job_b = root / "aa11bb22cc44"
+            job_b.mkdir()
+            props_b, bases_b, rm_b, payloads_b = {}, [], [], {}
+
+            class FakeSingleDev:
+                def __init__(self, _s):
+                    pass
+                def prop(self, name):
+                    return props_b.get(name, "")
+                def shell(self, cmd):
+                    if "dumpsys package" in cmd:
+                        return "versionName=5.0"
+                    if cmd == "wm size":
+                        return "Physical size: 1216x2688"
+                    if "getprop |" in cmd:
+                        return ""
+                    if cmd == "getprop":
+                        return "\n".join(f"[{k}]: [{v}]" for k, v in props_b.items() if v)
+                    if "dumpsys power" in cmd:
+                        return "mWakefulness=Awake"
+                    if cmd.startswith("pidof "):
+                        return "7777" if props_b.get("debug.knobs.framedump") == "1" else ""
+                    if "setprop " in cmd:
+                        for part in cmd.split(";"):
+                            toks = part.strip().split(None, 2)
+                            if len(toks) >= 2 and toks[0] == "setprop":
+                                k, v = toks[1], (toks[2].strip("'\"") if len(toks) >= 3 else "")
+                                props_b[k] = v
+                                if k == "debug.knobs.framedump_dir" and v:
+                                    bases_b.append(v)
+                                if k == "debug.knobs.framedump_go" and v:
+                                    fmap = {}
+                                    raw_names = []
+                                    for ch in chans:
+                                        rn = f"f0000000040_replay_{ch}_32x16.raw"
+                                        fmap[rn] = _make_gi_raw(32, 16, 40)
+                                        raw_names.append(rn)
+                                    fmap["replay.json"] = json.dumps({
+                                        "frame": 40, "fence_ok": True, "files": raw_names,
+                                        "passes": {"gbuf": True, "light": True, "tone": True},
+                                    }).encode("utf-8")
+                                    fmap["summary.json"] = json.dumps({"label": v, "err": "", "first_frame": 40, "last_frame": 40}).encode("utf-8")
+                                    fmap["index.csv"] = b"frame,t_ns,dt_ns,gap_before\n40,1000,16,0\n"
+                                    payloads_b[f"{props_b['debug.knobs.framedump_dir']}/{v}"] = fmap
+                    return ""
+                def su(self, cmd, timeout=30):
+                    if capture_run._SEG_OK_TOKEN in cmd:
+                        return _fake_probe_seg(cmd, lambda d: list(payloads_b[d]) if d in payloads_b else None)
+                    if "&& sha256sum " in cmd:
+                        return _fake_sha256sum(cmd, lambda d, n: payloads_b[d][n])
+                    if "test ! -e " in cmd and "echo absent" in cmd:
+                        return "absent"
+                    if cmd.startswith("rm -rf "):
+                        rm_b.append(cmd)
+                        return ""
+                    if cmd.startswith("ls -d "):
+                        return bases_b[-1] if (bases_b and not rm_b) else ""
+                    if cmd.startswith("ls "):
+                        target = cmd.split()[1].strip("'\"")
+                        return "\n".join(sorted(payloads_b.get(target, {})))
+                    return ""
+
+            def drop_meta_pull(_s, rp, timeout=600):
+                seg_d, fn = rp.rsplit("/", 1)
+                if fn in ("summary.json", "index.csv"):
+                    return b""
+                return payloads_b[seg_d][fn]
+
+            with mock.patch.object(sys, "argv", [
+                "gi_replay.py", "TESTSER", "--so", str(fake_so), "--beauty",
+                "--heights", "16", "--batch", "1", "--settle", "0", "--move", "none",
+                "--scene", "单帧缺元数据保源", "--out", str(job_b),
+            ]), \
+                 mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
+                 mock.patch.object(gi_replay.ab, "Dev", FakeSingleDev), \
+                 mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                 mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
+                 mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
+                 mock.patch.object(gi_replay.subprocess, "Popen", return_value=FakeProcSimple(props_b)), \
+                 mock.patch.object(gi_replay.gi_enter, "enter_world", return_value=(True, 1.0, 0)), \
+                 mock.patch.object(gi_replay.gi_enter, "save_png", return_value=None), \
+                 mock.patch.object(gi_replay.gi_enter, "focus", return_value="com.miHoYo.Yuanshen"), \
+                 mock.patch.object(gi_replay, "pull_bytes", side_effect=drop_meta_pull), \
+                 mock.patch.object(gi_replay.time, "sleep", return_value=None):
+                rc_b = gi_replay.main()
+            self.assertEqual(rc_b, 1)
+            self.assertEqual(rm_b, [])
+            run_b = next(job_b.iterdir())
+            rep_b = json.loads((run_b / "report.json").read_text(encoding="utf-8"))
+            self.assertIn("missing pulled file", rep_b["error"])
+            self.assertEqual([s["segment"] for s in rep_b["preserved_device_segments"]], ["replay"])
+            self.assertIn("adb -s <SERIAL> exec-out", rep_b["repull_command"])
+
+            # (c) --beauty --probe: device beauty.json has light_gbuf_hits=111, pulled copy corrupted to 999
+            #     (same byte length) -> MUST fail SHA-256 check, NOT accept 999, NOT delete device originals.
+            job_c = root / "aa11bb22cc55"
+            job_c.mkdir()
+            props_c, bases_c, rm_c, payloads_c = {}, [], [], {}
+
+            class FakeProbeDev:
+                def __init__(self, _s):
+                    pass
+                def prop(self, name):
+                    return props_c.get(name, "")
+                def shell(self, cmd):
+                    if "dumpsys package" in cmd:
+                        return "versionName=5.0"
+                    if cmd == "wm size":
+                        return "Physical size: 1216x2688"
+                    if "getprop |" in cmd:
+                        return ""
+                    if cmd == "getprop":
+                        return "\n".join(f"[{k}]: [{v}]" for k, v in props_c.items() if v)
+                    if "dumpsys power" in cmd:
+                        return "mWakefulness=Awake"
+                    if cmd.startswith("pidof "):
+                        return "7777" if props_c.get("debug.knobs.framedump") == "1" else ""
+                    if "setprop " in cmd:
+                        for part in cmd.split(";"):
+                            toks = part.strip().split(None, 2)
+                            if len(toks) >= 2 and toks[0] == "setprop":
+                                k, v = toks[1], (toks[2].strip("'\"") if len(toks) >= 3 else "")
+                                props_c[k] = v
+                                if k == "debug.knobs.framedump_dir" and v:
+                                    bases_c.append(v)
+                                if k == "debug.knobs.framedump_go" and v:
+                                    payloads_c[f"{props_c['debug.knobs.framedump_dir']}/{v}"] = {
+                                        "beauty.json": json.dumps({
+                                            "beauty_probe": True, "light_gbuf_hits": 111, "tone_taa_hits": 222,
+                                            "gbuf": True, "light": True, "tone": True, "taa_out": {"found": True},
+                                        }).encode("utf-8"),
+                                        "summary.json": json.dumps({"label": v, "err": ""}).encode("utf-8"),
+                                    }
+                    return ""
+                def su(self, cmd, timeout=30):
+                    if capture_run._SEG_OK_TOKEN in cmd:
+                        return _fake_probe_seg(cmd, lambda d: list(payloads_c[d]) if d in payloads_c else None)
+                    if "&& sha256sum " in cmd:
+                        return _fake_sha256sum(cmd, lambda d, n: payloads_c[d][n])
+                    if "test ! -e " in cmd and "echo absent" in cmd:
+                        return "absent"
+                    if cmd.startswith("rm -rf "):
+                        rm_c.append(cmd)
+                        return ""
+                    if cmd.startswith("ls -d "):
+                        return bases_c[-1] if (bases_c and not rm_c) else ""
+                    if cmd.startswith("ls "):
+                        target = cmd.split()[1].strip("'\"")
+                        return "\n".join(sorted(payloads_c.get(target, {})))
+                    return ""
+
+            def corrupt_beauty_pull(_s, rp, timeout=600):
+                seg_d, fn = rp.rsplit("/", 1)
+                data = payloads_c[seg_d][fn]
+                if fn == "beauty.json":
+                    data = data.replace(b"111", b"999")  # identical byte length, corrupted content
+                return data
+
+            with mock.patch.object(sys, "argv", [
+                "gi_replay.py", "TESTSER", "--so", str(fake_so), "--beauty", "--probe",
+                "--heights", "16", "--batch", "1", "--settle", "0", "--move", "none",
+                "--scene", "探针损坏保源", "--out", str(job_c),
+            ]), \
+                 mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
+                 mock.patch.object(gi_replay.ab, "Dev", FakeProbeDev), \
+                 mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                 mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
+                 mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
+                 mock.patch.object(gi_replay.subprocess, "Popen", return_value=FakeProcSimple(props_c)), \
+                 mock.patch.object(gi_replay.gi_enter, "enter_world", return_value=(True, 1.0, 0)), \
+                 mock.patch.object(gi_replay.gi_enter, "save_png", return_value=None), \
+                 mock.patch.object(gi_replay.gi_enter, "focus", return_value="com.miHoYo.Yuanshen"), \
+                 mock.patch.object(gi_replay, "pull_bytes", side_effect=corrupt_beauty_pull), \
+                 mock.patch.object(gi_replay.time, "sleep", return_value=None):
+                rc_c = gi_replay.main()
+            self.assertEqual(rc_c, 1)
+            self.assertEqual(rm_c, [])
+            run_c = next(job_c.iterdir())
+            rep_c = json.loads((run_c / "report.json").read_text(encoding="utf-8"))
+            self.assertIn("sha256 mismatch", rep_c["error"])
+            self.assertNotIn("beauty", rep_c)
+            self.assertEqual([s["segment"] for s in rep_c["preserved_device_segments"]], ["replay_probe"])
+            self.assertIn("adb -s <SERIAL> exec-out", rep_c["repull_command"])
+            self.assertNotEqual(json.loads((run_c / capture_run.MANIFEST_FILE).read_text(encoding="utf-8"))["status"], "completed")
 
 
 if __name__ == "__main__":

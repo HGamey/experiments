@@ -659,7 +659,7 @@ def capture(args, out):
             expected_sizes = {n: entry["checks"][n]["w"] * entry["checks"][n]["h"] * 4 for n in raw_names}
             if not use_session:
                 verify_names = list(dict.fromkeys(
-                    raw_names + [n for n in ("replay.json", "replay_summary.json") if (local / n).is_file()]
+                    raw_names + [n for n in ("replay.json", "replay_summary.json") if n in files]
                 ))
                 seg_sha = device_sha256_files(lambda c: root(c, timeout=300), seg_dir, verify_names)
                 verify_pulled_files(local, verify_names, expected_sizes=expected_sizes, expected_sha256=seg_sha)

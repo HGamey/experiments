@@ -50,6 +50,7 @@ from capture_run import (  # noqa: E402
     CaptureRunError,
     device_sha256_files,
     has_device_capture_files,
+    probe_device_segment_files,
     verify_burst_clock,
     verify_pulled_files,
 )
@@ -444,12 +445,17 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
             time.sleep(1)
         mover.__exit__()
         if frame is None:
-            seg_ls = dev.su(f"ls {seg} 2>/dev/null").split()
+            probe_ok, seg_ls = probe_device_segment_files(lambda c: dev.su(c, timeout=60), seg)
             if run is not None:
-                if has_device_capture_files(seg_ls):
-                    run.fail_device_segment(label, f"incomplete device segment (no replay frame; ls={seg_ls[:12]})")
-                else:
+                if probe_ok and not has_device_capture_files(seg_ls):
                     run.discard_unwritten_device_segment(label)
+                else:
+                    reason = (
+                        "cannot confirm device segment is empty (ls probe failed)"
+                        if not probe_ok
+                        else f"incomplete device segment (no replay frame; ls={seg_ls[:12]})"
+                    )
+                    run.fail_device_segment(label, reason)
             step(f"{label}: 未命中/未读回")
             ses["frames"].append({"i": prior_offset + i, "frame": None, "reason": "no_capture", "seg_ls": seg_ls[:12]})
             dev.shell(f"am force-stop {a.pkg}")
@@ -609,12 +615,13 @@ def capture_play_segment(a, dev, out, base, label, deadline, cancelled, seen, *,
         names = set(dev.su(f"ls {seg} 2>/dev/null").split())
         if "refused.json" in names:
             reason = pull_bytes(a.serial, seg + "/refused.json").decode().strip()
-            if not has_device_capture_files(names):
+            probe_ok, probed = probe_device_segment_files(lambda c: dev.su(c, timeout=60), seg)
+            if probe_ok and not has_device_capture_files(probed) and not has_device_capture_files(names):
                 if run is not None:
                     run.discard_unwritten_device_segment(label)
                 dev.su(f"rm -rf {shlex.quote(seg)}")
             elif run is not None:
-                run.fail_device_segment(label, f"refused with capture files present: {reason}")
+                run.fail_device_segment(label, f"refused with unconfirmed/present capture files: {reason}")
             raise ValueError(f"层拒绝采集：{reason}")
         if {"summary.json", "replay.json"} <= names:
             break
@@ -623,10 +630,16 @@ def capture_play_segment(a, dev, out, base, label, deadline, cancelled, seen, *,
         raise InterruptedError("作业取消")
     if not {"replay.json", "summary.json"} <= names:
         if run is not None:
-            if has_device_capture_files(names):
-                run.fail_device_segment(label, f"incomplete device segment (ls={sorted(names)[:12]})")
-            else:
+            probe_ok, probed = probe_device_segment_files(lambda c: dev.su(c, timeout=60), seg)
+            if probe_ok and not has_device_capture_files(probed) and not has_device_capture_files(names):
                 run.discard_unwritten_device_segment(label)
+            else:
+                run.fail_device_segment(
+                    label,
+                    "cannot confirm device segment is empty (ls probe failed)"
+                    if not probe_ok
+                    else f"incomplete device segment (ls={sorted(set(probed) | set(names))[:12]})",
+                )
         raise ValueError(f"采集窗口结束，缺少 {sorted({'replay.json', 'summary.json'} - names)}")
 
     manifest = json.loads(pull_bytes(a.serial, seg + "/replay.json"))
@@ -790,12 +803,15 @@ def run_burst(a, dev, out, base, step, rec, *, run=None):
     if bur.get("stopped_dead"):
         step("连拍中人物死了 (复苏页), 截图 stopped_burst.png, 层已提前收尾")
     if "refused.json" in names:
-        if not has_device_capture_files(names):
-            rec["_preserve_device_files"] = False
-            if run is not None:
+        if run is not None:
+            probe_ok, probed = probe_device_segment_files(lambda c: dev.su(c, timeout=60), seg)
+            if probe_ok and not has_device_capture_files(probed) and not has_device_capture_files(names):
+                rec["_preserve_device_files"] = False
                 run.discard_unwritten_device_segment("burst")
-        elif run is not None:
-            run.fail_device_segment("burst", "burst refused with capture files present")
+            else:
+                run.fail_device_segment("burst", "burst refused with unconfirmed/present capture files")
+        elif not has_device_capture_files(names):
+            rec["_preserve_device_files"] = False
         bur["refused"] = pull_bytes(a.serial, f"{seg}/refused.json").decode("utf-8", "replace")
         step(f"层拒绝连拍: {bur['refused']}")
         return 1
@@ -1105,8 +1121,7 @@ def burst_finish(a, out, bur, step, *, run=None, dev=None):
             if isinstance(name, str) and name and os.path.basename(name) == name and name not in (".", ".."):
                 all_raw_names.append(name)
     for req_meta in ("summary.json", "index.csv"):
-        if os.path.isfile(os.path.join(local, req_meta)):
-            meta_names.append(req_meta)
+        meta_names.append(req_meta)
     dev_sha = None
     if dev is not None and bur.get("seg") and (all_raw_names or meta_names):
         try:
@@ -1496,15 +1511,17 @@ def run_batch(a, dev, out, base, step, rec, *, run=None):
                         diag[fn] = json.loads(b.decode("utf-8", "replace"))
                     except Exception:
                         diag[fn] = b.decode("utf-8", "replace")[:300]
-            ls = dev.su(f"ls {seg} 2>/dev/null").split()
+            probe_ok, ls = probe_device_segment_files(lambda c: dev.su(c, timeout=60), seg)
             if run is not None:
-                if has_device_capture_files(ls or names):
-                    run.fail_device_segment(
-                        label,
-                        f"incomplete device segment (missing summary/replay; ls={(ls or names)[:12]})",
-                    )
-                else:
+                if probe_ok and not has_device_capture_files(ls) and not has_device_capture_files(names):
                     run.discard_unwritten_device_segment(label)
+                else:
+                    reason = (
+                        f"cannot confirm device segment is empty (ls probe failed; poll_ls={names[:12]})"
+                        if not probe_ok
+                        else f"incomplete device segment (missing summary/replay; ls={(ls or names)[:12]})"
+                    )
+                    run.fail_device_segment(label, reason)
             step(f"b{i}: 未命中/未读回 ({seg}); 段文件={ls[:8]} diag_keys={list(diag)}, 接着采下一段")
             bat["frames"].append({"label": label, "frame": None, "nfiles": 0, "battery_c": battery, "t_s": round(time.monotonic() - t_batch, 1), "seg_ls": ls[:12],
                                   "diag": diag})
@@ -1997,8 +2014,10 @@ def main():
         time.sleep(2)
         if mover:
             mover.__exit__()
-        names = dev.su(f"ls {seg} 2>/dev/null")
-        allf = [x.strip() for x in names.split() if x.strip()]
+        probe_ok, allf = probe_device_segment_files(lambda c: dev.su(c, timeout=120), seg)
+        if not probe_ok:
+            run.fail_device_segment(label, "cannot confirm device segment contents (ls probe failed)")
+            raise RuntimeError(f"{label}: failed to list device segment {seg}")
         rec["seg_files"] = len(allf)
         sdir_out = str(run.reserve_segment_dir(label))
         # 选择要拉的文件: 所有 json/csv + 所有 replay 输出; 参考帧(present/noui/depth)只取 replay 命中帧 + 兜底一帧, 避免整段几百个 raw
@@ -2023,13 +2042,27 @@ def main():
         for x in allf:
             if re.match(r"f\d+(_noui|_depth)?\.raw$", x) and x[:11] in ref_frames:
                 want.append(x)
+        want_unique = list(dict.fromkeys(want))
         pulled = []
-        for f in dict.fromkeys(want):
+        for f in want_unique:
             b = pull_bytes(a.serial, f"{seg}/{f}", timeout=600)
             if b:
                 open(os.path.join(sdir_out, os.path.basename(f)), "wb").write(b)
                 pulled.append((f, len(b)))
         rec["pulled"] = pulled
+        want_sha = None
+        if want_unique:
+            try:
+                want_sha = device_sha256_files(lambda c: dev.su(c, timeout=600), seg, want_unique)
+                want_sizes = {}
+                for name in want_unique:
+                    m_sz = re.search(r"_(\d+)x(\d+)\.raw$", name)
+                    if m_sz:
+                        want_sizes[name] = int(m_sz.group(1)) * int(m_sz.group(2)) * 4
+                verify_pulled_files(sdir_out, want_unique, expected_sizes=want_sizes, expected_sha256=want_sha)
+            except Exception as exc:
+                run.fail_device_segment(label, str(exc))
+                raise
         for jf in ("session.json", "summary.json", "replay.json", "beauty.json"):
             p = os.path.join(sdir_out, jf)
             if os.path.exists(p):
@@ -2039,15 +2072,11 @@ def main():
                     rec[jf] = f"parse_error: {e}"
         if not a.probe and isinstance(rec.get("replay"), dict) and "frame" in rec["replay"]:
             rep_doc = rec["replay"]
-            meta_files = ["replay.json"] + [n for n in ("summary.json", "index.csv") if os.path.isfile(os.path.join(sdir_out, n))]
-            meta_sha = device_sha256_files(lambda c: dev.su(c, timeout=600), seg, meta_files)
-            verify_pulled_files(sdir_out, meta_files, expected_sha256=meta_sha)
             listed_hint = rep_doc.get("files") if isinstance(rep_doc.get("files"), list) else []
-            dev_sha = (
-                device_sha256_files(lambda c: dev.su(c, timeout=600), seg, listed_hint)
-                if listed_hint
-                else None
-            )
+            if listed_hint and (want_sha is None or not set(listed_hint) <= set(want_sha)):
+                dev_sha = device_sha256_files(lambda c: dev.su(c, timeout=600), seg, listed_hint)
+            else:
+                dev_sha = want_sha
             listed_raws = _verify_staged_replay_files(sdir_out, rep_doc, label, expected_sha256=dev_sha)
             sum_p = os.path.join(sdir_out, "summary.json")
             file_digests = run.record_frame(
@@ -2058,6 +2087,11 @@ def main():
                 summary_path=sum_p if os.path.isfile(sum_p) else None,
                 diagnostic=bool((rep_doc.get("passes") or {}).get("tone_check")),
             )
+            for extra_name in want_unique:
+                if extra_name not in ("replay.json", "summary.json") and extra_name not in listed_raws:
+                    ep = os.path.join(sdir_out, extra_name)
+                    if os.path.isfile(ep):
+                        run.record_file(ep, kind="metadata" if extra_name.endswith((".json", ".csv")) else "artifact")
             run.write_manifest(status="in_progress")
             run.complete_device_segment(label)
             rec["frames"] = [{
@@ -2068,12 +2102,20 @@ def main():
                 "files": file_digests,
             }]
         elif a.probe:
-            run.discard_unwritten_device_segment(label)
-        elif not done:
-            if has_device_capture_files(allf):
-                run.fail_device_segment(label, f"incomplete device segment (done={done}; ls={allf[:12]})")
-            else:
+            if want_unique:
+                for pname in want_unique:
+                    run.record_file(os.path.join(sdir_out, pname), kind="probe")
+                run.write_manifest(status="in_progress")
+                run.complete_device_segment(label, allow_unrecorded=True)
+            elif not has_device_capture_files(allf):
                 run.discard_unwritten_device_segment(label)
+            else:
+                run.fail_device_segment(label, f"unverified probe device files remain: {allf[:12]}")
+        elif not done:
+            if not has_device_capture_files(allf):
+                run.discard_unwritten_device_segment(label)
+            else:
+                run.fail_device_segment(label, f"incomplete device segment (done={done}; ls={allf[:12]})")
         # 从灰层 marker 读 replay 段 (recorded_cmds/done) —— 红魔 logcat 是空的, 不能靠它
         marker = ""
         for mf in sorted(__import__("glob").glob(os.path.join(sdir, "**", "output-*.raw"), recursive=True)):

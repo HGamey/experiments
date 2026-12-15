@@ -103,11 +103,38 @@ def _read_json(path):
 
 
 UNWRITTEN_ONLY_DEVICE_FILES = frozenset({"refused.json", "session.json"})
+_SEG_ABSENT_TOKEN = "__CAPTURE_SEG_ABSENT__"
+_SEG_OK_TOKEN = "__CAPTURE_SEG_OK__"
 
 
 def has_device_capture_files(names):
     """Return True if a device segment directory contains any file beyond refused.json/session.json."""
     return bool({str(n).strip() for n in (names or ()) if str(n).strip()} - UNWRITTEN_ONLY_DEVICE_FILES)
+
+
+def probe_device_segment_files(run_root_fn, device_dir):
+    """Fail-closed device directory listing returning (confirmed_ok, names).
+
+    Only returns confirmed_ok=True when the device explicitly echoes an absent or ok sentinel;
+    empty stdout from an ADB/su failure returns (False, []) so callers never treat errors as empty.
+    """
+    q = shlex.quote(str(device_dir))
+    cmd = (
+        f"if [ ! -e {q} ]; then echo {_SEG_ABSENT_TOKEN}; "
+        f"elif [ -d {q} ]; then ls -A {q} && echo {_SEG_OK_TOKEN}; fi"
+    )
+    try:
+        out = run_root_fn(cmd)
+    except Exception:
+        return False, []
+    lines = [line.strip() for line in (out or "").replace("\r", "").splitlines() if line.strip()]
+    if not lines:
+        return False, []
+    if lines == [_SEG_ABSENT_TOKEN]:
+        return True, []
+    if lines[-1] == _SEG_OK_TOKEN:
+        return True, [n for n in lines[:-1] if n not in (_SEG_ABSENT_TOKEN, _SEG_OK_TOKEN)]
+    return False, [n for n in lines if n not in (_SEG_ABSENT_TOKEN, _SEG_OK_TOKEN)]
 
 
 def format_repull_command(device_dir, *, local_dir=None):
