@@ -455,9 +455,15 @@ class YhReleasePipelineTests(unittest.TestCase):
                         p = map_dev(target)
                         return p.read_text(encoding="utf-8") if p.exists() else ""
                     if inner.startswith("ls "):
-                        target = shlex.split(inner)[1]
+                        mark_suf = "; echo __hgamey_done__$?"
+                        has_mark = inner.endswith(mark_suf)
+                        ls_cmd = inner[:-len(mark_suf)] if has_mark else inner
+                        target = shlex.split(ls_cmd)[1]
                         p = map_dev(target)
-                        return "\n".join(sorted(x.name for x in p.iterdir())) if p.is_dir() else ""
+                        out_ls = "\n".join(sorted(x.name for x in p.iterdir())) if p.is_dir() else ""
+                        if has_mark:
+                            return f"{out_ls}\n__hgamey_done__{0 if p.is_dir() else 1}"
+                        return out_ls
                     if "&& sha256sum " in inner:
                         head, tail = inner.split("&& sha256sum ", 1)
                         dev_dir = map_dev(shlex.split(head)[1])

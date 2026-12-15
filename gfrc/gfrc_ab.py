@@ -30,9 +30,9 @@ def lock_fds():
     return tuple(int(fd) for fd in os.environ.get("PF_LOCK_FDS", "").split(",") if fd)
 
 
-def sh(cmd, timeout=120, check=False):
+def sh(cmd, timeout=120, check=True, ok=(0,)):
     r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout, pass_fds=lock_fds())
-    if check and r.returncode != 0:
+    if check and r.returncode not in ok:
         raise RuntimeError(f"命令失败 ({r.returncode}): {cmd}\n{r.stderr.strip()}")
     return r.stdout
 
@@ -41,17 +41,17 @@ class Dev:
     def __init__(self, serial):
         self.s = serial
 
-    def adb(self, args, timeout=120, check=False):
-        return sh(f"adb -s {shlex.quote(self.s)} {args}", timeout, check)
+    def adb(self, args, timeout=120, check=True, ok=(0,)):
+        return sh(f"adb -s {shlex.quote(self.s)} {args}", timeout, check, ok=ok)
 
-    def shell(self, cmd, timeout=120):
-        return self.adb(f"shell {shlex.quote(cmd)}", timeout)
+    def shell(self, cmd, timeout=120, check=True, ok=(0,)):
+        return self.adb(f"shell {shlex.quote(cmd)}", timeout, check=check, ok=ok)
 
-    def su(self, cmd, timeout=120):
-        return self.adb(f"shell su -c {shlex.quote(shlex.quote(cmd))}", timeout)
+    def su(self, cmd, timeout=120, check=True, ok=(0,)):
+        return self.adb(f"shell su -c {shlex.quote(shlex.quote(cmd))}", timeout, check=check, ok=ok)
 
-    def prop(self, name):
-        return self.shell(f"getprop {name}").strip()
+    def prop(self, name, check=True):
+        return self.shell(f"getprop {name}", check=check).strip()
 
 
 def set_pkg_bits(value, pkg, bits):
@@ -226,7 +226,7 @@ def main():
             dev.shell("input keyevent KEYCODE_WAKEUP")
             put_mode(a.on if state == "on" else "000")
             time.sleep(a.settle)
-            fg = dev.shell("dumpsys window | grep mCurrentFocus")
+            fg = dev.shell("dumpsys window | grep mCurrentFocus", ok=(0, 1))
             props = {p: dev.prop(f"vendor.gpp.{p}") for p in ("gfrc.interp.rate", "gfrc.upscale.ratio", "frc.enable")}
             # 三位: 画质档 (→ 超分 upscale.ratio) / 帧率档 (→ 插帧 interp.rate) / 总开关; 两个属性分别核对
             bits = a.on if state == "on" else "000"

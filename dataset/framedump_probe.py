@@ -43,7 +43,7 @@ from cruise import CAM_X, CAM_Y, STICK, lock_fds  # noqa: E402
 
 
 def now_ns(dev):
-    m = re.search(r"now at (\d+) nsecs", dev.su("grep -m1 'now at' /proc/timer_list"))
+    m = re.search(r"now at (\d+) nsecs", dev.su("grep -m1 'now at' /proc/timer_list", ok=(0, 1)))
     return int(m.group(1)) if m else None
 
 
@@ -126,7 +126,7 @@ def main():
     rec["layer_sha256"] = hashlib.sha256(open(so, "rb").read()).hexdigest()
     rec["experiment_commit"] = os.environ.get("PF_EXPERIMENT_COMMIT")
     rec["before"] = {"game_mode": ab.current_mode(dev, a.pkg), "game_configs": dev.shell(f"cmd game list-configs {a.pkg}").strip()[-300:],
-                     "knobs": dev.shell("getprop | grep '^\\[debug.knobs'").strip(), "free": dev.shell("df -k /data | tail -1").strip(),
+                     "knobs": dev.shell("getprop | grep '^\\[debug.knobs'", ok=(0, 1)).strip(), "free": dev.shell("df -k /data | tail -1").strip(),
                      "volume": (re.search(r"volume is (\d+)", dev.shell("cmd media_session volume --stream 3 --get")) or [None, None])[1],
                      "wakefulness": (re.search(r"mWakefulness=(\w+)", dev.shell("dumpsys power")) or [None, None])[1]}
     orig_mode = rec["before"]["game_mode"]
@@ -165,7 +165,7 @@ def main():
         if code != 0:
             raise RuntimeError(f"onboard --no-cold: {err}")
         time.sleep(20)   # 等加载动画和公告淡出
-        pid = dev.shell(f"pidof {a.pkg}").strip()
+        pid = dev.shell(f"pidof {a.pkg}", ok=(0, 1)).strip()
         layer = game_layer(dev, a.pkg)
         rec.update(game_pid=pid, game_layer=layer)
         rec["temps"].append(temps(dev, "in_world"))
@@ -182,7 +182,7 @@ def main():
         dev.shell(f"logcat -c; setprop debug.knobs.framedump_go {label}")
         rec["t_go"] = time.time()
         for _ in range(60):
-            names = dev.su(f"ls {seg} 2>/dev/null | grep -v raw")
+            names = dev.su(f"ls {seg} 2>/dev/null | grep -v raw", check=False)
             if "session.json" in names or "refused.json" in names:
                 break
             time.sleep(0.5)
@@ -204,7 +204,7 @@ def main():
         deadline, done = time.time() + a.frames / 5 + 120, False
         side, rec["move_marks_ns"] = 1, []
         while time.time() < deadline:
-            if "summary.json" in dev.su(f"ls {seg} 2>/dev/null | grep -v raw"):
+            if "summary.json" in dev.su(f"ls {seg} 2>/dev/null | grep -v raw", check=False):
                 done = True
                 break
             rec["move_marks_ns"].append(now_ns(dev))
@@ -214,7 +214,7 @@ def main():
         thr.join(timeout=30)
         rec["fps_during_sf"] = fps_during
         rec["temps"].append(temps(dev, "after_capture"))
-        rec["game_alive_after"] = dev.shell(f"pidof {a.pkg}").strip() == pid
+        rec["game_alive_after"] = dev.shell(f"pidof {a.pkg}", ok=(0, 1)).strip() == pid
         rec["segment_finished"] = done
         open(os.path.join(out, "logcat.txt"), "w").write(dev.shell("logcat -d | grep -E 'refknobs|framedump' | tail -200"))
         step(f"段结束 {done}, 游戏活着 {rec['game_alive_after']}")
@@ -291,10 +291,10 @@ def main():
         time.sleep(2)
         layer_ok, info = ab.layer_absent(dev, a.pkg)
         left = re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M)
-        dir_left = dev.su(f"ls {base} 2>/dev/null").strip()
+        dir_left = dev.su(f"ls {base} 2>/dev/null", check=False).strip()
         cfg = dev.shell(f"cmd game list-configs {a.pkg}").strip()
         rec["restore"] = {"session_exit": proc.returncode if proc else None, "session_stop": (st or {}).get("status"), "layer_removed": layer_ok, "layer_info": info,
-                          "knobs_left": left, "output_dir_left": dir_left, "game_running": bool(dev.shell(f"pidof {a.pkg}").strip()),
+                          "knobs_left": left, "output_dir_left": dir_left, "game_running": bool(dev.shell(f"pidof {a.pkg}", ok=(0, 1)).strip()),
                           "game_mode": ab.current_mode(dev, a.pkg), "game_configs": cfg[-200:], "free": dev.shell("df -k /data | tail -1").strip()}
         rec["temps"].append(temps(dev, "after_restore"))
         rec["restore"]["ok"] = bool(layer_ok and not left and not dir_left and not rec["restore"]["game_running"] and rec["restore"]["game_mode"] == orig_mode)

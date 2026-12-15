@@ -27,8 +27,10 @@ from capture_run import (
     confirm_process_stopped,
     device_sha256_files,
     has_device_capture_files,
+    list_device_dir,
     probe_device_segment_files,
     verify_pulled_files,
+    verify_segment_metadata,
 )
 import gi_replay as replay
 
@@ -539,8 +541,10 @@ def capture(args, out):
             stop_rendering()
             step("stopped game before pulling burst raw files")
 
-            all_names = root(f"ls {shlex.quote(bdir)}").split()
+            all_names = list_device_dir(lambda c: root(c, timeout=60), bdir)
             meta_names = [n for n in all_names if n.endswith((".json", ".csv"))]
+            if "summary.json" not in meta_names or "index.csv" not in meta_names:
+                raise CaptureRunError(f"burst directory listing missing summary.json/index.csv: {all_names[:12]}")
             pull_files(serial, bdir, local, meta_names)
             meta_sha = device_sha256_files(lambda c: root(c, timeout=300), bdir, meta_names)
             verify_pulled_files(local, meta_names, expected_sha256=meta_sha)
@@ -712,11 +716,10 @@ def capture(args, out):
                             run.defer_unwritten_device_segment(segment, "refused; awaiting post-stop confirmation")
                         raise RuntimeError(f"{segment} refused: " + root(f"cat {shlex.quote(seg_dir)}/refused.json"))
                     if "summary.json" in files:
-                        if args.probe or "replay.json" in files:
-                            break
-                        # Wait briefly in case replay.json is finishing flush right after summary.json
-                        time.sleep(2)
-                        files = root(f"ls {shlex.quote(seg_dir)} 2>/dev/null || true").split()
+                        if not args.probe and "replay.json" not in files:
+                            # Wait briefly in case replay.json is finishing flush right after summary.json
+                            time.sleep(2)
+                        files = list_device_dir(lambda c: root(c, timeout=60), seg_dir)
                         break
                     if shell("pidof " + PACKAGE) != pid:
                         raise RuntimeError(f"game exited during {segment}")
@@ -764,10 +767,19 @@ def capture(args, out):
 
                     expected_sizes = {name: parse_raw_dims(name)[0] * parse_raw_dims(name)[1] * 4 for name in raw_files}
                     verify_names = list(dict.fromkeys(
-                        raw_files + [n for n in ("replay.json", "summary.json", "index.csv") if n in want_pull]
+                        raw_files + ["replay.json", "summary.json"] + (["index.csv"] if "index.csv" in want_pull else [])
                     ))
                     seg_sha = device_sha256_files(lambda c: root(c, timeout=300), seg_dir, verify_names)
                     verify_pulled_files(local, verify_names, expected_sizes=expected_sizes, expected_sha256=seg_sha)
+                    verify_segment_metadata(
+                        local,
+                        segment,
+                        entry["frame"],
+                        dev_label=dev_label,
+                        require_last_frame=False,
+                        require_index=(local / "index.csv").is_file(),
+                        expected_files=raw_files,
+                    )
                     grids = {}
                     checks = {}
                     for name in raw_files:

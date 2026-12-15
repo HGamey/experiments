@@ -36,10 +36,10 @@ def state(dev, pkg):
     return {"wm_size": dev.shell("wm size").strip(),
             "knobs": re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[(.+)\]$", dev.shell("getprop"), re.M),
             "layer": layer,
-            "layer_state_file": dev.su("cat /data/local/tmp/knobs_layer_state 2>/dev/null").strip()[:400],
-            "game_pid": dev.shell(f"pidof {pkg}").strip(),
-            "framedump_dir": dev.su(f"ls /data/data/{pkg}/files/i3dump 2>/dev/null").strip()[:400],
-            "focus": dev.shell("dumpsys window | grep -m1 mCurrentFocus").strip()[-120:]}
+            "layer_state_file": dev.su("cat /data/local/tmp/knobs_layer_state 2>/dev/null", check=False).strip()[:400],
+            "game_pid": dev.shell(f"pidof {pkg}", ok=(0, 1)).strip(),
+            "framedump_dir": dev.su(f"ls /data/data/{pkg}/files/i3dump 2>/dev/null", check=False).strip()[:400],
+            "focus": dev.shell("dumpsys window | grep -m1 mCurrentFocus", ok=(0, 1)).strip()[-120:]}
 
 
 def main():

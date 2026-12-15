@@ -110,8 +110,12 @@ def enter_world(serial, pkg, cold=True, timeout=900, tap_every=6.0, first_tap_af
                 door_png=None):
     """冷启动 (cold) 或接着当前画面进世界。返回 (ok, 秒数, 点了几下)。连续两次看到血条才算进了。
     door_png: 第一次点屏幕前存一张截图 (门口/检查更新页, 左下角是客户端资源版本串)。"""
-    sh = lambda c: subprocess.run(["adb", "-s", serial, "shell", c], capture_output=True, text=True, timeout=60,
-                                  pass_fds=_lock_fds()).stdout
+    def sh(c, check=True, ok=(0,)):
+        r = subprocess.run(["adb", "-s", serial, "shell", c], capture_output=True, text=True, timeout=60,
+                           pass_fds=_lock_fds())
+        if check and r.returncode not in ok:
+            raise RuntimeError(f"adb shell 失败 ({r.returncode}): {c}\n{r.stderr.strip()}")
+        return r.stdout
     launch = lambda: sh(f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1")
     t0 = time.time()
     sh("input keyevent KEYCODE_WAKEUP")
@@ -119,7 +123,7 @@ def enter_world(serial, pkg, cold=True, timeout=900, tap_every=6.0, first_tap_af
         sh(f"am force-stop {pkg}")
         time.sleep(1)
         launch()
-    elif not sh(f"pidof {pkg}").strip():
+    elif not sh(f"pidof {pkg}", ok=(0, 1)).strip():
         launch()
     seen, taps, last_tap, launches, away = 0, 0, 0.0, 0, 0
     while time.time() - t0 < timeout:
@@ -131,7 +135,7 @@ def enter_world(serial, pkg, cold=True, timeout=900, tap_every=6.0, first_tap_af
         if pkg not in f:
             away += 1
             if away % 3 == 0:   # 连续 6 秒不在前台: 进程还在就拉回前台, 没了就重启
-                alive = bool(sh(f"pidof {pkg}").strip())
+                alive = bool(sh(f"pidof {pkg}", ok=(0, 1)).strip())
                 if not alive:
                     if launches >= relaunch:
                         log(f"游戏进程没了, 已重启 {launches} 次, 放弃 (前台: {f[-120:]})")

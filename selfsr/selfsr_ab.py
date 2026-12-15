@@ -260,7 +260,7 @@ SF_MARKS = {"sf_fence_unsignaled": "fence unsignaled", "sf_not_composited": "onC
 
 
 def sf_atrace(dev, name, out, secs=3):
-    txt = dev.su(f"atrace -b 65536 -t {secs} gfx view", timeout=secs + 30) or ""
+    txt = dev.su(f"atrace -b 65536 -t {secs} gfx view", timeout=secs + 30, check=False) or ""
     open(os.path.join(out, "traces", f"{name}_atrace.txt"), "w").write(txt)
     r = {k: round(txt.count(v) / secs, 1) for k, v in SF_MARKS.items()}
     # 等的是谁的缓冲: fence unsignaled 行前后常带图层名, 留几行样本
@@ -306,7 +306,7 @@ def measure(dev, a, name, out):
         game = json.loads(pt.stdout)
     except ValueError:
         game = {}
-    fg = dev.shell("dumpsys window | grep mCurrentFocus")
+    fg = dev.shell("dumpsys window | grep mCurrentFocus", ok=(0, 1))
     sf = dev.shell("dumpsys SurfaceFlinger")
     src = layer_src(sf, a.pkg)
     # 游戏图层在 SF 里的帧率票 / HWC 合成方式: 插帧时上屏率被谁限住要看这里
@@ -358,7 +358,7 @@ def interp_csv_path(pkg):
 def interp_csv_size(dev, a):
     """CSV 只追加不截断, 子图层后端 (backend=sc) 也不往里写: 窗口前记下大小, 窗口后只读这之后追加的行,
     否则读到的是以前某次运行的尾巴 (2026-10-28 第 7 组每个插帧臂都拿到同一段旧数据)。"""
-    s = dev.su(f"stat -c %s {shlex.quote(interp_csv_path(a.pkg))}").strip()
+    s = dev.su(f"stat -c %s {shlex.quote(interp_csv_path(a.pkg))}", check=False).strip()
     return int(s) if s.isdigit() else 0
 
 
@@ -400,7 +400,7 @@ def interp_window(dev, a, name, out, t0, t1, since=0):
 
 def layer_absent(dev, pkg):
     lib = dev.su(f"ls -d /data/app/*/{pkg}-*/lib/arm64").strip().splitlines()
-    has_so = any(dev.su(f"ls {shlex.quote(d)} | grep -c libVkLayer_refknobs").strip() not in ("0", "") for d in lib)
+    has_so = any(dev.su(f"ls {shlex.quote(d)} | grep -c libVkLayer_refknobs", ok=(0, 1)).strip() not in ("0", "") for d in lib)
     prop = dev.prop("debug.vulkan.layers")
     return (not has_so) and prop == "", {"so_present": has_so, "debug.vulkan.layers": prop}
 
@@ -419,13 +419,13 @@ def enter_by_script(a, out, name, cold):
             time.sleep(float(arg))
         elif op == "t":
             fx, fy = (float(v) for v in arg.split(","))
-            m = re.search(r" cur=(\d+)x(\d+)", dev.shell("dumpsys window displays | grep -m1 ' cur='"))
+            m = re.search(r" cur=(\d+)x(\d+)", dev.shell("dumpsys window displays | grep -m1 ' cur='", ok=(0, 1)))
             w, h = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
             if not w:
                 return 1, "读不到屏幕尺寸"
             dev.shell(f"input tap {int(fx * w)} {int(fy * h)}")
         log.append(step)
-    fg = dev.shell("dumpsys activity activities | grep -m1 -E 'topResumedActivity|mResumedActivity'")
+    fg = dev.shell("dumpsys activity activities | grep -m1 -E 'topResumedActivity|mResumedActivity'", ok=(0, 1))
     os.makedirs(os.path.join(out, "onboard"), exist_ok=True)
     json.dump({"steps": log, "foreground": fg.strip()}, open(os.path.join(out, "onboard", f"{name}.json"), "w"), ensure_ascii=False)
     return (0, "") if a.pkg in fg else (1, f"脚本走完但前台不是 {a.pkg}: {fg.strip()[:200]}")
@@ -465,7 +465,7 @@ def set_sfovr(dev, uid, hz):
 # debug.* 属性用 shell 身份写: 荣耀的 su (u:r:kernel) 被 init 拒写 debug.*, shell 域在所有机器上都能写。
 def restore_panel(dev):
     # 收尾可能在另一个进程 (_locked), 不知道下过哪个 uid: 按 SF 里现有的 Backdoor 条目逐个删
-    dump = dev.su("dumpsys SurfaceFlinger | grep -A8 '^FrameRateOverrides'")
+    dump = dev.su("dumpsys SurfaceFlinger | grep -A8 '^FrameRateOverrides'", ok=(0, 1))
     back = dump.split("Backdoor=", 1)[1] if "Backdoor=" in dump else ""
     for uid in re.findall(r"\{(\d+), [0-9.]+ Hz\}", back.split("\n\n", 1)[0]):
         set_sfovr(dev, uid, 0)
@@ -564,7 +564,7 @@ def set_panel(dev, k, rec):
             time.sleep(1)
         dev.shell(f"settings put system refresh_rate_mode {want}")
         time.sleep(4)
-        per = dev.shell("dumpsys SurfaceFlinger | grep -m1 mPeriod")
+        per = dev.shell("dumpsys SurfaceFlinger | grep -m1 mPeriod", ok=(0, 1))
         rec["panel_period"] = per.strip()
         attempts.append(per.strip())
         m = re.search(r"\(([0-9.]+) fps\)", per)
@@ -589,7 +589,7 @@ def hold_probe(dev, a, name, out, k):
     reassert = os.environ.get("HOLD_REASSERT") == "1"
     tap_x = tap_y = 0
     if tap_every:   # 点屏坐标: 当前显示方向的右侧中点 (原神 HUD 空白处, 单击不放技能不转视角)
-        m = re.search(r" cur=(\d+)x(\d+)", dev.shell("dumpsys window displays | grep -m1 ' cur='") or "")
+        m = re.search(r" cur=(\d+)x(\d+)", dev.shell("dumpsys window displays | grep -m1 ' cur='", ok=(0, 1)) or "")
         if m:
             w, h = int(m.group(1)), int(m.group(2))
             tap_x, tap_y = (int(w * 0.92), int(h * 0.5)) if w > h else (int(w * 0.5), int(h * 0.92))
@@ -658,7 +658,7 @@ def hold_probe(dev, a, name, out, k):
         foc = ""
         if elapsed >= next_focus:   # 前台约 5 秒一次
             next_focus += 5
-            foc = (dev.shell("dumpsys activity activities | grep -m1 -E 'topResumedActivity'", timeout=30) or "").strip()[-90:]
+            foc = (dev.shell("dumpsys activity activities | grep -m1 -E 'topResumedActivity'", timeout=30, ok=(0, 1)) or "").strip()[-90:]
             if os.environ.get("HOLD_REQUIRE_FG") == "1":
                 if a.pkg not in foc:
                     if fg_lost_since is None:
@@ -725,7 +725,7 @@ def keep120(a, k, name, out, events, stop):
     while not stop["run"]:
         hz, act = None, ""
         try:
-            per = dev.shell("dumpsys SurfaceFlinger | grep -m1 mPeriod", timeout=20)
+            per = dev.shell("dumpsys SurfaceFlinger | grep -m1 mPeriod", timeout=20, ok=(0, 1))
             m = re.search(r"\(([0-9.]+) fps\)", per or "")
             hz = float(m.group(1)) if m else None
             if hz is not None and abs(hz - float(panel)) > 3:
@@ -806,7 +806,7 @@ def arm_layer(a, out, name, k, note, locked):
                 return rec
             SFOVR_UID["uid"] = int(m.group(1))
             set_sfovr(dev, SFOVR_UID["uid"], ovr)
-            rec["sfovr"] = dev.su("dumpsys SurfaceFlinger | grep -A6 '^FrameRateOverrides'").strip()
+            rec["sfovr"] = dev.su("dumpsys SurfaceFlinger | grep -A6 '^FrameRateOverrides'", ok=(0, 1)).strip()
         if (k.get("tune") or {}).get("sfwait") == "off":
             SFWAIT_OFF["on"] = True
             rec["sfwait"] = dev.su("dumpsys SurfaceFlinger --fpsControl_waitframe_off").strip()[-200:]
@@ -862,12 +862,12 @@ def arm_layer(a, out, name, k, note, locked):
         rec.update(measure(dev, a, name, out))
         t1 = uptime_ns(dev)
         if panel:   # 窗口结束再回读一次: 系统可能在窗口中途把刷新率压回去 (真机: 开始 120 Hz, 窗口内降到 60, 子图层只上屏 60)
-            per = dev.shell("dumpsys SurfaceFlinger | grep -m1 mPeriod")
+            per = dev.shell("dumpsys SurfaceFlinger | grep -m1 mPeriod", ok=(0, 1))
             rec["panel_period_end"] = per.strip()
             m = re.search(r"\(([0-9.]+) fps\)", per)
             if not m or abs(float(m.group(1)) - float(panel)) > 3:
                 time.sleep(3)   # 看门狗可能正卡在重设中间, 给一个周期重读
-                per = dev.shell("dumpsys SurfaceFlinger | grep -m1 mPeriod")
+                per = dev.shell("dumpsys SurfaceFlinger | grep -m1 mPeriod", ok=(0, 1))
                 rec["panel_period_end"] = per.strip()
                 m = re.search(r"\(([0-9.]+) fps\)", per)
             # HOLD_KEEP 在场时窗口内可能有「穿 43°C → 掉 60 → 重设回 120」的短暂凹陷:
@@ -1006,7 +1006,7 @@ def cmd_hold(a, out):
     FAN = "/sys/kernel/fan"
     fan_orig = None
     if a.fan:
-        fo = dev.su(f"cat {FAN}/fan_enable {FAN}/fan_speed_level 2>/dev/null").split()
+        fo = dev.su(f"cat {FAN}/fan_enable {FAN}/fan_speed_level 2>/dev/null", check=False).split()
         if len(fo) == 2:
             fan_orig = ("redmagic", fo[0], fo[1])
             dev.su(f"echo 1 > {FAN}/fan_enable; echo 5 > {FAN}/fan_speed_level")
@@ -1151,7 +1151,7 @@ def main():
             dev.shell("; ".join(f"setprop {p} ''" for p in IP_PROPS))
             dev.shell("; ".join(f"setprop debug.knobs.interp_{t} ''" for t in IP_TUNE if t not in ("panel", "framepacing", "unlimit", "sfovr", "sfwait")))
             restore_panel(dev)
-            dev.su(f"[ -w {CHG_NODE} ] && echo 1 > {CHG_NODE}")   # 功耗采样被打断时也要恢复充电
+            dev.su(f"[ -w {CHG_NODE} ] && echo 1 > {CHG_NODE}", check=False)   # 功耗采样被打断时也要恢复充电
             rec = {"game_mode": gm, "mode_now": current_mode(dev, a.pkg), "selfsr_prop": dev.prop(SR_PROP),
                    "game_gfrc_mode": dev.shell("settings get global game_gfrc_mode").strip(),
                    "interp_props": [dev.prop(p) for p in IP_PROPS]}
@@ -1200,8 +1200,8 @@ def main():
     HFAN = "/sys/devices/virtual/hn_thermal/fan"
     fan_orig = None   # ("redmagic", enable, level) | ("honor", target_rpm)
     if a.fan:
-        fo = dev.su(f"cat {FAN}/fan_enable {FAN}/fan_speed_level 2>/dev/null").split()
-        ho = dev.su(f"cat {HFAN}/fan_target_rpm {HFAN}/fan_max_rpm 2>/dev/null").split()
+        fo = dev.su(f"cat {FAN}/fan_enable {FAN}/fan_speed_level 2>/dev/null", check=False).split()
+        ho = dev.su(f"cat {HFAN}/fan_target_rpm {HFAN}/fan_max_rpm 2>/dev/null", check=False).split()
         if len(fo) == 2:
             fan_orig = ("redmagic", fo[0], fo[1])
             dev.su(f"echo 1 > {FAN}/fan_enable; echo 5 > {FAN}/fan_speed_level")
@@ -1216,7 +1216,7 @@ def main():
     dev.adb(f"push {shlex.quote(os.path.join(REPO, 'loop_v1/tools/ftrace_capture.sh'))} {DEV_TRACE}", check=True)
     bright_orig = None
     if a.power:
-        if dev.su(f"[ -w {CHG_NODE} ] && echo yes").strip() != "yes":
+        if dev.su(f"[ -w {CHG_NODE} ] && echo yes", check=False).strip() != "yes":
             note(f"--power: 这台机器没有可写的 {CHG_NODE}, 量不了整机功耗")
             return 2
         dev.adb(f"push {shlex.quote(os.path.join(HERE, 'power_sample.sh'))} {DEV_POWER}", check=True)

@@ -371,7 +371,7 @@ def read_marker_frames(dev, pkg):
         f"/data/data/{pkg}/knobs_layer_out.json",
         f"/data/local/tmp/knobs_layer_out.{pkg}.json",
     ):
-        txt = dev.su(f"cat {shlex.quote(p)} 2>/dev/null").strip()
+        txt = dev.su(f"cat {shlex.quote(p)} 2>/dev/null", check=False).strip()
         if txt.startswith("{"):
             try:
                 d = json.loads(txt)
@@ -428,7 +428,7 @@ def main():
         print(msg, flush=True)
         save_report()
 
-    m = re.search(r"versionName=(\S+)", dev.shell(f"dumpsys package {shlex.quote(a.pkg)} | grep versionName"))
+    m = re.search(r"versionName=(\S+)", dev.shell(f"dumpsys package {shlex.quote(a.pkg)} | grep versionName", ok=(0, 1)))
     rec["game_version"] = m.group(1) if m else None
     rec["device_model"] = dev.prop("ro.product.model")
     rec["android_release"] = dev.prop("ro.build.version.release")
@@ -436,11 +436,11 @@ def main():
         "wm_size": dev.shell("wm size").strip(),
         "wm_density": dev.shell("wm density").strip(),
         "debug.vulkan.layers": dev.prop("debug.vulkan.layers"),
-        "knobs": dev.shell("getprop | grep '^\\[debug.knobs' | grep -v ': \\[\\]'").strip(),
+        "knobs": dev.shell("getprop | grep '^\\[debug.knobs' | grep -v ': \\[\\]'", ok=(0, 1)).strip(),
         "wakefulness": (re.search(r"mWakefulness=(\w+)", dev.shell("dumpsys power")) or [None, None])[1],
         "system_interp": parse_system_interp_state(dev, a.pkg),
         "graphics_prefs": parse_graphics_prefs(
-            dev.su(f"cat /data/data/{a.pkg}/shared_prefs/{a.pkg}.v2.playerprefs.xml 2>/dev/null")
+            dev.su(f"cat /data/data/{a.pkg}/shared_prefs/{a.pkg}.v2.playerprefs.xml 2>/dev/null", check=False)
         ),
     }
     if rec["before"]["debug.vulkan.layers"] or rec["before"]["knobs"] or "Override" in rec["before"]["wm_size"]:
@@ -571,7 +571,7 @@ def main():
             for _ in range(90):
                 time.sleep(1)
                 for c in fa_cands:
-                    if dev.su(f"ls {shlex.quote(c)} 2>/dev/null").strip():
+                    if dev.su(f"ls {shlex.quote(c)} 2>/dev/null", check=False).strip():
                         b = subprocess.run(
                             ["adb", "-s", a.serial, "exec-out", f"su -c {shlex.quote('cat ' + c)}"],
                             capture_output=True, timeout=300, pass_fds=lock_fds(),
@@ -649,7 +649,7 @@ def main():
             "layer_removed": layer_ok,
             "layer_info": info,
             "knobs_left": re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M),
-            "game_running": bool(dev.shell(f"pidof {shlex.quote(a.pkg)}").strip()),
+            "game_running": bool(dev.shell(f"pidof {shlex.quote(a.pkg)}", ok=(0, 1)).strip()),
         }
         rec["restore"]["ok"] = bool(
             layer_ok and not rec["restore"]["knobs_left"]

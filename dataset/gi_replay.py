@@ -17,7 +17,6 @@
 """
 import argparse
 import contextlib
-import csv
 import glob
 import hashlib
 import json
@@ -53,9 +52,11 @@ from capture_run import (  # noqa: E402
     confirm_process_stopped,
     device_sha256_files,
     has_device_capture_files,
+    list_device_dir,
     probe_device_segment_files,
     verify_burst_clock,
     verify_pulled_files,
+    verify_segment_metadata,
 )
 from cruise import BUTTON_POINTS, CAM_X, CAM_Y, RED_POINTS, REVIVE_TAP, STICK, lock_fds  # noqa: E402
 from framedump_probe import game_layer  # noqa: E402
@@ -72,6 +73,24 @@ class _BatchDone(Exception):
     """批量采集完成, 带退出码跳到收尾 (不是错误)。"""
     def __init__(self, result):
         self.result = result
+
+
+def _dev_shell(dev, cmd, *, check=True, ok=(0,), timeout=None):
+    if isinstance(dev, ab.Dev):
+        kw = {"check": check, "ok": ok}
+        if timeout is not None:
+            kw["timeout"] = timeout
+        return dev.shell(cmd, **kw)
+    return dev.shell(cmd) if timeout is None else dev.shell(cmd, timeout=timeout)
+
+
+def _dev_su(dev, cmd, *, check=True, ok=(0,), timeout=None):
+    if isinstance(dev, ab.Dev):
+        kw = {"check": check, "ok": ok}
+        if timeout is not None:
+            kw["timeout"] = timeout
+        return dev.su(cmd, **kw)
+    return dev.su(cmd) if timeout is None else dev.su(cmd, timeout=timeout)
 
 
 def lenient_in_world(serial):
@@ -527,7 +546,7 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
         frame, rf = None, []
         deadline = time.time() + 80
         while time.time() < deadline:
-            rf = [x.strip() for x in dev.su(f"ls {seg} 2>/dev/null").split() if "_replay_" in x]
+            rf = [x.strip() for x in _dev_su(dev, f"ls {seg} 2>/dev/null", check=False).split() if "_replay_" in x]
             if rf:
                 m = re.search(r"f(\d+)_replay_", rf[0])
                 frame = m.group(1) if m else "?"
@@ -537,7 +556,7 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
         mover.__exit__()
         if frame is None:
             dev.shell(f"am force-stop {a.pkg}")
-            probe_ok, seg_ls = probe_device_segment_files(lambda c: dev.su(c, timeout=60), seg)
+            probe_ok, seg_ls = probe_device_segment_files(lambda c: _dev_su(dev, c, check=False, timeout=60), seg)
             if run is not None:
                 if probe_ok and not has_device_capture_files(seg_ls):
                     run.defer_unwritten_device_segment(label, "missed session segment; awaiting post-stop confirmation")
@@ -552,7 +571,13 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
             ses["frames"].append({"i": prior_offset + i, "frame": None, "reason": "no_capture", "seg_ls": seg_ls[:12]})
             continue
         time.sleep(2)
-        rf = [x.strip() for x in dev.su(f"ls {seg} 2>/dev/null").split() if "_replay_" in x]
+        try:
+            confirmed_ls = list_device_dir(lambda c: _dev_su(dev, c, check=False, timeout=60), seg)
+        except CaptureRunError as exc:
+            if run is not None:
+                run.fail_device_segment(label, str(exc))
+            raise
+        rf = [x.strip() for x in confirmed_ls if "_replay_" in x]
         if run is not None and frame.isdigit() and run.has_frame(int(frame)):
             run.fail_device_segment(label, f"duplicate frame {frame}")
             raise CaptureRunError(f"duplicate frame {frame} in capture run {run.run_id}")
@@ -803,21 +828,21 @@ def pair_cleanup(dev, base, bat, step):
     step(f"收尾: 本轮目录 {base}, 没核对过的段会挪到 {kept}")
     try:
         for label in bat.get("missed", []):
-            dev.su(f"rmdir {shlex.quote(f'{base}/{label}')} 2>/dev/null")
-        if dev.su(f"{{ [ ! -e {base} ] || rmdir {base}; }} 2>/dev/null && echo clean").strip().endswith("clean"):
+            _dev_su(dev, f"rmdir {shlex.quote(f'{base}/{label}')} 2>/dev/null", check=False)
+        if _dev_su(dev, f"{{ [ ! -e {base} ] || rmdir {base}; }} 2>/dev/null && echo clean", check=False).strip().endswith("clean"):
             del bat["kept_on_device"]
             return
-        bat["kept_on_device"]["segments"] = dev.su(f"ls {base} 2>/dev/null").split()
-        moved = dev.su(f"mkdir -p {KEEP_ROOT} && mv {base} {shlex.quote(kept)} && echo moved").strip().endswith("moved")
+        bat["kept_on_device"]["segments"] = _dev_su(dev, f"ls {base} 2>/dev/null", check=False).split()
+        moved = _dev_su(dev, f"mkdir -p {KEEP_ROOT} && mv {base} {shlex.quote(kept)} && echo moved", check=False).strip().endswith("moved")
         reason = None if moved else "挪目录没有回执"
-    except (subprocess.SubprocessError, OSError) as exc:
+    except (subprocess.SubprocessError, OSError, RuntimeError) as exc:
         reason = f"{type(exc).__name__}: {exc}"
     where = kept
     if reason:
         try:
             where = {"kept": kept, "base": base}.get(
-                dev.su(f"if [ -e {kept} ]; then echo kept; elif [ -e {base} ]; then echo base; fi").strip())
-        except (subprocess.SubprocessError, OSError):
+                _dev_su(dev, f"if [ -e {kept} ]; then echo kept; elif [ -e {base} ]; then echo base; fi", check=False).strip())
+        except (subprocess.SubprocessError, OSError, RuntimeError):
             where = None
     entry = bat["kept_on_device"]
     if where:
@@ -848,7 +873,7 @@ def finish_device(a, dev, out, base, rec, step, fan_path):
             dev.shell("; ".join(f"setprop {shlex.quote(k)} ''" for k in active_knobs))
         if a.fan and rec["before"].get("fan") in ("0", "1"):
             dev.su(f"echo {rec['before']['fan']} > {fan_path}")
-    except (subprocess.SubprocessError, OSError) as exc:
+    except (subprocess.SubprocessError, OSError, RuntimeError) as exc:
         rec["cleanup_error"] = f"{type(exc).__name__}: {exc}"
         step(f"收尾时设备没响应, 没做完: {rec['cleanup_error']}")
 
@@ -863,7 +888,12 @@ class Answered:
         self.dev = dev
 
     def _ask(self, run, cmd, ok):
-        head, sep, code = run(f"{cmd}; echo {self.MARK}$?").rstrip().rpartition(self.MARK)
+        wrapped = f"{cmd}; echo {self.MARK}$?"
+        try:
+            out = run(wrapped, check=False) if isinstance(self.dev, ab.Dev) else run(wrapped)
+        except RuntimeError as exc:
+            raise RuntimeError(f"设备没回话: {cmd} ({exc})") from exc
+        head, sep, code = out.rstrip().rpartition(self.MARK)
         if not sep or not code.isdigit():
             raise RuntimeError(f"设备没回话: {cmd}")
         if int(code) not in ok:
@@ -887,9 +917,9 @@ def restore_check(a, dev, base, rec, fan_path, cancelled):
         rec["human_play"].setdefault("end_reason", "cancelled" if cancelled.is_set() else "error")
     try:
         if not a.human_play:
-            dev.shell("input keyevent KEYCODE_HOME")
+            _dev_shell(dev, "input keyevent KEYCODE_HOME", check=False)
         if rec["before"]["wakefulness"] != "Awake":
-            dev.shell("cmd power sleep" if a.human_play else "input keyevent KEYCODE_SLEEP")
+            _dev_shell(dev, "cmd power sleep" if a.human_play else "input keyevent KEYCODE_SLEEP", check=False)
         if not a.human_play or rec["before"]["wakefulness"] != "Awake":
             time.sleep(2)
         chk = Answered(dev)   # 和 ab.layer_absent 查的一样, 但不经 grep -c (没找到时退出码 1, 和 ls 失败分不开)
@@ -966,11 +996,12 @@ def capture_play_segment(a, dev, out, base, label, deadline, cancelled, seen, *,
         run.mark_device_segment_pending(label, seg, local_dir=dest)
     dev.shell(f"setprop debug.knobs.framedump_go {dev_label}")
     names = set()
+    ls_confirmed = False
     while not cancelled.is_set() and time.monotonic() < deadline:
-        names = set(dev.su(f"ls {seg} 2>/dev/null").split())
+        names = set(_dev_su(dev, f"ls {seg} 2>/dev/null", check=False).split())
         if "refused.json" in names:
             reason = pull_bytes(a.serial, seg + "/refused.json").decode().strip()
-            probe_ok, probed = probe_device_segment_files(lambda c: dev.su(c, timeout=60), seg)
+            probe_ok, probed = probe_device_segment_files(lambda c: _dev_su(dev, c, check=False, timeout=60), seg)
             if run is not None:
                 if probe_ok and not has_device_capture_files(probed) and not has_device_capture_files(names):
                     run.defer_unwritten_device_segment(label, f"refused: {reason}")
@@ -978,13 +1009,17 @@ def capture_play_segment(a, dev, out, base, label, deadline, cancelled, seen, *,
                     run.fail_device_segment(label, f"refused with unconfirmed/present capture files: {reason}")
             raise ValueError(f"层拒绝采集：{reason}")
         if {"summary.json", "replay.json"} <= names:
-            break
+            confirmed = set(list_device_dir(lambda c: _dev_su(dev, c, check=False, timeout=60), seg))
+            if {"summary.json", "replay.json"} <= confirmed:
+                names = confirmed
+                ls_confirmed = True
+                break
         cancelled.wait(0.25)
     if cancelled.is_set():
         raise InterruptedError("作业取消")
-    if not {"replay.json", "summary.json"} <= names:
+    if not ls_confirmed or not {"replay.json", "summary.json"} <= names:
         if run is not None:
-            probe_ok, probed = probe_device_segment_files(lambda c: dev.su(c, timeout=60), seg)
+            probe_ok, probed = probe_device_segment_files(lambda c: _dev_su(dev, c, check=False, timeout=60), seg)
             if probe_ok and not has_device_capture_files(probed) and not has_device_capture_files(names):
                 run.defer_unwritten_device_segment(label, "timed out empty; awaiting post-stop confirmation")
             else:
@@ -1012,11 +1047,14 @@ def capture_play_segment(a, dev, out, base, label, deadline, cancelled, seen, *,
             staged_manifest = json.load(f)
         if staged_manifest.get("frame") != number or staged_manifest.get("files") != manifest.get("files"):
             raise CaptureRunError(f"{label}: staged replay.json differs from device manifest")
-        with open(os.path.join(staging, "summary.json")) as f:
-            summary = json.load(f)
-        if (summary["label"] != dev_label or summary["err"] or
-                not summary["first_frame"] <= number <= summary["last_frame"]):
-            raise ValueError("段摘要的标签、错误字段或帧号范围异常")
+        summary, _ = verify_segment_metadata(
+            staging,
+            label,
+            number,
+            dev_label=dev_label,
+            require_last_frame=False,
+            require_index=True,
+        )
         raw = sorted(name for name in os.listdir(staging) if name.endswith(".raw"))
         heights = sorted(map(int, a.heights.split(",")))
         if sorted(manifest["files"]) != raw or len(raw) != 4 * len(heights):
@@ -1083,7 +1121,7 @@ def run_burst(a, dev, out, base, step, rec, *, run=None):
             time.sleep(a.burst_pre_run)
         time.sleep(1.0)
         bur["pre_run"] = {"s": a.burst_pre_run, "angle": a.burst_pre_angle}
-    pid = dev.shell(f"pidof {a.pkg}").strip()
+    pid = _dev_shell(dev, f"pidof {a.pkg}", ok=(0, 1)).strip()
     label = run.device_segment_label("burst") if run is not None else "burst"
     seg = f"{base}/{label}"
     bur["device_segment"] = label
@@ -1158,7 +1196,7 @@ def run_burst(a, dev, out, base, step, rec, *, run=None):
         step("连拍中人物死了 (复苏页), 截图 stopped_burst.png, 层已提前收尾")
     if "refused.json" in names:
         if run is not None:
-            probe_ok, probed = probe_device_segment_files(lambda c: dev.su(c, timeout=60), seg)
+            probe_ok, probed = probe_device_segment_files(lambda c: _dev_su(dev, c, check=False, timeout=60), seg)
             if probe_ok and not has_device_capture_files(probed) and not has_device_capture_files(names):
                 rec["_preserve_device_files"] = False
                 run.defer_unwritten_device_segment("burst", "burst refused; awaiting post-stop confirmation")
@@ -1177,7 +1215,7 @@ def run_burst(a, dev, out, base, step, rec, *, run=None):
     if "summary.json" not in names:
         step(f"连拍 {bur['seconds']} 秒内没收尾")
         return 1
-    bur["pid_changed"] = dev.shell(f"pidof {a.pkg}").strip() != pid
+    bur["pid_changed"] = _dev_shell(dev, f"pidof {a.pkg}", ok=(0, 1)).strip() != pid
     bur["data_free_after"] = burst_sample(dev, seg, pid)["data_free"]
     bur["seg"] = seg
     step(f"连拍采完: {bur['summary'].get('captured')}/{a.burst} 帧, {bur['seconds']} 秒, "
@@ -1572,9 +1610,10 @@ def burst_finish(a, out, bur, step, *, run=None, dev=None):
 
 def burst_sample(dev, seg, pid):
     """连拍进行中的一次采样: 段里已写好的读回文件数、/data 剩余字节、电池温度、游戏进程的常驻内存和 GPU 内存 (kgsl)。"""
-    out = dev.su(f"echo files $(ls {seg} 2>/dev/null | grep -c _replay_); ls {seg} 2>/dev/null | grep -E '^(summary|refused)[.]json$'; "
-                 f"echo df $(df -k /data | tail -1); echo battery $(cat /sys/class/power_supply/battery/temp); "
-                 f"grep VmRSS /proc/{pid}/status; for f in /sys/class/kgsl/kgsl/proc/{pid}/gpumem*; do echo kgsl $f $(cat $f); done")
+    out = _dev_su(dev, f"echo files $(ls {seg} 2>/dev/null | grep -c _replay_); ls {seg} 2>/dev/null | grep -E '^(summary|refused)[.]json$'; "
+                  f"echo df $(df -k /data | tail -1); echo battery $(cat /sys/class/power_supply/battery/temp); "
+                  f"grep VmRSS /proc/{pid}/status; for f in /sys/class/kgsl/kgsl/proc/{pid}/gpumem*; do echo kgsl $f $(cat $f); done",
+                  check=False)
     sample = {"files": None, "data_free": None, "done": []}
     for line in out.splitlines():
         cols = line.split()
@@ -1642,7 +1681,7 @@ def run_human_play(a, dev, out, base, step, rec, cancelled, *, run=None):
                 item.update(status="paused", reason="电池温度不可读")
             elif item["battery_c"] > a.max_battery_c:
                 item.update(status="paused", reason="电池温度超过阈值")
-            elif dev.shell(f"pidof {a.pkg}").strip() != rec["session_pid"]:
+            elif _dev_shell(dev, f"pidof {a.pkg}", ok=(0, 1)).strip() != rec["session_pid"]:
                 item.update(status="invalid", reason="游戏进程发生变化")
             elif not cancelled.is_set() and time.monotonic() < until:
                 item["triggered_at"] = time.time()
@@ -1705,96 +1744,6 @@ def segment_previous(record):
     return segment[-2]
 
 
-def _verify_segment_metadata(
-    stage,
-    label,
-    dev_label,
-    expected_frame,
-    *,
-    require_last_frame=False,
-    expect_previous=None,
-    check_previous_present=False,
-):
-    """Cross-check picked frame against SHA-256-verified summary.json and index.csv before committing or deleting."""
-    sum_path = os.path.join(stage, "summary.json")
-    try:
-        with open(sum_path, encoding="utf-8") as sf:
-            sum_doc = json.load(sf)
-    except (OSError, ValueError) as exc:
-        raise CaptureRunError(f"{label}: failed to parse summary.json: {exc}") from exc
-    if not isinstance(sum_doc, dict):
-        raise CaptureRunError(f"{label}: summary.json must be a JSON object")
-    if sum_doc.get("err"):
-        raise CaptureRunError(f"{label}: summary.json reports error {sum_doc['err']!r}")
-    if "label" in sum_doc and sum_doc["label"] != dev_label:
-        raise CaptureRunError(f"{label}: summary.json label {sum_doc['label']!r} != expected {dev_label!r}")
-
-    sum_first = sum_doc.get("first_frame")
-    if sum_first is not None:
-        if isinstance(sum_first, bool) or not isinstance(sum_first, int):
-            raise CaptureRunError(f"{label}: summary.json invalid first_frame {sum_first!r}")
-        if expected_frame < sum_first:
-            raise CaptureRunError(f"{label}: picked frame {expected_frame} < summary.json first_frame {sum_first}")
-
-    sum_last = sum_doc.get("last_frame")
-    if sum_last is not None:
-        if isinstance(sum_last, bool) or not isinstance(sum_last, int):
-            raise CaptureRunError(f"{label}: summary.json invalid last_frame {sum_last!r}")
-        if require_last_frame:
-            if sum_last != expected_frame:
-                raise CaptureRunError(
-                    f"{label}: picked frame {expected_frame} != summary.json last_frame {sum_last}"
-                )
-        elif expected_frame > sum_last:
-            raise CaptureRunError(f"{label}: picked frame {expected_frame} > summary.json last_frame {sum_last}")
-    elif require_last_frame:
-        raise CaptureRunError(f"{label}: summary.json missing required last_frame")
-
-    sum_frame = sum_doc.get("frame")
-    if sum_frame is not None:
-        if isinstance(sum_frame, bool) or not isinstance(sum_frame, int):
-            raise CaptureRunError(f"{label}: summary.json invalid frame {sum_frame!r}")
-        if sum_frame != expected_frame:
-            raise CaptureRunError(f"{label}: picked frame {expected_frame} != summary.json frame {sum_frame}")
-
-    idx_path = os.path.join(stage, "index.csv")
-    try:
-        with open(idx_path, encoding="utf-8", newline="") as cf:
-            reader = csv.DictReader(cf)
-            if not reader.fieldnames or "frame" not in reader.fieldnames:
-                raise CaptureRunError(f"{label}: index.csv missing 'frame' column")
-            idx_frames = []
-            for row in reader:
-                raw_f = (row.get("frame") or "").strip()
-                if not raw_f:
-                    continue
-                idx_frames.append(int(raw_f))
-    except CaptureRunError:
-        raise
-    except (OSError, ValueError, TypeError) as exc:
-        raise CaptureRunError(f"{label}: failed to parse index.csv: {exc}") from exc
-    if not idx_frames:
-        raise CaptureRunError(f"{label}: index.csv has no frame rows")
-    if require_last_frame:
-        if idx_frames[-1] != expected_frame or max(idx_frames) != expected_frame:
-            raise CaptureRunError(
-                f"{label}: picked frame {expected_frame} != index.csv last frame {idx_frames[-1]} (max={max(idx_frames)})"
-            )
-    elif expected_frame not in idx_frames:
-        raise CaptureRunError(f"{label}: picked frame {expected_frame} not present in index.csv")
-
-    if check_previous_present:
-        has_prev_in_meta = (
-            (len(idx_frames) >= 2 and idx_frames[-2] == expected_frame - 1)
-            or (sum_first is not None and sum_first <= expected_frame - 1)
-        )
-        if has_prev_in_meta and (expect_previous is None or int(expect_previous) != expected_frame - 1):
-            raise CaptureRunError(
-                f"{label}: segment metadata indicates previous frame {expected_frame - 1} exists, "
-                f"but directory listing selected previous={expect_previous!r}"
-            )
-
-
 def segment_frame(names):
     """一段收尾后的文件名 → (收的帧号, 它的重画清单名, 它的 raw, 这一段的各帧); 没出文件返回 None。
     批量每段一帧时清单是 replay.json。--segment-frames N 时这一段是 N 帧的连拍, 清单是 f<帧>.replay.json, 只收最后一帧:
@@ -1853,7 +1802,7 @@ def run_batch(a, dev, out, base, step, rec, *, run=None):
     except Exception as e:
         bat["temps_before"] = f"err: {e}"
     def game_pid():
-        return dev.shell(f"pidof {a.pkg}").strip()
+        return _dev_shell(dev, f"pidof {a.pkg}", ok=(0, 1)).strip()
 
     bat["pid_start"] = game_pid()
     bat["missed"] = []
@@ -1967,10 +1916,10 @@ def run_batch(a, dev, out, base, step, rec, *, run=None):
             ls_err = None
             confirm_fails = 0
             while time.monotonic() - triggered < max(60, a.batch_gap + 50):
-                polled_raw = dev.su(f"ls {seg} 2>/dev/null").split()
+                polled_raw = _dev_su(dev, f"ls {seg} 2>/dev/null", check=False).split()
                 if ("summary.json" in polled_raw and any(n.endswith("replay.json") for n in polled_raw)) or "refused.json" in polled_raw:
                     try:
-                        confirmed = Answered(dev).su(f"ls {shlex.quote(seg)}").split()
+                        confirmed = list_device_dir(lambda c: _dev_su(dev, c, check=False, timeout=60), seg)
                     except Exception as exc:
                         confirm_fails += 1
                         ls_err = f"{type(exc).__name__}: {exc}"
@@ -1997,7 +1946,7 @@ def run_batch(a, dev, out, base, step, rec, *, run=None):
                         diag[fn] = json.loads(b.decode("utf-8", "replace"))
                     except Exception:
                         diag[fn] = b.decode("utf-8", "replace")[:300]
-            probe_ok, ls = probe_device_segment_files(lambda c: dev.su(c, timeout=60), seg)
+            probe_ok, ls = probe_device_segment_files(lambda c: _dev_su(dev, c, check=False, timeout=60), seg)
             if run is not None:
                 if ls_err is None and probe_ok and not has_device_capture_files(ls) and not has_device_capture_files(names):
                     run.defer_unwritten_device_segment(label, "missed segment; awaiting post-stop confirmation")
@@ -2021,7 +1970,7 @@ def run_batch(a, dev, out, base, step, rec, *, run=None):
         if not pid or pid != bat["pid_start"] or pid != rec["session_pid"]:
             step(f"{label}: 游戏进程发生变化")
             break
-        captured.append((label, dev_label, frame, manifest))
+        captured.append((label, dev_label, frame, manifest, list(names)))
         step(f"{label}: 帧 {frame}, {len(rf)} 个读回文件, 段已收尾 ({ready_s}s)")
         if tone_check:
             same = tone_check_identical(dev, seg, rf)
@@ -2040,7 +1989,7 @@ def run_batch(a, dev, out, base, step, rec, *, run=None):
         sdir_out = os.path.join(out, "replay")
         os.makedirs(sdir_out, exist_ok=True)
     seg_dir_by_label = {}
-    for label, dev_label, frame, manifest in captured:
+    for label, dev_label, frame, manifest, seg_names in captured:
         if run is not None and run.has_frame(int(frame)):
             run.fail_device_segment(label, f"duplicate frame {frame}")
             raise CaptureRunError(f"duplicate frame {frame} in capture run {run.run_id}")
@@ -2067,14 +2016,15 @@ def run_batch(a, dev, out, base, step, rec, *, run=None):
                 rep_frame = int(rep_doc["frame"])
                 if rep_frame != int(frame):
                     raise CaptureRunError(f"{label}: replay.json frame {rep_frame} != expected {int(frame)}")
-                _verify_segment_metadata(
+                verify_segment_metadata(
                     stage,
                     label,
-                    dev_label,
                     rep_frame,
+                    dev_label=dev_label,
                     require_last_frame=bool(a.segment_pairs or a.segment_frames > 1 or manifest != "replay.json"),
                     expect_previous=previous,
                     check_previous_present=bool(a.segment_pairs and "tone_check" not in record),
+                    dir_names=seg_names,
                 )
                 if run is not None and run.has_frame(rep_frame):
                     raise CaptureRunError(f"duplicate frame {rep_frame} in capture run {run.run_id}")
@@ -2458,10 +2408,10 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
         step(f"真人游玩 {a.play_seconds} 秒，每 {a.interval:g} 秒采一次，电池超过 {a.max_battery_c:g} °C 暂停。"
              "结束或取消时会关闭游戏并恢复设备。请等到日志显示「现在可以操作」再开始玩。")
 
-    m = re.search(r"versionName=(\S+)", dev.shell(f"dumpsys package {a.pkg} | grep versionName"))
+    m = re.search(r"versionName=(\S+)", _dev_shell(dev, f"dumpsys package {a.pkg} | grep versionName", ok=(0, 1)))
     rec["game_version"] = m.group(1) if m else None
     rec["before"] = {"wm_size": dev.shell("wm size").strip(), "debug.vulkan.layers": dev.prop("debug.vulkan.layers"),
-                     "knobs": dev.shell("getprop | grep '^\\[debug.knobs' | grep -v ': \\[\\]'").strip(),
+                     "knobs": _dev_shell(dev, "getprop | grep '^\\[debug.knobs' | grep -v ': \\[\\]'", ok=(0, 1)).strip(),
                      "wakefulness": (re.search(r"mWakefulness=(\w+)", dev.shell("dumpsys power")) or [None, None])[1]}
     if rec["before"]["debug.vulkan.layers"] or rec["before"]["knobs"] or "Override" in rec["before"]["wm_size"]:
         step(f"手机上已有层/knobs/wm size 覆盖, 不动: {rec['before']}")
@@ -2469,7 +2419,7 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
         return 1
     fan_path = "/sys/kernel/fan/fan_enable"
     if a.fan:
-        rec["before"]["fan"] = dev.su(f"cat {fan_path} 2>/dev/null").strip()
+        rec["before"]["fan"] = _dev_su(dev, f"cat {fan_path} 2>/dev/null", check=False).strip()
         if a.human_play and rec["before"]["fan"] not in ("0", "1"):
             step("无法读取风扇原状态，结束真人作业")
             _finish_run(ok=False)
@@ -2490,7 +2440,7 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
             raise CaptureRunError(
                 f"framedump_dir ({props.get('debug.knobs.framedump_dir')!r}) does not match run device_base ({base!r})"
             )
-        if dev.su(f"test ! -e {shlex.quote(base)} && echo absent").strip() != "absent":
+        if _dev_su(dev, f"test ! -e {shlex.quote(base)} && echo absent", ok=(0, 1)).strip() != "absent":
             raise RuntimeError(f"设备端采集目录已存在，拒绝复用: {base}")
         created_base = True
         dev.shell("input keyevent KEYCODE_WAKEUP; am kill-all")
@@ -2518,12 +2468,12 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
             raise RuntimeError(f"session not ready (phase={phase}, exit={proc.poll()})")
         if a.fan:
             dev.su(f"echo 1 > {fan_path}")
-            step(f"风扇: {rec['before'].get('fan')} -> {dev.su(f'cat {fan_path} 2>/dev/null').strip()}")
+            step(f"风扇: {rec['before'].get('fan')} -> {_dev_su(dev, f'cat {fan_path} 2>/dev/null', check=False).strip()}")
         if a.sessions > 0:   # 单帧/会话 × N: 自己做每次冷启动+进世界
             result = run_sessions(a, dev, out, base, step, rec, run=run)
             raise _BatchDone(result)
         if a.batch > 1 or a.human_play:
-            rec["session_pid"] = dev.shell(f"pidof {a.pkg}").strip()
+            rec["session_pid"] = _dev_shell(dev, f"pidof {a.pkg}", ok=(0, 1)).strip()
         ok, secs, taps = gi_enter.enter_world(a.serial, a.pkg, cold=False, timeout=a.enter_timeout, log=step,
                                               relaunch=0 if a.batch > 1 or a.human_play else 2, cancelled=cancelled,
                                               fail_png=os.path.join(out, "enter_fail.png"),
@@ -2592,7 +2542,7 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
         beauty_inject = a.beauty and not a.probe
         done, names = False, ""
         for _ in range(a.n // 20 + 180):
-            names = dev.su(f"ls {seg} 2>/dev/null")
+            names = _dev_su(dev, f"ls {seg} 2>/dev/null", check=False)
             # beauty 注入: 读回文件 (f*_replay_*_a*) 一旦出现即算完成 (layer 的 replay.json 写入有时滞后)
             if beauty_inject and "_replay_" in names:
                 done = True
@@ -2607,7 +2557,7 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
         time.sleep(2)
         if mover:
             mover.__exit__()
-        probe_ok, allf = probe_device_segment_files(lambda c: dev.su(c, timeout=120), seg)
+        probe_ok, allf = probe_device_segment_files(lambda c: _dev_su(dev, c, check=False, timeout=120), seg)
         if not probe_ok:
             run.fail_device_segment(label, "cannot confirm device segment contents (ls probe failed)")
             raise RuntimeError(f"{label}: failed to list device segment {seg}")
@@ -2672,6 +2622,16 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
                 dev_sha = want_sha
             listed_raws = _verify_staged_replay_files(sdir_out, rep_doc, label, expected_sha256=dev_sha)
             sum_p = os.path.join(sdir_out, "summary.json")
+            if os.path.isfile(sum_p):
+                verify_segment_metadata(
+                    sdir_out,
+                    label,
+                    int(rep_doc["frame"]),
+                    dev_label=dev_label,
+                    require_last_frame=False,
+                    require_index=os.path.isfile(os.path.join(sdir_out, "index.csv")),
+                    expected_files=listed_raws,
+                )
             file_digests = run.record_frame(
                 int(rep_doc["frame"]),
                 segment=label,
@@ -2788,7 +2748,7 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
             run_cleanup("force_stop", lambda: dev.shell(f"am force-stop {a.pkg}"))
             writer_stopped = session_stopped and not cleanup_errors
         run.reconcile_deferred_unwritten_segments(
-            lambda c: dev.su(c, timeout=60),
+            lambda c: _dev_su(dev, c, check=False, timeout=60),
             writer_stopped=writer_stopped,
         )
         burst_finished = None

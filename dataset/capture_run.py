@@ -106,6 +106,165 @@ UNWRITTEN_ONLY_DEVICE_FILES = frozenset({"refused.json", "session.json"})
 _SEG_ABSENT_TOKEN = "__CAPTURE_SEG_ABSENT__"
 _SEG_OK_TOKEN = "__CAPTURE_SEG_OK__"
 _PROC_STOPPED_TOKEN = "__CAPTURE_PROC_STOPPED__"
+_CMD_DONE_MARK = "__hgamey_done__"
+
+
+def checked_device_cmd(run_fn, cmd, *, ok=(0,)):
+    """Execute a device shell/su command and verify both transport success and remote exit code via sentinel.
+
+    Always raises CaptureRunError if the transport fails, the trailing completion sentinel is missing
+    (e.g. adb disconnect or truncated stdout), or the remote exit code is not in ``ok``.
+    """
+    wrapped = f"{cmd}; echo {_CMD_DONE_MARK}$?"
+    try:
+        out = run_fn(wrapped)
+    except Exception as exc:
+        raise CaptureRunError(f"device command failed: {cmd} ({type(exc).__name__}: {exc})") from exc
+    head, sep, code = (out or "").replace("\r", "").rstrip().rpartition(_CMD_DONE_MARK)
+    if not sep or not code.isdigit():
+        raise CaptureRunError(f"device command did not return completion sentinel: {cmd}")
+    rc = int(code)
+    if rc not in ok:
+        raise CaptureRunError(f"device command exited with code {rc}: {cmd}")
+    return head
+
+
+def list_device_dir(run_root_fn, device_dir):
+    """Return the verified full file listing of a device directory, raising CaptureRunError on any ls failure."""
+    out = checked_device_cmd(run_root_fn, f"ls {shlex.quote(str(device_dir))}")
+    return [tok for tok in out.split() if tok]
+
+
+def verify_segment_metadata(
+    stage_dir,
+    label,
+    expected_frame,
+    *,
+    dev_label=None,
+    require_last_frame=False,
+    require_index=True,
+    expect_previous=None,
+    check_previous_present=False,
+    dir_names=None,
+    expected_files=None,
+):
+    """Cross-check a pulled segment's frame and files against SHA-256-verified summary.json and index.csv."""
+    root = Path(stage_dir)
+    sum_path = root / "summary.json"
+    try:
+        with sum_path.open(encoding="utf-8") as sf:
+            sum_doc = json.load(sf)
+    except (OSError, ValueError) as exc:
+        raise CaptureRunError(f"{label}: failed to parse summary.json: {exc}") from exc
+    if not isinstance(sum_doc, dict):
+        raise CaptureRunError(f"{label}: summary.json must be a JSON object")
+    if sum_doc.get("err"):
+        raise CaptureRunError(f"{label}: summary.json reports error {sum_doc['err']!r}")
+    if dev_label is not None and "label" in sum_doc and sum_doc["label"] != dev_label:
+        raise CaptureRunError(f"{label}: summary.json label {sum_doc['label']!r} != expected {dev_label!r}")
+
+    sum_first = sum_doc.get("first_frame")
+    if sum_first is not None:
+        if isinstance(sum_first, bool) or not isinstance(sum_first, int):
+            raise CaptureRunError(f"{label}: summary.json invalid first_frame {sum_first!r}")
+        if expected_frame < sum_first:
+            raise CaptureRunError(f"{label}: picked frame {expected_frame} < summary.json first_frame {sum_first}")
+
+    sum_last = sum_doc.get("last_frame")
+    if sum_last is not None:
+        if isinstance(sum_last, bool) or not isinstance(sum_last, int):
+            raise CaptureRunError(f"{label}: summary.json invalid last_frame {sum_last!r}")
+        if require_last_frame:
+            if sum_last != expected_frame:
+                raise CaptureRunError(
+                    f"{label}: picked frame {expected_frame} != summary.json last_frame {sum_last}"
+                )
+        elif expected_frame > sum_last:
+            raise CaptureRunError(f"{label}: picked frame {expected_frame} > summary.json last_frame {sum_last}")
+    elif require_last_frame:
+        raise CaptureRunError(f"{label}: summary.json missing required last_frame")
+
+    sum_frame = sum_doc.get("frame")
+    if sum_frame is not None:
+        if isinstance(sum_frame, bool) or not isinstance(sum_frame, int):
+            raise CaptureRunError(f"{label}: summary.json invalid frame {sum_frame!r}")
+        if sum_frame != expected_frame:
+            raise CaptureRunError(f"{label}: picked frame {expected_frame} != summary.json frame {sum_frame}")
+
+    idx_frames = []
+    idx_path = root / "index.csv"
+    if require_index or idx_path.exists():
+        try:
+            with idx_path.open(encoding="utf-8", newline="") as cf:
+                reader = csv.DictReader(cf)
+                if not reader.fieldnames or "frame" not in reader.fieldnames:
+                    raise CaptureRunError(f"{label}: index.csv missing 'frame' column")
+                for row in reader:
+                    raw_f = (row.get("frame") or "").strip()
+                    if not raw_f:
+                        continue
+                    idx_frames.append(int(raw_f))
+        except CaptureRunError:
+            raise
+        except (OSError, ValueError, TypeError) as exc:
+            raise CaptureRunError(f"{label}: failed to parse index.csv: {exc}") from exc
+        if not idx_frames:
+            raise CaptureRunError(f"{label}: index.csv has no frame rows")
+        if require_last_frame:
+            if idx_frames[-1] != expected_frame or max(idx_frames) != expected_frame:
+                raise CaptureRunError(
+                    f"{label}: picked frame {expected_frame} != index.csv last frame {idx_frames[-1]} (max={max(idx_frames)})"
+                )
+        elif expected_frame not in idx_frames:
+            raise CaptureRunError(f"{label}: picked frame {expected_frame} not present in index.csv")
+
+    if check_previous_present:
+        prev_expected = expected_frame - 1
+        idx_has_prev = len(idx_frames) >= 2 and idx_frames[-2] == prev_expected
+        dir_set = set(dir_names) if dir_names is not None else None
+        if dir_set is not None:
+            prev_prefix = f"f{prev_expected:010d}"
+            dir_has_prev_json = f"{prev_prefix}.replay.json" in dir_set
+            dir_has_prev_raw = any(n.startswith(f"{prev_prefix}_replay_") and n.endswith(".raw") for n in dir_set)
+        else:
+            dir_has_prev_json = dir_has_prev_raw = None
+        if idx_has_prev:
+            if sum_first is not None and sum_first > prev_expected:
+                raise CaptureRunError(
+                    f"{label}: verified index.csv includes previous frame {prev_expected}, "
+                    f"but summary.json first_frame={sum_first}"
+                )
+            if expect_previous is None or int(expect_previous) != prev_expected:
+                raise CaptureRunError(
+                    f"{label}: verified index.csv indicates previous frame {prev_expected} exists, "
+                    f"but directory listing selected previous={expect_previous!r}"
+                )
+            if dir_set is not None and not (dir_has_prev_json and dir_has_prev_raw):
+                raise CaptureRunError(
+                    f"{label}: verified index.csv indicates previous frame {prev_expected} exists, "
+                    f"but device directory is missing its replay JSON or raw files"
+                )
+        else:
+            if expect_previous is not None:
+                raise CaptureRunError(
+                    f"{label}: directory listing selected previous frame {expect_previous!r}, "
+                    f"but verified index.csv has no adjacent previous frame {prev_expected} (tail={idx_frames[-4:]})"
+                )
+            if dir_set is not None and (dir_has_prev_json or dir_has_prev_raw):
+                raise CaptureRunError(
+                    f"{label}: device directory contains files for frame {prev_expected}, "
+                    f"but verified index.csv has no adjacent previous frame {prev_expected} (tail={idx_frames[-4:]})"
+                )
+
+    if expected_files is not None:
+        missing = []
+        for name in expected_files:
+            p = root / name
+            if p.is_symlink() or not p.is_file():
+                missing.append(name)
+        if missing:
+            raise CaptureRunError(f"{label}: missing expected files in stage: {missing[:8]}")
+    return sum_doc, idx_frames
 
 
 def has_device_capture_files(names):

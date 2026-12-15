@@ -24,6 +24,7 @@ from capture_run import (
     CaptureRun,
     CaptureRunError,
     device_sha256_files,
+    list_device_dir,
     sha256_file as _capture_sha256,
     verify_pulled_files,
 )
@@ -653,6 +654,7 @@ def capture(args, out):
                 while time.monotonic() < seg_deadline:
                     files = root(f"ls {shlex.quote(seg_dir)} 2>/dev/null || true").split()
                     if "replay.json" in files and "replay_summary.json" in files:
+                        files = list_device_dir(lambda c: root(c, timeout=60), seg_dir)
                         break
                     if shell("pidof " + PACKAGE) != pid:
                         raise RuntimeError(f"game exited during {segment}")

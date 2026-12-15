@@ -279,7 +279,7 @@ class Dev:
         with open(self.log, "a") as f:
             f.write(s + "\n")
 
-    def run(self, argv, timeout=600, check=False):
+    def run(self, argv, timeout=600, check=True, ok=(0,)):
         self.note("$ " + " ".join(shlex.quote(a) for a in argv))
         if self.dry:
             return ""
@@ -287,7 +287,7 @@ class Dev:
         out = (r.stdout or "") + (r.stderr or "")
         with open(self.log, "a") as f:
             f.write(out[-4000:] + "\n")
-        if check and r.returncode != 0:
+        if check and r.returncode not in ok:
             raise RuntimeError(f"命令失败 rc={r.returncode}: {' '.join(argv)}\n{out[-2000:]}")
         return out
 
@@ -432,8 +432,8 @@ class Session:
     def game_up(self):
         if self.a.dry_run:
             return True
-        pid = self.dev.adb("shell", f"pidof {PKG}").strip()
-        fg = self.dev.adb("shell", "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'")
+        pid = self.dev.adb("shell", f"pidof {PKG}", ok=(0, 1)).strip()
+        fg = self.dev.adb("shell", "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'", ok=(0, 1))
         return bool(pid) and PKG in fg
 
     def battery_gate(self, lo, hi):

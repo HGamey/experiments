@@ -48,8 +48,8 @@ RD = "/data/local/tmp/rd"
 W, H = 2688, 1216   # 横屏输入坐标 (红魔); 别的手机用 --screen
 
 
-def adb(serial, *args, timeout=600, **kw):
-    return subprocess.run(["adb", "-s", serial, *args], timeout=timeout, pass_fds=lock_fds(), **kw)
+def adb(serial, *args, timeout=600, check=True, **kw):
+    return subprocess.run(["adb", "-s", serial, *args], timeout=timeout, check=check, pass_fds=lock_fds(), **kw)
 
 
 def pull_tar(serial, remote_dir, local_dir):
@@ -109,11 +109,11 @@ def main():
 
     for f in (a.rdtool, a.rdlib):
         rec.setdefault("inputs", {})[os.path.basename(f)] = hashlib.sha256(open(f, "rb").read()).hexdigest()
-    m = re.search(r"versionName=(\S+)", dev.shell(f"dumpsys package {a.pkg} | grep versionName"))
+    m = re.search(r"versionName=(\S+)", dev.shell(f"dumpsys package {a.pkg} | grep versionName", ok=(0, 1)))
     rec["game_version"] = m.group(1) if m else None
-    rec["device"] = {"model": dev.prop("ro.product.model"), "gpu": dev.su("cat /sys/class/kgsl/kgsl-3d0/gpu_model 2>/dev/null").strip()}
+    rec["device"] = {"model": dev.prop("ro.product.model"), "gpu": dev.su("cat /sys/class/kgsl/kgsl-3d0/gpu_model 2>/dev/null", check=False).strip()}
     pre = dev.prop("debug.vulkan.layers")
-    knobs = dev.shell("getprop | grep '^\\[debug.knobs' | grep -v ': \\[\\]'").strip()
+    knobs = dev.shell("getprop | grep '^\\[debug.knobs' | grep -v ': \\[\\]'", ok=(0, 1)).strip()
     rec["before"] = {"debug.vulkan.layers": pre, "knobs": knobs, "wakefulness": (re.search(r"mWakefulness=(\w+)", dev.shell("dumpsys power")) or [None, None])[1]}
     if pre or knobs:
         step(f"手机上已有别的层或 knobs 属性, 不动: layers=[{pre}] knobs=[{knobs}]")
@@ -136,9 +136,9 @@ def main():
         okw, secs, taps = gi_enter.enter_world(a.serial, a.pkg, cold=True, timeout=a.enter_timeout, log=step,
                                                fail_png=os.path.join(out, "shot_enter_fail.png"))
         rec["enter"] = {"ok": okw, "seconds": secs, "taps": taps}
-        pid = dev.shell(f"pidof {a.pkg}").strip().split()
+        pid = dev.shell(f"pidof {a.pkg}", ok=(0, 1)).strip().split()
         pid = pid[0] if pid else ""
-        maps = dev.su(f"grep -c {LAYER} /proc/{pid}/maps").strip() if pid else "0"
+        maps = dev.su(f"grep -c {LAYER} /proc/{pid}/maps", ok=(0, 1)).strip() if pid else "0"
         dev.su("setprop debug.vulkan.layers ''")   # 层已经在游戏进程里, 关掉全局属性免得别的应用也加载
         rec.update(game_pid=pid, layer_maps=maps)
         shot("shot_enter.png")
@@ -211,10 +211,10 @@ def main():
     dev.shell("input keyevent KEYCODE_HOME")   # 清掉游戏空间、弹窗等残留界面
     if rec["before"]["wakefulness"] != "Awake":
         dev.shell("input keyevent KEYCODE_SLEEP")
-    left = dev.su(f"ls {libdir} | grep -c {LAYER}").strip()
+    left = dev.su(f"ls {libdir} | grep -c {LAYER}", ok=(0, 1)).strip()
     rec["restore"] = {"focus": gi_enter.focus(a.serial)[-160:], "layer_in_libdir": left, "debug.vulkan.layers": dev.prop("debug.vulkan.layers"),
-                      "game_running": bool(dev.shell(f"pidof {a.pkg}").strip()),
-                      "rd_dir_left": dev.su(f"ls {RD} 2>/dev/null").split()}
+                      "game_running": bool(dev.shell(f"pidof {a.pkg}", ok=(0, 1)).strip()),
+                      "rd_dir_left": dev.su(f"ls {RD} 2>/dev/null", check=False).split()}
     rec["restore"]["ok"] = left in ("0", "") and rec["restore"]["debug.vulkan.layers"] == "" and not rec["restore"]["game_running"]
     step("收尾完成")
     print(json.dumps({"captures": [{k: c.get(k) for k in ("frame", "size", "sha256")} for c in rec["captures"]],

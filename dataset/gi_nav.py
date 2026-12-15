@@ -48,8 +48,11 @@ def _lock_fds():
     return tuple(int(fd) for fd in os.environ.get("PF_LOCK_FDS", "").split(",") if fd)
 
 
-def sh(serial, cmd, timeout=60):
+def sh(serial, cmd, timeout=60, check=True, ok=(0,)):
     r = subprocess.run(["adb", "-s", serial, "shell", cmd], capture_output=True, timeout=timeout, pass_fds=_lock_fds())
+    if check and r.returncode not in ok:
+        err = r.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(f"adb shell 失败 ({r.returncode}): {cmd}\n{err}")
     return r.stdout.decode("utf-8", "replace").replace("\r", "")
 
 
@@ -991,7 +994,7 @@ def story(a):
         sh(s, f"am force-stop {a.pkg}")
         sh(s, "wm size reset")
         sh(s, "input keyevent KEYCODE_HOME")
-        rec["restore"] = {"wm_size": sh(s, "wm size").strip(), "game_running": bool(sh(s, f"pidof {a.pkg}").strip())}
+        rec["restore"] = {"wm_size": sh(s, "wm size").strip(), "game_running": bool(sh(s, f"pidof {a.pkg}", ok=(0, 1)).strip())}
         step(f"收尾: {rec['restore']}")
 
 
@@ -1038,7 +1041,7 @@ def idle(a):
         sh(s, f"am force-stop {a.pkg}")
         sh(s, "wm size reset")
         sh(s, "input keyevent KEYCODE_HOME")
-        rec["restore"] = {"wm_size": sh(s, "wm size").strip(), "game_running": bool(sh(s, f"pidof {a.pkg}").strip())}
+        rec["restore"] = {"wm_size": sh(s, "wm size").strip(), "game_running": bool(sh(s, f"pidof {a.pkg}", ok=(0, 1)).strip())}
         step(f"收尾: {rec['restore']}")
 
 
@@ -1148,7 +1151,7 @@ def selftest(a):
         sh(s, "wm size reset")
         sh(s, "input keyevent KEYCODE_HOME")
         rec["restore"] = {"wm_size": sh(s, "wm size").strip(), "pointer_location": sh(s, "settings get system pointer_location").strip(),
-                          "game_running": bool(sh(s, f"pidof {a.pkg}").strip())}
+                          "game_running": bool(sh(s, f"pidof {a.pkg}", ok=(0, 1)).strip())}
         step(f"收尾: {rec['restore']}")
 
 
@@ -1206,7 +1209,7 @@ def trial(a):
         sh(s, f"am force-stop {a.pkg}")
         sh(s, "wm size reset")
         sh(s, "input keyevent KEYCODE_HOME")
-        rec["restore"] = {"wm_size": sh(s, "wm size").strip(), "game_running": bool(sh(s, f"pidof {a.pkg}").strip())}
+        rec["restore"] = {"wm_size": sh(s, "wm size").strip(), "game_running": bool(sh(s, f"pidof {a.pkg}", ok=(0, 1)).strip())}
         step(f"收尾: {rec['restore']}")
 
 
@@ -1293,7 +1296,7 @@ def probe_return(a):
         sh(s, f"am force-stop {a.pkg}")
         sh(s, "wm size reset")
         sh(s, "input keyevent KEYCODE_HOME")
-        rec["restore"] = {"wm_size": sh(s, "wm size").strip(), "game_running": bool(sh(s, f"pidof {a.pkg}").strip())}
+        rec["restore"] = {"wm_size": sh(s, "wm size").strip(), "game_running": bool(sh(s, f"pidof {a.pkg}", ok=(0, 1)).strip())}
         step(f"收尾: {rec['restore']}")
 
 

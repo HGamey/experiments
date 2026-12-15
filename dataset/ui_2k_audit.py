@@ -136,7 +136,7 @@ def parse_display_surface_info(dev, pkg):
     """只读读取当前 wm size/density、DisplayInfo 逻辑尺寸与 SurfaceFlinger 目标图层缓冲尺寸。"""
     wm_size = dev.shell("wm size").strip()
     wm_density = dev.shell("wm density").strip()
-    disp = dev.shell("dumpsys display | grep -m1 'mBaseDisplayInfo='").strip()
+    disp = dev.shell("dumpsys display | grep -m1 'mBaseDisplayInfo='", ok=(0, 1)).strip()
     sf = dev.shell(f"dumpsys SurfaceFlinger | grep -A 12 -F 'SurfaceView[{pkg}' | head -n 40").strip()
     return {
         "wm_size": wm_size,
@@ -209,7 +209,7 @@ def run_arm(dev, serial, pkg, arm_dir, wm_size, wm_density, log):
         for _ in range(90):
             time.sleep(1)
             for c in fa_cands:
-                if dev.su(f"ls {shlex.quote(c)} 2>/dev/null").strip():
+                if dev.su(f"ls {shlex.quote(c)} 2>/dev/null", check=False).strip():
                     b = subprocess.run(
                         ["adb", "-s", serial, "exec-out", f"su -c {shlex.quote('cat ' + c)}"],
                         capture_output=True, timeout=300, pass_fds=lock_fds(),
@@ -305,14 +305,14 @@ def main():
         print(msg, flush=True)
         save_report()
 
-    m = re.search(r"versionName=(\S+)", dev.shell(f"dumpsys package {shlex.quote(a.pkg)} | grep versionName"))
+    m = re.search(r"versionName=(\S+)", dev.shell(f"dumpsys package {shlex.quote(a.pkg)} | grep versionName", ok=(0, 1)))
     rec["game_version"] = m.group(1) if m else None
     rec["device_model"] = dev.prop("ro.product.model")
     rec["before"] = {
         "wm_size": dev.shell("wm size").strip(),
         "wm_density": dev.shell("wm density").strip(),
         "debug.vulkan.layers": dev.prop("debug.vulkan.layers"),
-        "knobs": dev.shell("getprop | grep '^\\[debug.knobs' | grep -v ': \\[\\]'").strip(),
+        "knobs": dev.shell("getprop | grep '^\\[debug.knobs' | grep -v ': \\[\\]'", ok=(0, 1)).strip(),
         "wakefulness": (re.search(r"mWakefulness=(\w+)", dev.shell("dumpsys power")) or [None, None])[1],
     }
     if (
@@ -359,7 +359,7 @@ def main():
             "layer_removed": layer_ok,
             "layer_info": info,
             "knobs_left": re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M),
-            "game_running": bool(dev.shell(f"pidof {shlex.quote(a.pkg)}").strip()),
+            "game_running": bool(dev.shell(f"pidof {shlex.quote(a.pkg)}", ok=(0, 1)).strip()),
         }
         rec["restore"]["ok"] = bool(
             layer_ok

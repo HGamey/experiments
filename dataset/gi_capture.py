@@ -122,7 +122,7 @@ def trigger(dev, base, lab, frames):
     dev.shell(f"setprop debug.knobs.framedump_go {lab}")
     done = False
     for _ in range(frames // 20 + 180):
-        names = dev.su(f"ls {seg}/summary.json {seg}/refused.json 2>/dev/null")
+        names = dev.su(f"ls {seg}/summary.json {seg}/refused.json 2>/dev/null", check=False)
         if "summary.json" in names or "refused.json" in names:
             done = "summary.json" in names
             break
@@ -214,11 +214,11 @@ def main():
         print(msg, flush=True)
         json.dump(rec, open(os.path.join(out, "report.json"), "w"), ensure_ascii=False, indent=1)
 
-    m = re.search(r"versionName=(\S+)", dev.shell(f"dumpsys package {a.pkg} | grep versionName"))
+    m = re.search(r"versionName=(\S+)", dev.shell(f"dumpsys package {a.pkg} | grep versionName", ok=(0, 1)))
     rec["game_version"] = m.group(1) if m else None
     rec["device"] = {"model": dev.prop("ro.product.model"), "brand": dev.prop("ro.product.brand"), "android": dev.prop("ro.build.version.release")}
     rec["before"] = {"wm_size": dev.shell("wm size").strip(), "debug.vulkan.layers": dev.prop("debug.vulkan.layers"),
-                     "knobs": dev.shell("getprop | grep '^\\[debug.knobs' | grep -v ': \\[\\]'").strip(),
+                     "knobs": dev.shell("getprop | grep '^\\[debug.knobs' | grep -v ': \\[\\]'", ok=(0, 1)).strip(),
                      "wakefulness": (re.search(r"mWakefulness=(\w+)", dev.shell("dumpsys power")) or [None, None])[1]}
     if rec["before"]["debug.vulkan.layers"] or rec["before"]["knobs"] or "Override" in rec["before"]["wm_size"]:
         step(f"手机上已有层/knobs/wm size 覆盖, 不动: {rec['before']}")
@@ -226,9 +226,9 @@ def main():
     base = f"/data/data/{a.pkg}/files/i3dump"
     FAN = "/sys/kernel/fan/fan_enable"
     if a.fan:   # 红魔散热风扇: 采集期间打开, 收尾恢复原值 (降温, 减少 1080p 后几段的写盘丢帧)
-        rec["before"]["fan"] = dev.su(f"cat {FAN} 2>/dev/null").strip()
+        rec["before"]["fan"] = dev.su(f"cat {FAN} 2>/dev/null", check=False).strip()
         dev.su(f"echo 1 > {FAN}")
-        step(f"风扇: {rec['before']['fan']} -> {dev.su(f'cat {FAN} 2>/dev/null').strip()}")
+        step(f"风扇: {rec['before']['fan']} -> {dev.su(f'cat {FAN} 2>/dev/null', check=False).strip()}")
     try:
         seen = {}
         for n, tier in enumerate(a.tiers.split(",")):
@@ -351,9 +351,9 @@ def main():
     layer_ok, info = ab.layer_absent(dev, a.pkg)
     rec["restore"] = {"focus": gi_enter.focus(a.serial)[-160:], "wm_size": dev.shell("wm size").strip(), "layer_removed": layer_ok,
                       "layer_info": info, "knobs_left": re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M),
-                      "output_dir_left": dev.su(f"ls {base} 2>/dev/null").strip(), "game_running": bool(dev.shell(f"pidof {a.pkg}").strip())}
+                      "output_dir_left": dev.su(f"ls {base} 2>/dev/null", check=False).strip(), "game_running": bool(dev.shell(f"pidof {a.pkg}", ok=(0, 1)).strip())}
     if a.fan:
-        rec["restore"]["fan"] = dev.su(f"cat {FAN} 2>/dev/null").strip()
+        rec["restore"]["fan"] = dev.su(f"cat {FAN} 2>/dev/null", check=False).strip()
     rec["restore"]["ok"] = bool(layer_ok and not rec["restore"]["knobs_left"] and not rec["restore"]["output_dir_left"]
                                 and "Override" not in rec["restore"]["wm_size"] and not rec["restore"]["game_running"])
     step("收尾完成")
