@@ -122,6 +122,10 @@ class TestCameraPoseQc(unittest.TestCase):
             Path(work, "seg", "report.json").write_text(json.dumps({
                 "heights": "4", "props": {"debug.knobs.framedump_beauty_read": "depth,mv"},
                 "batch": {"staged": True, "frames": [{**r, "committed": r["label"] != "b2"} for r in records]}}))
+            stray = segmented / "b0"   # a frame no record lists, left in a committed segment: not checked
+            (stray / "b0_w1_replay.json").write_text(json.dumps({**meta(77), "files": []}) + "\n")
+            for tag in ("g_a3", "v_a0"):
+                (stray / f"f0000000077_replay_{tag}_8x4.raw").write_bytes(bytes(8 * 4 * 4))
             pairs = lambda res: [(p["frame_prev"], p["frame_curr"]) for p in res["pairs"]]
             seg, fl = qc.run_raw_dir(segmented, None, None), qc.run_raw_dir(flat, None, None)
             self.assertEqual((pairs(seg), seg["n_frames"]), ([(40, 41), (50, 51)], 4))

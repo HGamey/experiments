@@ -101,6 +101,9 @@ class UiMatteTests(unittest.TestCase):
                 for raw in (segmented / label).glob("*.raw"):
                     flat.mkdir(parents=True, exist_ok=True)
                     (flat / raw.name).write_bytes(raw.read_bytes())
+            for role, image in files.items():   # readbacks of a frame no record lists, left in a committed segment
+                (segmented / "b0" / f"f0000000077_replay_{role}_a0_8x6.raw").write_bytes(image.tobytes())
+            (segmented / "b0" / "b0_w1_replay.json").write_text(json.dumps({"frame": 77, "files": []}) + "\n")
             rows = run(segmented)
             self.assertEqual([(r["frame"], r["tier"]) for r in rows["tiers"]], [(41, "8x6"), (51, "8x6")])
             self.assertEqual(rows, run(flat))

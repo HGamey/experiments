@@ -110,7 +110,8 @@ def committed_frames(replay_dir):
     这一份。按实际路径 (解开符号链接) 找所属那一轮的报告: replay_dir 是 <轮>/replay (各段) 或 <轮>/replay/<段> (只这一段,
     没提交就是空)。全批帧号不能重复; 每个已提交段读 <轮>/replay/<段>/<段>_replay.json, 有前一帧时 <段>_prev_replay.json,
     帧号要等于报告记的, 列的读回要是报告的档位和通道, 每个读回的字节数和 sha256 要等于报告里采集时和设备核对过的
-    (tone-check 诊断段不进数据集, 采集途中就能删它的 raw, 不核读回)。不对抛 ValueError。
+    (files / previous_files 里要有它; tone-check 诊断段不进数据集, 采集途中就能删它的 raw, 不核读回)。不对抛 ValueError。
+    读回目录的工具只用这里的清单和清单列的读回, 不再扫目录。
     返回 (<轮>/replay, [{"path": 清单, "manifest": 清单内容, "previous": 是不是前一帧, "sha256": {读回路径: 摘要}}]);
     平铺的采集 (上一级、上两级都没有分段的报告) 返回 None。"""
     path = os.path.realpath(replay_dir)
@@ -157,14 +158,8 @@ def committed_frames(replay_dir):
                     raw_path = os.path.join(directory, raw)
                     size = os.path.getsize(raw_path) if os.path.isfile(raw_path) else None
                     sums[raw_path] = sha256_file(raw_path) if size is not None else None
-                    if size != int(match.group(4)) * int(match.group(5)) * 4 or (
-                            evidence is not None and evidence.get(raw) != {"bytes": size, "sha256": sums[raw_path]}):
+                    if size != int(match.group(4)) * int(match.group(5)) * 4 or (evidence or {}).get(raw) != {
+                            "bytes": size, "sha256": sums[raw_path]}:   # 报告里没记它 (files / previous_files 缺) 也不收
                         raise ValueError(f"{raw_path}: raw size or capture digest mismatch")
             items.append({"path": manifest_path, "manifest": manifest, "previous": previous, "sha256": sums})
     return root, items
-
-
-def replay_dirs(replay_dir):
-    """一次采集要读的读回目录: 分段暂存的批量是已提交的段目录 (committed_frames 核过的), 平铺的采集是 replay_dir 本身。"""
-    staged = committed_frames(replay_dir)
-    return [replay_dir] if staged is None else sorted({os.path.dirname(item["path"]) for item in staged[1]})

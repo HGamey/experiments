@@ -391,6 +391,20 @@ class ReleaseTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, why):
                     self.capture_quietly(replay.parent.parent)
                 undo()
+            # the report without the capture digests of a committed segment's readbacks (files / previous_files left out):
+            # nothing to say a flipped one is not what the phone had, so it is not taken either
+            good = bytes([flipped[0] ^ 1]) + flipped[1:]
+            for key, name, data in (("files", "f0000000041_replay_t_a0_32x16.raw", flipped),
+                                    ("previous_files", "f0000000040_replay_", good)):
+                raw.write_bytes(data)
+                save(replay.parent / "report.json", {**report, "batch": {**report["batch"], "frames": [
+                    {k: v for k, v in report["batch"]["frames"][0].items() if k != key}, *report["batch"]["frames"][1:]]}})
+                with self.assertRaisesRegex(ValueError, f"{name}.*raw size or capture digest mismatch"):
+                    qc(replay)
+                with self.assertRaisesRegex(ValueError, f"{name}.*raw size or capture digest mismatch"):
+                    self.capture_quietly(replay.parent.parent)
+            raw.write_bytes(good)
+            save(replay.parent / "report.json", report)
             qc(replay)
         for f in report["batch"]["frames"]:
             f.pop("committed", None)

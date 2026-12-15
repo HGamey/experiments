@@ -17,6 +17,7 @@ Convention (exported by gray layer in `replay.json` and propagated by `release_m
     and compare predicted static motion `(u - u_prev, v - v_prev)` against captured MV[t] (`v_a0`).
 """
 import argparse
+import fnmatch
 import glob
 import json
 import math
@@ -30,7 +31,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from beauty_batch import decode_depth  # noqa: E402
-from capture_checks import replay_dirs  # noqa: E402
+from capture_checks import committed_frames  # noqa: E402
 from gi_mv_check import mv_pixels  # noqa: E402
 
 
@@ -307,9 +308,10 @@ def save_diagnostic_panel(out_png: Path, mv_curr: np.ndarray, mv_pred: np.ndarra
     img.save(out_png)
 
 
-def _find_tier_raw(directory: Path, frame: int, tag: str, height: int | None) -> tuple[Path | None, int, int]:
+def _find_tier_raw(directory: Path, frame: int, tag: str, height: int | None, names=None) -> tuple[Path | None, int, int]:
+    """names: 只在这些文件里找 (分段批量清单列的读回); None 时扫目录。"""
     pat = f"f{frame:010d}_replay_{tag}_*x*.raw"
-    cands = sorted(directory.glob(pat))
+    cands = sorted(directory.glob(pat)) if names is None else sorted(directory / n for n in names if fnmatch.fnmatch(n, pat))
     best = None
     for p in cands:
         m = re.search(r"_(\d+)x(\d+)\.raw$", p.name)
@@ -324,20 +326,24 @@ def _find_tier_raw(directory: Path, frame: int, tag: str, height: int | None) ->
 
 
 def run_raw_dir(directory: Path, height: int | None, out_dir: Path | None) -> dict:
-    # gi_replay 批量每段在 replay/<段>/ 里, 只读报告记了 committed 的段 (和发布一样); 每帧的 raw 在它清单所在的目录
-    rjsons = sorted(p for d in replay_dirs(directory) for p in Path(d).glob("*replay.json"))
-    if not rjsons:
+    # gi_replay 批量每段在 replay/<段>/ 里: 只用已提交段的清单和清单列的读回 (committed_frames, 和发布同一份核对);
+    # 平铺的采集扫目录。每帧的 raw 在它清单所在的目录
+    staged = committed_frames(directory)
+    if staged is None:
+        frames = []
+        for rp in sorted(directory.glob("*replay.json")):
+            with open(rp, encoding="utf-8") as f:
+                frames.append((rp, json.loads(f.readline())))
+    else:
+        frames = [(Path(item["path"]), item["manifest"]) for item in staged[1]]
+    if not frames:
         raise FileNotFoundError(f"No *replay.json found in {directory}")
-    frames = []
-    for rp in rjsons:
-        with open(rp, encoding="utf-8") as f:
-            mj = json.loads(f.readline())
-        frames.append((rp, mj))
     frames.sort(key=lambda x: x[1]["frame"])
+    names = (lambda mj: None) if staged is None else (lambda mj: mj["files"])
 
     pose_checks = []
     for rp, mj in frames:
-        _, w, h = _find_tier_raw(rp.parent, mj["frame"], "g_a3", height)
+        _, w, h = _find_tier_raw(rp.parent, mj["frame"], "g_a3", height, names(mj))
         chk = check_pose_algebra(mj, w or None, h or None)
         chk["frame"] = mj["frame"]
         pose_checks.append(chk)
@@ -351,8 +357,8 @@ def run_raw_dir(directory: Path, height: int | None, out_dir: Path | None) -> di
             continue
         if "camera_view" not in m_curr or "camera_view" not in m_prev:
             continue
-        dp, w, h = _find_tier_raw(rp_curr.parent, m_curr["frame"], "g_a3", height)
-        mp, mw, mh = _find_tier_raw(rp_curr.parent, m_curr["frame"], "v_a0", height)
+        dp, w, h = _find_tier_raw(rp_curr.parent, m_curr["frame"], "g_a3", height, names(m_curr))
+        mp, mw, mh = _find_tier_raw(rp_curr.parent, m_curr["frame"], "v_a0", height, names(m_curr))
         if not dp or not mp or (w, h) != (mw, mh):
             continue
         depth = decode_depth(dp.read_bytes(), w, h)
