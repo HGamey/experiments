@@ -351,17 +351,28 @@ def _verify_staged_replay_files(stage, rep_doc, label):
 
 
 def _commit_staged_files(stage, dest):
-    """Move all files from an isolated staging directory into dest, refusing to overwrite any existing file."""
+    """Move all files from an isolated staging directory into dest, refusing to overwrite any existing file.
+
+    If moving any file fails partway, all files already moved in this call are unlinked so retries are not blocked.
+    """
     names = sorted(os.listdir(stage))
     for name in names:
         dst = os.path.join(dest, name)
         if os.path.exists(dst) or os.path.islink(dst):
             raise CaptureRunError(f"refusing to overwrite existing file {dst}")
     committed = []
-    for name in names:
-        dst = os.path.join(dest, name)
-        os.replace(os.path.join(stage, name), dst)
-        committed.append(dst)
+    try:
+        for name in names:
+            dst = os.path.join(dest, name)
+            os.replace(os.path.join(stage, name), dst)
+            committed.append(dst)
+    except BaseException:
+        for dst in reversed(committed):
+            try:
+                os.unlink(dst)
+            except OSError:
+                pass
+        raise
     return committed
 
 

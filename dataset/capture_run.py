@@ -11,6 +11,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import tempfile
 import time
 from pathlib import Path
@@ -711,8 +712,14 @@ class CaptureRun:
         self._new_files.clear()
         for seg_dir in reversed(self._new_dirs):
             try:
-                if seg_dir.is_dir() and not any(seg_dir.iterdir()):
-                    seg_dir.rmdir()
+                seg_resolved = seg_dir.resolve()
+                if not seg_resolved.is_relative_to(self.run_dir) or seg_resolved == self.run_dir:
+                    continue
+                seg_rel = seg_resolved.relative_to(self.run_dir).as_posix()
+                if any(r == seg_rel or r.startswith(seg_rel + "/") for r in self._prior_files):
+                    continue
+                if seg_resolved.is_dir():
+                    shutil.rmtree(seg_resolved, ignore_errors=True)
             except OSError:
                 pass
         self._new_dirs.clear()

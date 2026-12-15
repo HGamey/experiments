@@ -1088,8 +1088,35 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             self.assertEqual((run1_dir / "report.json").read_bytes(), rep1_before)
             stray_f62.unlink(missing_ok=True)
 
-            # Round-3 Finding #1: after failed [60, 40] resume, NO manual cleanup of b2_* / f60_* is needed!
-            # Immediate retry with [60, 61] directly succeeds and preserves all 4 frames [40, 41, 60, 61].
+            # Round-4 Finding #2 (GI partial move I/O failure): if os.replace fails on the 2nd file
+            # inside _commit_staged_files, the 1st file (b2_index.csv) must be rolled back so retry succeeds.
+            real_replace = os.replace
+            move_calls = [0]
+            def _flaky_replace(src, dst):
+                if Path(dst).parent == (run1_dir / "replay"):
+                    move_calls[0] += 1
+                    if move_calls[0] == 2:
+                        raise OSError("simulated I/O error on 2nd staged file")
+                return real_replace(src, dst)
+            with mock.patch.object(gi_replay.os, "replace", side_effect=_flaky_replace):
+                rc_io, _, _, _ = self._run_gi_capture_via_main(
+                    job_dir, fake_so,
+                    heights=[16],
+                    frames_spec=[
+                        (60, [16], ("t_a0", "l_a0", "g_a3", "g_a1")),
+                        (61, [16], ("t_a0", "l_a0", "g_a3", "g_a1")),
+                    ],
+                    ui=False,
+                    extra_args=("--scene", "原神场景A", "--resume", run1_id),
+                )
+            self.assertEqual(rc_io, 1)
+            self.assertGreaterEqual(move_calls[0], 2)
+            self.assertFalse((run1_dir / "replay" / "b2_index.csv").exists())
+            self.assertEqual((run1_dir / capture_run.MANIFEST_FILE).read_bytes(), man1_before)
+            self.assertEqual((run1_dir / "report.json").read_bytes(), rep1_before)
+
+            # Round-3 Finding #1 & Round-4 Finding #2: after failed [60, 40] resume and mid-commit I/O error,
+            # NO manual cleanup of b2_* / f60_* is needed! Immediate retry with [60, 61] directly succeeds.
             rc_ok, _, _, _ = self._run_gi_capture_via_main(
                 job_dir, fake_so,
                 heights=[16],
@@ -1349,20 +1376,41 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             gles_so_a.write_bytes(b"\x7fELF" + b"\x11" * 32)
             gles_so_b = root / "libGLES_B.so"
             gles_so_b.write_bytes(b"\x7fELF" + b"\x22" * 32)
-            with mock.patch.dict(os.environ, {"PF_GLES_LAYER_SO": str(gles_so_a)}, clear=False):
+            gles_so_h = root / "libGLES_H.so"
+            gles_so_h.write_bytes(b"\x7fELF" + b"\x33" * 32)
+            sha_a = hashlib.sha256(gles_so_a.read_bytes()).hexdigest()
+
+            # Round-4 Finding #1: when PF_GRAY_LAYER_SO (job-pinned) and PF_GLES_LAYER_SO (host) are both set,
+            # PF_GRAY_LAYER_SO takes precedence (matching phonefarm::graylayer::gles_layer_so_path_with).
+            env_a = {"PF_GRAY_LAYER_API": "gles", "PF_GRAY_LAYER_SO": str(gles_so_a), "PF_GLES_LAYER_SO": str(gles_so_h)}
+            env_b = {"PF_GRAY_LAYER_API": "gles", "PF_GRAY_LAYER_SO": str(gles_so_b), "PF_GLES_LAYER_SO": str(gles_so_h)}
+            with mock.patch.dict(os.environ, env_a, clear=False):
                 self.assertEqual(_run_roco_session(900), 0)
             run_dir = next(p for p in job_dir.iterdir() if p.is_dir() and (p / capture_run.OWNERSHIP_FILE).is_file())
-            run_id = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))["run_id"]
-            # Swapping managed PF_GLES_LAYER_SO or unsetting it must refuse --resume
-            with mock.patch.dict(os.environ, {"PF_GLES_LAYER_SO": str(gles_so_b)}, clear=False):
+            rep_900 = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep_900["so_sha256"], sha_a)
+            run_id = rep_900["run_id"]
+            # Swapping only job-pinned PF_GRAY_LAYER_SO (A -> B) while keeping PF_GLES_LAYER_SO=H must refuse --resume
+            with mock.patch.dict(os.environ, env_b, clear=False):
                 self.assertEqual(_run_roco_session(902, extra_args=("--resume", run_id)), 1)
-            with mock.patch.dict(os.environ, {"PF_GLES_LAYER_SO": ""}, clear=False):
+            # Unsetting both env vars (unconfirmable digest) must also refuse --resume
+            with mock.patch.dict(os.environ, {"PF_GRAY_LAYER_SO": "", "PF_GLES_LAYER_SO": ""}, clear=False):
                 self.assertEqual(_run_roco_session(903, extra_args=("--resume", run_id)), 1)
-            with mock.patch.dict(os.environ, {"PF_GLES_LAYER_SO": str(gles_so_a)}, clear=False):
+            # Resuming with same job-pinned A succeeds for frame 901
+            with mock.patch.dict(os.environ, env_a, clear=False):
                 self.assertEqual(_run_roco_session(901, extra_args=("--resume", run_id)), 0)
             self.assertEqual(len(set(ctrl_dirs_used)), 2, ctrl_dirs_used)
+
+            # Round-4 Finding #2 (Roco non-empty seg_3 rollback on duplicate frame):
+            # Resume with duplicate frame 901 writes raw/json into newly created seg_3 before record_frame rejects.
+            # Rollback must remove non-empty seg_3 so immediate retry with valid frame 902 succeeds!
+            with mock.patch.dict(os.environ, env_a, clear=False):
+                self.assertEqual(_run_roco_session(901, extra_args=("--resume", run_id)), 1)
+            self.assertFalse((run_dir / "seg_3").exists())
+            with mock.patch.dict(os.environ, env_a, clear=False):
+                self.assertEqual(_run_roco_session(902, extra_args=("--resume", run_id)), 0)
             verified = capture_run.load_verified_run(run_dir, report=json.loads((run_dir / "report.json").read_text(encoding="utf-8")))
-            self.assertEqual([f["frame"] for f in verified["frames"]], [900, 901])
+            self.assertEqual([f["frame"] for f in verified["frames"]], [900, 901, 902])
 
     def test_metadata_enforcement_multi_run_ambiguity_and_relative_paths(self):
         with tempfile.TemporaryDirectory() as td:

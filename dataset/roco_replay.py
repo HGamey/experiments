@@ -276,10 +276,13 @@ def validate_segment(segment, local, heights, compare_source, acquired_files=Non
 
 def _capture_metadata(args):
     heights = (720,) if args.compare_source else args.heights
+    # Match phonefarm::graylayer::gles_layer_so_path_with precedence:
+    # explicit --so > job-pinned PF_GRAY_LAYER_SO > host-level PF_GLES_LAYER_SO.
     so_path = (
-        getattr(args, "so", None)
-        or os.environ.get("PF_GLES_LAYER_SO")
-        or (os.environ.get("PF_GRAY_LAYER_SO") if os.environ.get("PF_GRAY_LAYER_API") == "gles" else None)
+        (getattr(args, "so", None) or "").strip()
+        or (os.environ.get("PF_GRAY_LAYER_SO") or "").strip()
+        or (os.environ.get("PF_GLES_LAYER_SO") or "").strip()
+        or None
     )
     so_sha256 = _capture_sha256(Path(so_path))[1] if so_path and Path(so_path).is_file() else None
     return {
