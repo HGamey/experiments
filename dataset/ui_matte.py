@@ -95,7 +95,8 @@ def summarize(rows):
     frac = lambda n, d: n / d if d else None   # 不取整: 大分母下存在的像素也不会变成 0 或 1 (原始计数见 counts)
     # 层记下了 A 怎么测的档 (replay.json 的 ui_matte; white_clipped = 白底三个通道均达到 255; fitted = 按 ui 拟合的)
     recorded = [r for r in rows if "from_ui" in r]
-    measured = {k: sum(r[k] for r in recorded) for k in ("translucent", "white_clipped", "from_ui", "fitted")}
+    measured = {k: sum(r[k] for r in recorded) for k in ("translucent", "white_clipped", "from_ui")}
+    measured["fitted"] = sum(r.get("fitted", 0) for r in recorded)   # #84 起发布的清单里没有: 那时的层不拟合, 就是 0
     return {
         "counts": {**total, "translucent_max_diff": max((r["translucent_max_diff"] for r in rows), default=0),   # 判断用整数
                    **({"recorded_translucent": measured["translucent"], "white_clipped": measured["white_clipped"],

@@ -835,6 +835,30 @@ class CompactReleaseTests(unittest.TestCase):
         self.assertIn("本版有界面层的 1 帧（1 档）", notes[0])
         self.assertEqual(doc["limitations"][0], "synthetic")
 
+    def test_a_version_published_before_fitted_was_recorded_takes_new_frames(self):
+        # a version published with #84: its frames' qc carries what the layer recorded then, without fitted (that layer
+        # never fitted); frames added now carry it. The old counts stay, the new frame's fitted is added
+        from release_manifest import UI_LAYER_NOTE
+        from ui_matte import check_tier
+        flat = np.zeros((8, 16, 4), np.uint8)
+        row = {**check_tier(flat, flat, flat), "translucent": 64, "translucent_within": 64}
+        old = self.download(40, ("tonemapped", "ui", "ui_layer"))
+        old["qc"]["ui_layer"] = {"16x8": {**row, "white_clipped": 16, "from_ui": 8}}
+        self.old_version([old])
+        self.download(41, ("tonemapped", "ui", "ui_layer"))
+        meta = read(self.work / "download" / f"{JOB[:8]}-41" / "frame.json")
+        meta["qc"]["ui_layer"] = {"16x8": {**row, "white_clipped": 0, "from_ui": 4, "fitted": 4}}
+        save(self.work / "download" / f"{JOB[:8]}-41" / "frame.json", meta)
+        for frame in (40, 41):
+            self.convert(frame)
+        doc = self.compact(self.root / "frames" / f"{JOB[:8]}-41")
+        counts = doc["ui_layer"]["measured"]["counts"]
+        self.assertEqual((counts["recorded_translucent"], counts["white_clipped"], counts["from_ui"], counts["fitted"]),
+                         (128, 16, 12, 4))
+        (note,) = [x for x in doc["limitations"] if x.startswith(UI_LAYER_NOTE)]
+        self.assertIn("有记录的 128 个半透明像素里，白底三个通道均达到 255 的 16 个（12.500%）", note)
+        self.assertIn("贴回本档成品正好是 ui）的 4 个（3.125%）", note)
+
     def test_a_previous_frame_cannot_be_appended_without_its_frame(self):
         self.old_version([self.download(39)])
         self.download(40)
