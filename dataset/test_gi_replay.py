@@ -76,7 +76,7 @@ class SegmentFrameTests(unittest.TestCase):
                     Path(work, "b0_replay.json" if name == "f0000000041.replay.json" else name).write_bytes(data)
                 attempts = iter(pulls or [])
 
-                def sums(serial, seg, frame):
+                def sums(serial, seg, frame, manifest=None):
                     if frame in sums_fail:
                         raise RuntimeError("设备上 sha256sum 退出码 1")
                     return {n: hashlib.sha256(d).hexdigest() for n, d in device.items() if n.startswith(f"f{frame}")}
@@ -211,18 +211,18 @@ class SegmentFrameTests(unittest.TestCase):
             else:
                 self.assertEqual((entry["path"], "if" in down), (None, True), (down, mv))
                 self.assertTrue(entry["reason"])
-        # each pairs run writes into its own directory, which the other captures (they clear i3dump) never touch
-        a = types.SimpleNamespace(pkg="pkg", segment_pairs=True)
+        # each batch run writes into its own directory, which the other captures (they clear i3dump) never touch
+        a = types.SimpleNamespace(pkg="pkg", batch=4)
         with patch.dict("os.environ", {"PF_JOB_ID": "abc"}):
             self.assertTrue(dump_base(a).startswith("/data/data/pkg/files/i3dump-abc-"))
-        self.assertEqual(dump_base(types.SimpleNamespace(pkg="pkg", segment_pairs=False)), "/data/data/pkg/files/i3dump")
+        self.assertEqual(dump_base(types.SimpleNamespace(pkg="pkg", batch=1)), "/data/data/pkg/files/i3dump")
 
     def test_a_phone_that_stays_down_still_gets_a_full_report_naming_where_the_frames_are(self):
         import json as jsonlib
         import subprocess
         import threading
         import types
-        from gi_replay import finish_device, keep_dir, note_pair_dirs, restore_check
+        from gi_replay import finish_device, keep_dir, note_dump_dirs, restore_check
 
         base = "/data/data/pkg/files/i3dump-job-1"
         half = {f"f0000000041_replay_{k}_a0_32x16.raw" for k in "tvgld"}   # five raws, no summary.json: never verified
@@ -262,7 +262,7 @@ class SegmentFrameTests(unittest.TestCase):
                     rec["steps"].append(msg)
                     Path(out, "report.json").write_text(jsonlib.dumps(rec, ensure_ascii=False))
 
-                note_pair_dirs(rec, base, step)
+                note_dump_dirs(rec, base, step)
                 with patch("gi_replay.time.sleep"):
                     finish_device(a, phone, out, base, rec, step, "/sys/fan")
                     restore_check(a, phone, base, rec, "/sys/fan", threading.Event())
@@ -271,7 +271,7 @@ class SegmentFrameTests(unittest.TestCase):
             self.assertIn("TimeoutExpired", report["cleanup_error"] if "cleanup_error" in report else report["restore"]["error"])
             self.assertEqual((report["restore"]["ok"], "TimeoutExpired" in report["restore"]["error"]), (False, True))
             kept = report["batch"].get("kept_on_device")
-            places = [kept["path"]] if kept and kept["state"] == "已核实" else report["pair_dirs"]
+            places = [kept["path"]] if kept and kept["state"] == "已核实" else report["dump_dirs"]
             self.assertIn(phone.where()[0], places)   # the five raws are at a place the report names
 
     def test_restore_is_ok_only_when_the_phone_answers(self):
@@ -280,7 +280,7 @@ class SegmentFrameTests(unittest.TestCase):
         import subprocess
         import threading
         import types
-        from gi_replay import ab, finish_device, keep_dir, note_pair_dirs, restore_check
+        from gi_replay import ab, finish_device, keep_dir, note_dump_dirs, restore_check
 
         base = "/data/data/pkg/files/i3dump-job-1"
 
@@ -328,7 +328,7 @@ class SegmentFrameTests(unittest.TestCase):
             dev = ab.Dev("SERIAL")
             with patch("gfrc_ab.subprocess.run", side_effect=adb), patch("gi_replay.gi_enter.focus", return_value=""), \
                     patch("gi_replay.time.sleep"):
-                note_pair_dirs(rec, base, step)
+                note_dump_dirs(rec, base, step)
                 finish_device(a, dev, "/tmp", base, rec, step, "/sys/fan")
                 restore_check(a, dev, base, rec, "/sys/fan", threading.Event())
             return rec, state
@@ -340,10 +340,83 @@ class SegmentFrameTests(unittest.TestCase):
             self.assertFalse(rec["restore"]["ok"], fail_at)
             self.assertIn("设备没回话", rec["restore"]["error"])
             kept = rec["batch"].get("kept_on_device")
-            self.assertEqual(kept["path"] if kept else rec["pair_dirs"][0], keep_dir(base) if state["moved"] else base)
+            self.assertEqual(kept["path"] if kept else rec["dump_dirs"][0], keep_dir(base) if state["moved"] else base)
         rec, _ = run("getprop")   # the phone answers, but the property listing failed: not read, so not restored
         self.assertFalse(rec["restore"]["ok"])
         self.assertIn("getprop 退出码 1", rec["restore"]["error"])
+
+    def test_a_partly_listed_segment_is_not_taken(self):
+        import shlex
+        import subprocess
+        from gi_replay import ab, list_segment
+
+        names = ["index.csv", "summary.json", "f0000000040.replay.json", "f0000000040_replay_t_a0_32x16.raw"]
+
+        def adb(listing, code, marker=True):
+            def run(cmd, **kw):
+                argv = shlex.split(cmd)
+                remote = shlex.split(argv[6])[0]
+                mark = remote.rsplit("; echo ", 1)[1].replace("$?", "")
+                return subprocess.CompletedProcess(cmd, code, "\n".join(listing) + "\n" + (f"{mark}{code}\n" if marker else ""), "")
+            return run
+        for listing, code, marker, want in ((names, 0, True, names),   # listed in full
+                                            (names, 1, True, None),    # ls printed part of it, then failed
+                                            (names, 0, False, None)):  # adb gave back part of the output and no end mark
+            with patch("gfrc_ab.subprocess.run", side_effect=adb(listing, code, marker)):
+                self.assertEqual(list_segment(ab.Dev("SERIAL"), "/data/seg/b0"), want)
+
+    def test_the_kept_frame_is_the_segment_last_frame_or_the_segment_stays_on_the_phone(self):
+        import fnmatch
+        import hashlib
+        import json as jsonlib
+        import types
+        from gi_replay import take_segment
+
+        def frame(n, manifest=None):
+            raws = {f"f00000000{n}_replay_{k}_a0_32x16.raw": bytes([n, i]) * 1024 for i, k in enumerate("tvgld")}
+            return {**raws, manifest or f"f00000000{n}.replay.json": jsonlib.dumps({"frame": n, "files": sorted(raws)}).encode() + b"\n"}
+        meta = {"summary.json": b'{"first_frame":40,"last_frame":41}\n',
+                "index.csv": b"seq,frame,t_ns,dt_ns,gap_before,file,write_us\n0,40,1,0,0,a,1\n1,41,2,1,0,b,1\n"}
+
+        def run(device, frame_no, manifest, pairs, segment):
+            removed = []
+            dev = types.SimpleNamespace(su=lambda cmd: removed.append(cmd) or "")
+
+            def pull(serial, seg, members, directory, timeout):
+                for name, data in device.items():
+                    if any(fnmatch.fnmatch(name, m) for m in members.split()):
+                        Path(directory, name).write_bytes(data)
+
+            def sums(serial, seg, f, manifest=None):
+                return {n: hashlib.sha256(d).hexdigest() for n, d in device.items()
+                        if n.startswith(f"f{f}_replay_") or n == (manifest or f"f{f}.replay.json")}
+            with tempfile.TemporaryDirectory() as out:
+                replay = Path(out, "replay")
+                replay.mkdir()
+                record, bat = {"label": "b0", "frame": frame_no, "segment": segment}, {}
+                a = types.SimpleNamespace(serial="SERIAL", segment_pairs=pairs)
+                with patch("gi_replay.pull_tar", side_effect=pull), patch("gi_replay.device_sums", side_effect=sums):
+                    take_segment(a, dev, "/data/seg/b0", "b0", frame_no, manifest, record, str(replay), out, False, bat, lambda _m: None)
+                kept = sorted(p.name for p in replay.iterdir())
+                aside = sorted(p.name for p in Path(out, "broken", "b0").iterdir()) if Path(out, "broken").exists() else []
+            return record, bat, removed, kept, aside
+
+        phone = {**frame(40), **frame(41), **meta}
+        # the listing came back with 40 only: 40 is not the segment's last frame (41 in the summary and the index), so the
+        # segment fails, nothing on the phone is deleted, and what was pulled leaves the replay directory
+        record, bat, removed, kept, aside = run(phone, "0000000040", "f0000000040.replay.json", True, ["0000000040"])
+        self.assertEqual((record.get("broken"), bat.get("broken_frames"), removed, kept), (True, ["b0"], [], []))
+        self.assertIn("末帧是 41", record["previous_error"])
+        self.assertIn("b0_replay.json", aside)
+        # listed in full: 41 is taken with 40 as its previous frame, checked against the phone, then the segment is deleted
+        record, bat, removed, kept, aside = run(phone, "0000000041", "f0000000041.replay.json", True, ["0000000040", "0000000041"])
+        self.assertEqual((record.get("broken"), record["previous"], removed), (None, "0000000040", ["rm -rf /data/seg/b0"]))
+        self.assertEqual(len(record["files"]), 5)
+        self.assertIn("b0_prev_replay.json", kept)
+        # without pairs a one-frame segment (record replay.json) goes through the same check before it is deleted
+        single = {**frame(41, "replay.json"), "summary.json": b'{"last_frame":41}\n', "index.csv": meta["index.csv"]}
+        record, bat, removed, kept, aside = run(single, "0000000041", "replay.json", False, ["0000000041"])
+        self.assertEqual((record.get("broken"), removed, len(record["files"])), (None, ["rm -rf /data/seg/b0"], 5))
 
     def test_segment_previous_is_the_frame_right_before_or_none(self):
         from gi_replay import segment_previous
