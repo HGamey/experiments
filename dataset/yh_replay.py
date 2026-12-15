@@ -98,6 +98,29 @@ def check_raw(path, width, height, depth=False):
     pixels = width * height
     if path.stat().st_size != pixels * 4:
         raise ValueError(f"{path.name}: expected {pixels*4} bytes, got {path.stat().st_size}")
+    try:
+        import numpy as np
+    except ImportError:
+        np = None
+    if np is not None:
+        words = np.fromfile(path, dtype="<u4")
+        if words.size != pixels:
+            raise ValueError(f"{path.name}: expected {pixels} pixels, got {words.size}")
+        if depth:
+            d = words & np.uint32(0xFFFFFF)
+            if int(d.min()) == int(d.max()):
+                raise ValueError(f"{path.name}: constant D24 depth {int(d[0])}")
+        else:
+            if not np.any(words) or int(words.min()) == int(words.max()):
+                raise ValueError(f"{path.name}: constant HDR color")
+            nonfinite = int(np.count_nonzero(
+                ((words & np.uint32(0x7C0)) == np.uint32(0x7C0))
+                | ((words & np.uint32(0x3E0000)) == np.uint32(0x3E0000))
+                | ((words & np.uint32(0xF8000000)) == np.uint32(0xF8000000))
+            ))
+            if nonfinite:
+                raise ValueError(f"{path.name}: {nonfinite} nonfinite B10G11R11 HDR pixels")
+        return
     words = array("I")
     with path.open("rb") as raw:
         words.fromfile(raw, pixels)
@@ -159,22 +182,40 @@ def best_grid_offset(ref, obs, depth=False):
     return min(offsets, key=lambda o: sum(abs(a[p] - b[p + o[1] * stride + o[0]]) for p in interior))
 
 
-def parse_raw_dims(name):
-    # f0000001234_replay_[s_]a0_1184x540.raw
+def parse_raw_meta(name):
+    # f0000001234_replay_[s_]a0_1184x540.raw -> (frame_num, is_source, att_str, width, height)
     stem = name.rsplit(".", 1)[0]
-    wh = stem.rsplit("_", 1)[-1]
-    w, h = wh.split("x", 1)
-    return int(w), int(h)
+    parts = stem.split("_")
+    if len(parts) < 4 or not parts[0].startswith("f") or parts[1] != "replay":
+        raise ValueError(f"unexpected raw filename: {name}")
+    fnum = int(parts[0][1:])
+    idx = 2
+    is_src = False
+    if parts[idx] == "s":
+        is_src = True
+        idx += 1
+    if idx + 1 >= len(parts) or not parts[idx].startswith("a"):
+        raise ValueError(f"unexpected raw filename: {name}")
+    att = parts[idx][1:]
+    w, h = (int(x) for x in parts[idx + 1].split("x", 1))
+    return fnum, is_src, att, w, h
+
+
+def parse_raw_dims(name):
+    _, _, _, w, h = parse_raw_meta(name)
+    return w, h
 
 
 def capture(args, out):
+    if any(out.iterdir()):
+        raise FileExistsError(f"output directory is not empty (refusing to overwrite prior capture): {out}")
     serial = args.serial
 
-    def shell(cmd):
-        return adb(serial, "shell", cmd)
+    def shell(cmd, timeout=90):
+        return adb(serial, "shell", cmd, timeout=timeout)
 
-    def root(cmd):
-        return shell("su -c " + shlex.quote(cmd))
+    def root(cmd, timeout=90):
+        return shell("su -c " + shlex.quote(cmd), timeout=timeout)
 
     label = "yh_replay_" + str(time.time_ns())
     base = f"/data/data/{PACKAGE}/files/{label}"
@@ -233,6 +274,7 @@ def capture(args, out):
 
     proc = None
     created = False
+    preserve_device_files = False
     try:
         root("test ! -e " + shlex.quote(base))
         created = True
@@ -300,7 +342,7 @@ def capture(args, out):
         if args.burst:
             bdir = base + "/burst"
             local = out / "burst"
-            local.mkdir(exist_ok=True)
+            local.mkdir(exist_ok=False)
             stop_move = threading.Event()
             move_err = []
 
@@ -313,22 +355,22 @@ def capture(args, out):
                     while not stop_move.is_set():
                         if args.burst_motion == "pan":
                             a, b = (px0, px1) if k % 2 == 0 else (px1, px0)
-                            shell(f"input swipe {a} {py} {b} {py} 950")
+                            shell(f"input swipe {a} {py} {b} {py} 950", timeout=10)
                         elif args.burst_motion == "walk":
                             if k % 3 == 2:
                                 a, b = (px0, px1) if (k // 3) % 2 == 0 else (px1, px0)
-                                shell(f"input swipe {a} {py} {b} {py} 700")
+                                shell(f"input swipe {a} {py} {b} {py} 700", timeout=10)
                             else:
                                 dx = 0.07 if k % 2 == 0 else -0.07
-                                shell(f"input swipe {jx} {jy} {int(jx + w * dx)} {int(h * 0.57)} 850")
+                                shell(f"input swipe {jx} {jy} {int(jx + w * dx)} {int(h * 0.57)} 850", timeout=10)
                         elif args.burst_motion == "combat":
                             if k % 4 == 0:
-                                shell(f"input tap {int(w * 0.665)} {int(h * 0.78)}")
+                                shell(f"input tap {int(w * 0.665)} {int(h * 0.78)}", timeout=10)
                             elif k % 4 == 2:
                                 a, b = (px0, px1) if (k // 4) % 2 == 0 else (px1, px0)
-                                shell(f"input swipe {a} {py} {b} {py} 650")
+                                shell(f"input swipe {a} {py} {b} {py} 650", timeout=10)
                             else:
-                                shell(f"input tap {int(w * 0.795)} {int(h * 0.77)}")
+                                shell(f"input tap {int(w * 0.795)} {int(h * 0.77)}", timeout=10)
                         k += 1
                         stop_move.wait(0.25)
                 except Exception as exc:
@@ -343,6 +385,8 @@ def capture(args, out):
                 step(f"triggered continuous burst ({args.burst} frames, motion={args.burst_motion})")
                 b_deadline = time.monotonic() + max(120, 4 * args.burst)
                 while time.monotonic() < b_deadline:
+                    if move_err:
+                        raise RuntimeError(f"burst motion failed: {move_err[0]}")
                     if root(f"test -e {shlex.quote(bdir)}/refused.json && echo yes || true") == "yes":
                         raise RuntimeError("burst refused: " + root(f"cat {shlex.quote(bdir)}/refused.json"))
                     if root(f"test -e {shlex.quote(bdir)}/summary.json && echo yes || true") == "yes":
@@ -355,9 +399,11 @@ def capture(args, out):
             finally:
                 stop_move.set()
                 if mover is not None:
-                    mover.join(timeout=5)
+                    mover.join(timeout=15)
+            if mover is not None and mover.is_alive():
+                raise RuntimeError("burst motion thread did not finish before teardown")
             if move_err:
-                report["motion_warnings"] = move_err
+                raise RuntimeError(f"burst motion failed: {move_err[0]}")
 
             summary = json.loads(root(f"cat {shlex.quote(bdir)}/summary.json"))
             report["capture_summary"] = summary
@@ -365,6 +411,7 @@ def capture(args, out):
                 raise RuntimeError(f"incomplete burst: {summary}")
             step(f"GPU burst completed ({summary['first_frame']}..{summary['last_frame']}, written={summary.get('replay_frames_written')})")
 
+            preserve_device_files = True
             all_names = root(f"ls {shlex.quote(bdir)}").split()
             meta_names = [n for n in all_names if n.endswith((".json", ".csv"))]
             pull_files(serial, bdir, local, meta_names, fast=True)
@@ -375,14 +422,18 @@ def capture(args, out):
                 raise RuntimeError("burst index.csv frame numbers have a gap")
             times = [int(r["t_ns"]) for r in rows]
             report["timing"] = interval_stats(times)
+            want_atts = {a.strip() for a in args.atts.split(",") if a.strip()}
+            want_pairs = {(a, h) for a in want_atts for h in heights}
             previous = {}
             raw_bytes = 0
             min_h = min(heights)
             for idx, row in enumerate(rows):
                 fnum = int(row["frame"])
                 ts, dt = int(row["t_ns"]), int(row["dt_ns"])
-                if idx and dt != ts - times[idx - 1]:
-                    raise RuntimeError(f"burst interval mismatch at frame {fnum}")
+                if int(row.get("gap_before", "0")) != 0:
+                    raise RuntimeError(f"burst discontinuity (gap_before != 0) at frame {fnum}")
+                if idx and (dt <= 0 or dt != ts - times[idx - 1]):
+                    raise RuntimeError(f"burst interval mismatch at frame {fnum}: dt={dt}")
                 mpath = local / f"f{fnum:010d}.replay.json"
                 manifest = json.loads(mpath.read_text(encoding="utf-8"))
                 if (
@@ -395,21 +446,30 @@ def capture(args, out):
                 raw_files = [n for n in manifest.get("files", []) if n.endswith(".raw")]
                 if not raw_files:
                     raise RuntimeError(f"frame {fnum}: replay manifest listed no raw files")
+                seen_pairs = set()
+                parsed_meta = {}
+                for name in raw_files:
+                    rfnum, is_src, ratt, rw, rh = parse_raw_meta(name)
+                    if is_src or rfnum != fnum or (ratt, rh) not in want_pairs or (ratt, rh) in seen_pairs:
+                        raise RuntimeError(f"frame {fnum}: unexpected or duplicate raw attachment {name}")
+                    seen_pairs.add((ratt, rh))
+                    parsed_meta[name] = (ratt, rw, rh)
+                if seen_pairs != want_pairs:
+                    missing = sorted(want_pairs - seen_pairs)
+                    raise RuntimeError(f"frame {fnum}: missing expected attachments {missing}")
+
                 pull_files(serial, bdir, local, raw_files, fast=True)
-                # Remove pulled raw files from device incrementally to keep storage footprint bounded.
-                root("rm -f " + " ".join(shlex.quote(f"{bdir}/{n}") for n in raw_files))
                 file_digests = {}
                 grids = {}
                 for name in raw_files:
-                    rw, rh = parse_raw_dims(name)
-                    is_depth = "_a4_" in name
+                    ratt, rw, rh = parsed_meta[name]
+                    is_depth = (ratt == "4")
                     p = local / name
+                    check_raw(p, rw, rh, depth=is_depth)
                     sz = p.stat().st_size
-                    if sz != rw * rh * 4:
-                        raise RuntimeError(f"{name}: expected {rw * rh * 4} bytes, got {sz}")
                     g = preview_grid(p, rw, rh, depth=is_depth)
                     if min(g) == max(g):
-                        raise RuntimeError(f"{name}: constant channel")
+                        raise RuntimeError(f"{name}: constant preview grid")
                     grids[(rh, "depth" if is_depth else "hdr")] = g
                     file_digests[name] = {"bytes": sz, "sha256": sha256_file(p)}
                     raw_bytes += sz
@@ -424,6 +484,8 @@ def capture(args, out):
                     elif (rh, ch) in previous:
                         adjacent[ch] = round(statistics.mean(abs(a - b) for a, b in zip(g, previous[(rh, ch)])), 4)
                 previous = grids
+                # Only remove this frame's source raw files from device AFTER full local verification passed.
+                root("rm -f " + " ".join(shlex.quote(f"{bdir}/{n}") for n in raw_files))
                 report["frames"].append({
                     "frame": fnum,
                     "present_ns": ts,
@@ -444,6 +506,7 @@ def capture(args, out):
                     f"burst writer totals differ from verified raw files: summary={summary}, verified={raw_bytes}"
                 )
             root(f"rm -rf {shlex.quote(bdir)}")
+            preserve_device_files = False
         else:
             for i in range(args.frames):
                 if i > 0:
@@ -598,12 +661,15 @@ def capture(args, out):
             control = Path(ctrl) / "session-control.json"
             report["recovery"] = json.loads(control.read_text())["recovery"] if control.exists() else None
         finally:
-            if created:
+            if created and not preserve_device_files:
                 root("rm -rf " + shlex.quote(base))
+            elif created and preserve_device_files:
+                report["preserved_device_dir"] = base
             apply(originals)
+            base_ok = True if preserve_device_files else (root("test ! -e " + shlex.quote(base) + " && echo absent") == "absent")
             report["restored"] = (
                 all(shell("getprop " + k) == v for k, v in originals.items())
-                and root("test ! -e " + shlex.quote(base) + " && echo absent") == "absent"
+                and base_ok
                 and not shell("pidof " + PACKAGE + " || true")
                 and (report.get("recovery") or {}).get("status") == "reported_complete"
             )
@@ -660,7 +726,7 @@ def main():
         )
 
     out = Path(os.environ["PF_JOB_OUT"]) / "yh_replay"
-    out.mkdir(parents=True, exist_ok=True)
+    out.mkdir(parents=True, exist_ok=False)
 
     def stop(_signum, _frame):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
