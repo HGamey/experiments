@@ -419,15 +419,17 @@ def pull_replay_segment(serial, seg, frame, directory, timeout=1800, present=Fal
     pull_tar(serial, seg, f"f{frame}_replay_*.raw{extra} {manifest} summary.json index.csv", directory, timeout)
 
 
-KEEP_ROOT = "/data/local/tmp/i3dump-kept"   # 核对没过的段移到这里: 不在 i3dump 里, 以后的采集收尾不会删
+KEEP_ROOT = "/data/local/tmp/i3dump-kept"   # 没核对过的段挪到这里: 不在 i3dump 里, 以后的采集收尾不会删
 
 
 def device_sums(serial, seg, frame):
-    """设备上这一段里一帧的读回和清单: {文件名: sha256}。"""
-    cmd = f"cd {shlex.quote(seg)} && sha256sum f{frame}_replay_*.raw f{frame}.replay.json 2>/dev/null"
-    out = subprocess.run(["adb", "-s", serial, "exec-out", f"su -c {shlex.quote(cmd)}"], capture_output=True, text=True,
-                         timeout=600, pass_fds=lock_fds()).stdout
-    return {name.strip(): sha for sha, name in (line.split(None, 1) for line in out.splitlines() if line.strip())}
+    """设备上这一段里一帧的读回和清单: {文件名: sha256}。sha256sum 没全部成功 (退出码不是 0) 时抛 RuntimeError。"""
+    cmd = f"cd {shlex.quote(seg)} && sha256sum f{frame}_replay_*.raw f{frame}.replay.json"
+    done = subprocess.run(["adb", "-s", serial, "exec-out", f"su -c {shlex.quote(cmd)}"], capture_output=True, text=True,
+                          timeout=600, pass_fds=lock_fds())
+    if done.returncode:
+        raise RuntimeError(f"设备上 sha256sum 退出码 {done.returncode}")
+    return {name.strip(): sha for sha, name in (line.split(None, 1) for line in done.stdout.splitlines() if line.strip())}
 
 
 def file_sums(directory, names):
@@ -445,33 +447,51 @@ def file_sums(directory, names):
 
 
 def check_pair_segment(serial, seg, frame, previous, directory, label, tries=3):
-    """--segment-pairs 每段拉回之后: 收的那一帧 (已拉回) 和前一帧 (这里拉, 最多 tries 次) 的读回都和设备上的逐个核对 sha256,
-    每个读回 宽×高×4 字节。返回 (这一段不成对的原因, 收的那一帧坏了, 这一段要留在设备上):
-    收的那一帧和设备上的对不上或长度不对 -> 坏了 (采集算失败), 留在设备上; 前一帧在设备上就不全 (没有清单、读回和这一帧的
-    不一一对应、长度不对) -> 不成对, 留在设备上; 前一帧拉了 tries 次都没和设备上的对上 (传输失败) -> 可选的前一帧丢掉
-    (TEAM.md 合并规则第 3 条的例外), 不成对, 这一段照常删。成对时前一帧的清单存成 <段>_prev_replay.json;
-    不成对时拉回的前一帧文件都删掉。"""
+    """--segment-pairs 每段拉回之后, 和设备上的原件逐个核对 sha256: 收的那一帧 (已拉回, 清单已改名 <段>_replay.json) 的读回
+    就是它清单 files 里的那些、每个 宽×高×4 字节、清单本身也一样; 前一帧 (这里拉, 最多 tries 次) 同样核对。返回 dict:
+    error 这一段不成对的原因; broken 收的那一帧没核对上 (采集算失败); verified 这一段可以从设备上删
+    (收的那一帧核对上了, 前一帧成对、没有、或传输失败 tries 次按 TEAM.md 第 3 条的例外丢掉); files / previous_files 核对过的
+    {读回: {bytes, sha256}} (写进报告, 发布再核一遍)。成对时前一帧的清单存成 <段>_prev_replay.json, 不成对时拉回的前一帧文件都删掉。"""
     expected = lambda name: (lambda w, h: int(w) * int(h) * 4)(*re.search(r"_(\d+)x(\d+)\.raw$", name).groups())
-    raws = lambda sums: {n: s for n, s in sums.items() if n.endswith(".raw")}
-    sized = lambda names: all(os.path.getsize(os.path.join(directory, n)) == expected(n) for n in names)
-    main = raws(device_sums(serial, seg, frame))
-    if not main or file_sums(directory, main) != main or not sized(main):
-        return "收的那一帧拉回的读回和设备上的对不上, 或者长度不对", True, True
+    def listed(path):   # 清单 files 里列的读回
+        with open(path) as f:
+            return set(json.loads(f.readline())["files"])
+    evidence = lambda names: {n: {"bytes": os.path.getsize(os.path.join(directory, n)), "sha256": s}
+                              for n, s in file_sums(directory, names).items()}
+    result = {"error": None, "broken": False, "verified": False}
+    main_json = os.path.join(directory, f"{label}_replay.json")
+    try:
+        device = device_sums(serial, seg, frame)
+        raws = {n: s for n, s in device.items() if n.endswith(".raw")}
+        ok = (set(raws) == listed(main_json) and file_sums(directory, raws) == raws
+              and file_sums(directory, [f"{label}_replay.json"]).get(f"{label}_replay.json") == device.get(f"f{frame}.replay.json")
+              and all(os.path.getsize(os.path.join(directory, n)) == expected(n) for n in raws))
+    except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        ok, raws = False, {}
+        result["error"] = f"收的那一帧没法和设备上的核对: {exc}"
+    if not ok:
+        return {**result, "broken": True, "error": result["error"] or "收的那一帧拉回的和设备上的对不上, 或者长度不对"}
+    result["files"] = evidence(raws)
     if previous is None:
-        return None, False, False
-    prev = device_sums(serial, seg, previous)
-    strip = lambda sums, f: {n[len(f"f{f}_"):] for n in raws(sums)}
-    if f"f{previous}.replay.json" not in prev or strip(prev, previous) != strip(main, frame):
-        return "设备上的前一帧不全 (没有清单或读回和这一帧的对不上)", False, True
+        return {**result, "verified": True}
+    prev_json = f"f{previous}.replay.json"
 
     def clear():
-        for name in prev:
-            if os.path.exists(os.path.join(directory, name)):
+        for name in os.listdir(directory):
+            if name.startswith(f"f{previous}_replay_") or name == prev_json:
                 os.remove(os.path.join(directory, name))
+    strip = lambda names, f: {n[len(f"f{f}_"):] for n in names}
+    try:
+        prev = device_sums(serial, seg, previous)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        return {**result, "error": f"前一帧没法和设备上的核对: {exc}"}
+    prev_raws = {n: s for n, s in prev.items() if n.endswith(".raw")}
+    if prev_json not in prev or strip(prev_raws, previous) != strip(raws, frame):
+        return {**result, "error": "设备上的前一帧不全 (没有清单或读回和这一帧的对不上)"}
     for _ in range(tries):
         clear()
         try:
-            pull_tar(serial, seg, f"f{previous}_replay_*.raw f{previous}.replay.json", directory, 1800)
+            pull_tar(serial, seg, f"f{previous}_replay_*.raw {prev_json}", directory, 1800)
             if file_sums(directory, prev) == prev:
                 break
             error = "拉回的和设备上的 sha256 对不上"
@@ -479,12 +499,32 @@ def check_pair_segment(serial, seg, frame, previous, directory, label, tries=3):
             error = exc
     else:
         clear()
-        return f"前帧 {int(previous)} 缺失：传输失败 {tries} 次，已丢弃（最后一次：{error}）", False, False
-    if not sized(raws(prev)):
+        return {**result, "verified": True, "error": f"前帧 {int(previous)} 缺失：传输失败 {tries} 次，已丢弃（最后一次：{error}）"}
+    if listed(os.path.join(directory, prev_json)) != set(prev_raws) or not all(
+            os.path.getsize(os.path.join(directory, n)) == expected(n) for n in prev_raws):
         clear()
-        return "前一帧的读回长度不对 (设备上的就是这样)", False, True
-    os.rename(os.path.join(directory, f"f{previous}.replay.json"), os.path.join(directory, f"{label}_prev_replay.json"))
-    return None, False, False
+        return {**result, "error": "前一帧的清单和读回对不上, 或者长度不对 (设备上的就是这样)"}
+    result["previous_files"] = evidence(prev_raws)
+    os.rename(os.path.join(directory, prev_json), os.path.join(directory, f"{label}_prev_replay.json"))
+    return {**result, "verified": True}
+
+
+def pair_cleanup(dev, base, bat, step):
+    """--segment-pairs 收尾: 核对过的段已经当场删了, i3dump 里剩下的 (没核对上的、中途出错没轮到的) 都没核对过, 整个挪到
+    本轮独占的 KEEP_ROOT/<作业> (以后的采集不会删), 报告记路径; 没命中的段 (没有数据) 先删掉。挪不走就留在原处 (restore 会记)。"""
+    for label in bat.get("missed", []):
+        dev.su(f"rm -rf {shlex.quote(f'{base}/{label}')}")
+    left = dev.su(f"ls {base} 2>/dev/null").split()
+    if not left:
+        dev.su(f"rm -rf {base}")
+        return
+    kept = f"{KEEP_ROOT}/{os.environ.get('PF_JOB_ID') or time.strftime('%Y%m%d-%H%M%S')}"
+    if dev.su(f"mkdir -p {KEEP_ROOT} && mv {base} {shlex.quote(kept)} && echo moved").strip().endswith("moved"):
+        bat["kept_on_device"] = {"path": kept, "segments": left}
+        step(f"没核对过的段 {left} 留在设备 {kept} (可以重拉)")
+    else:
+        bat["kept_on_device"] = {"path": base, "segments": left}
+        step(f"没核对过的段 {left} 没挪成, 留在 {base}")
 
 
 def pull_tar(serial, seg, members, directory, timeout):
@@ -1338,23 +1378,17 @@ def run_batch(a, dev, out, base, step, rec):
         names = [(manifest, "replay.json"), ("summary.json", "summary.json"), ("index.csv", "index.csv")]
         for name, kept in names:
             os.rename(os.path.join(sdir_out, name), os.path.join(sdir_out, f"{label}_{kept}"))
-        if a.segment_pairs:   # 设备上的原件核对过才删: 收的那一帧和前一帧都和设备上的比 sha256, 没核对上的段移到 KEEP_ROOT
-            error, broken, keep = check_pair_segment(serial, seg, frame, previous, sdir_out, label)
-            if error:
-                record.update(previous=None, previous_error=error)
-                step(f"{label}: 这一段不成对: {error}")
-            if broken:   # 收的那一帧自己坏了: 采集算失败 (发布也收不了它)
+        if a.segment_pairs:   # 设备上的原件核对过才删 (TEAM.md 合并规则第 3 条): 核对过的段当场删, 别的收尾挪走 (pair_cleanup)
+            check = check_pair_segment(serial, seg, frame, previous, sdir_out, label)
+            record.update({k: check[k] for k in ("files", "previous_files") if k in check})
+            if check["error"]:
+                record.update(previous=None, previous_error=check["error"])
+                step(f"{label}: 这一段不成对: {check['error']}")
+            if check["broken"]:   # 收的那一帧没核对上: 采集算失败, 发布不收它
+                record["broken"] = True
                 bat.setdefault("broken_frames", []).append(label)
-            if keep:
-                kept = f"{KEEP_ROOT}/{os.environ.get('PF_JOB_ID') or time.strftime('%Y%m%d-%H%M%S')}-{label}"
-                moved = dev.su(f"mkdir -p {KEEP_ROOT} && mv {shlex.quote(seg)} {shlex.quote(kept)} && echo moved").strip()
-                if moved.endswith("moved"):
-                    record["kept_on_device"] = kept
-                    bat.setdefault("kept_on_device", []).append(kept)
-                    step(f"{label}: 设备上的这一段留在 {kept} (可以重拉)")
-                else:   # 挪不走就整个输出目录都不删
-                    bat["keep_in_place"] = True
-                    step(f"{label}: 这一段没挪成, 收尾不删设备上的输出目录")
+            if check["verified"]:
+                dev.su(f"rm -rf {shlex.quote(seg)}")
     pulled = [f for f in os.listdir(sdir_out) if "_replay_" in f and f.endswith(".raw")]
     bytes_total = sum(os.path.getsize(os.path.join(sdir_out, f)) for f in pulled)
     bat.update({"captured": len(captured), "pulled_raw": len(pulled), "bytes": bytes_total, "replay_dir": sdir_out})
@@ -1548,6 +1582,13 @@ def main():
             step("无法读取风扇原状态，结束真人作业")
             return 1
     base = f"/data/data/{a.pkg}/files/i3dump"
+    if a.segment_pairs and dev.su(f"ls -d {base} 2>/dev/null").strip():   # 上一轮留下的段 (可能没核对过): 先挪走, 挪不走不开工
+        left = f"{KEEP_ROOT}/leftover-{time.strftime('%Y%m%d-%H%M%S')}"
+        if not dev.su(f"mkdir -p {KEEP_ROOT} && mv {base} {shlex.quote(left)} && echo moved").strip().endswith("moved"):
+            step(f"设备上有上一轮留下的 {base}, 挪不走, 不开工")
+            return 1
+        rec["leftover_kept"] = left
+        step(f"设备上有上一轮留下的 {base}, 挪到 {left}")
     proc, sdir = None, os.path.join(out, "session")
     if cancelled.is_set():
         return 130
@@ -1787,7 +1828,9 @@ def main():
             except Exception as e:
                 rec["burst"]["pull_error"] = f"{type(e).__name__}: {e}"
                 step(f"连拍拉回失败: {rec['burst']['pull_error']}")
-        if not (rec.get("batch") or {}).get("keep_in_place"):
+        if a.segment_pairs and rec.get("batch"):
+            pair_cleanup(dev, base, rec["batch"], step)
+        else:
             dev.su(f"rm -rf {base}")
         active_knobs = re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M)
         if active_knobs:
@@ -1805,7 +1848,7 @@ def main():
                       "layer_removed": layer_ok, "layer_info": info,
                       "knobs_left": re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M),
                       "output_dir_left": dev.su(f"ls -d {base} 2>/dev/null").strip(),
-                      "kept_on_device": (rec.get("batch") or {}).get("kept_on_device", []),
+                      "kept_on_device": (rec.get("batch") or {}).get("kept_on_device"),
                       "game_running": bool(dev.shell(f"pidof {a.pkg}").strip())}
     if a.fan:
         rec["restore"]["fan"] = dev.su(f"cat {fan_path} 2>/dev/null").strip()

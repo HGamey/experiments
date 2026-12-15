@@ -64,17 +64,21 @@ class BatchFrameMeansTests(unittest.TestCase):
 class SegmentFrameTests(unittest.TestCase):
     def test_segment_pairs_are_checked_against_the_device_before_anything_is_deleted(self):
         import hashlib
+        import json as jsonlib
         from gi_replay import check_pair_segment
 
-        def run(device, local, pulls=None):
-            """device: the segment's files on the phone; local: what the kept frame's pull brought back;
-            pulls: one entry per pull of the previous frame (None = transfer interrupted, else {name: bytes} it brings)."""
+        def run(device, local, pulls=None, sums_fail=()):
+            """device: the segment's files on the phone; local: what the kept frame's pull brought back (its record renamed to
+            b0_replay.json); pulls: one entry per pull of the previous frame (None = transfer interrupted, else what it brings);
+            sums_fail: frames whose sha256sum on the phone exits non-zero."""
             with tempfile.TemporaryDirectory() as work:
                 for name, data in local.items():
-                    Path(work, name).write_bytes(data)
+                    Path(work, "b0_replay.json" if name == "f0000000041.replay.json" else name).write_bytes(data)
                 attempts = iter(pulls or [])
 
                 def sums(serial, seg, frame):
+                    if frame in sums_fail:
+                        raise RuntimeError("设备上 sha256sum 退出码 1")
                     return {n: hashlib.sha256(d).hexdigest() for n, d in device.items() if n.startswith(f"f{frame}")}
 
                 def pull(serial, seg, members, directory, timeout):
@@ -87,31 +91,40 @@ class SegmentFrameTests(unittest.TestCase):
                     result = check_pair_segment("SERIAL", "/data/seg/b0", "0000000041", "0000000040", work, "b0")
                 return result, sorted(p.name for p in Path(work).iterdir())
 
-        frame = lambda n, mv=2048: {f"f00000000{n}_replay_t_a0_32x16.raw": bytes([n]) * 2048,
-                                    f"f00000000{n}_replay_v_a0_32x16.raw": bytes([n + 1]) * mv}
-        manifest = {"f0000000040.replay.json": b"{}"}
-        device = {**frame(40), **manifest, **frame(41)}
-        main = sorted(frame(41))
-        # a pull interrupted once comes back on the next try: paired, nothing kept on the phone
-        (error, broken, keep), files = run(device, frame(41), [None, {**frame(40), **manifest}])
-        self.assertEqual((error, broken, keep), (None, False, False))
-        self.assertEqual(files, ["b0_prev_replay.json", *sorted(frame(40)), *main])
+        def frame(n, mv=2048, number=None):
+            raws = {f"f00000000{n}_replay_t_a0_32x16.raw": bytes([n]) * 2048, f"f00000000{n}_replay_v_a0_32x16.raw": bytes([n + 1]) * mv}
+            record = jsonlib.dumps({"frame": number or n, "files": sorted(raws)}).encode() + b"\n"
+            return {**raws, f"f00000000{n}.replay.json": record}
+        prev_files = lambda phone: {n: d for n, d in phone.items() if n.startswith("f0000000040")}
+        device = {**frame(40), **frame(41)}
+        main = sorted(["b0_replay.json", "f0000000041_replay_t_a0_32x16.raw", "f0000000041_replay_v_a0_32x16.raw"])
+        # a pull interrupted once comes back on the next try: paired, verified (the segment may be deleted), digests recorded
+        result, files = run(device, frame(41), [None, prev_files(device)])
+        self.assertEqual((result["error"], result["broken"], result["verified"]), (None, False, True))
+        self.assertEqual(sorted(result["previous_files"]), ["f0000000040_replay_t_a0_32x16.raw", "f0000000040_replay_v_a0_32x16.raw"])
+        self.assertEqual(result["files"]["f0000000041_replay_v_a0_32x16.raw"]["bytes"], 2048)
+        self.assertIn("b0_prev_replay.json", files)
         # interrupted every time, or brought back different bytes: the optional previous frame is dropped, reported as such
-        for pulls in ([None, None, None], [{**frame(40, 12), **manifest}] * 3):
-            (error, broken, keep), files = run(device, frame(41), pulls)
-            self.assertTrue(error.startswith("前帧 40 缺失：传输失败 3 次，已丢弃"), error)
-            self.assertEqual((broken, keep, files), (False, False, main))
-        # the phone's previous frame itself is short or has no record: unpaired, kept
-        for phone in ({**frame(40, 12), **manifest, **frame(41)}, {**frame(40), **frame(41)}):
-            (error, broken, keep), files = run(phone, frame(41), [{n: d for n, d in phone.items() if n.startswith("f0000000040")}])
-            self.assertEqual((broken, keep, files), (False, True, main))
-            self.assertIsNotNone(error)
-        # the kept frame came back different from the phone, or the phone has it short too: broken and kept, checked before
-        # (and whatever happens to) the previous frame's pull, which is not even tried
-        for phone, local in ((device, frame(41, 12)), ({**frame(40), **manifest, **frame(41, 12)}, frame(41, 12))):
-            (error, broken, keep), _ = run(phone, local, [None, None, None])
-            self.assertEqual((broken, keep), (True, True))
-            self.assertIn("收的那一帧", error)
+        for pulls in ([None, None, None], [prev_files({**frame(40, 12)})] * 3):
+            result, files = run(device, frame(41), pulls)
+            self.assertTrue(result["error"].startswith("前帧 40 缺失：传输失败 3 次，已丢弃"), result["error"])
+            self.assertEqual((result["broken"], result["verified"], files), (False, True, main))
+        # the phone's previous frame itself is short or has no record, or cannot be hashed: unpaired and not verified (kept)
+        for phone, fail in (({**frame(40, 12), **frame(41)}, ()),
+                            ({n: d for n, d in device.items() if n != "f0000000040.replay.json"}, ()),
+                            (device, ("0000000040",))):
+            result, files = run(phone, frame(41), [prev_files(phone)], fail)
+            self.assertEqual((result["broken"], result["verified"], files), (False, False, main))
+            self.assertIsNotNone(result["error"])
+        # the kept frame: a raw or its record differs from the phone, the phone has it short too, or sha256sum fails on it:
+        # broken and kept, whatever happens to the previous frame's pull (which is not even tried)
+        for phone, local, fail in ((device, frame(41, 12), ()),
+                                   (device, frame(41, number=42), ()),
+                                   ({**frame(40), **frame(41, 12)}, frame(41, 12), ()),
+                                   (device, frame(41), ("0000000041",))):
+            result, _ = run(phone, local, [None, None, None], fail)
+            self.assertEqual((result["broken"], result["verified"]), (True, False))
+            self.assertIn("收的那一帧", result["error"])
 
     def test_segment_previous_is_the_frame_right_before_or_none(self):
         from gi_replay import segment_previous

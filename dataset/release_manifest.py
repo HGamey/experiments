@@ -246,6 +246,9 @@ def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst
         # 诊断段 (原生档对照, 不进数据集): 不读 raw, 采集途中就能删它们的 raw (12-13 中心磁盘不够一轮多机位)
         return None, {"keep": False, "reasons": ["tone_check diagnostic"], "fence_ok": True, "tone_check": True,
                       "source": source, "job": job, "frame": number}
+    if entry.get("broken"):   # gi_replay --segment-pairs 采集时这一帧拉回的和设备上的没核对上: 不收, 不读 raw
+        return None, {"keep": False, "reasons": ["capture: local copy did not match the device"], "fence_ok": True,
+                      "source": source, "job": job, "frame": number}
     evidence = entry.get("files")
     tiers, paths = inventory(
         root, path, replay, channels, heights, is_beauty, evidence if isinstance(evidence, dict) else None,
@@ -408,7 +411,8 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
             if prev is None or prev["frame"] != int(f["previous"]) or prev["frame"] != main - 1:
                 raise ValueError(f"{base}: {f['label']} should have previous frame {f['previous']} of {main}, "
                                  f"found {prev and prev['frame']}")
-            reported[prev["frame"]] = {"previous_of": main, "segment_first": bool(f.get("previous_is_segment_first"))}
+            reported[prev["frame"]] = {"previous_of": main, "segment_first": bool(f.get("previous_is_segment_first")),
+                                       **({"files": f["previous_files"]} if "previous_files" in f else {})}
     ids = [r["frame"] for r, p in records]
     if not records or len(set(ids)) != len(ids) or (captured and set(ids) != set(reported)):
         raise ValueError(f"{base}: replay records missing, duplicated or inconsistent with report")
