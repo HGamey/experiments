@@ -41,16 +41,15 @@ def adb(serial, *args, binary=False, timeout=90):
 def pull_files(serial, directory, local, names, fast=False):
     if not names:
         return
-    tar_cmd = shlex.join(["tar", "-cf", "-", "-C", directory, *names])
-    command = tar_cmd if fast else (tar_cmd + " | gzip -1")
-    extract_args = ["tar", "-C", str(local), "-xf", "-"] if fast else ["tar", "-C", str(local), "-xzf", "-"]
+    # Always stream through fast gzip -1 so large multi-GB raw bursts transfer ~2.5-3x faster over USB.
+    command = shlex.join(["tar", "-cf", "-", "-C", directory, *names]) + " | gzip -1"
     with subprocess.Popen(
         ["adb", "-s", serial, "exec-out", "su -c " + shlex.quote(command)],
         stdout=subprocess.PIPE,
         pass_fds=replay.lock_fds(),
     ) as source:
         try:
-            subprocess.run(extract_args, stdin=source.stdout, check=True, timeout=240)
+            subprocess.run(["tar", "-C", str(local), "-xzf", "-"], stdin=source.stdout, check=True, timeout=240)
             if source.wait(timeout=15):
                 raise RuntimeError("device archive failed")
         finally:
@@ -275,6 +274,34 @@ def capture(args, out):
     proc = None
     created = False
     preserve_device_files = False
+    diagnostics_collected = False
+
+    def stop_rendering():
+        nonlocal diagnostics_collected
+        if proc is None:
+            return
+        if proc.poll() is None:
+            if not diagnostics_collected:
+                diagnostics_collected = True
+                try:
+                    for p in (
+                        f"/storage/emulated/0/Android/data/{PACKAGE}/files/knobs_layer_out.json",
+                        f"/data/data/{PACKAGE}/knobs_layer_out.json",
+                    ):
+                        marker = root(f"cat {p} 2>/dev/null || true")
+                        if marker:
+                            (out / "last-marker.json").write_text(marker)
+                            break
+                    cur_pid = report.get("pid") or shell("pidof " + PACKAGE + " || true")
+                    if cur_pid and cur_pid.isdigit():
+                        (out / "replay.log").write_text(
+                            adb(serial, "logcat", "-d", "--pid=" + cur_pid, "-s", "refknobs:I", "*:S")[-200000:]
+                        )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    report["diagnostics_error"] = str(exc)
+            proc.send_signal(signal.SIGINT)
+        proc.wait(timeout=125)
+
     try:
         root("test ! -e " + shlex.quote(base))
         created = True
@@ -344,13 +371,15 @@ def capture(args, out):
             local = out / "burst"
             local.mkdir(exist_ok=False)
             stop_move = threading.Event()
+            first_action = threading.Event()
             move_err = []
+            motion_actions = [0]
+            mw = mh = 0
 
             def motion_worker():
                 try:
-                    w, h = landscape_size(serial)
-                    jx, jy = int(w * 0.185), int(h * 0.75)
-                    px0, px1, py = int(w * 0.54), int(w * 0.80), int(h * 0.45)
+                    jx, jy = int(mw * 0.185), int(mh * 0.75)
+                    px0, px1, py = int(mw * 0.54), int(mw * 0.80), int(mh * 0.45)
                     k = 0
                     while not stop_move.is_set():
                         if args.burst_motion == "pan":
@@ -362,25 +391,39 @@ def capture(args, out):
                                 shell(f"input swipe {a} {py} {b} {py} 700", timeout=10)
                             else:
                                 dx = 0.07 if k % 2 == 0 else -0.07
-                                shell(f"input swipe {jx} {jy} {int(jx + w * dx)} {int(h * 0.57)} 850", timeout=10)
+                                shell(f"input swipe {jx} {jy} {int(jx + mw * dx)} {int(mh * 0.57)} 850", timeout=10)
                         elif args.burst_motion == "combat":
                             if k % 4 == 0:
-                                shell(f"input tap {int(w * 0.665)} {int(h * 0.78)}", timeout=10)
+                                shell(f"input tap {int(mw * 0.665)} {int(mh * 0.78)}", timeout=10)
                             elif k % 4 == 2:
                                 a, b = (px0, px1) if (k // 4) % 2 == 0 else (px1, px0)
                                 shell(f"input swipe {a} {py} {b} {py} 650", timeout=10)
                             else:
-                                shell(f"input tap {int(w * 0.795)} {int(h * 0.77)}", timeout=10)
+                                shell(f"input tap {int(mw * 0.795)} {int(mh * 0.77)}", timeout=10)
+                        motion_actions[0] += 1
+                        first_action.set()
                         k += 1
                         stop_move.wait(0.25)
                 except Exception as exc:
                     move_err.append(str(exc))
+                finally:
+                    first_action.set()
 
             mover = None
             if args.burst_motion != "static":
+                mw, mh = landscape_size(serial)
                 mover = threading.Thread(target=motion_worker, daemon=True)
                 mover.start()
             try:
+                if mover is not None:
+                    if not first_action.wait(timeout=15):
+                        raise RuntimeError(f"burst motion '{args.burst_motion}' timed out before first action")
+                    if move_err:
+                        raise RuntimeError(f"burst motion failed: {move_err[0]}")
+                    if motion_actions[0] < 1:
+                        raise RuntimeError(f"burst motion '{args.burst_motion}' executed 0 actions")
+                # Preserve device burst outputs from the moment the trigger can start writing them.
+                preserve_device_files = True
                 shell("setprop debug.knobs.framedump_go burst")
                 step(f"triggered continuous burst ({args.burst} frames, motion={args.burst_motion})")
                 b_deadline = time.monotonic() + max(120, 4 * args.burst)
@@ -404,19 +447,32 @@ def capture(args, out):
                 raise RuntimeError("burst motion thread did not finish before teardown")
             if move_err:
                 raise RuntimeError(f"burst motion failed: {move_err[0]}")
+            if args.burst_motion != "static" and motion_actions[0] < 1:
+                raise RuntimeError(f"burst motion '{args.burst_motion}' executed 0 actions")
+            report["burst_motion"] = args.burst_motion
+            report["burst_motion_actions"] = motion_actions[0]
 
             summary = json.loads(root(f"cat {shlex.quote(bdir)}/summary.json"))
             report["capture_summary"] = summary
             if summary.get("err") or summary["last_frame"] - summary["first_frame"] + 1 != args.burst:
                 raise RuntimeError(f"incomplete burst: {summary}")
             step(f"GPU burst completed ({summary['first_frame']}..{summary['last_frame']}, written={summary.get('replay_frames_written')})")
+            if shell("pidof " + PACKAGE + " || true") != pid:
+                raise RuntimeError("game process changed before burst readback completed")
 
-            preserve_device_files = True
+            # Stop the game and gray-layer session before pulling multi-GB raw files so CPU/USB are idle
+            # and the session timeout cannot interrupt transfer.
+            stop_rendering()
+            step("stopped game before pulling burst raw files")
+
             all_names = root(f"ls {shlex.quote(bdir)}").split()
             meta_names = [n for n in all_names if n.endswith((".json", ".csv"))]
-            pull_files(serial, bdir, local, meta_names, fast=True)
+            pull_files(serial, bdir, local, meta_names)
             with (local / "index.csv").open(encoding="utf-8") as f:
-                rows = sorted(csv.DictReader(f), key=lambda r: int(r["frame"]))
+                reader = csv.DictReader(f)
+                if not reader.fieldnames or "gap_before" not in reader.fieldnames:
+                    raise RuntimeError("burst index.csv missing required 'gap_before' column")
+                rows = sorted(reader, key=lambda r: int(r["frame"]))
             expected_frames = list(range(summary["first_frame"], summary["last_frame"] + 1))
             if [int(r["frame"]) for r in rows] != expected_frames:
                 raise RuntimeError("burst index.csv frame numbers have a gap")
@@ -427,11 +483,13 @@ def capture(args, out):
             previous = {}
             raw_bytes = 0
             min_h = min(heights)
+            pull_t0 = time.monotonic()
             for idx, row in enumerate(rows):
                 fnum = int(row["frame"])
                 ts, dt = int(row["t_ns"]), int(row["dt_ns"])
-                if int(row.get("gap_before", "0")) != 0:
-                    raise RuntimeError(f"burst discontinuity (gap_before != 0) at frame {fnum}")
+                gb_raw = row.get("gap_before")
+                if gb_raw in (None, "") or int(gb_raw) != 0:
+                    raise RuntimeError(f"burst discontinuity (gap_before={gb_raw!r}) at frame {fnum}")
                 if idx and (dt <= 0 or dt != ts - times[idx - 1]):
                     raise RuntimeError(f"burst interval mismatch at frame {fnum}: dt={dt}")
                 mpath = local / f"f{fnum:010d}.replay.json"
@@ -448,17 +506,24 @@ def capture(args, out):
                     raise RuntimeError(f"frame {fnum}: replay manifest listed no raw files")
                 seen_pairs = set()
                 parsed_meta = {}
+                tier_widths = {}
                 for name in raw_files:
                     rfnum, is_src, ratt, rw, rh = parse_raw_meta(name)
                     if is_src or rfnum != fnum or (ratt, rh) not in want_pairs or (ratt, rh) in seen_pairs:
                         raise RuntimeError(f"frame {fnum}: unexpected or duplicate raw attachment {name}")
+                    if rw <= 0 or rh <= 0:
+                        raise RuntimeError(f"frame {fnum}: invalid dimensions {rw}x{rh} in {name}")
+                    prev_w = tier_widths.get(rh)
+                    if prev_w is not None and prev_w != rw:
+                        raise RuntimeError(f"frame {fnum}: mismatched width for height {rh}: {prev_w} vs {rw}")
+                    tier_widths[rh] = rw
                     seen_pairs.add((ratt, rh))
                     parsed_meta[name] = (ratt, rw, rh)
                 if seen_pairs != want_pairs:
                     missing = sorted(want_pairs - seen_pairs)
                     raise RuntimeError(f"frame {fnum}: missing expected attachments {missing}")
 
-                pull_files(serial, bdir, local, raw_files, fast=True)
+                pull_files(serial, bdir, local, raw_files)
                 file_digests = {}
                 grids = {}
                 for name in raw_files:
@@ -495,8 +560,12 @@ def capture(args, out):
                     "cross_tier_normalized_rmse": alignment,
                     "best_grid_offset_xy": offsets,
                 })
-                if (idx + 1) % 25 == 0 or idx + 1 == len(rows):
-                    step(f"verified burst {idx + 1}/{len(rows)} (frame {fnum})")
+                if (idx + 1) % 10 == 0 or idx + 1 == len(rows):
+                    dt_pull = max(0.001, time.monotonic() - pull_t0)
+                    step(
+                        f"verified burst {idx + 1}/{len(rows)} "
+                        f"(frame {fnum}, {raw_bytes / 1e6:.1f} MB, {raw_bytes / 1e6 / dt_pull:.2f} MB/s)"
+                    )
             report["raw_bytes"] = raw_bytes
             if (
                 summary.get("replay_frames_written") != args.burst
@@ -638,26 +707,7 @@ def capture(args, out):
         step(f"ERROR: {exc}")
     finally:
         try:
-            if proc:
-                if proc.poll() is None:
-                    try:
-                        for p in (
-                            f"/storage/emulated/0/Android/data/{PACKAGE}/files/knobs_layer_out.json",
-                            f"/data/data/{PACKAGE}/knobs_layer_out.json",
-                        ):
-                            marker = root(f"cat {p} 2>/dev/null || true")
-                            if marker:
-                                (out / "last-marker.json").write_text(marker)
-                                break
-                        pid = report.get("pid") or shell("pidof " + PACKAGE + " || true")
-                        if pid and pid.isdigit():
-                            (out / "replay.log").write_text(
-                                adb(serial, "logcat", "-d", "--pid=" + pid, "-s", "refknobs:I", "*:S")[-200000:]
-                            )
-                    except (OSError, subprocess.SubprocessError) as exc:
-                        report["diagnostics_error"] = str(exc)
-                    proc.send_signal(signal.SIGINT)
-                proc.wait(timeout=125)
+            stop_rendering()
             control = Path(ctrl) / "session-control.json"
             report["recovery"] = json.loads(control.read_text())["recovery"] if control.exists() else None
         finally:

@@ -239,6 +239,7 @@ class YhReleasePipelineTests(unittest.TestCase):
                 "atts": "0,4",
                 "scene": "新手城连拍",
                 "burst": 3,
+                "restored": True,
                 "frames": frames_report,
             }
             (job_dir / "yh_replay" / "report.json").write_text(json.dumps(report), encoding="utf-8")
@@ -265,19 +266,26 @@ class YhReleasePipelineTests(unittest.TestCase):
         root,
         *,
         out_dir=None,
+        first_frame=500,
         heights=(16, 32),
         atts="0,4",
         burst=2,
         motion="static",
         drop_high_depth=False,
+        mismatch_high_depth_width=0,
         gap_before_second=0,
+        omit_gap_before_col=False,
         corrupt_hdr_nan=False,
         truncate_first_raw=False,
         fail_motion=False,
+        wm_size_delay=0.0,
+        fail_read_summary=False,
+        bad_writer_bytes=0,
     ):
-        """Drive real yh_replay.capture() against a local fake device directory and return (rc, out_dir, dev_burst_dir)."""
+        """Drive real yh_replay.capture() against a local fake device directory and return (rc, out_dir, dev_burst_dir, meta)."""
         import argparse
         import shutil
+        import time as _time
         import unittest.mock as mock
         import yh_replay
 
@@ -285,22 +293,27 @@ class YhReleasePipelineTests(unittest.TestCase):
         dev_root.mkdir(exist_ok=True)
         out = out_dir if out_dir is not None else (root / "abcdef012345" / "yh_replay")
         out.mkdir(parents=True, exist_ok=True)
-        state = {"base": None, "props": {}, "stopped": False}
+        state = {"base": None, "props": {}, "stopped": False, "input_calls": 0, "pulled_while_running": False}
 
         def populate_burst(bdir):
             bdir.mkdir(parents=True, exist_ok=True)
             t0, dt = 1_000_000_000, 200_000_000
-            csv_lines = ["seq,frame,t_ns,dt_ns,gap_before,file,write_us"]
+            if omit_gap_before_col:
+                csv_lines = ["seq,frame,t_ns,dt_ns,file,write_us"]
+            else:
+                csv_lines = ["seq,frame,t_ns,dt_ns,gap_before,file,write_us"]
             total_bytes = 0
             for idx in range(burst):
-                fnum = 500 + idx
+                fnum = first_frame + idx
                 ts = t0 + idx * dt
                 rfiles = []
                 for h in heights:
-                    w = h * 2
                     for att in (a.strip() for a in atts.split(",") if a.strip()):
                         if drop_high_depth and att == "4" and h == max(heights):
                             continue
+                        w = h * 2
+                        if mismatch_high_depth_width and att == "4" and h == max(heights):
+                            w += mismatch_high_depth_width
                         data = bytearray(_make_top_bright_hdr(w, h) if att == "0" else _make_top_near_depth(w, h))
                         if corrupt_hdr_nan and idx == 0 and att == "0" and h == min(heights):
                             # Set R exponent bits (0x7C0) to all 1s -> nonfinite fp11
@@ -320,14 +333,17 @@ class YhReleasePipelineTests(unittest.TestCase):
                 }
                 (bdir / f"f{fnum:010d}.replay.json").write_text(json.dumps(rdoc), encoding="utf-8")
                 gb = gap_before_second if idx == 1 else 0
-                csv_lines.append(f"{idx},{fnum},{ts},{dt},{gb},f{fnum:010d}.replay.json,0")
+                if omit_gap_before_col:
+                    csv_lines.append(f"{idx},{fnum},{ts},{dt},f{fnum:010d}.replay.json,0")
+                else:
+                    csv_lines.append(f"{idx},{fnum},{ts},{dt},{gb},f{fnum:010d}.replay.json,0")
             (bdir / "index.csv").write_text("\n".join(csv_lines) + "\n", encoding="utf-8")
             summary = {
                 "label": "burst",
-                "first_frame": 500,
-                "last_frame": 500 + burst - 1,
+                "first_frame": first_frame,
+                "last_frame": first_frame + burst - 1,
                 "replay_frames_written": burst,
-                "replay_bytes_written": total_bytes,
+                "replay_bytes_written": total_bytes + bad_writer_bytes,
                 "err": "",
             }
             (bdir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
@@ -335,6 +351,8 @@ class YhReleasePipelineTests(unittest.TestCase):
         def map_dev(p):
             rel = p.lstrip("/")
             return dev_root / rel
+
+        real_sleep = _time.sleep
 
         def fake_adb(_serial, *cmd_args, binary=False, timeout=90):
             if cmd_args[:2] == ("exec-out", "screencap -p"):
@@ -358,12 +376,15 @@ class YhReleasePipelineTests(unittest.TestCase):
                                 populate_burst(map_dev(state["base"]) / "burst")
                     return ""
                 if cmd == "wm size":
+                    if wm_size_delay > 0:
+                        real_sleep(wm_size_delay)
                     return "Physical size: 2800x1272"
                 if cmd.startswith("pidof "):
                     return "" if state["stopped"] else "12345"
                 if cmd.startswith("input "):
                     if fail_motion:
                         raise subprocess.CalledProcessError(1, ["adb", "shell", cmd])
+                    state["input_calls"] += 1
                     return ""
                 if cmd.startswith("su -c "):
                     import shlex
@@ -381,6 +402,8 @@ class YhReleasePipelineTests(unittest.TestCase):
                         return "yes" if map_dev(target).exists() else ""
                     if inner.startswith("cat "):
                         target = shlex.split(inner)[1]
+                        if fail_read_summary and target.endswith("/summary.json"):
+                            raise subprocess.TimeoutExpired(["adb", "shell", cmd], timeout)
                         p = map_dev(target)
                         return p.read_text(encoding="utf-8") if p.exists() else ""
                     if inner.startswith("ls "):
@@ -398,6 +421,8 @@ class YhReleasePipelineTests(unittest.TestCase):
             return ""
 
         def fake_pull(_serial, directory, local, names, fast=False):
+            if not state["stopped"]:
+                state["pulled_while_running"] = True
             src_dir = map_dev(directory)
             for idx_n, name in enumerate(names):
                 data = (src_dir / name).read_bytes()
@@ -455,58 +480,133 @@ class YhReleasePipelineTests(unittest.TestCase):
         ):
             rc = yh_replay.capture(args, out)
         dev_bdir = (map_dev(state["base"]) / "burst") if state["base"] else None
-        return rc, out, dev_bdir
+        return rc, out, dev_bdir, state
 
     def test_capture_burst_end_to_end_and_failure_guards(self):
-        # 1. Valid 2-frame burst from real capture() -> real release.py manifest passes and cleans device dir
+        # 1. Valid 2-frame burst from real capture() -> real release.py manifest passes, stops game before pull,
+        # rejects output dir reuse while preserving digests, and allows a second job dir to publish cleanly.
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            rc, out, dev_bdir = self._run_fake_burst_capture(root, burst=2, motion="static")
+            rc, out, dev_bdir, state = self._run_fake_burst_capture(root, first_frame=500, burst=2, motion="static")
             self.assertEqual(rc, 0)
+            self.assertFalse(state["pulled_while_running"])
             self.assertFalse(dev_bdir.parent.exists())
             tpl = self._template(root)
-            manifest = root / "pub" / "dataset-manifest.json"
+            manifest = root / "pub1" / "dataset-manifest.json"
             subprocess.run([
                 sys.executable, str(HERE / "release.py"), "manifest",
                 "--template", str(tpl), "--job", str(out.parent), "--out", str(manifest),
             ], check=True)
-            doc = json.loads(manifest.read_text(encoding="utf-8"))
-            self.assertEqual(len(doc["frames"]), 2)
-            self.assertEqual(len(doc["segments"]), 1)
+            doc1 = json.loads(manifest.read_text(encoding="utf-8"))
+            self.assertEqual([f["frame"] for f in doc1["frames"]], [500, 501])
+            self.assertEqual(len(doc1["segments"]), 1)
+            rep1_before = (out / "report.json").read_text(encoding="utf-8")
             # Reusing the populated output directory must raise FileExistsError before overwriting report.json
             with self.assertRaises(FileExistsError):
-                self._run_fake_burst_capture(root, out_dir=out, burst=1, motion="static")
+                self._run_fake_burst_capture(root, out_dir=out, first_frame=600, burst=1, motion="static")
+            self.assertEqual((out / "report.json").read_text(encoding="utf-8"), rep1_before)
+            # Capturing into a fresh second job directory must succeed and publish only frame 600
+            out2 = root / "bbbbbbbbbbbb" / "yh_replay"
+            rc2, _, dev_bdir2, _ = self._run_fake_burst_capture(root, out_dir=out2, first_frame=600, burst=1, motion="static")
+            self.assertEqual(rc2, 0)
+            self.assertFalse(dev_bdir2.parent.exists())
+            manifest2 = root / "pub2" / "dataset-manifest.json"
+            subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(out2.parent), "--out", str(manifest2),
+            ], check=True)
+            doc2 = json.loads(manifest2.read_text(encoding="utf-8"))
+            self.assertEqual([f["frame"] for f in doc2["frames"]], [600])
 
-        # 2. Truncated raw during pull must fail AND preserve device raw files
+        # 2. Reading summary.json fails after burst wrote raw files -> must preserve all 8 raw files & restore cleanly
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            rc, out, dev_bdir = self._run_fake_burst_capture(root, burst=2, truncate_first_raw=True)
+            rc, out, dev_bdir, _ = self._run_fake_burst_capture(root, burst=2, fail_read_summary=True)
+            self.assertNotEqual(rc, 0)
+            self.assertTrue(dev_bdir.exists())
+            self.assertEqual(len(list(dev_bdir.glob("*.raw"))), 8)
+            rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
+            self.assertIn("preserved_device_dir", rep)
+            self.assertTrue(rep["restored"])
+
+        # 3. Truncated raw during pull must fail AND preserve device raw files
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rc, out, dev_bdir, _ = self._run_fake_burst_capture(root, burst=2, truncate_first_raw=True)
             self.assertNotEqual(rc, 0)
             self.assertTrue(dev_bdir.exists())
             self.assertTrue(any(p.suffix == ".raw" for p in dev_bdir.iterdir()))
             rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
             self.assertIn("preserved_device_dir", rep)
 
-        # 3. Missing attachment channel must fail capture
+        # 4. Writer total bytes mismatch must fail capture AND be rejected by release.py manifest
         with tempfile.TemporaryDirectory() as td:
-            rc, _, dev_bdir = self._run_fake_burst_capture(Path(td), burst=2, drop_high_depth=True)
+            root = Path(td)
+            rc, out, _, _ = self._run_fake_burst_capture(root, burst=2, bad_writer_bytes=4)
+            self.assertNotEqual(rc, 0)
+            tpl = self._template(root)
+            done = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(out.parent), "--out", str(root / "pub" / "m.json"),
+            ], capture_output=True, text=True)
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("refusing to publish failed capture", done.stderr)
+            # Also verify a report with restored=false (even without error) is rejected by release.py manifest
+            rep_path = out / "report.json"
+            rep_doc = json.loads(rep_path.read_text(encoding="utf-8"))
+            rep_doc.pop("error", None)
+            rep_doc["restored"] = False
+            rep_path.write_text(json.dumps(rep_doc), encoding="utf-8")
+            done2 = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(out.parent), "--out", str(root / "pub" / "m2.json"),
+            ], capture_output=True, text=True)
+            self.assertNotEqual(done2.returncode, 0)
+            self.assertIn("restored=true", done2.stderr)
+
+        # 5. Missing attachment channel & mismatched tier width must fail BEFORE deleting device raw files
+        with tempfile.TemporaryDirectory() as td:
+            rc, _, dev_bdir, _ = self._run_fake_burst_capture(Path(td), burst=2, drop_high_depth=True)
+            self.assertNotEqual(rc, 0)
+            self.assertTrue(dev_bdir.exists())
+            self.assertTrue(any(p.suffix == ".raw" for p in dev_bdir.iterdir()))
+
+        with tempfile.TemporaryDirectory() as td:
+            rc, _, dev_bdir, _ = self._run_fake_burst_capture(Path(td), burst=2, mismatch_high_depth_width=4)
+            self.assertNotEqual(rc, 0)
+            self.assertTrue(dev_bdir.exists())
+            self.assertEqual(len(list(dev_bdir.glob("*.raw"))), 8)
+
+        # 6. gap_before=1 discontinuity or missing gap_before column must fail capture & preserve device raw files
+        with tempfile.TemporaryDirectory() as td:
+            rc, _, dev_bdir, _ = self._run_fake_burst_capture(Path(td), burst=2, gap_before_second=1)
             self.assertNotEqual(rc, 0)
             self.assertTrue(dev_bdir.exists())
 
-        # 4. gap_before=1 discontinuity must fail capture
         with tempfile.TemporaryDirectory() as td:
-            rc, _, _ = self._run_fake_burst_capture(Path(td), burst=2, gap_before_second=1)
+            rc, _, dev_bdir, _ = self._run_fake_burst_capture(Path(td), burst=2, omit_gap_before_col=True)
             self.assertNotEqual(rc, 0)
+            self.assertTrue(dev_bdir.exists())
+            self.assertEqual(len(list(dev_bdir.glob("*.raw"))), 8)
 
-        # 5. Single non-finite HDR pixel must fail burst capture
+        # 7. Single non-finite HDR pixel must fail burst capture & preserve device raw files
         with tempfile.TemporaryDirectory() as td:
-            rc, _, dev_bdir = self._run_fake_burst_capture(Path(td), burst=2, corrupt_hdr_nan=True)
+            rc, _, dev_bdir, _ = self._run_fake_burst_capture(Path(td), burst=2, corrupt_hdr_nan=True)
             self.assertNotEqual(rc, 0)
             self.assertTrue(dev_bdir.exists())
 
-        # 6. Failing requested motion (pan) must fail capture
+        # 8. Requested motion (pan): delayed wm size must still execute >=1 input before burst completes;
+        # failing input must fail capture.
         with tempfile.TemporaryDirectory() as td:
-            rc, _, _ = self._run_fake_burst_capture(Path(td), burst=2, motion="pan", fail_motion=True)
+            root = Path(td)
+            rc, out, _, state = self._run_fake_burst_capture(root, burst=2, motion="pan", wm_size_delay=0.2)
+            self.assertEqual(rc, 0)
+            self.assertGreaterEqual(state["input_calls"], 1)
+            rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
+            self.assertGreaterEqual(rep["burst_motion_actions"], 1)
+
+        with tempfile.TemporaryDirectory() as td:
+            rc, _, _, _ = self._run_fake_burst_capture(Path(td), burst=2, motion="pan", fail_motion=True)
             self.assertNotEqual(rc, 0)
 
 

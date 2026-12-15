@@ -296,6 +296,11 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
                     else BEAUTY_CHANNELS)
     burst = is_beauty and isinstance(report.get("burst"), dict)   # 原神连拍: 每帧的文件和 sha 在 burst_manifest.json
     if not is_beauty:
+        if package == YH_PACKAGE and report.get("burst"):
+            if report.get("error"):
+                raise ValueError(f"{report_file}: refusing to publish failed capture: {report['error']}")
+            if report.get("restored") is not True:
+                raise ValueError(f"{report_file}: refusing to publish capture without restored=true")
         heights = [int(h) for h in (report.get("height_tiers") or report["heights"])]
         if isinstance(report.get("attachment_roles"), dict):
             roles = {str(k): v for k, v in report["attachment_roles"].items()}
