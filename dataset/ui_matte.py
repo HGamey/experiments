@@ -66,8 +66,8 @@ def summarize(rows):
     total = {k: sum(r[k] for r in rows) for k in ("pixels", "ui_pixels", "opaque", "opaque_exact", "translucent",
                                                    "translucent_within", "exact", "within_1", "premult_over_alpha",
                                                    "no_ui_differs")}
-    frac = lambda n, d: round(n / d, 6) if d else None
-    recorded = [r for r in rows if "from_ui" in r]   # 层记下了 A 怎么测的档 (replay.json 的 ui_matte)
+    frac = lambda n, d: n / d if d else None   # 不取整: 大分母下存在的像素也不会变成 0 或 1 (原始计数见 counts)
+    recorded = [r for r in rows if "from_ui" in r]   # 层记下了 A 怎么测的档 (replay.json 的 ui_matte; white_clipped = 白底三个通道均达到 255)
     measured = {k: sum(r[k] for r in recorded) for k in ("translucent", "white_clipped", "from_ui")}
     return {
         "counts": {**total, "translucent_max_diff": max((r["translucent_max_diff"] for r in rows), default=0),   # 判断用整数

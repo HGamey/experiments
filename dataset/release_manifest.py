@@ -167,7 +167,8 @@ def beauty_qc(path, replay, paths, heights, burst=False, warmup=False, segment_f
         if (w, h) in paths.get("tonemapped", {}) and (w, h) in paths.get("ui", {}):
             load = lambda c: ui_matte.load(paths[c][w, h], w, h)
             layer[f"{w}x{h}"] = ui_matte.check_tier(load("tonemapped")[::-1], load("ui"), load("ui_layer"))
-            # 层记下的 A 怎么测的 (replay.json 的 ui_matte, internal #11 起): 白底三个通道都被夹的、A 取自 ui 反推的
+            # 层记下的 A 怎么测的 (replay.json 的 ui_matte, 新版层才有): 白底三个通道均达到 255 的 (被夹的上限, 纯白
+            # 半透明界面也算在内)、A 取自 ui 反推的
             measured = (replay.get("ui_matte") or {}).get(paths["ui_layer"][w, h].name)
             if measured:
                 layer[f"{w}x{h}"].update(white_clipped=measured["white_clipped"], from_ui=measured["from_ui"])
@@ -217,10 +218,12 @@ def ui_layer_note(frames):
             f"差 ≤{ui_matte.TRANSLUCENT_MAX} 的 {share(n['translucent_within'], n['translucent'])}、最大差 {n['translucent_max_diff']}；"
             f"全画面逐字节一样 {share(n['exact'], n['pixels'])}、差 ≤1 的 {share(n['within_1'], n['pixels'])}、最大差 {m['max_diff']}（8 位）。")
     if m["from_ui"] is not None:
-        text += (f"白底三个通道都被夹到 255 的半透明像素占 {share(n['white_clipped'], n['recorded_translucent'])}，其中 A 由 ui"
-                 f" 反推（ui = RGB + tonemapped ×（255 − A）/ 255，比白底测的上界小才用）的占半透明像素的"
-                 f" {share(n['from_ui'], n['recorded_translucent'])}，这些像素贴回和 ui 比不是独立的检查"
-                 + ("" if m["from_ui_tiers"] == m["tiers"] else f"（{m['from_ui_tiers']}/{m['tiers']} 档有记录）") + "。")
+        whole = n["recorded_translucent"]
+        text += (f"有记录的 {whole} 个半透明像素"
+                 + ("" if m["from_ui_tiers"] == m["tiers"] else f"（{m['from_ui_tiers']}/{m['tiers']} 档有记录）")
+                 + f"里，白底三个通道均达到 255 的 {n['white_clipped']} 个（{share(n['white_clipped'], whole)}），"
+                 f"A 由 ui 反推（ui = RGB + tonemapped ×（255 − A）/ 255）的 {n['from_ui']} 个（{share(n['from_ui'], whole)}），"
+                 f"这些像素贴回和 ui 比不是独立的检查。")
     untrusted = []
     if n["opaque_exact"] < n["opaque"]:
         bad = n["opaque"] - n["opaque_exact"]
