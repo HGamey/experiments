@@ -54,12 +54,13 @@ WHAT = {
     "material": "镜面 F0/二次着色色与着色模型 ID (G-buffer g_a2, sRGB): RGB=地形F0(恒56≈0.04线性)/植被透射色/角色亮面色, A=离散着色模型ID (0地形PBR/2植被/4角色本体/5角色1px描边)",
     "ui": "带界面的画面",
     "ui_layer": "只有界面的一层: RGB=预乘过 α 的界面颜色 (界面叠在透明黑底上), A=界面的不透明度 (和叠在白底上的那次重画对比测得); "
-                "贴回 out=RGB+round(tonemapped*(255-A)/255)",
+                "界面在底上不是普通叠加的像素 (比如发光在白底上中途被夹), RGB 和 A 按 ui 拟合, 贴回本档成品正好是 ui (数目见清单的 "
+                "limitations); 贴回 out=RGB+round(tonemapped*(255-A)/255)",
 }
 UI_ROW = "| ui.png | 带界面的画面，8 位 RGBA，A 是 raw 的 alpha 原样 |\n"
 ALBEDO_EXAMPLE = 'a_rgba = np.asarray(Image.open("2388x1080/albedo.png"))                           # (H, W, 4) uint8: albedo(sRGB)=RGB, material_group=A\n'
 # 只有导出里有界面层 / 成对的前一帧时 README 才写它们
-UI_LAYER_ROW = """| ui_layer.png | 只有界面的一层，8 位 RGBA。RGB = 界面叠在透明黑底上的结果（预乘过 α 的界面颜色），A = 界面的不透明度（和叠在不透明白底上的那次重画对比测得）。贴回本档成品：`out = RGB + round(tonemapped × (255 − A) / 255)`；舍入会让半透明处差几个色阶（游戏每画一个半透明元素都舍入成 8 位再画下一个，单独一层只有一个 8 位的颜色和 α）。这一版贴回和 ui.png 的实测，包括差得更多、贴回不可信的像素，见清单的 limitations |
+UI_LAYER_ROW = """| ui_layer.png | 只有界面的一层，8 位 RGBA。RGB = 界面叠在透明黑底上的结果（预乘过 α 的界面颜色），A = 界面的不透明度（和叠在不透明白底上的那次重画对比测得）；界面在底上不是普通叠加的像素（比如发光在白底上中途被夹），RGB 和 A 按 ui.png 拟合，贴回本档成品正好是 ui.png。贴回本档成品：`out = RGB + round(tonemapped × (255 − A) / 255)`；舍入会让半透明处差几个色阶（游戏每画一个半透明元素都舍入成 8 位再画下一个，单独一层只有一个 8 位的颜色和 α）。这一版贴回和 ui.png 的实测，包括差得更多、贴回不可信的像素，见清单的 limitations |
 """
 UI_LAYER_EXAMPLE = """layer  = np.asarray(Image.open("2388x1080/ui_layer.png")).astype(np.int32)        # (H, W, 4): 预乘界面颜色=RGB, α=A
 hud    = np.minimum(layer[..., :3] + (rgb[..., :3] * (255 - layer[..., 3:]) + 127) // 255, 255).astype(np.uint8)  # 贴回本档成品（和 ui.png 比的实测、贴回不可信的像素见清单的 limitations）

@@ -1,10 +1,15 @@
 """只有界面的一层 (通道 ui_layer): 编码、贴回本档成品, 以及贴回和带界面的画面 (ui) 的比较。
 
-ui_layer 是 RGBA8, 行序从上往下。B 是界面叠在透明黑底上的结果, W 是叠在不透明白底上的结果:
-    RGB = B (预乘过 α 的界面颜色),  A = 255 - (W - B), 三个通道之和除以 3 向下取整, 超过 255 的夹到 255
-A = 255 当且仅当 W - B 三个通道之和 ≤ 0。over 混合下白底不会比黑底暗, 这时就是黑白一样、界面不透明。
+ui_layer 是 RGBA8, 行序从上往下。B 是界面叠在透明黑底上的结果, W 是叠在不透明白底上的结果, 层 (internal 的
+framedump.cpp ui_matte_pack) 这样合成, matte() 是同一个算法:
+    RGB = B (预乘过 α 的界面颜色),  A = 255 - (W - B), 只用 W 没到 255 的通道, 各通道之和除以通道数向下取整, 超过 255 的
+    夹到 255; W 到了 255 的通道 (发光一类加到白底上被夹) 只说明 A ≤ 这个通道的 B
+    三个通道都到 255 的, 用本档成品 S 和带界面的 ui 反推 A (ui = B + S · (255 - A) / 255)
+    半透明、贴回本档成品和 ui 差 > 3 的 (发光在白底上中途被夹, 之后淡的 over 又把 W 压回 255 以下): 按 ui 拟合,
+    A 照上面反推, RGB = ui - round(S · (255 - A) / 255)
 贴回 (composite): out = RGB + round(S · (255 - A) / 255), S 是本档成品 (tonemapped)。
-加法混合在白底上会顶到 255, 那样的像素 A 偏大; over 混合下预乘颜色不会超过 A, 超过的像素单独数 (premult_over_alpha)。
+层把每张 h 里 A 取自 ui 的和按 ui 拟合的像素数记进 replay.json (ui_matte), 这些像素贴回和 ui 比不是独立的检查。
+over 混合下预乘颜色不会超过 A, 超过的像素 (加法混合) 单独数 (premult_over_alpha)。
 
     python3 ui_matte.py <replay 目录> [--json out.json]
 
@@ -31,11 +36,32 @@ WHY_NOT_EXACT = ("游戏每画一个半透明 draw 都把结果舍入成 8 位�
                  "少了中间每一步的舍入，所以半透明处贴回会差几个色阶")   # 只解释差在 TRANSLUCENT_MAX 以内的
 
 
-def matte(black, white):
-    """黑底、白底上的界面 (H x W x 3 或 4, uint8) -> 界面层 RGBA8。"""
-    b, w = black[..., :3].astype(np.int32), white[..., :3].astype(np.int32)
-    alpha = np.minimum((255 - (w - b)).sum(axis=2) // 3, 255)
-    return np.dstack([black[..., :3], alpha.astype(np.uint8)])
+def matte(black, white, tone=None, ui=None):
+    """黑底、白底上的界面 (H x W x 3 或 4, uint8) -> 界面层 RGBA8, 和层的 ui_matte_pack 逐像素一样 (见上)。tone / ui: 同一档的
+    成品和带界面的画面 (都从上往下), 没有就只用白底。"""
+    b, w = black[..., :3].astype(np.int64), white[..., :3].astype(np.int64)
+    live = w < 255
+    n = live.sum(axis=2)
+    bound = np.where(live, 255, b).min(axis=2)
+    a = np.where(n > 0, np.minimum(np.where(live, 255 - (w - b), 0).sum(axis=2) // np.maximum(n, 1), bound), bound)
+    rgb = b
+    if tone is not None and ui is not None:
+        s, u = tone[..., :3].astype(np.int64), ui[..., :3].astype(np.int64)
+        open_ = u < 255
+        du, ss, m = np.where(open_, u - b, 0).sum(axis=2), np.where(open_, s, 0).sum(axis=2), open_.sum(axis=2)
+        estimate = np.maximum(255 - (255 * np.maximum(du, 0) + ss // 2) // np.maximum(ss, 1), 0)
+        # ui 三个通道都到 255: 贴回也要到 255, B + S · (255 - A) / 255 ≥ 255
+        ceiling = np.where(s > 0, np.maximum(255 - ((255 - b) * 255 + s - 1) // np.maximum(s, 1), 0), 255).min(axis=2)
+
+        def from_ui(a, where):
+            a = np.where(where & (m > 0) & (ss >= 32 * m), np.minimum(a, estimate), a)
+            return np.where(where & (m == 0), np.minimum(a, ceiling), a)
+        a = from_ui(a, n == 0)
+        back = np.minimum(b + (s * (255 - a[..., None]) + 127) // 255, 255)
+        fit = (a > 0) & (a < 255) & (np.abs(back - u).max(axis=2) > 3)
+        a = from_ui(a, fit)
+        rgb = np.where(fit[..., None], np.maximum(u - (s * (255 - a[..., None]) + 127) // 255, 0), b)
+    return np.dstack([rgb, np.minimum(a, 255)]).astype(np.uint8)
 
 
 def composite(layer, scene):
@@ -67,14 +93,16 @@ def summarize(rows):
                                                    "translucent_within", "exact", "within_1", "premult_over_alpha",
                                                    "no_ui_differs")}
     frac = lambda n, d: n / d if d else None   # 不取整: 大分母下存在的像素也不会变成 0 或 1 (原始计数见 counts)
-    recorded = [r for r in rows if "from_ui" in r]   # 层记下了 A 怎么测的档 (replay.json 的 ui_matte; white_clipped = 白底三个通道均达到 255)
-    measured = {k: sum(r[k] for r in recorded) for k in ("translucent", "white_clipped", "from_ui")}
+    # 层记下了 A 怎么测的档 (replay.json 的 ui_matte; white_clipped = 白底三个通道均达到 255; fitted = 按 ui 拟合的)
+    recorded = [r for r in rows if "from_ui" in r]
+    measured = {k: sum(r[k] for r in recorded) for k in ("translucent", "white_clipped", "from_ui", "fitted")}
     return {
         "counts": {**total, "translucent_max_diff": max((r["translucent_max_diff"] for r in rows), default=0),   # 判断用整数
                    **({"recorded_translucent": measured["translucent"], "white_clipped": measured["white_clipped"],
-                       "from_ui": measured["from_ui"]} if recorded else {})},
+                       "from_ui": measured["from_ui"], "fitted": measured["fitted"]} if recorded else {})},
         "white_clipped": frac(measured["white_clipped"], measured["translucent"]) if recorded else None,
         "from_ui": frac(measured["from_ui"], measured["translucent"]) if recorded else None,
+        "fitted": frac(measured["fitted"], measured["translucent"]) if recorded else None,
         "from_ui_tiers": len(recorded),
         "tiers": len(rows), "ui_pixels": frac(total["ui_pixels"], total["pixels"]),
         "opaque_exact": frac(total["opaque_exact"], total["opaque"]),

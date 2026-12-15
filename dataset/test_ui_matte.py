@@ -59,6 +59,35 @@ class UiMatteTests(unittest.TestCase):
         self.assertEqual(layer[0, :, 3].tolist(), [127, 126, 126, 255, 0, 254, 255, 255])
         self.assertTrue((layer[..., :3] == black).all())
 
+    def test_matte_is_the_layers_pack(self):
+        """The same pixels as the layer's host tests (internal framedump_burst_test.cpp ui_matte_pack_*), same results."""
+        px = lambda *rows: np.array(rows, np.uint8)
+        # clipped: (0,0) glow clips R and G; (1,0) all three; (0,1) all three and ui too; (1,1) plain white UI on exact 255
+        black = px([[200, 180, 60], [150, 140, 130]], [[240, 240, 240], [128, 128, 128]])
+        white = px([[255, 255, 162], [255, 255, 255]], [[255, 255, 255], [255, 255, 255]])
+        ui = px([[200, 180, 60], [200, 200, 200]], [[255, 255, 255], [173, 173, 173]])
+        scene = px([[0, 0, 0], [100, 120, 140]], [[200, 200, 200], [90, 90, 90]])
+        self.assertEqual(matte(black, white, scene, ui)[..., 3].tolist(), [[153, 127], [235, 127]])
+        self.assertEqual(matte(black, white)[..., 3].tolist(), [[153, 130], [240, 128]])
+        self.assertTrue((matte(black, white, scene, ui)[..., :3] == black).all())
+        # fitted (wave 11): a glow clipped part way on white, a faint over draw bringing white back under 255
+        black, white = px([[91, 91, 91], [116, 128, 151], [100, 100, 100]]), px([[254, 254, 254], [180, 192, 215], [200, 200, 200]])
+        scene, ui = px([[60, 135, 158], [60, 135, 159], [10, 10, 10]]), px([[150, 225, 248], [155, 192, 215], [120, 120, 120]])
+        layer = matte(black, white, scene, ui)
+        self.assertEqual(layer.tolist(), [[[90, 91, 91, 2], [127, 128, 140, 135], [116, 116, 116, 155]]])
+        self.assertTrue((composite(layer, scene) == ui).all())
+        self.assertEqual(matte(black, white).tolist(), [[[91, 91, 91, 92], [116, 128, 151, 191], [100, 100, 100, 155]]])
+
+    def test_glow_then_faint_over_is_fitted_to_ui(self):
+        # the draws as the GPU blends them (additive glow, then over at alpha 2/255): white stops at 254, not 255
+        draws = [(0, 6, 0, 8, (90 / 255,) * 3, 1.0, True), (0, 6, 0, 8, (128 / 255,) * 3, 2 / 255, False)]
+        black, white = np.zeros_like(self.scene), np.full_like(self.scene, 255)
+        b, w, ui = frame(black, draws), frame(white, draws), frame(self.scene, draws)
+        self.assertEqual(int(w.max()), 254)
+        plain, fitted = matte(b, w), matte(b, w, self.scene, ui)
+        self.assertGreater(np.abs(composite(plain, self.scene).astype(int) - ui).max(), 3)   # the white redraw alone misses ui
+        self.assertTrue((composite(fitted, self.scene) == ui).all())
+
     def test_additive_draw_saturates_white_and_is_counted(self):
         # an additive draw on white clips at 255, so its alpha comes out as its colour, not 0: counted, not hidden
         scene, ui, layer = self.tier([(0, 2, 0, 2, (0.4, 0.2, 0.2), 1.0, True)])
