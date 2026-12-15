@@ -274,6 +274,70 @@ class SegmentFrameTests(unittest.TestCase):
             places = [kept["path"]] if kept and kept["state"] == "已核实" else report["pair_dirs"]
             self.assertIn(phone.where()[0], places)   # the five raws are at a place the report names
 
+    def test_restore_is_ok_only_when_the_phone_answers(self):
+        import re
+        import shlex
+        import subprocess
+        import threading
+        import types
+        from gi_replay import ab, finish_device, keep_dir, note_pair_dirs, restore_check
+
+        base = "/data/data/pkg/files/i3dump-job-1"
+
+        def run(fail_at):
+            """The real Dev over a stand-in adb. fail_at: None (stays online, game stopped, nothing left), "force-stop" (that
+            times out, then adb says offline), or "mv" (the move goes through, then adb says offline)."""
+            state = {"offline": False, "moved": False}
+
+            def adb(cmd, **kw):
+                if state["offline"]:
+                    return subprocess.CompletedProcess(cmd, 1, "", "adb: device offline\n")
+                argv = shlex.split(cmd)   # adb -s SERIAL shell <command>, or adb -s SERIAL shell su -c <quoted command>
+                remote = shlex.split(argv[6])[0] if argv[4:6] == ["su", "-c"] else argv[4]
+                mark = re.search(r"; echo (\S+)$", remote)
+                if mark:
+                    remote = remote[:mark.start()]
+                if "force-stop" in remote and fail_at == "force-stop":
+                    state["offline"] = True
+                    raise subprocess.TimeoutExpired(cmd, 120)
+                out = ""
+                if "[ ! -e" in remote:
+                    out = "" if fail_at else "clean\n"
+                elif remote.startswith("ls ") and base in remote and not remote.startswith("ls -d"):
+                    out = "b0\n"
+                elif " mv " in remote:
+                    state.update(moved=True, offline=fail_at == "mv")
+                    out = "moved\n"
+                elif remote.startswith("ls -d /data/app"):
+                    out = "/data/app/x/pkg-1/lib/arm64\n"
+                elif "grep -c libVkLayer" in remote:
+                    out = "0\n"
+                elif remote == "wm size":
+                    out = "Physical size: 1216x2688\n"
+                elif remote == "getprop":
+                    out = "[ro.product.model]: [NX809J]\n"
+                return subprocess.CompletedProcess(cmd, 0, out + (mark.group(1) + "\n" if mark else ""), "")
+
+            a = types.SimpleNamespace(pkg="pkg", serial="SERIAL", segment_pairs=True, human_play=False, fan=False)
+            rec = {"before": {"wakefulness": "Awake"}, "batch": {"missed": []}, "steps": []}
+            step = lambda msg: rec["steps"].append(msg)
+            dev = ab.Dev("SERIAL")
+            with patch("gfrc_ab.subprocess.run", side_effect=adb), patch("gi_replay.gi_enter.focus", return_value=""), \
+                    patch("gi_replay.time.sleep"):
+                note_pair_dirs(rec, base, step)
+                finish_device(a, dev, "/tmp", base, rec, step, "/sys/fan")
+                restore_check(a, dev, base, rec, "/sys/fan", threading.Event())
+            return rec, state
+
+        rec, _ = run(None)   # online, game stopped, nothing left: restored
+        self.assertEqual((rec["restore"]["ok"], "error" in rec["restore"], "cleanup_error" in rec), (True, False, False), rec["restore"])
+        for fail_at in ("force-stop", "mv"):   # adb offline (exit 1, empty stdout) is not "nothing left on the phone"
+            rec, state = run(fail_at)
+            self.assertFalse(rec["restore"]["ok"], fail_at)
+            self.assertIn("设备没回话", rec["restore"]["error"])
+            kept = rec["batch"].get("kept_on_device")
+            self.assertEqual(kept["path"] if kept else rec["pair_dirs"][0], keep_dir(base) if state["moved"] else base)
+
     def test_segment_previous_is_the_frame_right_before_or_none(self):
         from gi_replay import segment_previous
         self.assertEqual(segment_previous({"frame": "0000000051", "segment": ["0000000049", "0000000050", "0000000051"]}), "0000000050")

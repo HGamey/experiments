@@ -587,8 +587,33 @@ def finish_device(a, dev, out, base, rec, step, fan_path):
         step(f"收尾时设备没响应, 没做完: {rec['cleanup_error']}")
 
 
+class Answered:
+    """恢复核对用的设备读数: 每条命令后面跟一个设备端的完成标记。adb 掉线时退出码 1、stdout 为空, 读回里没有标记就算设备
+    没响应 (抛 RuntimeError), 不当成「什么都没有残留」。"""
+    MARK = "__hgamey_done__"
+
+    def __init__(self, dev):
+        self.dev = dev
+
+    def _ask(self, run, cmd):
+        out = run(f"{cmd}; echo {self.MARK}").rstrip()
+        if not out.endswith(self.MARK):
+            raise RuntimeError(f"设备没回话: {cmd}")
+        return out[:-len(self.MARK)]
+
+    def su(self, cmd):
+        return self._ask(self.dev.su, cmd)
+
+    def shell(self, cmd):
+        return self._ask(self.dev.shell, cmd)
+
+    def prop(self, name):
+        return self.shell(f"getprop {name}").strip()
+
+
 def restore_check(a, dev, base, rec, fan_path, cancelled):
-    """回桌面并核对设备还原了没有, 写 rec["restore"]。设备一直没响应时没法核对: ok=false, 记原因。"""
+    """回桌面并核对设备还原了没有, 写 rec["restore"]。读数都要设备回了完成标记才算 (Answered); 设备没响应时没法核对:
+    ok=false, 记原因。"""
     if a.human_play:
         rec["human_play"].setdefault("end_reason", "cancelled" if cancelled.is_set() else "error")
     try:
@@ -598,24 +623,25 @@ def restore_check(a, dev, base, rec, fan_path, cancelled):
             dev.shell("cmd power sleep" if a.human_play else "input keyevent KEYCODE_SLEEP")
         if not a.human_play or rec["before"]["wakefulness"] != "Awake":
             time.sleep(2)
-        layer_ok, info = ab.layer_absent(dev, a.pkg)
-        rec["restore"] = {"focus": gi_enter.focus(a.serial)[-160:], "wm_size": dev.shell("wm size").strip(),
+        chk = Answered(dev)
+        layer_ok, info = ab.layer_absent(chk, a.pkg)
+        rec["restore"] = {"focus": gi_enter.focus(a.serial)[-160:], "wm_size": chk.shell("wm size").strip(),
                           "layer_removed": layer_ok, "layer_info": info,
-                          "knobs_left": re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M),
-                          "output_dir_left": dev.su(f"ls -d {base} 2>/dev/null").strip(),
+                          "knobs_left": re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", chk.shell("getprop"), re.M),
+                          "output_dir_left": chk.su(f"ls -d {base} 2>/dev/null").strip(),
                           "kept_on_device": (rec.get("batch") or {}).get("kept_on_device"),
-                          "game_running": bool(dev.shell(f"pidof {a.pkg}").strip())}
+                          "game_running": bool(chk.shell(f"pidof {a.pkg}").strip())}
         if a.fan:
-            rec["restore"]["fan"] = dev.su(f"cat {fan_path} 2>/dev/null").strip()
+            rec["restore"]["fan"] = chk.su(f"cat {fan_path} 2>/dev/null").strip()
         rec["restore"]["ok"] = bool(layer_ok and not rec["restore"]["knobs_left"] and not rec["restore"]["output_dir_left"]
                                     and "Override" not in rec["restore"]["wm_size"] and not rec["restore"]["game_running"]
                                     and (rec["restore"]["kept_on_device"] or {}).get("state") != "待核实")
         if a.human_play:
-            after = re.search(r"mWakefulness=(\w+)", dev.shell("dumpsys power"))
+            after = re.search(r"mWakefulness=(\w+)", chk.shell("dumpsys power"))
             rec["restore"]["wakefulness"] = after.group(1) if after else None
             rec["restore"]["ok"] &= (bool(after) and (after.group(1) == "Awake") == (rec["before"]["wakefulness"] == "Awake")
                                      and (not a.fan or rec["restore"]["fan"] == rec["before"]["fan"]))
-    except (subprocess.SubprocessError, OSError) as exc:
+    except (subprocess.SubprocessError, OSError, RuntimeError) as exc:
         rec["restore"] = {**rec.get("restore", {}), "ok": False, "error": f"{type(exc).__name__}: {exc}",
                           "kept_on_device": (rec.get("batch") or {}).get("kept_on_device")}
 
