@@ -635,11 +635,11 @@ class SegmentFrameTests(unittest.TestCase):
         return rc, rec["batch"], events, Path(out)
 
     @staticmethod
-    def pair(prev, main, shade):
+    def pair(prev, main, shade, width=32):
         """A two-frame segment (--segment-frames 2) as the layer leaves it on the phone."""
         files = {}
         for n in (prev, main):
-            raws = {f"f{n:010d}_replay_{k}_a0_32x16.raw": bytes([shade, i]) * 1024 for i, k in enumerate("tvgld")}
+            raws = {f"f{n:010d}_replay_{k}_a0_{width}x16.raw": bytes([shade, i]) * width * 32 for i, k in enumerate("tvgld")}
             files.update(raws)
             files[f"f{n:010d}.replay.json"] = json.dumps({"frame": n, "files": sorted(raws)}).encode() + b"\n"
         files["summary.json"] = f'{{"last_frame":{main}}}\n'.encode()
@@ -663,17 +663,22 @@ class SegmentFrameTests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in (out / "replay").iterdir()), ["b0", "b1"])
 
     def test_a_frame_number_two_segments_both_take_fails_the_whole_batch(self):
-        # b1's previous frame is b0's kept 41 (different bytes): neither copy can be told to be the right one. Nothing is
-        # committed, every segment stays on the phone, and both pulled copies lie in broken/ as they came off the phone
-        phone = {"/data/run/b0": self.pair(40, 41, 1), "/data/run/b1": self.pair(41, 42, 2), "/data/run/b2": self.pair(50, 51, 3)}
-        rc, bat, events, out = self.batch(phone, pairs=True)
-        self.assertEqual((rc, bat["repeated_frames"], bat["broken_frames"]), (1, {"0000000041": ["b0", "b1"]}, ["b0", "b1", "b2"]))
-        self.assertEqual([e for e in events if e[0] == "phone"], [])
-        self.assertEqual((list((out / "replay").iterdir()), [r.get("committed") for r in bat["frames"]]), ([], [None] * 3))
-        for label, seg in (("b0", "/data/run/b0"), ("b1", "/data/run/b1")):
-            self.assertEqual((out / "broken" / label / "f0000000041_replay_t_a0_32x16.raw").read_bytes(),
-                             phone[seg]["f0000000041_replay_t_a0_32x16.raw"])
-            self.assertIn("帧号重复", bat["frames"][int(label[1])]["previous_error"])
+        # two segments take the same frame number with different bytes: b1's previous frame is b0's kept 41, or b1 is
+        # 40/41 again (same file names, or other ones because b1's width differs). Neither copy can be told to be the right
+        # one: nothing is committed, every segment stays on the phone, and the pulled copies lie in broken/ as they came off
+        # the phone
+        for b1, repeated in ((self.pair(41, 42, 2), {"0000000041": ["b0", "b1"]}),
+                             (self.pair(40, 41, 2), {"0000000040": ["b0", "b1"], "0000000041": ["b0", "b1"]}),
+                             (self.pair(40, 41, 2, width=30), {"0000000040": ["b0", "b1"], "0000000041": ["b0", "b1"]})):
+            phone = {"/data/run/b0": self.pair(40, 41, 1), "/data/run/b1": b1, "/data/run/b2": self.pair(50, 51, 3)}
+            rc, bat, events, out = self.batch(phone, pairs=True)
+            self.assertEqual((rc, bat["repeated_frames"], bat["broken_frames"]), (1, repeated, ["b0", "b1", "b2"]))
+            self.assertEqual([e for e in events if e[0] == "phone"], [])
+            self.assertEqual((list((out / "replay").iterdir()), [r.get("committed") for r in bat["frames"]]), ([], [None] * 3))
+            for label in ("b0", "b1"):
+                for name in (n for n in phone[f"/data/run/{label}"] if n.startswith("f0000000041_replay_")):
+                    self.assertEqual((out / "broken" / label / name).read_bytes(), phone[f"/data/run/{label}"][name])
+                self.assertIn("帧号重复", bat["frames"][int(label[1])]["previous_error"])
 
     def test_a_segment_whose_listing_never_succeeds_fails_the_batch(self):
         def segment(n):

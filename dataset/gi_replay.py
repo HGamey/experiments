@@ -1664,10 +1664,9 @@ def run_batch(a, dev, out, base, step, rec):
         check = stage_segment(a, f"{base}/{label}", label, frame, manifest, record, out, bool(checked), bat, step)
         if not check["broken"]:
             staged.append((label, record, check))
-    # 全批各段要收的帧和前一帧, 帧号不能重复: 重复说明有段拿错了帧, 分不清哪份是真的。整批不收, 暂存的都挪到 broken/,
-    # 设备上的原件都留着 (收尾挪到 KEEP_ROOT)
-    labels = {label for label, *_ in captured}
-    repeated = repeated_frames([r for r in bat["frames"] if r["label"] in labels])
+    # 全批各段 (不论收没收成) 的帧和前一帧, 帧号不能重复: 重复说明有段拿错了帧, 分不清哪份是真的。整批不收, 暂存的都挪到
+    # broken/, 设备上的原件都留着 (收尾挪到 KEEP_ROOT)。发布按同一条规则查同一份报告
+    repeated = repeated_frames(bat["frames"])
     if repeated:
         bat["repeated_frames"] = repeated
         for label, record, check in staged:

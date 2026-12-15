@@ -209,7 +209,7 @@ class ReadFrameTests(unittest.TestCase):
         save(replay.parent / "report.json", {
             "pkg": "com.miHoYo.Yuanshen", "heights": "16", "ui": True,
             "props": {"debug.knobs.framedump_beauty_read": "albedo,depth,light,tone,mv,ui"},
-            "batch": {"scene": "sample", "frames": [{"frame": "0000000040"}]}})
+            "batch": {"scene": "sample", "frames": [{"label": "b0", "frame": "0000000040"}]}})
         bottom_first = bytes(32 * 15 * 4) + bytes([8, 16, 32, 255]) * 32
         top_first = bytes([99, 44, 11, 255]) * 32 + bytes(32 * 15 * 4)
         names = []

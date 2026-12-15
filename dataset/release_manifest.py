@@ -347,9 +347,16 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
         captured = read(base / "burst" / "burst_manifest.json")["frames"]
     else:
         captured = report.get("frames", report.get("batch", {}).get("frames", []))
-    # A missed batch segment has a null frame and no replay sidecar.
+    # gi_replay 批量每段先拉到 staging/<段>, 核对过才整个改名成 replay/<段>/ 并在报告里记 committed; 没收成的挪到
+    # broken/<段>。这样的报告 (batch.staged) 只收已提交的段 (收的那一帧和它的前一帧), staging/ 和 broken/ 都不读
+    staged = bool((report.get("batch") or {}).get("staged"))
+    if report.get("batch"):   # 和采集提交前同一条规则: 全批 (不论收没收成) 有两段用到同一帧号, 分不清哪份是真的, 整批不发
+        repeated = repeated_frames(captured)
+        if repeated:
+            raise ValueError(f"{report_file}: frames taken by more than one segment {repeated}")
+    # A missed batch segment has a null frame and no replay sidecar. 分段暂存的报告只按已提交的段建索引
     reported = {}
-    for f in captured:
+    for f in (f for f in captured if f.get("committed")) if staged else captured:
         fnum = f.get("frame")
         if fnum is None and isinstance(f.get("replay"), dict):
             fnum = f["replay"].get("frame")
@@ -368,14 +375,8 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
         csv_path, times = burst_times(base, reported, report["burst"])
         clock = f"job:{job}:{csv_path.relative_to(root).as_posix()}"
         first = next(iter(times.values()))[0]
-    # gi_replay 批量每段先拉到 staging/<段>, 核对过才整个改名成 replay/<段>/ 并在报告里记 committed; 没收成的挪到
-    # broken/<段>。这样的报告 (batch.staged) 只收已提交的段 (收的那一帧和它的前一帧), staging/ 和 broken/ 都不读
-    staged = bool((report.get("batch") or {}).get("staged"))
     if staged:   # 按报告里已提交的段, 直接读 replay/<段>/<段>_replay.json 和它的前帧清单; 别的目录、别的段的同帧清单不参与
         committed = [f for f in captured if f.get("committed")]
-        repeated = repeated_frames(committed)
-        if repeated:   # 和采集提交前同一条规则: 两段收了同一帧号, 分不清哪份是真的, 整批不发
-            raise ValueError(f"{report_file}: frames taken by more than one segment {repeated}")
         wanted = [(base / "replay" / f["label"] / f"{f['label']}_replay.json", int(f["frame"])) for f in committed]
         wanted += [(base / "replay" / f["label"] / f"{f['label']}_prev_replay.json", int(f["previous"]))
                    for f in committed if f.get("previous") is not None]
@@ -387,8 +388,6 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
             if records[-1][0]["frame"] != number:
                 raise ValueError(f"{path}: frame {records[-1][0]['frame']} is not the reported {number}")
         records.sort(key=lambda item: item[0]["frame"])
-        keep = {number for _, number in wanted}
-        reported = {n: e for n, e in reported.items() if n in keep}
     else:
         records = sorted(((read(p), p) for p in base.rglob("*replay.json") if "broken" not in p.relative_to(base).parts[:-1]),
                          key=lambda item: item[0]["frame"])

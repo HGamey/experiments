@@ -58,7 +58,7 @@ class ReleaseTests(unittest.TestCase):
                 "props": {},
                 "batch": {
                     "scene": "sample",
-                    "frames": [{"frame": "0000000040"}, {"frame": None, "nfiles": 0}],
+                    "frames": [{"label": "b0", "frame": "0000000040"}, {"label": "b1", "frame": None, "nfiles": 0}],
                 },
             },
         )
@@ -281,6 +281,18 @@ class ReleaseTests(unittest.TestCase):
         save(replay.parent / "report.json", report)
         with self.assertRaisesRegex(ValueError, r"\{'0000000041': \['b0', 'b1'\]\}"):
             self.capture_quietly(root)
+        # b0 committed 40/41 and b1, also 40/41, failed and was set aside: the batch is still refused, b1's broken record
+        # does not make b0's 41 drop out of an otherwise published release
+        shutil.copytree(replay / "b3", replay.parent / "broken" / "b1")
+        b1 = {**report["batch"]["frames"][0], "label": "b1", "broken": True, "previous": None,
+              "previous_error": "收的那一帧没收成: 设备归档失败", "set_aside": str(replay.parent / "broken" / "b1")}
+        b1.pop("committed")
+        shutil.rmtree(replay / "b1")
+        shutil.rmtree(replay / "b3")
+        save(replay.parent / "report.json", {**report, "batch": {**report["batch"], "frames": [
+            report["batch"]["frames"][0], b1, report["batch"]["frames"][2]]}})
+        with self.assertRaisesRegex(ValueError, r"\{'0000000041': \['b0', 'b1'\]\}"):
+            self.capture_quietly(root)
 
     def capture_quietly(self, root):
         with patch("release_manifest.beauty.qc_frame", side_effect=lambda *args: (True, {"reasons": []}, {})), \
@@ -336,7 +348,7 @@ class ReleaseTests(unittest.TestCase):
         replay = root / "gi_replay_sample" / "replay"
         replay.mkdir(parents=True)
         save(replay.parent / "report.json", {"pkg": "com.miHoYo.Yuanshen", "heights": "16", "props": {},
-                                             "batch": {"scene": "s", "frames": [{"frame": f"00000000{n}"} for n in (40, 41, 42)]}})
+                                             "batch": {"scene": "s", "frames": [{"label": f"b{n - 40}", "frame": f"00000000{n}"} for n in (40, 41, 42)]}})
         left = bytes([200, 200, 200, 255] * 16 + [20, 20, 20, 255] * 16) * 16   # bright left half, dark right half
         pictures = {40: left, 41: bytes(min(b + 3, 255) for b in left), 42: left[::-1]}   # 41 is 40 a little brighter
         for number, tone in pictures.items():
@@ -387,7 +399,7 @@ class ReleaseTests(unittest.TestCase):
         replay.mkdir(parents=True)
         save(replay.parent / "report.json", {"pkg": "com.miHoYo.Yuanshen", "heights": "16",
                                              "props": {"debug.knobs.framedump_beauty_read": "albedo,depth,light,tone,ui"},
-                                             "batch": {"scene": "s", "frames": [{"frame": "0000000040"}, {"frame": "0000000041"}]}})
+                                             "batch": {"scene": "s", "frames": [{"label": "b0", "frame": "0000000040"}, {"label": "b1", "frame": "0000000041"}]}})
         for number, extra in ((40, True), (41, False)):
             names = []
             # A tone-check segment also redraws the game's own render size (24x12) next to the game's own T, and the
@@ -415,7 +427,7 @@ class ReleaseTests(unittest.TestCase):
         replay.mkdir(parents=True)
         layer_read = "debug.knobs.framedump_beauty_read"
         report = {"pkg": "com.miHoYo.Yuanshen", "heights": "16", "ui": True, "props": {layer_read: "albedo,depth,light,tone,mv,ui"},
-                  "batch": {"scene": "sample", "frames": [{"frame": "0000000040"}]}}
+                  "batch": {"scene": "sample", "frames": [{"label": "b0", "frame": "0000000040"}]}}
         save(replay.parent / "report.json", report)
         bottom_first = bytes(32 * 15 * 4) + bytes([8, 16, 32, 255]) * 32
         top_first = bytes([99, 44, 11, 255]) * 32 + bytes(32 * 15 * 4)
@@ -464,7 +476,7 @@ class ReleaseTests(unittest.TestCase):
         replay.mkdir(parents=True)
         save(replay.parent / "report.json", {"pkg": "com.miHoYo.Yuanshen", "heights": "16", "ui": True,
                                              "props": {"debug.knobs.framedump_beauty_read": "tone,ui,uimatte"},
-                                             "batch": {"scene": "sample", "frames": [{"frame": "0000000040"}]}})
+                                             "batch": {"scene": "sample", "frames": [{"label": "b0", "frame": "0000000040"}]}})
         scene = np.random.default_rng(3).integers(0, 256, (16, 32, 3), dtype=np.uint8)
         draws = [(0, 4, 0, 8, (0.9, 0.5, 0.1), 1.0, False), (8, 12, 4, 20, (0.2, 0.6, 0.9), 0.5, False)]
         opaque = lambda rgb: np.dstack([rgb, np.full(rgb.shape[:2], 255, np.uint8)])
