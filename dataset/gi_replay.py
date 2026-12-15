@@ -577,6 +577,12 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
             if run is not None:
                 run.fail_device_segment(label, str(exc))
             raise
+        confirmed_set = set(confirmed_ls)
+        if "replay.json" not in confirmed_set:
+            err_msg = f"{label}: confirmed device listing missing replay.json (ls={confirmed_ls[:12]})"
+            if run is not None:
+                run.fail_device_segment(label, err_msg)
+            raise CaptureRunError(err_msg)
         rf = [x.strip() for x in confirmed_ls if "_replay_" in x]
         if run is not None and frame.isdigit() and run.has_frame(int(frame)):
             run.fail_device_segment(label, f"duplicate frame {frame}")
@@ -586,7 +592,7 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
         file_digests = {}
         with tempfile.TemporaryDirectory(prefix=f".stage_{label}_", dir=sdir_out) as stage:
             p = subprocess.Popen(["adb", "-s", serial, "exec-out",
-                                  f"su -c {shlex.quote(f'cd {seg} && tar -cf - $(ls -d f*_replay_*.raw replay.json 2>/dev/null)')}"],
+                                  f"su -c {shlex.quote(f'cd {seg} && tar -cf - $(ls -d f*_replay_*.raw replay.json summary.json index.csv 2>/dev/null)')}"],
                                  stdout=subprocess.PIPE, pass_fds=lock_fds())
             try:
                 t = subprocess.run(["tar", "-C", stage, "-xf", "-"], stdin=p.stdout, timeout=1800)
@@ -607,8 +613,14 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
                     run.fail_device_segment(label, err_msg)
                 raise RuntimeError(err_msg)
             try:
-                meta_sha = device_sha256_files(lambda c: dev.su(c, timeout=600), seg, ["replay.json"])
-                verify_pulled_files(stage, ["replay.json"], expected_sha256=meta_sha)
+                for extra_meta in ("summary.json", "index.csv"):
+                    if os.path.isfile(os.path.join(stage, extra_meta)) and extra_meta not in confirmed_set:
+                        raise CaptureRunError(
+                            f"{label}: {extra_meta} pulled from device but omitted from device directory listing"
+                        )
+                meta_files = ["replay.json"] + [m for m in ("summary.json", "index.csv") if m in confirmed_set]
+                meta_sha = device_sha256_files(lambda c: dev.su(c, timeout=600), seg, meta_files)
+                verify_pulled_files(stage, meta_files, expected_sha256=meta_sha)
                 with open(rj, encoding="utf-8") as _rf:
                     rep_doc = json.load(_rf)
                 rep_frame = int(rep_doc["frame"])
@@ -617,20 +629,43 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
                 if run is not None and run.has_frame(rep_frame):
                     raise CaptureRunError(f"duplicate frame {rep_frame} in capture run {run.run_id}")
                 listed_hint = rep_doc.get("files") if isinstance(rep_doc.get("files"), list) else []
+                missing_in_dir = [n for n in listed_hint if n not in confirmed_set]
+                if missing_in_dir:
+                    raise CaptureRunError(
+                        f"{label}: replay.json references files missing from device directory listing: {missing_in_dir[:8]}"
+                    )
                 dev_sha = (
                     device_sha256_files(lambda c: dev.su(c, timeout=600), seg, listed_hint)
                     if listed_hint
                     else None
                 )
                 listed_raws = _verify_staged_replay_files(stage, rep_doc, label, expected_sha256=dev_sha)
+                if "summary.json" in confirmed_set:
+                    verify_segment_metadata(
+                        stage,
+                        label,
+                        rep_frame,
+                        dev_label=dev_label,
+                        require_last_frame=False,
+                        require_index=("index.csv" in confirmed_set),
+                        dir_names=confirmed_ls,
+                        expected_files=listed_raws,
+                    )
             except Exception as exc:
                 if run is not None:
                     run.fail_device_segment(label, str(exc))
                 raise
             kept_rj_stage = os.path.join(stage, f"{label}_replay.json")
             os.replace(rj, kept_rj_stage)
+            kept_sum_stage = os.path.join(stage, "summary.json")
+            if os.path.isfile(kept_sum_stage):
+                os.replace(kept_sum_stage, os.path.join(stage, f"{label}_summary.json"))
+            kept_idx_stage = os.path.join(stage, "index.csv")
+            if os.path.isfile(kept_idx_stage):
+                os.replace(kept_idx_stage, os.path.join(stage, f"{label}_index.csv"))
             seg_out_dir, committed_paths = _commit_segment_dir(stage, sdir_out, run, label)
             kept_rj = os.path.join(seg_out_dir, f"{label}_replay.json")
+            kept_sum = os.path.join(seg_out_dir, f"{label}_summary.json")
             if run is not None:
                 for cp in committed_paths:
                     run.track_attempt_file(cp)
@@ -639,6 +674,7 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
                     segment=label,
                     replay_path=kept_rj,
                     raw_paths=[os.path.join(seg_out_dir, name) for name in listed_raws],
+                    summary_path=kept_sum if os.path.isfile(kept_sum) else None,
                     diagnostic=bool((rep_doc.get("passes") or {}).get("tone_check")),
                 )
                 run.write_manifest(status="in_progress")
@@ -994,91 +1030,109 @@ def capture_play_segment(a, dev, out, base, label, deadline, cancelled, seen, *,
     dest = os.path.join(out, label)
     if run is not None:
         run.mark_device_segment_pending(label, seg, local_dir=dest)
-    dev.shell(f"setprop debug.knobs.framedump_go {dev_label}")
-    names = set()
-    ls_confirmed = False
-    while not cancelled.is_set() and time.monotonic() < deadline:
-        names = set(_dev_su(dev, f"ls {seg} 2>/dev/null", check=False).split())
-        if "refused.json" in names:
-            reason = pull_bytes(a.serial, seg + "/refused.json").decode().strip()
-            probe_ok, probed = probe_device_segment_files(lambda c: _dev_su(dev, c, check=False, timeout=60), seg)
+    try:
+        dev.shell(f"setprop debug.knobs.framedump_go {dev_label}")
+        names = set()
+        ls_confirmed = False
+        while not cancelled.is_set() and time.monotonic() < deadline:
+            names = set(_dev_su(dev, f"ls {seg} 2>/dev/null", check=False).split())
+            if "refused.json" in names:
+                reason = pull_bytes(a.serial, seg + "/refused.json").decode().strip()
+                probe_ok, probed = probe_device_segment_files(lambda c: _dev_su(dev, c, check=False, timeout=60), seg)
+                if run is not None:
+                    if probe_ok and not has_device_capture_files(probed) and not has_device_capture_files(names):
+                        run.defer_unwritten_device_segment(label, f"refused: {reason}")
+                    else:
+                        run.fail_device_segment(label, f"refused with unconfirmed/present capture files: {reason}")
+                raise ValueError(f"层拒绝采集：{reason}")
+            if {"summary.json", "replay.json"} <= names:
+                confirmed = set(list_device_dir(lambda c: _dev_su(dev, c, check=False, timeout=60), seg))
+                if {"summary.json", "replay.json"} <= confirmed:
+                    names = confirmed
+                    ls_confirmed = True
+                    break
+            cancelled.wait(0.25)
+        if cancelled.is_set():
+            raise InterruptedError("作业取消")
+        if not ls_confirmed or not {"replay.json", "summary.json"} <= names:
             if run is not None:
+                probe_ok, probed = probe_device_segment_files(lambda c: _dev_su(dev, c, check=False, timeout=60), seg)
                 if probe_ok and not has_device_capture_files(probed) and not has_device_capture_files(names):
-                    run.defer_unwritten_device_segment(label, f"refused: {reason}")
+                    run.defer_unwritten_device_segment(label, "timed out empty; awaiting post-stop confirmation")
                 else:
-                    run.fail_device_segment(label, f"refused with unconfirmed/present capture files: {reason}")
-            raise ValueError(f"层拒绝采集：{reason}")
-        if {"summary.json", "replay.json"} <= names:
-            confirmed = set(list_device_dir(lambda c: _dev_su(dev, c, check=False, timeout=60), seg))
-            if {"summary.json", "replay.json"} <= confirmed:
-                names = confirmed
-                ls_confirmed = True
-                break
-        cancelled.wait(0.25)
-    if cancelled.is_set():
-        raise InterruptedError("作业取消")
-    if not ls_confirmed or not {"replay.json", "summary.json"} <= names:
-        if run is not None:
-            probe_ok, probed = probe_device_segment_files(lambda c: _dev_su(dev, c, check=False, timeout=60), seg)
-            if probe_ok and not has_device_capture_files(probed) and not has_device_capture_files(names):
-                run.defer_unwritten_device_segment(label, "timed out empty; awaiting post-stop confirmation")
-            else:
-                run.fail_device_segment(
-                    label,
-                    "cannot confirm device segment is empty (ls probe failed)"
-                    if not probe_ok
-                    else f"incomplete device segment (ls={sorted(set(probed) | set(names))[:12]})",
-                )
-        raise ValueError(f"采集窗口结束，缺少 {sorted({'replay.json', 'summary.json'} - names)}")
+                    run.fail_device_segment(
+                        label,
+                        "cannot confirm device segment is empty (ls probe failed)"
+                        if not probe_ok
+                        else f"incomplete device segment (ls={sorted(set(probed) | set(names))[:12]})",
+                    )
+            raise ValueError(f"采集窗口结束，缺少 {sorted({'replay.json', 'summary.json'} - names)}")
+        if "index.csv" not in names:
+            raise CaptureRunError(f"{label}: confirmed device listing missing index.csv (ls={sorted(names)[:12]})")
 
-    manifest = json.loads(pull_bytes(a.serial, seg + "/replay.json"))
-    number = manifest["frame"]
-    if type(number) is not int or number < 0 or manifest.get("fence_ok") is not True:
-        raise ValueError("重画清单的帧号或 GPU 栅栏无效")
-    if number in seen:
-        raise ValueError(f"帧号 {number} 重复")
-    frame = f"{number:010d}"
-    with tempfile.TemporaryDirectory(dir=out) as staging:
-        pull_replay_segment(a.serial, seg, frame, staging, timeout=120)
-        meta_files = ["replay.json", "summary.json", "index.csv"]
-        meta_sha = device_sha256_files(lambda c: dev.su(c, timeout=600), seg, meta_files)
-        verify_pulled_files(staging, meta_files, expected_sha256=meta_sha)
-        with open(os.path.join(staging, "replay.json"), encoding="utf-8") as f:
-            staged_manifest = json.load(f)
-        if staged_manifest.get("frame") != number or staged_manifest.get("files") != manifest.get("files"):
-            raise CaptureRunError(f"{label}: staged replay.json differs from device manifest")
-        summary, _ = verify_segment_metadata(
-            staging,
-            label,
-            number,
-            dev_label=dev_label,
-            require_last_frame=False,
-            require_index=True,
-        )
-        raw = sorted(name for name in os.listdir(staging) if name.endswith(".raw"))
-        heights = sorted(map(int, a.heights.split(",")))
-        if sorted(manifest["files"]) != raw or len(raw) != 4 * len(heights):
-            raise ValueError(f"重画清单或文件数异常（拉回 {len(raw)} 个）")
-        dev_sha = device_sha256_files(lambda c: dev.su(c, timeout=600), seg, raw)
-        _verify_staged_replay_files(staging, manifest, label, expected_sha256=dev_sha)
-        means = beauty_frame_means(group_frames(staging).get(frame, {}), heights)
-        byte_count = sum(os.path.getsize(os.path.join(staging, name)) for name in raw)
-        if run is not None and run.has_frame(number):
-            raise CaptureRunError(f"duplicate frame {number} in capture run {run.run_id}")
-        os.rename(staging, dest)
-    file_digests = None
-    if run is not None:
-        file_digests = run.record_frame(
-            number,
-            segment=label,
-            replay_path=os.path.join(dest, "replay.json"),
-            raw_paths=[os.path.join(dest, name) for name in raw],
-            summary_path=os.path.join(dest, "summary.json"),
-        )
-        run.write_manifest(status="in_progress")
-        run.complete_device_segment(label, lambda s=seg: dev.su(f"rm -rf {shlex.quote(s)}"))
-    else:
-        dev.su(f"rm -rf {shlex.quote(seg)}")
+        manifest = json.loads(pull_bytes(a.serial, seg + "/replay.json"))
+        number = manifest["frame"]
+        if type(number) is not int or number < 0 or manifest.get("fence_ok") is not True:
+            raise ValueError("重画清单的帧号或 GPU 栅栏无效")
+        if number in seen:
+            raise ValueError(f"帧号 {number} 重复")
+        missing_in_dir = [n for n in (manifest.get("files") or []) if n not in names]
+        if missing_in_dir:
+            raise CaptureRunError(
+                f"{label}: replay.json references files missing from device directory listing: {missing_in_dir[:8]}"
+            )
+        frame = f"{number:010d}"
+        with tempfile.TemporaryDirectory(dir=out) as staging:
+            pull_replay_segment(a.serial, seg, frame, staging, timeout=120)
+            meta_files = ["replay.json", "summary.json", "index.csv"]
+            meta_sha = device_sha256_files(lambda c: dev.su(c, timeout=600), seg, meta_files)
+            verify_pulled_files(staging, meta_files, expected_sha256=meta_sha)
+            with open(os.path.join(staging, "replay.json"), encoding="utf-8") as f:
+                staged_manifest = json.load(f)
+            if staged_manifest.get("frame") != number or staged_manifest.get("files") != manifest.get("files"):
+                raise CaptureRunError(f"{label}: staged replay.json differs from device manifest")
+            raw = sorted(name for name in os.listdir(staging) if name.endswith(".raw"))
+            heights = sorted(map(int, a.heights.split(",")))
+            if sorted(manifest["files"]) != raw or len(raw) != 4 * len(heights):
+                raise ValueError(f"重画清单或文件数异常（拉回 {len(raw)} 个）")
+            summary, _ = verify_segment_metadata(
+                staging,
+                label,
+                number,
+                dev_label=dev_label,
+                require_last_frame=False,
+                require_index=True,
+                dir_names=names,
+                expected_files=raw,
+            )
+            dev_sha = device_sha256_files(lambda c: dev.su(c, timeout=600), seg, raw)
+            _verify_staged_replay_files(staging, manifest, label, expected_sha256=dev_sha)
+            means = beauty_frame_means(group_frames(staging).get(frame, {}), heights)
+            byte_count = sum(os.path.getsize(os.path.join(staging, name)) for name in raw)
+            if run is not None and run.has_frame(number):
+                raise CaptureRunError(f"duplicate frame {number} in capture run {run.run_id}")
+            os.rename(staging, dest)
+        file_digests = None
+        if run is not None:
+            file_digests = run.record_frame(
+                number,
+                segment=label,
+                replay_path=os.path.join(dest, "replay.json"),
+                raw_paths=[os.path.join(dest, name) for name in raw],
+                summary_path=os.path.join(dest, "summary.json"),
+            )
+            run.write_manifest(status="in_progress")
+            run.complete_device_segment(label, lambda s=seg: dev.su(f"rm -rf {shlex.quote(s)}"))
+        else:
+            dev.su(f"rm -rf {shlex.quote(seg)}")
+    except BaseException as exc:
+        if (
+            run is not None
+            and label in run._preserved_device_segments
+            and "reason" not in run._preserved_device_segments[label]
+        ):
+            run.fail_device_segment(label, str(exc))
+        raise
     seen.add(number)
     return {"frame": number, "device_segment": dev_label, "files": file_digests if file_digests is not None else len(raw),
             "nfiles": len(raw), "bytes": byte_count, "rgb_mean": means,
@@ -1450,6 +1504,7 @@ def burst_pull(a, dev, out, bur, step, *, run=None):
     if os.path.exists(dest) or os.path.islink(dest):
         raise CaptureRunError(f"burst segment directory already exists: {dest}")
     started = time.monotonic()
+    bur["device_files"] = list_device_dir(lambda c: _dev_su(dev, c, check=False, timeout=120), bur["seg"])
     archive = f"cd {shlex.quote(bur['seg'])} && tar -cf - ."
     with tempfile.TemporaryDirectory(prefix=".stage_burst_", dir=out) as stage:
         with subprocess.Popen(["adb", "-s", a.serial, "exec-out", f"su -c {shlex.quote(archive)}"],
@@ -1514,6 +1569,20 @@ def burst_finish(a, out, bur, step, *, run=None, dev=None):
                 all_raw_names.append(name)
     for req_meta in ("summary.json", "index.csv"):
         meta_names.append(req_meta)
+    if bur.get("device_files") is not None:
+        dev_files = set(bur["device_files"])
+        for req_meta in ("summary.json", "index.csv"):
+            if req_meta not in dev_files:
+                problems.append(f"设备目录列表缺失 {req_meta}")
+        dev_replay_jsons = sorted(n for n in dev_files if re.fullmatch(r"f\d+\.replay\.json", n))
+        local_replay_jsons = sorted(os.path.basename(p) for p, _ in manifest_docs)
+        if dev_replay_jsons != local_replay_jsons:
+            problems.append(
+                f"设备目录清单与拉回清单不一致: device={len(dev_replay_jsons)} local={len(local_replay_jsons)}"
+            )
+        missing_in_dev_ls = [n for n in all_raw_names if n not in dev_files]
+        if missing_in_dev_ls:
+            problems.append(f"设备目录列表缺失读回文件: {missing_in_dev_ls[:8]}")
     dev_sha = None
     if dev is not None and bur.get("seg") and (all_raw_names or meta_names):
         try:
@@ -2621,15 +2690,24 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
                 except Exception as e:
                     rec[jf] = f"parse_error: {e}"
         if not a.probe and isinstance(rec.get("replay"), dict) and "frame" in rec["replay"]:
-            rep_doc = rec["replay"]
-            listed_hint = rep_doc.get("files") if isinstance(rep_doc.get("files"), list) else []
-            if listed_hint and (want_sha is None or not set(listed_hint) <= set(want_sha)):
-                dev_sha = device_sha256_files(lambda c: dev.su(c, timeout=600), seg, listed_hint)
-            else:
-                dev_sha = want_sha
-            listed_raws = _verify_staged_replay_files(sdir_out, rep_doc, label, expected_sha256=dev_sha)
-            sum_p = os.path.join(sdir_out, "summary.json")
-            if os.path.isfile(sum_p):
+            try:
+                rep_doc = rec["replay"]
+                listed_hint = rep_doc.get("files") if isinstance(rep_doc.get("files"), list) else []
+                missing_in_dir = [n for n in listed_hint if n not in set(allf)]
+                if missing_in_dir:
+                    raise CaptureRunError(
+                        f"{label}: replay.json references files missing from device directory listing: {missing_in_dir[:8]}"
+                    )
+                if "summary.json" not in allf:
+                    raise CaptureRunError(
+                        f"{label}: confirmed device listing missing summary.json (ls={allf[:12]})"
+                    )
+                if listed_hint and (want_sha is None or not set(listed_hint) <= set(want_sha)):
+                    dev_sha = device_sha256_files(lambda c: dev.su(c, timeout=600), seg, listed_hint)
+                else:
+                    dev_sha = want_sha
+                listed_raws = _verify_staged_replay_files(sdir_out, rep_doc, label, expected_sha256=dev_sha)
+                sum_p = os.path.join(sdir_out, "summary.json")
                 verify_segment_metadata(
                     sdir_out,
                     label,
@@ -2637,32 +2715,47 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
                     dev_label=dev_label,
                     require_last_frame=False,
                     require_index=os.path.isfile(os.path.join(sdir_out, "index.csv")),
+                    dir_names=allf,
                     expected_files=listed_raws,
                 )
-            file_digests = run.record_frame(
-                int(rep_doc["frame"]),
-                segment=label,
-                replay_path=os.path.join(sdir_out, "replay.json"),
-                raw_paths=[os.path.join(sdir_out, name) for name in listed_raws],
-                summary_path=sum_p if os.path.isfile(sum_p) else None,
-                diagnostic=bool((rep_doc.get("passes") or {}).get("tone_check")),
-            )
-            for extra_name in want_unique:
-                if extra_name not in ("replay.json", "summary.json") and extra_name not in listed_raws:
-                    ep = os.path.join(sdir_out, extra_name)
-                    if os.path.isfile(ep):
-                        run.record_file(ep, kind="metadata" if extra_name.endswith((".json", ".csv")) else "artifact")
-            run.write_manifest(status="in_progress")
-            run.complete_device_segment(label)
-            rec["frames"] = [{
-                "segment": label,
-                "device_segment": dev_label,
-                "frame": int(rep_doc["frame"]),
-                "replay": rep_doc,
-                "files": file_digests,
-            }]
+                file_digests = run.record_frame(
+                    int(rep_doc["frame"]),
+                    segment=label,
+                    replay_path=os.path.join(sdir_out, "replay.json"),
+                    raw_paths=[os.path.join(sdir_out, name) for name in listed_raws],
+                    summary_path=sum_p if os.path.isfile(sum_p) else None,
+                    diagnostic=bool((rep_doc.get("passes") or {}).get("tone_check")),
+                )
+                for extra_name in want_unique:
+                    if extra_name not in ("replay.json", "summary.json") and extra_name not in listed_raws:
+                        ep = os.path.join(sdir_out, extra_name)
+                        if os.path.isfile(ep):
+                            run.record_file(ep, kind="metadata" if extra_name.endswith((".json", ".csv")) else "artifact")
+                run.write_manifest(status="in_progress")
+                run.complete_device_segment(label)
+                rec["frames"] = [{
+                    "segment": label,
+                    "device_segment": dev_label,
+                    "frame": int(rep_doc["frame"]),
+                    "replay": rep_doc,
+                    "files": file_digests,
+                }]
+            except Exception as exc:
+                run.fail_device_segment(label, str(exc))
+                raise
         elif a.probe:
-            if done and want_unique and has_device_capture_files(want_unique):
+            req_probe = "beauty.json" if a.beauty else "summary.json"
+            sum_obj = rec.get("summary")
+            beauty_obj = rec.get("beauty")
+            probe_meta_ok = (
+                req_probe in allf
+                and "summary.json" in allf
+                and isinstance(sum_obj, dict)
+                and not sum_obj.get("err")
+                and (not a.beauty or (isinstance(beauty_obj, dict) and bool(beauty_obj.get("beauty_probe"))))
+                and (not (sum_obj.get("captured") or 0) or "index.csv" in allf)
+            )
+            if done and want_unique and has_device_capture_files(want_unique) and probe_meta_ok:
                 for pname in want_unique:
                     run.record_file(os.path.join(sdir_out, pname), kind="probe")
                 run.write_manifest(status="in_progress")
@@ -2677,9 +2770,12 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
                     "probe incomplete (no probe outputs yet); awaiting post-stop confirmation",
                 )
             else:
-                run.fail_device_segment(label, f"incomplete/unverified probe device files remain (done={done}; ls={allf[:12]})")
-        elif not done:
-            if not has_device_capture_files(allf):
+                run.fail_device_segment(
+                    label,
+                    f"incomplete/unverified probe device files remain (done={done}; req={req_probe}; ls={allf[:12]})",
+                )
+        else:
+            if not done and not has_device_capture_files(allf):
                 run.defer_unwritten_device_segment(label, "single-frame empty; awaiting post-stop confirmation")
             else:
                 run.fail_device_segment(label, f"incomplete device segment (done={done}; ls={allf[:12]})")

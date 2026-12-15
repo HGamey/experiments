@@ -1933,8 +1933,15 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                                 if k == "debug.knobs.framedump_go" and v:
                                     sd = dev_root_b / f"{props_b['debug.knobs.framedump_dir'].lstrip('/')}/{v}"
                                     sd.mkdir(parents=True, exist_ok=True)
+                                    raw_list = []
                                     for i_f in range(12):
-                                        (sd / f"f0000000050_replay_x{i_f}.raw").write_bytes(b"\x11" * 16)
+                                        rn = f"f0000000050_replay_x{i_f}.raw"
+                                        (sd / rn).write_bytes(b"\x11" * 16)
+                                        raw_list.append(rn)
+                                    (sd / "replay.json").write_text(
+                                        json.dumps({"frame": 50, "fence_ok": True, "files": raw_list}),
+                                        encoding="utf-8",
+                                    )
                     return ""
                 def prop(self, name):
                     return props_b.get(name, "")
@@ -2098,6 +2105,10 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                             if cmd.startswith("ls -d "):
                                 t = cmd.split()[2].strip("'\"")
                                 return t if (dev_root_c / t.lstrip("/")).exists() else ""
+                            if cmd.startswith("ls "):
+                                t = cmd.split()[1].strip("'\"")
+                                p = dev_root_c / t.lstrip("/")
+                                return "\n".join(sorted(x.name for x in p.iterdir())) if p.is_dir() else ""
                             if "echo files" in cmd:
                                 return "files 1\nsummary.json\ndf /data 100 50 50 50%\nbattery 300"
                             if cmd.startswith("rm -rf "):
@@ -6691,6 +6702,639 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             self.assertIn("b0", by_seg_miss)
             self.assertIn("40", by_seg_miss["b0"]["reason"])
             self.assertEqual(len(list(dp_miss(b0_miss).glob("f0000000041_replay_*.raw"))), 5)
+
+    def test_gi_all_modes_partial_ls_failure_preserves_originals_and_repull_path(self):
+        """Lead requirement: --sessions, --human-play, single-frame/probe, and --burst must each
+        fail closed, preserve device originals, and record repull path+command on partial ls
+        (exit 1 with partial stdout OR exit 0 omitting files/frames)."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_so = root / "libVkLayer_refknobs.so"
+            fake_so.write_bytes(b"FAKE_SO_ALL_MODES_LS")
+            chans = ("t_a0", "l_a0", "g_a1", "g_a2")
+            mark = gi_replay.Answered.MARK
+            suffix = f"; echo {mark}$?"
+
+            def _assert_preserved_failure(rc, job_dir, expected_seg, rm_list):
+                self.assertEqual(rc, 1)
+                self.assertEqual(rm_list, [], f"{expected_seg}: device originals were deleted!")
+                run_dir = next(job_dir.iterdir())
+                rep = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
+                man = json.loads((run_dir / capture_run.MANIFEST_FILE).read_text(encoding="utf-8"))
+                self.assertNotEqual(man["status"], "completed")
+                self.assertIn("preserved_device_dir", rep)
+                self.assertIn("adb -s <SERIAL> exec-out", rep.get("repull_command", ""))
+                by_seg = {s["segment"]: s for s in rep.get("preserved_device_segments", [])}
+                self.assertIn(expected_seg, by_seg, f"missing {expected_seg} in {by_seg}")
+                self.assertTrue(by_seg[expected_seg].get("device_dir"))
+                self.assertTrue(by_seg[expected_seg].get("repull_dir"))
+                self.assertIn("adb -s <SERIAL> exec-out", by_seg[expected_seg].get("repull_command", ""))
+                self.assertTrue(by_seg[expected_seg].get("reason"))
+                return rep, man
+
+            # ------------------------------------------------------------------
+            # 1. --sessions 1: (a) ls partial stdout + exit 1; (b) ls exit 0 omitting a raw file
+            # ------------------------------------------------------------------
+            for mode in ("exit1_partial", "exit0_missing_raw"):
+                job_s = root / f"sess_{mode}"
+                job_s.mkdir()
+                dev_root_s = root / f"dev_sess_{mode}"
+                props_s, rm_s = {}, []
+                seg_paths = []
+
+                class FakeSessLsDev:
+                    def __init__(self, _s):
+                        pass
+                    def prop(self, name):
+                        return props_s.get(name, "")
+                    def shell(self, cmd, timeout=30, **_kw):
+                        if isinstance(cmd, str) and cmd.endswith(suffix):
+                            inner = cmd[:-len(suffix)]
+                            if inner.startswith("getprop "):
+                                return f"{props_s.get(inner.split(None, 1)[1].strip(), '')}\n{mark}0\n"
+                            out = self.shell(inner)
+                            code = 1 if (inner.startswith("pidof ") and not str(out).strip()) else 0
+                            return f"{out}\n{mark}{code}\n"
+                        if "dumpsys package" in cmd:
+                            return "versionName=5.0"
+                        if "wm size" in cmd:
+                            return "Physical size: 1216x2688"
+                        if "dumpsys power" in cmd:
+                            return "mWakefulness=Awake"
+                        if cmd.startswith("pidof "):
+                            return "8888" if props_s.get("debug.knobs.framedump") == "1" else ""
+                        if cmd == "getprop":
+                            return "\n".join(f"[{k}]: [{v}]" for k, v in props_s.items() if v)
+                        if "setprop " in cmd:
+                            for part in cmd.split(";"):
+                                toks = part.strip().split(None, 2)
+                                if len(toks) >= 2 and toks[0] == "setprop":
+                                    k, v = toks[1], (toks[2].strip("'\"") if len(toks) >= 3 else "")
+                                    if v:
+                                        props_s[k] = v
+                                    else:
+                                        props_s.pop(k, None)
+                                    if k == "debug.knobs.framedump_go" and v:
+                                        rel_seg = f"{props_s['debug.knobs.framedump_dir']}/{v}"
+                                        seg_paths.append(rel_seg)
+                                        sd = dev_root_s / rel_seg.lstrip("/")
+                                        sd.mkdir(parents=True, exist_ok=True)
+                                        raws = []
+                                        for hh in (16, 32, 64):
+                                            for ch in chans:
+                                                rn = f"f0000000050_replay_{ch}_{hh * 2}x{hh}.raw"
+                                                (sd / rn).write_bytes(_make_gi_raw(hh * 2, hh, 50))
+                                                raws.append(rn)
+                                        (sd / "replay.json").write_text(
+                                            json.dumps({"frame": 50, "fence_ok": True, "files": raws,
+                                                        "passes": {"gbuf": True, "light": True, "tone": True}}),
+                                            encoding="utf-8",
+                                        )
+                                        (sd / "summary.json").write_text(
+                                            json.dumps({"label": v, "err": "", "first_frame": 50, "last_frame": 50}),
+                                            encoding="utf-8",
+                                        )
+                                        (sd / "index.csv").write_text("frame,t_ns,dt_ns,gap_before\n50,1000,16,0\n", encoding="utf-8")
+                        return ""
+                    def su(self, cmd, timeout=30, **_kw):
+                        if isinstance(cmd, str) and cmd.endswith(suffix):
+                            inner = cmd[:-len(suffix)]
+                            if inner.startswith("ls -d /data/app/"):
+                                return f"/data/app/x/pkg-1/lib/arm64\n{mark}0\n"
+                            if inner.startswith("ls /data/app/"):
+                                return f"libgenshin.so\n{mark}0\n"
+                            if inner.startswith("if [ -e "):
+                                target = inner.split("if [ -e ", 1)[1].split(" ]; then", 1)[0].strip().strip("'\"")
+                                out = target if (dev_root_s / target.lstrip("/")).exists() else ""
+                                return f"{out}\n{mark}0\n"
+                            if inner.startswith("ls "):
+                                target = inner.split()[1].strip("'\"")
+                                sd = dev_root_s / target.lstrip("/")
+                                names = sorted(p.name for p in sd.iterdir()) if sd.is_dir() else []
+                                if mode == "exit1_partial":
+                                    return f"replay.json\n{names[0]}\n{mark}1\n"
+                                # exit0_missing_raw: omit the last raw file while returning rc=0
+                                omitted = [n for n in names if not n.endswith("_g_a2_32x16.raw")]
+                                return "\n".join(omitted) + f"\n{mark}0\n"
+                            return f"\n{mark}0\n"
+                        if "&& sha256sum " in cmd:
+                            return _fake_sha256sum(cmd, lambda d, n: (dev_root_s / d.lstrip("/") / n).read_bytes())
+                        if "test ! -e " in cmd and "echo absent" in cmd:
+                            t = cmd.split("test ! -e ", 1)[1].split("&&", 1)[0].strip().strip("'\"")
+                            return "" if (dev_root_s / t.lstrip("/")).exists() else "absent"
+                        if cmd.startswith("mkdir -p "):
+                            (dev_root_s / cmd.split()[-1].strip("'\"").lstrip("/")).mkdir(parents=True, exist_ok=True)
+                            return ""
+                        if cmd.startswith("rm -rf "):
+                            rm_s.append(cmd)
+                            return ""
+                        if cmd.startswith("ls "):
+                            target = cmd.split()[1].strip("'\"")
+                            sd = dev_root_s / target.lstrip("/")
+                            return "\n".join(sorted(p.name for p in sd.iterdir())) if sd.is_dir() else ""
+                        return ""
+
+                class FakeSessTarProc:
+                    def __init__(self, cmd, **_kw):
+                        self.cmd = cmd
+                        self.stdout = None
+                        if isinstance(cmd, list) and cmd[:1] == ["adb"]:
+                            sd = dev_root_s / seg_paths[-1].lstrip("/")
+                            tf = tempfile.TemporaryFile()
+                            tf.write(_make_tar_bytes({p.name: p.read_bytes() for p in sd.iterdir()}))
+                            tf.seek(0)
+                            self.stdout = tf
+                    def poll(self):
+                        return None
+                    def kill(self):
+                        pass
+                    def wait(self, timeout=None):
+                        if not (isinstance(self.cmd, list) and self.cmd[:1] == ["adb"]):
+                            props_s.clear()
+                        return 0
+
+                def _tar_extract(cmd, *args, **kwargs):
+                    if isinstance(cmd, list) and cmd[:1] == ["tar"]:
+                        dest_dir = cmd[cmd.index("-C") + 1]
+                        with tarfile.open(fileobj=kwargs["stdin"], mode="r:") as tf:
+                            tf.extractall(dest_dir)
+                        return subprocess.CompletedProcess(cmd, 0)
+                    return subprocess.CompletedProcess(cmd, 0)
+
+                class FakeMoverS:
+                    def __init__(self, *_a, **_kw):
+                        pass
+                    def __enter__(self):
+                        return self
+                    def __exit__(self, *_a):
+                        pass
+
+                with mock.patch.object(sys, "argv", [
+                    "gi_replay.py", "TESTSER", "--so", str(fake_so), "--beauty",
+                    "--heights", "16,32,64", "--sessions", "1", "--settle", "0", "--move", "none",
+                    "--scene", f"sessions_ls_{mode}", "--out", str(job_s),
+                ]), \
+                     mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
+                     mock.patch.object(gi_replay.ab, "Dev", FakeSessLsDev), \
+                     mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                     mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
+                     mock.patch.object(gi_replay.subprocess, "Popen", side_effect=FakeSessTarProc), \
+                     mock.patch.object(gi_replay.subprocess, "run", side_effect=_tar_extract), \
+                     mock.patch.object(gi_replay, "Mover", FakeMoverS), \
+                     mock.patch.object(gi_replay.gi_enter, "enter_world", return_value=(True, 1.0, 0)), \
+                     mock.patch.object(gi_replay.gi_enter, "save_png", return_value=None), \
+                     mock.patch.object(gi_replay.gi_enter, "focus", return_value="com.miHoYo.Yuanshen"), \
+                     mock.patch.object(gi_replay.time, "sleep", return_value=None):
+                    rc_s = gi_replay.main()
+                _assert_preserved_failure(rc_s, job_s, "s0", rm_s)
+                self.assertEqual(len(list((dev_root_s / seg_paths[-1].lstrip("/")).glob("*.raw"))), 12)
+
+            # ------------------------------------------------------------------
+            # 2. --human-play: (a) ls partial stdout + exit 1; (b) ls exit 0 omitting a raw file
+            # ------------------------------------------------------------------
+            for mode in ("exit1_partial", "exit0_missing_raw"):
+                job_hp = root / f"hp_{mode}"
+                job_hp.mkdir()
+                dev_root_hp = root / f"dev_hp_{mode}"
+                props_hp, rm_hp, seg_hp = {}, [], []
+
+                class FakeHumanPlayDev:
+                    def __init__(self, _s):
+                        pass
+                    def prop(self, name):
+                        return props_hp.get(name, "")
+                    def shell(self, cmd, timeout=30, **_kw):
+                        if isinstance(cmd, str) and cmd.endswith(suffix):
+                            inner = cmd[:-len(suffix)]
+                            if inner.startswith("getprop "):
+                                return f"{props_hp.get(inner.split(None, 1)[1].strip(), '')}\n{mark}0\n"
+                            out = self.shell(inner)
+                            code = 1 if (inner.startswith("pidof ") and not str(out).strip()) else 0
+                            return f"{out}\n{mark}{code}\n"
+                        if "dumpsys package" in cmd:
+                            return "versionName=5.0"
+                        if "wm size" in cmd:
+                            return "Physical size: 1216x2688"
+                        if "dumpsys power" in cmd:
+                            return "mWakefulness=Awake"
+                        if cmd.startswith("pidof "):
+                            return "7777" if props_hp.get("debug.knobs.framedump") == "1" else ""
+                        if cmd == "getprop":
+                            return "\n".join(f"[{k}]: [{v}]" for k, v in props_hp.items() if v)
+                        if "setprop " in cmd:
+                            for part in cmd.split(";"):
+                                toks = part.strip().split(None, 2)
+                                if len(toks) >= 2 and toks[0] == "setprop":
+                                    k, v = toks[1], (toks[2].strip("'\"") if len(toks) >= 3 else "")
+                                    if v:
+                                        props_hp[k] = v
+                                    else:
+                                        props_hp.pop(k, None)
+                                    if k == "debug.knobs.framedump_go" and v:
+                                        rel_seg = f"{props_hp['debug.knobs.framedump_dir']}/{v}"
+                                        seg_hp.append(rel_seg)
+                                        sd = dev_root_hp / rel_seg.lstrip("/")
+                                        sd.mkdir(parents=True, exist_ok=True)
+                                        raws = []
+                                        for ch in chans:
+                                            rn = f"f0000000060_replay_{ch}_32x16.raw"
+                                            (sd / rn).write_bytes(_make_gi_raw(32, 16, 60))
+                                            raws.append(rn)
+                                        (sd / "replay.json").write_text(
+                                            json.dumps({"frame": 60, "fence_ok": True, "files": raws,
+                                                        "passes": {"gbuf": True, "light": True, "tone": True}}),
+                                            encoding="utf-8",
+                                        )
+                                        (sd / "summary.json").write_text(
+                                            json.dumps({"label": v, "err": "", "first_frame": 60, "last_frame": 60}),
+                                            encoding="utf-8",
+                                        )
+                                        (sd / "index.csv").write_text("frame,t_ns,dt_ns,gap_before\n60,1000,16,0\n", encoding="utf-8")
+                        return ""
+                    def su(self, cmd, timeout=30, **_kw):
+                        if isinstance(cmd, str) and cmd.endswith(suffix):
+                            inner = cmd[:-len(suffix)]
+                            if inner.startswith("ls -d /data/app/"):
+                                return f"/data/app/x/pkg-1/lib/arm64\n{mark}0\n"
+                            if inner.startswith("ls /data/app/"):
+                                return f"libgenshin.so\n{mark}0\n"
+                            if inner.startswith("if [ -e "):
+                                target = inner.split("if [ -e ", 1)[1].split(" ]; then", 1)[0].strip().strip("'\"")
+                                out = target if (dev_root_hp / target.lstrip("/")).exists() else ""
+                                return f"{out}\n{mark}0\n"
+                            if inner.startswith("ls "):
+                                target = inner.split()[1].strip("'\"")
+                                sd = dev_root_hp / target.lstrip("/")
+                                names = sorted(p.name for p in sd.iterdir()) if sd.is_dir() else []
+                                if mode == "exit1_partial":
+                                    return f"replay.json\nsummary.json\n{mark}1\n"
+                                omitted = [n for n in names if not n.endswith("_g_a2_32x16.raw")]
+                                return "\n".join(omitted) + f"\n{mark}0\n"
+                            return f"\n{mark}0\n"
+                        if "&& sha256sum " in cmd:
+                            return _fake_sha256sum(cmd, lambda d, n: (dev_root_hp / d.lstrip("/") / n).read_bytes())
+                        if "test ! -e " in cmd and "echo absent" in cmd:
+                            t = cmd.split("test ! -e ", 1)[1].split("&&", 1)[0].strip().strip("'\"")
+                            return "" if (dev_root_hp / t.lstrip("/")).exists() else "absent"
+                        if cmd.startswith("mkdir -p "):
+                            (dev_root_hp / cmd.split()[-1].strip("'\"").lstrip("/")).mkdir(parents=True, exist_ok=True)
+                            return ""
+                        if cmd.startswith("rm -rf "):
+                            rm_hp.append(cmd)
+                            return ""
+                        if cmd.startswith("ls "):
+                            target = cmd.split()[1].strip("'\"")
+                            sd = dev_root_hp / target.lstrip("/")
+                            return "\n".join(sorted(p.name for p in sd.iterdir())) if sd.is_dir() else ""
+                        return ""
+
+                class FakeHpProc:
+                    def poll(self):
+                        return None
+                    def wait(self, timeout=None):
+                        props_hp.clear()
+                        return 0
+
+                with mock.patch.object(sys, "argv", [
+                    "gi_replay.py", "TESTSER", "--so", str(fake_so),
+                    "--human-play", "--play-seconds", "1", "--interval", "0.5",
+                    "--heights", "16", "--settle", "0", "--scene", f"hp_ls_{mode}", "--out", str(job_hp),
+                ]), \
+                     mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
+                     mock.patch.object(gi_replay.ab, "Dev", FakeHumanPlayDev), \
+                     mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                     mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
+                     mock.patch.object(gi_replay.ab, "batt_temp_c", return_value=30.0), \
+                     mock.patch.object(gi_replay.subprocess, "Popen", return_value=FakeHpProc()), \
+                     mock.patch.object(gi_replay.gi_enter, "enter_world", return_value=(True, 1.0, 0)), \
+                     mock.patch.object(gi_replay.gi_enter, "save_png", return_value=None), \
+                     mock.patch.object(gi_replay.gi_enter, "focus", return_value="com.miHoYo.Yuanshen"), \
+                     mock.patch.object(gi_replay, "pull_bytes", side_effect=lambda _s, rp, timeout=120: (dev_root_hp / rp.lstrip("/")).read_bytes()), \
+                     mock.patch.object(gi_replay, "pull_replay_segment", side_effect=lambda _s, seg, _fr, d, **_kw: [
+                         (Path(d) / p.name).write_bytes(p.read_bytes()) for p in (dev_root_hp / seg.lstrip("/")).iterdir()
+                     ]), \
+                     mock.patch.object(gi_replay.time, "sleep", return_value=None):
+                    rc_hp = gi_replay.main()
+                _assert_preserved_failure(rc_hp, job_hp, "play0001", rm_hp)
+                self.assertEqual(len(list((dev_root_hp / seg_hp[-1].lstrip("/")).glob("*.raw"))), 4)
+
+            # ------------------------------------------------------------------
+            # 3. Single-frame & --probe: (a) ls exit 1 partial; (b) ls exit 0 missing required file
+            # ------------------------------------------------------------------
+            for probe_flag, mode, exp_seg in (
+                (False, "exit1_partial", "replay"),
+                (False, "exit0_missing_raw", "replay"),
+                (True, "exit1_partial", "replay_probe"),
+                (True, "exit0_missing_beauty", "replay_probe"),
+            ):
+                job_sp = root / f"sp_{int(probe_flag)}_{mode}"
+                job_sp.mkdir()
+                dev_root_sp = root / f"dev_sp_{int(probe_flag)}_{mode}"
+                props_sp, rm_sp, seg_sp = {}, [], []
+
+                class FakeSingleProbeDev:
+                    def __init__(self, _s):
+                        pass
+                    def prop(self, name):
+                        return props_sp.get(name, "")
+                    def shell(self, cmd, timeout=30, **_kw):
+                        if isinstance(cmd, str) and cmd.endswith(suffix):
+                            inner = cmd[:-len(suffix)]
+                            if inner.startswith("getprop "):
+                                return f"{props_sp.get(inner.split(None, 1)[1].strip(), '')}\n{mark}0\n"
+                            out = self.shell(inner)
+                            code = 1 if (inner.startswith("pidof ") and not str(out).strip()) else 0
+                            return f"{out}\n{mark}{code}\n"
+                        if "dumpsys package" in cmd:
+                            return "versionName=5.0"
+                        if "wm size" in cmd:
+                            return "Physical size: 1216x2688"
+                        if "dumpsys power" in cmd:
+                            return "mWakefulness=Awake"
+                        if cmd.startswith("pidof "):
+                            return "7777" if props_sp.get("debug.knobs.framedump") == "1" else ""
+                        if cmd == "getprop":
+                            return "\n".join(f"[{k}]: [{v}]" for k, v in props_sp.items() if v)
+                        if "setprop " in cmd:
+                            for part in cmd.split(";"):
+                                toks = part.strip().split(None, 2)
+                                if len(toks) >= 2 and toks[0] == "setprop":
+                                    k, v = toks[1], (toks[2].strip("'\"") if len(toks) >= 3 else "")
+                                    if v:
+                                        props_sp[k] = v
+                                    else:
+                                        props_sp.pop(k, None)
+                                    if k == "debug.knobs.framedump_go" and v:
+                                        rel_seg = f"{props_sp['debug.knobs.framedump_dir']}/{v}"
+                                        seg_sp.append(rel_seg)
+                                        sd = dev_root_sp / rel_seg.lstrip("/")
+                                        sd.mkdir(parents=True, exist_ok=True)
+                                        if probe_flag:
+                                            (sd / "beauty.json").write_text(
+                                                json.dumps({"beauty_probe": True, "light_gbuf_hits": 10, "tone_taa_hits": 10}),
+                                                encoding="utf-8",
+                                            )
+                                            (sd / "summary.json").write_text(
+                                                json.dumps({"label": v, "err": "", "captured": 1, "first_frame": 70, "last_frame": 70}),
+                                                encoding="utf-8",
+                                            )
+                                            (sd / "index.csv").write_text("frame,t_ns,dt_ns,gap_before\n70,1000,16,0\n", encoding="utf-8")
+                                        else:
+                                            raws = []
+                                            for ch in chans:
+                                                rn = f"f0000000070_replay_{ch}_32x16.raw"
+                                                (sd / rn).write_bytes(_make_gi_raw(32, 16, 70))
+                                                raws.append(rn)
+                                            (sd / "replay.json").write_text(
+                                                json.dumps({"frame": 70, "fence_ok": True, "files": raws,
+                                                            "passes": {"gbuf": True, "light": True, "tone": True}}),
+                                                encoding="utf-8",
+                                            )
+                                            (sd / "summary.json").write_text(
+                                                json.dumps({"label": v, "err": "", "first_frame": 70, "last_frame": 70}),
+                                                encoding="utf-8",
+                                            )
+                                            (sd / "index.csv").write_text("frame,t_ns,dt_ns,gap_before\n70,1000,16,0\n", encoding="utf-8")
+                        return ""
+                    def su(self, cmd, timeout=30, **_kw):
+                        if capture_run._SEG_OK_TOKEN in cmd:
+                            if mode == "exit1_partial":
+                                # Simulate ls -A printing partial output then exiting 1 -> no _SEG_OK_TOKEN echoed
+                                return "summary.json\n"
+                            def _partial_list(d):
+                                sd = dev_root_sp / d.lstrip("/")
+                                if not sd.is_dir():
+                                    return None
+                                names = sorted(p.name for p in sd.iterdir())
+                                if mode == "exit0_missing_raw":
+                                    return [n for n in names if not n.endswith("_g_a2_32x16.raw")]
+                                if mode == "exit0_missing_beauty":
+                                    return [n for n in names if n != "beauty.json"]
+                                return names
+                            return _fake_probe_seg(cmd, _partial_list)
+                        if isinstance(cmd, str) and cmd.endswith(suffix):
+                            inner = cmd[:-len(suffix)]
+                            if inner.startswith("ls -d /data/app/"):
+                                return f"/data/app/x/pkg-1/lib/arm64\n{mark}0\n"
+                            if inner.startswith("ls /data/app/"):
+                                return f"libgenshin.so\n{mark}0\n"
+                            if inner.startswith("if [ -e "):
+                                target = inner.split("if [ -e ", 1)[1].split(" ]; then", 1)[0].strip().strip("'\"")
+                                out = target if (dev_root_sp / target.lstrip("/")).exists() else ""
+                                return f"{out}\n{mark}0\n"
+                            return f"\n{mark}0\n"
+                        if "&& sha256sum " in cmd:
+                            return _fake_sha256sum(cmd, lambda d, n: (dev_root_sp / d.lstrip("/") / n).read_bytes())
+                        if "test ! -e " in cmd and "echo absent" in cmd:
+                            t = cmd.split("test ! -e ", 1)[1].split("&&", 1)[0].strip().strip("'\"")
+                            return "" if (dev_root_sp / t.lstrip("/")).exists() else "absent"
+                        if cmd.startswith("mkdir -p "):
+                            (dev_root_sp / cmd.split()[-1].strip("'\"").lstrip("/")).mkdir(parents=True, exist_ok=True)
+                            return ""
+                        if cmd.startswith("rm -rf "):
+                            rm_sp.append(cmd)
+                            return ""
+                        if cmd.startswith("ls "):
+                            target = cmd.split()[1].strip("'\"")
+                            sd = dev_root_sp / target.lstrip("/")
+                            return "\n".join(sorted(p.name for p in sd.iterdir())) if sd.is_dir() else ""
+                        return ""
+
+                class FakeSpProc:
+                    def poll(self):
+                        return None
+                    def wait(self, timeout=None):
+                        props_sp.clear()
+                        return 0
+
+                argv_sp = [
+                    "gi_replay.py", "TESTSER", "--so", str(fake_so), "--beauty",
+                    *(["--probe"] if probe_flag else ["--heights", "16", "--batch", "1"]),
+                    "--settle", "0", "--move", "none",
+                    "--scene", f"sp_{int(probe_flag)}_{mode}", "--out", str(job_sp),
+                ]
+                with mock.patch.object(sys, "argv", argv_sp), \
+                     mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
+                     mock.patch.object(gi_replay.ab, "Dev", FakeSingleProbeDev), \
+                     mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                     mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
+                     mock.patch.object(gi_replay.subprocess, "Popen", return_value=FakeSpProc()), \
+                     mock.patch.object(gi_replay.gi_enter, "enter_world", return_value=(True, 1.0, 0)), \
+                     mock.patch.object(gi_replay.gi_enter, "save_png", return_value=None), \
+                     mock.patch.object(gi_replay.gi_enter, "focus", return_value="com.miHoYo.Yuanshen"), \
+                     mock.patch.object(gi_replay, "pull_bytes", side_effect=lambda _s, rp, timeout=120: (dev_root_sp / rp.lstrip("/")).read_bytes()), \
+                     mock.patch.object(gi_replay.time, "sleep", return_value=None):
+                    rc_sp = gi_replay.main()
+                _assert_preserved_failure(rc_sp, job_sp, exp_seg, rm_sp)
+                self.assertTrue((dev_root_sp / seg_sp[-1].lstrip("/")).is_dir())
+
+            # ------------------------------------------------------------------
+            # 4. --burst 2: (a) ls exit 1 partial; (b) ls exit 0 omitting frame 41; (c) control succeeds
+            # ------------------------------------------------------------------
+            for mode in ("exit1_partial", "exit0_missing_frame", "ok_control"):
+                job_bu = root / f"burst_{mode}"
+                job_bu.mkdir()
+                dev_root_bu = root / f"dev_burst_{mode}"
+                props_bu, rm_bu, seg_bu = {}, [], []
+
+                class FakeBurstLsDev:
+                    def __init__(self, _s):
+                        pass
+                    def prop(self, name):
+                        return props_bu.get(name, "")
+                    def shell(self, cmd, timeout=30, **_kw):
+                        if isinstance(cmd, str) and cmd.endswith(suffix):
+                            inner = cmd[:-len(suffix)]
+                            if inner.startswith("getprop "):
+                                return f"{props_bu.get(inner.split(None, 1)[1].strip(), '')}\n{mark}0\n"
+                            out = self.shell(inner)
+                            code = 1 if (inner.startswith("pidof ") and not str(out).strip()) else 0
+                            return f"{out}\n{mark}{code}\n"
+                        if "dumpsys package" in cmd:
+                            return "versionName=5.0"
+                        if "wm size" in cmd:
+                            return "Physical size: 1216x2688"
+                        if "dumpsys power" in cmd:
+                            return "mWakefulness=Awake"
+                        if cmd.startswith("pidof "):
+                            return "9999" if props_bu.get("debug.knobs.framedump") == "1" else ""
+                        if cmd == "getprop":
+                            return "\n".join(f"[{k}]: [{v}]" for k, v in props_bu.items() if v)
+                        if "setprop " in cmd:
+                            for part in cmd.split(";"):
+                                toks = part.strip().split(None, 2)
+                                if len(toks) >= 2 and toks[0] == "setprop":
+                                    k, v = toks[1], (toks[2].strip("'\"") if len(toks) >= 3 else "")
+                                    if v:
+                                        props_bu[k] = v
+                                    else:
+                                        props_bu.pop(k, None)
+                                    if k == "debug.knobs.framedump_go" and v:
+                                        rel_seg = f"{props_bu['debug.knobs.framedump_dir']}/{v}"
+                                        seg_bu.append(rel_seg)
+                                        sd = dev_root_bu / rel_seg.lstrip("/")
+                                        sd.mkdir(parents=True, exist_ok=True)
+                                        rows = ["seq,frame,t_ns,dt_ns,gap_before,file,write_us"]
+                                        total_bytes = 0
+                                        for seq_i, fn in enumerate((40, 41)):
+                                            rn = f"f{fn:010d}_replay_t_a0_2x2.raw"
+                                            raw_b = bytes([0x20 + seq_i]) * 16
+                                            (sd / rn).write_bytes(raw_b)
+                                            total_bytes += len(raw_b)
+                                            t_ns = 1000 + seq_i * 16
+                                            (sd / f"f{fn:010d}.replay.json").write_text(
+                                                json.dumps({"frame": fn, "fence_ok": True, "present_ns": t_ns,
+                                                            "interval_ns": 16, "files": [rn]}),
+                                                encoding="utf-8",
+                                            )
+                                            rows.append(f"{seq_i},{fn},{t_ns},16,0,f{fn:010d}.replay.json,0")
+                                        (sd / "index.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+                                        (sd / "summary.json").write_text(
+                                            json.dumps({"captured": 2, "first_frame": 40, "last_frame": 41,
+                                                        "replay_bytes_written": total_bytes, "err": ""}),
+                                            encoding="utf-8",
+                                        )
+                        return ""
+                    def su(self, cmd, timeout=30, **_kw):
+                        if isinstance(cmd, str) and cmd.endswith(suffix):
+                            inner = cmd[:-len(suffix)]
+                            if inner.startswith("ls -d /data/app/"):
+                                return f"/data/app/x/pkg-1/lib/arm64\n{mark}0\n"
+                            if inner.startswith("ls /data/app/"):
+                                return f"libgenshin.so\n{mark}0\n"
+                            if inner.startswith("if [ -e "):
+                                target = inner.split("if [ -e ", 1)[1].split(" ]; then", 1)[0].strip().strip("'\"")
+                                out = target if (dev_root_bu / target.lstrip("/")).exists() else ""
+                                return f"{out}\n{mark}0\n"
+                            if inner.startswith("ls "):
+                                target = inner.split()[1].strip("'\"")
+                                sd = dev_root_bu / target.lstrip("/")
+                                names = sorted(p.name for p in sd.iterdir()) if sd.is_dir() else []
+                                if mode == "exit1_partial":
+                                    return f"summary.json\nf0000000040.replay.json\n{mark}1\n"
+                                if mode == "exit0_missing_frame":
+                                    omitted = [n for n in names if not n.startswith("f0000000041")]
+                                    return "\n".join(omitted) + f"\n{mark}0\n"
+                                return "\n".join(names) + f"\n{mark}0\n"
+                            return f"\n{mark}0\n"
+                        if "&& sha256sum " in cmd:
+                            return _fake_sha256sum(cmd, lambda d, n: (dev_root_bu / d.lstrip("/") / n).read_bytes())
+                        if "test ! -e " in cmd and "echo absent" in cmd:
+                            t = cmd.split("test ! -e ", 1)[1].split("&&", 1)[0].strip().strip("'\"")
+                            return "" if (dev_root_bu / t.lstrip("/")).exists() else "absent"
+                        if cmd.startswith("mkdir -p "):
+                            (dev_root_bu / cmd.split()[-1].strip("'\"").lstrip("/")).mkdir(parents=True, exist_ok=True)
+                            return ""
+                        if "echo files" in cmd:
+                            return "files 2\nsummary.json\ndf /data 100 50 50 50%\nbattery 300"
+                        if cmd.startswith("rm -rf "):
+                            rm_bu.append(cmd)
+                            target = cmd.split("rm -rf ", 1)[1].strip().strip("'\"")
+                            p = dev_root_bu / target.lstrip("/")
+                            if p.exists():
+                                __import__("shutil").rmtree(p)
+                            return ""
+                        return ""
+
+                class FakeBurstTarProc2:
+                    def __init__(self, cmd, **_kw):
+                        self.cmd = cmd
+                        self.stdout = None
+                        if isinstance(cmd, list) and cmd[:1] == ["adb"]:
+                            sd = dev_root_bu / seg_bu[-1].lstrip("/")
+                            tf = tempfile.TemporaryFile()
+                            tf.write(_make_tar_bytes({p.name: p.read_bytes() for p in sd.iterdir()}))
+                            tf.seek(0)
+                            self.stdout = tf
+                    def __enter__(self):
+                        return self
+                    def __exit__(self, *_a):
+                        if self.stdout is not None:
+                            self.stdout.close()
+                        return False
+                    def poll(self):
+                        return None
+                    def kill(self):
+                        pass
+                    def wait(self, timeout=None):
+                        if not (isinstance(self.cmd, list) and self.cmd[:1] == ["adb"]):
+                            props_bu.clear()
+                        return 0
+
+                def _burst_tar_run(cmd, *args, **kwargs):
+                    if isinstance(cmd, list) and cmd[:1] == ["tar"]:
+                        dest_dir = cmd[cmd.index("-C") + 1]
+                        with tarfile.open(fileobj=kwargs["stdin"], mode="r:") as tf:
+                            tf.extractall(dest_dir)
+                        return subprocess.CompletedProcess(cmd, 0)
+                    return subprocess.CompletedProcess(cmd, 0)
+
+                with mock.patch.object(sys, "argv", [
+                    "gi_replay.py", "TESTSER", "--so", str(fake_so), "--beauty",
+                    "--heights", "2", "--burst", "2", "--burst-read", "tone",
+                    "--burst-pan-lead", "0", "--burst-pan-s", "0.01",
+                    "--scene", f"burst_ls_{mode}", "--out", str(job_bu),
+                ]), \
+                     mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
+                     mock.patch.object(gi_replay.ab, "Dev", FakeBurstLsDev), \
+                     mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                     mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
+                     mock.patch.object(gi_replay.ab, "batt_temp_c", return_value=30.0), \
+                     mock.patch.object(gi_replay.subprocess, "Popen", side_effect=FakeBurstTarProc2), \
+                     mock.patch.object(gi_replay.subprocess, "run", side_effect=_burst_tar_run), \
+                     mock.patch.object(gi_replay.gi_enter, "enter_world", return_value=(True, 1.0, 0)), \
+                     mock.patch.object(gi_replay.gi_enter, "save_png", return_value=None), \
+                     mock.patch.object(gi_replay.gi_enter, "focus", return_value="com.miHoYo.Yuanshen"), \
+                     mock.patch.object(gi_replay, "lenient_in_world", return_value=(True, 4, 80.0)), \
+                     mock.patch.object(gi_replay, "pull_bytes", side_effect=lambda _s, rp, timeout=120: (dev_root_bu / rp.lstrip("/")).read_bytes()), \
+                     mock.patch.object(gi_replay.time, "sleep", return_value=None):
+                    rc_bu = gi_replay.main()
+                if mode == "ok_control":
+                    self.assertEqual(rc_bu, 0)
+                    self.assertFalse((dev_root_bu / seg_bu[-1].lstrip("/")).exists())
+                else:
+                    _assert_preserved_failure(rc_bu, job_bu, "burst", rm_bu)
+                    self.assertEqual(len(list((dev_root_bu / seg_bu[-1].lstrip("/")).glob("*.raw"))), 2)
 
 
 if __name__ == "__main__":
