@@ -442,12 +442,17 @@ def main():
                     try:
                         with nav:
                             for lab in labels:
-                                sg = {"label": lab, "gap": nav.gap(a.gap_s)}
+                                sg = {"label": lab, "gap": nav.gap(a.gap_s), "finished": False}
                                 nav.segment_start(a.frames / 60 + 0.5 if a.circle else None, a.seg_watch)   # 段内冲刺; --circle 绕大圈跑
-                                sg.update(trigger(dev, base, lab, a.frames))
-                                nav.segment_end()
-                                sg["seg_watch"] = getattr(nav, "seg_log", [])
                                 t["segments"].append(sg)
+                                try:
+                                    sg.update(trigger(dev, base, lab, a.frames))
+                                except BaseException as exc:
+                                    sg["error"] = f"{type(exc).__name__}: {exc}"
+                                    raise
+                                finally:
+                                    nav.segment_end()
+                                    sg["seg_watch"] = getattr(nav, "seg_log", [])
                                 step(f"{tier} {lab}: 采完={sg['finished']}, 目标方向 {nav.target:.0f}")
                         a.heading = nav.pref            # 下一档接着这个方向跑
                     finally:
@@ -457,7 +462,13 @@ def main():
                     with Mover(a.serial, a.motion, size, a.angle):
                         time.sleep(2.0)
                         for lab in labels:
-                            t["segments"].append({"label": lab, **trigger(dev, base, lab, a.frames)})
+                            sg = {"label": lab, "finished": False}
+                            t["segments"].append(sg)
+                            try:
+                                sg.update(trigger(dev, base, lab, a.frames))
+                            except BaseException as exc:
+                                sg["error"] = f"{type(exc).__name__}: {exc}"
+                                raise
                 t["temps_after"] = temps(dev, "after")
                 t["data_free_after"] = data_free(dev)
                 gi_enter.save_png(a.serial, os.path.join(tdir, "shot_after.png"))
@@ -507,6 +518,8 @@ def main():
                         t["repull_command"] = preserved_list[0]["repull_command"]
                     rec["preserved_device_dir"] = base
                     rec.setdefault("preserved_device_segments", []).extend(preserved_list)
+                    with open(os.path.join(out, "report.json"), "w", encoding="utf-8") as _rf:
+                        json.dump(rec, _rf, ensure_ascii=False, indent=1)
                 elif not any_preserved:
                     dev.su(f"rm -rf {shlex.quote(base)}")
                 for k2 in re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M):

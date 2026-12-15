@@ -8331,7 +8331,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             shared_dev_fs = root / "shared_gi_dev"
             gi_out = root / "shared_gi_out"
             gi_out.mkdir()
-            state = {"fail_tar": True, "cur_seg": None}
+            state = {"fail_tar": True, "cur_seg": None, "trigger_timeout": False, "base_dir": None}
 
             class SharedGiDev:
                 def __init__(self, _s):
@@ -8347,6 +8347,29 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                         return "mWakefulness=Awake"
                     if "getprop" in cmd or cmd.startswith("pidof "):
                         return ""
+                    if "setprop " in cmd:
+                        for part in cmd.split(";"):
+                            toks = part.strip().split(None, 2)
+                            if len(toks) >= 2 and toks[0] == "setprop":
+                                k, v = toks[1], (toks[2].strip("'\"") if len(toks) >= 3 else "")
+                                if k == "debug.knobs.framedump_dir" and v:
+                                    state["base_dir"] = v
+                                elif k == "debug.knobs.framedump_go" and v and state["trigger_timeout"]:
+                                    seg_remote = f"{state['base_dir']}/{v}"
+                                    state["cur_seg"] = seg_remote
+                                    sd = shared_dev_fs / seg_remote.lstrip("/")
+                                    sd.mkdir(parents=True, exist_ok=True)
+                                    (sd / "session.json").write_text(json.dumps({"w": 16, "h": 8, "vk_format": 37}), encoding="utf-8")
+                                    (sd / "summary.json").write_text(
+                                        json.dumps({"captured": 1, "first_frame": 41, "last_frame": 41, "span_s": 1.0, "bytes": 512, "write_us_max": 10}),
+                                        encoding="utf-8",
+                                    )
+                                    (sd / "index.csv").write_text(
+                                        "seq,frame,t_ns,dt_ns,gap_before,file,write_us\n0,41,1000,16,0,f0000000041.raw,5\n",
+                                        encoding="utf-8",
+                                    )
+                                    (sd / "f0000000041.raw").write_bytes(raw41)
+                                    raise subprocess.TimeoutExpired(["adb", "shell", cmd], 120)
                     return ""
                 def su(self, cmd, timeout=30, **_kw):
                     if isinstance(cmd, str) and cmd.endswith(suffix):
@@ -8462,6 +8485,42 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             # Run 1's preserved raw MUST STILL exist untouched after Run 2 succeeded!
             self.assertTrue(preserved1_raw.is_file(), "Run 2 deleted Run 1's preserved segment!")
             self.assertEqual(preserved1_raw.read_bytes(), raw41)
+
+            # (3) Real gi_capture.main + real gi_capture.trigger: device writes frame 41 raw + summary + index
+            #     on setprop framedump_go, host receives TimeoutExpired, then device responds normally to cleanup ->
+            #     MUST return 1, preserve raw/summary/index on device (NOT rm -rf base), and record repull path!
+            state["trigger_timeout"] = True
+            before_dirs3 = set(gi_out.iterdir())
+            with mock.patch.object(sys, "argv", [
+                "gi_capture.py", "TESTSER", "--scene", "scene_trig_to", "--att", "noui=ac24d328:0",
+                "--tiers", "native", "--frames", "1", "--pull", "all", "--keep-raw",
+            ]), \
+                 mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3", "PF_JOB_OUT": str(gi_out)}, clear=False), \
+                 mock.patch.object(gi_capture.ab, "Dev", SharedGiDev), \
+                 mock.patch.object(gi_capture.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                 mock.patch.object(gi_capture.ab, "session_action", return_value=(0, {})), \
+                 mock.patch.object(gi_capture.ab, "layer_absent", return_value=(True, {})), \
+                 mock.patch.object(gi_capture.subprocess, "Popen", side_effect=_shared_popen), \
+                 mock.patch.object(gi_capture, "enter", return_value={"ok": True}), \
+                 mock.patch.object(gi_capture, "Mover", FakeMover2), \
+                 mock.patch.object(gi_capture, "temps", return_value={}), \
+                 mock.patch.object(gi_capture.gi_enter, "save_png", return_value=None), \
+                 mock.patch.object(gi_capture.gi_enter, "focus", return_value="com.miHoYo.Yuanshen"), \
+                 mock.patch.object(gi_capture.time, "sleep", return_value=None):
+                rc3 = gi_capture.main()
+            dir3 = next(iter(set(gi_out.iterdir()) - before_dirs3))
+            rep3 = json.loads((dir3 / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rc3, 1)
+            self.assertTrue(rep3["restore"]["ok"])
+            self.assertEqual(rep3.get("preserved_device_dir"), rep3["device_base"])
+            self.assertEqual(len(rep3.get("preserved_device_segments", [])), 1)
+            preserved3_seg = rep3["preserved_device_segments"][0]["device_dir"]
+            self.assertIn("adb -s <SERIAL> exec-out", rep3["preserved_device_segments"][0]["repull_command"])
+            self.assertIn("TimeoutExpired", rep3["preserved_device_segments"][0].get("error", ""))
+            preserved3_dir = shared_dev_fs / preserved3_seg.lstrip("/")
+            self.assertEqual((preserved3_dir / "f0000000041.raw").read_bytes(), raw41)
+            self.assertEqual(json.loads((preserved3_dir / "summary.json").read_text(encoding="utf-8"))["last_frame"], 41)
+            self.assertTrue((preserved3_dir / "index.csv").is_file())
 
     def test_gi_burst_duplicate_channel_rejected_and_knob_override_honored(self):
         """Findings #3 & #4 (60247f91): duplicate file entry in burst manifest['files'] MUST fail & preserve
