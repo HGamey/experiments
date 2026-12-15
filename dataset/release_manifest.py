@@ -57,6 +57,18 @@ def parse_job_specs(paths, run_selectors=None):
     roots = {}
     selected = {}
     jobs_dir = os.environ.get("HG_JOBS_DIR")
+    resolved_jobs_dir = Path(jobs_dir).resolve() if jobs_dir else None
+
+    def _is_center_job_dir(d):
+        return (
+            re.fullmatch(r"[0-9a-f]{12}", d.name) is not None
+            and resolved_jobs_dir is not None
+            and d.parent == resolved_jobs_dir
+        )
+
+    def _is_center_job_out(d):
+        return d.name == "out" and _is_center_job_dir(d.parent)
+
     for path in paths:
         raw = str(path)
         raw_path = Path(path)
@@ -69,19 +81,14 @@ def parse_job_specs(paths, run_selectors=None):
                 raise ValueError(f"job {raw} not found under HG_JOBS_DIR ({cand})")
         else:
             root = raw_path.resolve()
-            resolved_jobs_dir = Path(jobs_dir).resolve() if jobs_dir else None
-
-            def _is_center_job_out(d):
-                return (
-                    d.name == "out"
-                    and re.fullmatch(r"[0-9a-f]{12}", d.parent.name) is not None
-                    and resolved_jobs_dir is not None
-                    and d.parent.parent == resolved_jobs_dir
-                )
-
             has_run_marker = root.is_dir() and capture_run.has_capture_run_marker(root)
             if re.fullmatch(r"[0-9a-f]{12}", root.name) and root.is_dir() and not has_run_marker:
                 jid = root.name
+                if _is_center_job_dir(root):
+                    cand = (root / "out").resolve()
+                    if not cand.is_dir():
+                        raise ValueError(f"job {jid} not found under HG_JOBS_DIR ({cand})")
+                    root = cand
             elif root.is_dir() and root.name == "out" and re.fullmatch(r"[0-9a-f]{12}", root.parent.name) and not has_run_marker:
                 if _is_center_job_out(root):
                     jid = root.parent.name

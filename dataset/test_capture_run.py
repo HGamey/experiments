@@ -5299,6 +5299,56 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                 for item in fr["tiers"]["32x16"].values():
                     self.assertTrue(item["path"].startswith(f"job:{job_dir.name}:take/replay/"), item["path"])
 
+            # Finding 2 (center layout consistency across cwd and path forms when HG_JOBS_DIR=<root>):
+            # bare --job <id> from outside, bare --job <id> from cwd=HG_JOBS_DIR, and absolute --job <HG_JOBS_DIR>/<id>
+            # MUST ALL produce identical job:<id>:take/replay/... paths readable from <HG_JOBS_DIR>/<id>/out!
+            other_cwd = root / "outside_cwd"
+            other_cwd.mkdir()
+            center_env = {**os.environ, "HG_JOBS_DIR": str(root)}
+            for case_name, job_arg, run_cwd in (
+                ("bare_outside", job_dir.name, other_cwd),
+                ("bare_inside_jobs_dir", job_dir.name, root),
+                ("abs_job_dir", str(job_dir), other_cwd),
+            ):
+                pub_c = root / f"pub_center_{case_name}" / "dataset-manifest.json"
+                res_c = subprocess.run([
+                    sys.executable, str(HERE / "release.py"), "manifest",
+                    "--template", str(tpl), "--job", job_arg, "--run", outg_run_id,
+                    "--out", str(pub_c),
+                ], cwd=str(run_cwd), capture_output=True, text=True, env=center_env)
+                self.assertEqual(res_c.returncode, 0, f"{case_name}: {res_c.stderr}")
+                c_doc = json.loads(pub_c.read_text(encoding="utf-8"))
+                self.assertEqual(len(c_doc["frames"]), 2, case_name)
+                refs_checked = 0
+                for fr in c_doc["frames"]:
+                    fnum = fr["frame"]
+                    for chan, item in fr["tiers"]["32x16"].items():
+                        self.assertTrue(
+                            item["path"].startswith(f"job:{job_dir.name}:take/replay/"),
+                            f"{case_name}: {item['path']}",
+                        )
+                        rel = item["path"].split(":", 2)[2]
+                        actual_file = job_dir / "out" / rel
+                        self.assertTrue(actual_file.is_file(), f"{case_name}: missing {actual_file}")
+                        exp_sha = sha_outg[(fnum, f"f{fnum:010d}_replay_{chan_to_tag[chan]}_32x16.raw")]
+                        self.assertEqual(item["sha256"], exp_sha)
+                        self.assertEqual(hashlib.sha256(actual_file.read_bytes()).hexdigest(), exp_sha)
+                        refs_checked += 1
+                self.assertEqual(refs_checked, 8, case_name)
+
+            # Downloaded copy OUTSIDE HG_JOBS_DIR (even when HG_JOBS_DIR points elsewhere) MUST preserve its own root
+            dl_env = {**os.environ, "HG_JOBS_DIR": str(other_cwd)}
+            pub_dl_outside = root / "pub_dl_outside" / "dataset-manifest.json"
+            res_dl_outside = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(job_dir), "--run", outg_run_id,
+                "--out", str(pub_dl_outside),
+            ], cwd=str(other_cwd), capture_output=True, text=True, env=dl_env)
+            self.assertEqual(res_dl_outside.returncode, 0, res_dl_outside.stderr)
+            for fr in json.loads(pub_dl_outside.read_text(encoding="utf-8"))["frames"]:
+                for item in fr["tiers"]["32x16"].values():
+                    self.assertTrue(item["path"].startswith(f"job:{job_dir.name}:out/take/replay/"), item["path"])
+
             # Finding 2 (ordinary job-level report.json in job_dir MUST NOT break --job <job_dir> --run <id>):
             (job_dir / "report.json").write_text(
                 json.dumps({"status": "complete", "steps": ["capture", "qc"]}),
@@ -5920,6 +5970,247 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             self.assertNotIn("error", rep_ok["restore"])
             self.assertEqual(man_ok["status"], "completed")
             self.assertFalse(dp_ok(rep_ok["device_base"]).exists())
+
+    def test_gi_pair_partial_ls_cannot_promote_prev_or_delete_real_main(self):
+        """Partial ls hiding frame 41 (exit 1 OR even exit 0) MUST fail closed and preserve frame 41's 5 raws."""
+        import re as _re
+        import shutil
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_so = root / "libVkLayer_refknobs.so"
+            fake_so.write_bytes(b"\x7fELF" + b"\x00" * 64)
+            chans = ("t_a0", "l_a0", "g_a3", "g_a1", "v_a0")
+
+            def _run_case(job_hex, *, ls_fault_mode):
+                """ls_fault_mode: 'exit1_partial', 'exit0_partial', or None (healthy control)."""
+                job_dir = root / job_hex
+                job_dir.mkdir()
+                dev_fs = root / f"dev_fs_{job_hex}"
+                dev_fs.mkdir()
+                props = {}
+                segments_spec = [(40, 41), (50, 51)]
+                seg_idx = [0]
+                b0_dev_path = [None]
+
+                def _dp(p):
+                    return dev_fs / str(p).lstrip("/")
+
+                def _list_seg_names(target_dir):
+                    p = _dp(target_dir)
+                    if not p.is_dir():
+                        return None, 1
+                    names = sorted(x.name for x in p.iterdir())
+                    if ls_fault_mode and b0_dev_path[0] and target_dir == b0_dev_path[0]:
+                        # Omit frame 41 files so only metadata + frame 40 are visible
+                        partial = [n for n in names if "0000000041" not in n]
+                        return partial, (1 if ls_fault_mode == "exit1_partial" else 0)
+                    return names, 0
+
+                def _exec_remote(remote, is_su):
+                    code = 0
+                    out = ""
+                    if is_su:
+                        if capture_run._SEG_OK_TOKEN in remote:
+                            seg_path = shlex.split(remote.split("&& [ -d ", 1)[1].split(" ];", 1)[0])[0]
+                            names, lrc = _list_seg_names(seg_path)
+                            if names is None:
+                                out = capture_run._SEG_ABSENT_TOKEN
+                            elif lrc != 0:
+                                # Simulate `entries=$(ls -A <seg>) && ... echo _SEG_OK_TOKEN` short-circuiting on rc=1
+                                out, code = "", lrc
+                            else:
+                                out = "\n".join([*names, capture_run._SEG_OK_TOKEN])
+                        elif "&& sha256sum " in remote:
+                            out = _fake_sha256sum(remote, lambda d, n: (_dp(d) / n).read_bytes())
+                        elif "test ! -e " in remote and "echo absent" in remote:
+                            target = shlex.split(remote.split("test ! -e ", 1)[1].split("&&", 1)[0])[0]
+                            out = "" if _dp(target).exists() else "absent"
+                        elif remote.startswith("rm -rf "):
+                            for t in shlex.split(remote)[2:]:
+                                shutil.rmtree(_dp(t), ignore_errors=True)
+                        elif remote.startswith("ls -d /data/app"):
+                            out = "/data/app/x/pkg-1/lib/arm64"
+                        elif remote.startswith("ls /data/app"):
+                            out = "libgenshin.so"
+                        elif remote.startswith("if [ -e ") and "]; then echo " in remote:
+                            t = shlex.split(remote.split("if [ -e ", 1)[1].split(" ]; then", 1)[0])[0]
+                            out = t if _dp(t).exists() else ""
+                        elif remote.startswith("ls -d "):
+                            t = shlex.split(remote)[2]
+                            out = t if _dp(t).exists() else ""
+                        elif remote.startswith("ls "):
+                            t = shlex.split(remote)[1]
+                            names, lrc = _list_seg_names(t)
+                            out = "\n".join(names) if names else ""
+                            code = lrc
+                    else:
+                        if "dumpsys package" in remote:
+                            out = "versionName=5.0"
+                        elif remote == "wm size":
+                            out = "Physical size: 1216x2688"
+                        elif "getprop |" in remote:
+                            out = ""
+                        elif remote.startswith("getprop "):
+                            out = props.get(remote.split(None, 1)[1].strip(), "")
+                        elif remote == "getprop":
+                            out = "\n".join(f"[{k}]: [{v}]" for k, v in props.items() if v)
+                        elif "dumpsys power" in remote:
+                            out = "mWakefulness=Awake"
+                        elif remote.startswith("pidof "):
+                            if props.get("debug.knobs.framedump") == "1":
+                                out = "7777"
+                            else:
+                                out, code = "", 1
+                        elif "setprop " in remote:
+                            for part in remote.split(";"):
+                                toks = part.strip().split(None, 2)
+                                if len(toks) >= 2 and toks[0] == "setprop":
+                                    k, v = toks[1], (toks[2].strip("'\"") if len(toks) >= 3 else "")
+                                    props[k] = v
+                                    if k == "debug.knobs.framedump_go" and v:
+                                        f_prev, f_main = segments_spec[seg_idx[0]]
+                                        seg_idx[0] += 1
+                                        seg_remote = f"{props['debug.knobs.framedump_dir']}/{v}"
+                                        if f_main == 41:
+                                            b0_dev_path[0] = seg_remote
+                                        seg_d = _dp(seg_remote)
+                                        seg_d.mkdir(parents=True, exist_ok=True)
+                                        for fnum in (f_prev, f_main):
+                                            raw_names = []
+                                            for ci, ch in enumerate(chans):
+                                                rn = f"f{fnum:010d}_replay_{ch}_32x16.raw"
+                                                if ch == "v_a0":
+                                                    mv_word = (512 << 20) | (512 << 10)
+                                                    raw_bytes = np.full((16, 32), mv_word, dtype=np.uint32).tobytes()
+                                                else:
+                                                    raw_bytes = _make_gi_raw(32, 16, (fnum + ci) % 15 + 1)
+                                                (seg_d / rn).write_bytes(raw_bytes)
+                                                raw_names.append(rn)
+                                            (seg_d / f"f{fnum:010d}.replay.json").write_text(json.dumps({
+                                                "frame": fnum, "fence_ok": True, "files": raw_names,
+                                                "passes": {"gbuf": True, "light": True, "tone": True, "mv": True},
+                                            }), encoding="utf-8")
+                                        (seg_d / "summary.json").write_text(json.dumps({
+                                            "label": v, "err": "", "first_frame": f_prev, "last_frame": f_main,
+                                        }), encoding="utf-8")
+                                        (seg_d / "index.csv").write_text(
+                                            f"frame,t_ns,dt_ns,gap_before\n{f_prev},1000,16,0\n{f_main},1016,16,0\n",
+                                            encoding="utf-8",
+                                        )
+                    return out, code
+
+                def fake_adb_run(cmd, **_kw):
+                    toks = shlex.split(cmd) if isinstance(cmd, str) else list(cmd)
+                    if len(toks) >= 7 and toks[3:6] == ["shell", "su", "-c"]:
+                        is_su, full_remote = True, shlex.split(toks[6])[0]
+                    else:
+                        is_su, full_remote = False, toks[4]
+                    mark_m = _re.search(r"; echo (__hgamey_done__)\$\?$", full_remote)
+                    inner = full_remote[:mark_m.start()] if mark_m else full_remote
+                    out, code = _exec_remote(inner, is_su)
+                    if mark_m:
+                        stdout = (out + "\n" if out else "") + f"{mark_m.group(1)}{code}\n"
+                        return subprocess.CompletedProcess(cmd, 0, stdout, "")
+                    return subprocess.CompletedProcess(cmd, code, out + ("\n" if out else ""), "")
+
+                class FakeProcLS:
+                    def poll(self):
+                        return None
+                    def wait(self, timeout=None):
+                        props.clear()
+                        return 0
+
+                def fake_device_sums_l(_serial, seg, frame):
+                    seg_d = _dp(seg)
+                    return {
+                        p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                        for p in sorted(seg_d.iterdir())
+                        if p.name.startswith(f"f{frame}_replay_") or p.name == f"f{frame}.replay.json"
+                    }
+
+                def fake_pull_tar_l(_serial, seg, members, directory, timeout):
+                    seg_d = _dp(seg)
+                    for tok in members.split():
+                        for p in seg_d.glob(tok):
+                            (Path(directory) / p.name).write_bytes(p.read_bytes())
+
+                def fake_pull_bytes_l(_serial, remote_path, timeout=60):
+                    p = _dp(remote_path)
+                    return p.read_bytes() if p.is_file() else b""
+
+                argv = [
+                    "gi_replay.py", "TESTSER", "--so", str(fake_so), "--beauty",
+                    "--heights", "16", "--batch", "2", "--segment-frames", "2", "--segment-pairs",
+                    "--batch-gap", "0", "--settle", "0", "--move", "none",
+                    "--scene", "部分ls保护", "--out", str(job_dir),
+                ]
+                with mock.patch.object(sys, "argv", argv), \
+                     mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3", "PF_JOB_OUT": str(job_dir), "PF_JOB_ID": job_hex}, clear=False), \
+                     mock.patch.object(sys.modules[gi_replay.ab.Dev.__module__].subprocess, "run", side_effect=fake_adb_run), \
+                     mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                     mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
+                     mock.patch.object(gi_replay.ab, "batt_temp_c", return_value=30.0), \
+                     mock.patch.object(gi_replay.subprocess, "Popen", return_value=FakeProcLS()), \
+                     mock.patch.object(gi_replay.gi_enter, "enter_world", return_value=(True, 1.0, 0)), \
+                     mock.patch.object(gi_replay.gi_enter, "save_png", return_value=None), \
+                     mock.patch.object(gi_replay.gi_enter, "focus", return_value="com.miHoYo.Yuanshen"), \
+                     mock.patch.object(gi_replay, "lenient_in_world", return_value=(True, 4, 80.0)), \
+                     mock.patch.object(gi_replay, "navigate_between", return_value=None), \
+                     mock.patch.object(gi_replay, "device_sums", side_effect=fake_device_sums_l), \
+                     mock.patch.object(gi_replay, "pull_tar", side_effect=fake_pull_tar_l), \
+                     mock.patch.object(gi_replay, "pull_bytes", side_effect=fake_pull_bytes_l), \
+                     mock.patch.object(gi_replay.time, "sleep", return_value=None):
+                    rc = gi_replay.main()
+                run_dir = next(job_dir.iterdir())
+                rep = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
+                man = json.loads((run_dir / capture_run.MANIFEST_FILE).read_text(encoding="utf-8"))
+                return rc, job_dir, rep, man, _dp, b0_dev_path[0]
+
+            # (a) Exact repro: ls outputs metadata + frame 40 and exits 1 -> MUST fail, NOT promote 40, preserve all 5 raws of frame 41
+            rc1, _, rep1, man1, dp1, b0_1 = _run_case("1122334455aa", ls_fault_mode="exit1_partial")
+            self.assertEqual(rc1, 1)
+            self.assertEqual(man1["status"], "failed")
+            self.assertNotIn(40, [f["frame"] for f in man1["frames"]])
+            self.assertEqual([s["segment"] for s in rep1["preserved_device_segments"]], ["b0"])
+            self.assertIn("adb -s <SERIAL> exec-out", rep1["repull_command"])
+            b0_dir1 = dp1(b0_1)
+            self.assertEqual(len(list(b0_dir1.glob("f0000000041_replay_*.raw"))), 5)
+            self.assertTrue((b0_dir1 / "f0000000041.replay.json").is_file())
+
+            # (b) Even if ls returned exit 0 with partial output hiding 41 -> verified summary.json/index.csv MUST reject 40 and preserve 41!
+            rc2, _, rep2, man2, dp2, b0_2 = _run_case("2233445566bb", ls_fault_mode="exit0_partial")
+            self.assertEqual(rc2, 1)
+            self.assertEqual(man2["status"], "failed")
+            self.assertNotIn(40, [f["frame"] for f in man2["frames"]])
+            by_seg2 = {s["segment"]: s for s in rep2["preserved_device_segments"]}
+            self.assertEqual(sorted(by_seg2), ["b0", "b1"])
+            self.assertIn("41", by_seg2["b0"]["reason"])
+            self.assertIn("adb -s <SERIAL> exec-out", rep2["repull_command"])
+            b0_dir2 = dp2(b0_2)
+            self.assertEqual(len(list(b0_dir2.glob("f0000000041_replay_*.raw"))), 5)
+            self.assertTrue((b0_dir2 / "f0000000041.replay.json").is_file())
+
+            # (c) Healthy control -> publishes 40<->41 and 50<->51 cleanly
+            rc3, job3, rep3, man3, dp3, _ = _run_case("3344556677cc", ls_fault_mode=None)
+            self.assertEqual(rc3, 0)
+            self.assertEqual(man3["status"], "completed")
+            self.assertEqual(sorted(f["frame"] for f in man3["frames"]), [40, 41, 50, 51])
+            self.assertFalse(dp3(rep3["device_base"]).exists())
+            tpl = root / "ls_ctrl_tpl.json"
+            tpl.write_text(json.dumps({
+                "labels": {"game_id": "com.miHoYo.Yuanshen"},
+                "dataset": {"name": "成对对照", "version": "20261215", "purpose": "对照"},
+                "limitations": ["test"],
+            }), encoding="utf-8")
+            pub3 = root / "pub_ls_ctrl" / "dataset-manifest.json"
+            res3 = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(job3), "--out", str(pub3),
+            ], capture_output=True, text=True)
+            self.assertEqual(res3.returncode, 0, res3.stderr)
+            doc3 = json.loads(pub3.read_text(encoding="utf-8"))
+            self.assertEqual(doc3["previous_frames"]["pairs"], 2)
+            self.assertEqual(sorted(f["frame"] for f in doc3["frames"]), [40, 41, 50, 51])
 
 
 if __name__ == "__main__":

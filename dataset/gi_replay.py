@@ -17,6 +17,7 @@
 """
 import argparse
 import contextlib
+import csv
 import glob
 import hashlib
 import json
@@ -1704,6 +1705,96 @@ def segment_previous(record):
     return segment[-2]
 
 
+def _verify_segment_metadata(
+    stage,
+    label,
+    dev_label,
+    expected_frame,
+    *,
+    require_last_frame=False,
+    expect_previous=None,
+    check_previous_present=False,
+):
+    """Cross-check picked frame against SHA-256-verified summary.json and index.csv before committing or deleting."""
+    sum_path = os.path.join(stage, "summary.json")
+    try:
+        with open(sum_path, encoding="utf-8") as sf:
+            sum_doc = json.load(sf)
+    except (OSError, ValueError) as exc:
+        raise CaptureRunError(f"{label}: failed to parse summary.json: {exc}") from exc
+    if not isinstance(sum_doc, dict):
+        raise CaptureRunError(f"{label}: summary.json must be a JSON object")
+    if sum_doc.get("err"):
+        raise CaptureRunError(f"{label}: summary.json reports error {sum_doc['err']!r}")
+    if "label" in sum_doc and sum_doc["label"] != dev_label:
+        raise CaptureRunError(f"{label}: summary.json label {sum_doc['label']!r} != expected {dev_label!r}")
+
+    sum_first = sum_doc.get("first_frame")
+    if sum_first is not None:
+        if isinstance(sum_first, bool) or not isinstance(sum_first, int):
+            raise CaptureRunError(f"{label}: summary.json invalid first_frame {sum_first!r}")
+        if expected_frame < sum_first:
+            raise CaptureRunError(f"{label}: picked frame {expected_frame} < summary.json first_frame {sum_first}")
+
+    sum_last = sum_doc.get("last_frame")
+    if sum_last is not None:
+        if isinstance(sum_last, bool) or not isinstance(sum_last, int):
+            raise CaptureRunError(f"{label}: summary.json invalid last_frame {sum_last!r}")
+        if require_last_frame:
+            if sum_last != expected_frame:
+                raise CaptureRunError(
+                    f"{label}: picked frame {expected_frame} != summary.json last_frame {sum_last}"
+                )
+        elif expected_frame > sum_last:
+            raise CaptureRunError(f"{label}: picked frame {expected_frame} > summary.json last_frame {sum_last}")
+    elif require_last_frame:
+        raise CaptureRunError(f"{label}: summary.json missing required last_frame")
+
+    sum_frame = sum_doc.get("frame")
+    if sum_frame is not None:
+        if isinstance(sum_frame, bool) or not isinstance(sum_frame, int):
+            raise CaptureRunError(f"{label}: summary.json invalid frame {sum_frame!r}")
+        if sum_frame != expected_frame:
+            raise CaptureRunError(f"{label}: picked frame {expected_frame} != summary.json frame {sum_frame}")
+
+    idx_path = os.path.join(stage, "index.csv")
+    try:
+        with open(idx_path, encoding="utf-8", newline="") as cf:
+            reader = csv.DictReader(cf)
+            if not reader.fieldnames or "frame" not in reader.fieldnames:
+                raise CaptureRunError(f"{label}: index.csv missing 'frame' column")
+            idx_frames = []
+            for row in reader:
+                raw_f = (row.get("frame") or "").strip()
+                if not raw_f:
+                    continue
+                idx_frames.append(int(raw_f))
+    except CaptureRunError:
+        raise
+    except (OSError, ValueError, TypeError) as exc:
+        raise CaptureRunError(f"{label}: failed to parse index.csv: {exc}") from exc
+    if not idx_frames:
+        raise CaptureRunError(f"{label}: index.csv has no frame rows")
+    if require_last_frame:
+        if idx_frames[-1] != expected_frame or max(idx_frames) != expected_frame:
+            raise CaptureRunError(
+                f"{label}: picked frame {expected_frame} != index.csv last frame {idx_frames[-1]} (max={max(idx_frames)})"
+            )
+    elif expected_frame not in idx_frames:
+        raise CaptureRunError(f"{label}: picked frame {expected_frame} not present in index.csv")
+
+    if check_previous_present:
+        has_prev_in_meta = (
+            (len(idx_frames) >= 2 and idx_frames[-2] == expected_frame - 1)
+            or (sum_first is not None and sum_first <= expected_frame - 1)
+        )
+        if has_prev_in_meta and (expect_previous is None or int(expect_previous) != expected_frame - 1):
+            raise CaptureRunError(
+                f"{label}: segment metadata indicates previous frame {expected_frame - 1} exists, "
+                f"but directory listing selected previous={expect_previous!r}"
+            )
+
+
 def segment_frame(names):
     """一段收尾后的文件名 → (收的帧号, 它的重画清单名, 它的 raw, 这一段的各帧); 没出文件返回 None。
     批量每段一帧时清单是 replay.json。--segment-frames N 时这一段是 N 帧的连拍, 清单是 f<帧>.replay.json, 只收最后一帧:
@@ -1872,13 +1963,30 @@ def run_batch(a, dev, out, base, step, rec, *, run=None):
             dev.shell(f"setprop debug.knobs.framedump_go {dev_label}")
             triggered = time.monotonic()
             names = []
+            ls_ok = False
+            ls_err = None
+            confirm_fails = 0
             while time.monotonic() - triggered < max(60, a.batch_gap + 50):
-                names = dev.su(f"ls {seg} 2>/dev/null").split()
-                if ("summary.json" in names and any(n.endswith("replay.json") for n in names)) or "refused.json" in names:
-                    break
+                polled_raw = dev.su(f"ls {seg} 2>/dev/null").split()
+                if ("summary.json" in polled_raw and any(n.endswith("replay.json") for n in polled_raw)) or "refused.json" in polled_raw:
+                    try:
+                        confirmed = Answered(dev).su(f"ls {shlex.quote(seg)}").split()
+                    except Exception as exc:
+                        confirm_fails += 1
+                        ls_err = f"{type(exc).__name__}: {exc}"
+                        names = polled_raw
+                        if confirm_fails >= 3:
+                            break
+                        time.sleep(0.25)
+                        continue
+                    if ("summary.json" in confirmed and any(n.endswith("replay.json") for n in confirmed)) or "refused.json" in confirmed:
+                        names = confirmed
+                        ls_ok = True
+                        break
+                    names = confirmed
                 time.sleep(0.25)
         ready_s = round(time.monotonic() - triggered, 3)
-        picked = segment_frame(names)
+        picked = segment_frame(names) if ls_ok else None
         if picked is None:
             # 诊断: 拉本段同步写的小文件 (session.json=段已开, summary.json=已 finalize, refused.json=拒抓) —— 不信 marker
             diag = {}
@@ -1891,14 +1999,15 @@ def run_batch(a, dev, out, base, step, rec, *, run=None):
                         diag[fn] = b.decode("utf-8", "replace")[:300]
             probe_ok, ls = probe_device_segment_files(lambda c: dev.su(c, timeout=60), seg)
             if run is not None:
-                if probe_ok and not has_device_capture_files(ls) and not has_device_capture_files(names):
+                if ls_err is None and probe_ok and not has_device_capture_files(ls) and not has_device_capture_files(names):
                     run.defer_unwritten_device_segment(label, "missed segment; awaiting post-stop confirmation")
                 else:
-                    reason = (
-                        f"cannot confirm device segment is empty (ls probe failed; poll_ls={names[:12]})"
-                        if not probe_ok
-                        else f"incomplete device segment (missing summary/replay; ls={(ls or names)[:12]})"
-                    )
+                    if ls_err is not None:
+                        reason = f"confirmed directory listing failed after completion marker ({ls_err}; poll_ls={names[:12]})"
+                    elif not probe_ok:
+                        reason = f"cannot confirm device segment is empty (ls probe failed; poll_ls={names[:12]})"
+                    else:
+                        reason = f"incomplete device segment (missing summary/replay; ls={(ls or names)[:12]})"
                     run.fail_device_segment(label, reason)
             step(f"b{i}: 未命中/未读回 ({seg}); 段文件={ls[:8]} diag_keys={list(diag)}, 接着采下一段")
             bat["frames"].append({"label": label, "frame": None, "nfiles": 0, "battery_c": battery, "t_s": round(time.monotonic() - t_batch, 1), "seg_ls": ls[:12],
@@ -1958,6 +2067,15 @@ def run_batch(a, dev, out, base, step, rec, *, run=None):
                 rep_frame = int(rep_doc["frame"])
                 if rep_frame != int(frame):
                     raise CaptureRunError(f"{label}: replay.json frame {rep_frame} != expected {int(frame)}")
+                _verify_segment_metadata(
+                    stage,
+                    label,
+                    dev_label,
+                    rep_frame,
+                    require_last_frame=bool(a.segment_pairs or a.segment_frames > 1 or manifest != "replay.json"),
+                    expect_previous=previous,
+                    check_previous_present=bool(a.segment_pairs and "tone_check" not in record),
+                )
                 if run is not None and run.has_frame(rep_frame):
                     raise CaptureRunError(f"duplicate frame {rep_frame} in capture run {run.run_id}")
                 listed_hint = rep_doc.get("files") if isinstance(rep_doc.get("files"), list) else []
