@@ -19,6 +19,17 @@ import ui_matte
 
 YH_PACKAGE = "com.hottagames.yh.laohu"
 YH_DEFAULT_ATT_ROLES = {"0": "lit_hdr", "4": "depth"}
+YH_CHANNEL_FORMATS = {
+    "lit_hdr": beauty.CHAN_FMT["lit_hdr"],
+    "depth": beauty.CHAN_FMT["depth"],
+    "tonemapped": beauty.TONE_FMT,
+    "motion_vectors": "R16G16_UNORM(77)",
+}
+UE5_MV_ENCODING = (
+    "UE5 SceneVelocity v_a0 (R16G16_UNORM, top_first): (u,v)=(0,0) is static background sentinel; "
+    "dynamic objects encode zero-velocity at 32768 (0.5*65535), screen-space pixel displacement "
+    "dx=+(u-32768)/65535*2W, dy=-(v-32768)/65535*2H (prev = curr - mv), dynamic mask = (u>0)|(v>0)"
+)
 CHANNEL_ENCODINGS = {
     "normal": "G-buffer g_a0 (R8G8B8A8_UNORM): RGB=world unit normal (N*0.5+0.5, decode N=RGB/255*2-1), A=smoothness (0..255)",
     "material": "G-buffer g_a2 (R8G8B8A8_SRGB): RGB=specular F0 (terrain const 56~0.04 linear) / foliage tint / character lit toon color, A=discrete shading model ID (0=PBR terrain, 2=foliage, 4=character toon, 5=character outline)",
@@ -63,7 +74,7 @@ def job_roots(paths):
     return roots
 
 
-def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_id=None, roles=None, top_first=False, samples=None):
+def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_id=None, roles=None, top_first=False, samples=None, channel_formats=None, explicit_row_order=False):
     job = job_id or root.name
     tiers, paths = {}, {}
     # 原神 tone-check 诊断段在游戏渲染尺寸多画一档, 和游戏的成品 T 比字节 (带 ui 时界面按送显尺寸画, 和送显比);
@@ -100,12 +111,19 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_
         if channel in members:
             raise ValueError(f"{path}: duplicate {tier}/{channel}")
         display_color = channel in ("ui", "ui_layer") or (not beauty_pass and channel == "tonemapped")
-        if beauty_pass and channel in ("ui", "ui_layer"):
+        if channel_formats and channel in channel_formats:
+            fmt = channel_formats[channel]
+        elif beauty_pass and channel in ("ui", "ui_layer"):
             fmt = beauty.TONE_FMT  # Genshin presents the tonemapped RGBA8 UNORM image
         else:
             fmt = "R8G8B8A8_SRGB(43)" if display_color else beauty.CHAN_FMT[channel]
-        if not beauty_pass and channel == "depth" and (samples is None or samples > 1):
+        if not beauty_pass and channel == "depth" and (samples is None or samples > 1) and ", sample 0" not in fmt:
             fmt += ", sample 0"
+        if channel == "motion_vectors":
+            if fmt.startswith("R16G16_UNORM") and not top_first:
+                raise ValueError(f"{path}: R16G16_UNORM motion_vectors requires row_order=top_first")
+            if top_first and not fmt.startswith("R16G16_UNORM"):
+                raise ValueError(f"{path}: top_first motion_vectors requires R16G16_UNORM format, got {fmt!r}")
         members[channel] = {
             "path": f"job:{job}:{source.relative_to(root).as_posix()}",
             "size": [w, h],
@@ -115,8 +133,11 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_
         }
         if beauty_pass and channel in ("normal", "material", "ui_layer"):
             members[channel]["encoding"] = CHANNEL_ENCODINGS[channel]
-        if display_color or top_first:
-            # Top-first offscreen renderers (e.g. UE5) and final presentation passes do not need vertical flip.
+        elif channel == "motion_vectors" and fmt.startswith("R16G16_UNORM"):
+            members[channel]["encoding"] = UE5_MV_ENCODING
+        if (channel in ("ui", "ui_layer")) or (display_color and not explicit_row_order) or top_first:
+            # Top-first offscreen renderers (e.g. UE5) and final presentation passes do not need vertical flip;
+            # an explicit report row_order (e.g. bottom_first) is respected for offscreen tonemapped channels.
             members[channel]["row_order"] = "top_first"
         paths.setdefault(channel, {})[w, h] = source
     sizes = sorted((tuple(next(iter(t.values()))["size"]) for t in tiers.values()), key=lambda s: s[1])
@@ -243,7 +264,7 @@ def with_ui_layer_note(limitations, note):
     return [*kept, note["limitation"]] if note else kept
 
 
-def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst, scene, times, first, job_id=None, roles=None, top_first=False, samples=None):
+def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst, scene, times, first, job_id=None, roles=None, top_first=False, samples=None, channel_formats=None, explicit_row_order=False):
     """One replay record: inventory (sizes and digests) and, for beauty, the per-frame QC decision."""
     job, number = job_id or root.name, replay["frame"]
     if replay.get("fence_ok") is not True:
@@ -259,7 +280,8 @@ def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst
     evidence = entry.get("files")
     tiers, paths = inventory(
         root, path, replay, channels, heights, is_beauty, evidence if isinstance(evidence, dict) else None,
-        job_id=job, roles=roles, top_first=top_first, samples=samples,
+        job_id=job, roles=roles, top_first=top_first, samples=samples, channel_formats=channel_formats,
+        explicit_row_order=explicit_row_order,
     )
     segment = path.name.removesuffix("_replay.json") if path.name.endswith("_replay.json") else path.parent.name
     frame = {"job": job, "frame": number, "scene": scene, "segment": segment, "tiers": tiers}
@@ -335,7 +357,9 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
     render = None
     roles = None
     top_first = False
+    explicit_row_order = False
     samples = None
+    channel_formats = None
     if is_beauty:
         if not beauty.HAVE_NP:
             raise ValueError("beauty QC requires NumPy and Pillow")
@@ -343,10 +367,10 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
         channels = beauty_channels(report["props"])   # 层按 framedump_beauty_read 读回的通道
     burst = is_beauty and isinstance(report.get("burst"), dict)   # 原神连拍: 每帧的文件和 sha 在 burst_manifest.json
     if not is_beauty:
-        if package == YH_PACKAGE and report.get("burst"):
+        if package == YH_PACKAGE:
             if report.get("error"):
                 raise ValueError(f"{report_file}: refusing to publish failed capture: {report['error']}")
-            if report.get("restored") is not True:
+            if (report.get("burst") and report.get("restored") is not True) or report.get("restored") is False:
                 raise ValueError(f"{report_file}: refusing to publish capture without restored=true")
         heights = [int(h) for h in (report.get("height_tiers") or report["heights"])]
         if isinstance(report.get("attachment_roles"), dict):
@@ -362,14 +386,38 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
                 for c, k in [("tonemapped", "tone"), ("ui", "ui"), ("lit_hdr", "hdr"), ("depth", "depth")]
                 if k in report.get("channels", ["hdr", "depth"])
             ]
-        top_first = report.get("row_order") == "top_first" or package == YH_PACKAGE
+        raw_row_order = report.get("row_order")
+        if raw_row_order is None:
+            top_first = (package == YH_PACKAGE)
+            explicit_row_order = False
+        elif raw_row_order in ("top_first", "bottom_first"):
+            top_first = (raw_row_order == "top_first")
+            explicit_row_order = True
+        else:
+            raise ValueError(f"{report_file}: unsupported row_order {raw_row_order!r}")
         samples = report.get("samples", 1 if package == YH_PACKAGE else None)
+        if package == YH_PACKAGE or "channel_formats" in report:
+            raw_cf = report.get("channel_formats")
+            if raw_cf is not None and (not isinstance(raw_cf, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in raw_cf.items())):
+                raise ValueError(f"{report_file}: channel_formats must be a string-to-string mapping")
+            channel_formats = dict(YH_CHANNEL_FORMATS) if package == YH_PACKAGE else {}
+            if raw_cf:
+                channel_formats.update(raw_cf)
+            for ch in channels:
+                fmt = channel_formats.get(ch)
+                if fmt is not None:
+                    expected = read_frame.FORMATS.get(ch)
+                    if expected and not fmt.startswith(expected):
+                        raise ValueError(f"{report_file}: unsupported format {fmt!r} for channel {ch}")
         render = {
             "signature": report.get("pass_signature") or report["sig"],
             "samples": samples if samples is not None else report.get("samples", 1),
         }
         if report.get("source_size"):
             render["source_size"] = report["source_size"]
+        chain = report.get("chain")
+        if isinstance(chain, dict) and any(chain.values()):
+            render["chain"] = {k: str(v) for k, v in chain.items() if v}
     if burst:
         captured = read(base / "burst" / "burst_manifest.json")["frames"]
     else:
@@ -434,7 +482,7 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
     if not records or len(set(ids)) != len(ids) or (captured and set(ids) != set(reported)):
         raise ValueError(f"{base}: replay records missing, duplicated or inconsistent with report")
     work = [
-        (root, path, replay, reported.get(replay["frame"], {}), channels, heights, is_beauty, burst, scene, times, first, job, roles, top_first, samples)
+        (root, path, replay, reported.get(replay["frame"], {}), channels, heights, is_beauty, burst, scene, times, first, job, roles, top_first, samples, channel_formats, explicit_row_order)
         for replay, path in records
     ]
     if workers > 1:   # 长连拍上千帧: 逐帧核对 sha 和 QC 分到多个进程, 结果按帧号顺序
@@ -480,7 +528,8 @@ def near_duplicates(frames, roots, threshold):
         w, h = art["size"]
         raw = (roots[job] / rel).read_bytes()
         if ch == "tonemapped":
-            rgb = np.frombuffer(raw, np.uint8).reshape(h, w, 4)
+            arr = np.frombuffer(raw, np.uint8).reshape(h, w, 4)
+            rgb = arr if art.get("row_order") == "top_first" else arr[::-1]
         else:
             lit = beauty.decode_lit(raw, w, h)
             rgb = beauty.tonemap_png(lit[::-1] if art.get("row_order") == "top_first" else lit)
