@@ -48,7 +48,7 @@ if __name__ == "__main__" and not os.environ.get("PF_LOCK_FDS") and not {"-h", "
 sys.path[:0] = [HERE, os.path.join(os.path.dirname(HERE), "selfsr")]
 import selfsr_ab as ab  # noqa: E402
 import gi_enter  # noqa: E402
-from capture_checks import BURST_READ, burst_times, frame_channels, times_differ  # noqa: E402
+from capture_checks import burst_times, frame_channels, read_channels, times_differ  # noqa: E402
 from cruise import BUTTON_POINTS, CAM_X, CAM_Y, RED_POINTS, REVIVE_TAP, STICK, lock_fds  # noqa: E402
 from framedump_probe import game_layer  # noqa: E402
 from fd_att_probe import MOVER_CMD_TIMEOUT_S, MOVER_UP_TIMEOUT_S, Mover, pull_bytes  # noqa: E402
@@ -1181,7 +1181,7 @@ def burst_finish(a, out, bur, step):
     started = time.monotonic()
     frames, problems = [], []
     heights = sorted(int(h) for h in str(a.heights).split(","))   # 每帧要有的档位和通道 (层按 --burst-read 读回)
-    channels = {BURST_READ[r] for r in a.burst_read.split(",") if r}
+    channels = read_channels(a.burst_read)
     for path in sorted(glob.glob(os.path.join(local, "f*.replay.json"))):
         with open(path) as f:
             manifest = json.loads(f.readline())
@@ -1383,6 +1383,14 @@ def apply_knobs(a, props):
         a.burst_read = props["debug.knobs.framedump_beauty_read"]
 
 
+def save_report(out, rec):
+    """report.json 整个换掉 (先写临时文件再改名): 中途断掉时磁盘上是上一份完整的报告, 不会是半截。"""
+    path = os.path.join(out, "report.json")
+    with open(path + ".tmp", "w") as f:
+        json.dump(rec, f, ensure_ascii=False, indent=1)
+    os.replace(path + ".tmp", path)
+
+
 def take_failed(record, bat, stage, out, label, error, step):
     """这一段没收成: 暂存目录整个挪到 <out>/broken/<段> (QC 和发布都不读), 报告记 broken; 设备上的原件不删。"""
     if error:
@@ -1427,6 +1435,9 @@ def take_segment(a, dev, seg, label, frame, manifest, record, directory, out, pr
         take_failed(record, bat, stage, out, label, None, step)
     else:
         moved = []
+        clash = sorted(n for n in os.listdir(stage) if os.path.lexists(os.path.join(directory, n)))
+        if clash:   # replay/ 里已经有同名的 (别的段收过这一帧): 先收的留着, 这一段不收, 设备上的不删
+            return take_failed(record, bat, stage, out, label, f"和已经收下的文件重名: {clash[:3]}", step)
         try:
             for name in os.listdir(stage):
                 os.rename(os.path.join(stage, name), os.path.join(directory, name))
@@ -1438,6 +1449,8 @@ def take_segment(a, dev, seg, label, frame, manifest, record, directory, out, pr
                 with contextlib.suppress(OSError):
                     os.rename(os.path.join(directory, name), os.path.join(stage, name))
             return take_failed(record, bat, stage, out, label, f"收的那一帧没提交成: {exc}", step)
+    if record.get("committed"):   # 提交写进磁盘上的报告之后才删设备上的: 中途断掉也能照报告发布这一段
+        step(f"{label}: 帧 {int(frame)} 已核对并收下" + (f", 前一帧 {int(record['previous'])}" if record.get("previous") else ""))
     if check["verified"]:
         dev.su(f"rm -rf {shlex.quote(seg)}")
 
@@ -1793,6 +1806,11 @@ def main():
         ap.error("--ui 要 --beauty (full), 不和探针一起用")
     if a.segment_frames < 1 or (a.segment_frames > 1 and (a.batch == 1 or a.burst or not a.beauty)):
         ap.error("--segment-frames 只用于原神 beauty 批量 (--batch K)")
+    for value in [a.burst_read] + [v.split("=", 1)[1] for v in a.knob if v.startswith("framedump_beauty_read=")]:
+        try:
+            read_channels(value)
+        except ValueError as exc:
+            ap.error(str(exc))
     if a.segment_pairs and a.segment_frames < 2:
         ap.error("--segment-pairs 要 --segment-frames 2 及以上")
     if a.ui and a.burst and "ui" not in a.burst_read.split(","):
@@ -1823,7 +1841,7 @@ def main():
     def step(msg):
         rec["steps"].append({"t": round(time.time(), 1), "msg": msg})
         print(msg, flush=True)
-        json.dump(rec, open(os.path.join(out, "report.json"), "w"), ensure_ascii=False, indent=1)
+        save_report(out, rec)
 
     if a.human_play:
         rec["human_play"] = {"duration_s": a.play_seconds, "interval_s": a.interval,
@@ -2123,7 +2141,7 @@ def main():
         except Exception as e:
             rec["batch_qc_error"] = f"{type(e).__name__}: {e}"
             step(rec["batch_qc_error"])
-    json.dump(rec, open(os.path.join(out, "report.json"), "w"), ensure_ascii=False, indent=1)
+    save_report(out, rec)
     if not rec["restore"]["ok"]:
         return 2
     return result

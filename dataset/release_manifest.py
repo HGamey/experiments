@@ -11,7 +11,7 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import beauty_batch as beauty
-from capture_checks import BURST_READ, GAME_TONE, RAW, ROLES, burst_times, frame_channels, times_differ  # noqa: F401
+from capture_checks import BURST_READ, GAME_TONE, RAW, ROLES, burst_times, frame_channels, read_channels, times_differ  # noqa: F401
 import read_frame
 import translucent_qc
 import ui_matte
@@ -312,7 +312,7 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
         heights = [int(h) for h in str(report["heights"]).split(",")]
         # 层按 framedump_beauty_read 读回的通道: 连拍是 --burst-read, 批量带 --ui 时是六个全读; 没设就是默认四个
         layer_read = report["props"].get("debug.knobs.framedump_beauty_read")
-        channels = (tuple(c for c in CHANNELS if c in {BURST_READ[r] for r in layer_read.split(",")}) if layer_read
+        channels = (tuple(c for c in CHANNELS if c in read_channels(layer_read)) if layer_read
                     else BEAUTY_CHANNELS)
     burst = is_beauty and isinstance(report.get("burst"), dict)   # 原神连拍: 每帧的文件和 sha 在 burst_manifest.json
     if not is_beauty:
@@ -371,13 +371,24 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
     # gi_replay 批量每段先拉到 staging/<段>, 核对过才挪进 replay/ 并在报告里记 committed; 没收成的挪到 broken/<段>。
     # 这样的报告 (batch.staged) 只收已提交的段 (收的那一帧和它的前一帧), staging/ 和 broken/ 都不读
     staged = bool((report.get("batch") or {}).get("staged"))
-    records = sorted(((read(p), p) for p in base.rglob("*replay.json")
-                      if not {"broken", "staging"} & set(p.relative_to(base).parts[:-1])), key=lambda item: item[0]["frame"])
-    if staged:
-        committed = {int(f["frame"]) for f in captured if f.get("committed")}
-        committed |= {int(f["previous"]) for f in captured if f.get("committed") and f.get("previous") is not None}
-        reported = {n: e for n, e in reported.items() if n in committed}
-        records = [(replay, path) for replay, path in records if replay["frame"] in committed]
+    if staged:   # 按报告里已提交的段, 直接读 replay/<段>_replay.json 和它的前帧清单; 别的目录、别的段的同帧清单不参与
+        committed = [f for f in captured if f.get("committed")]
+        wanted = [(base / "replay" / f"{f['label']}_replay.json", int(f["frame"])) for f in committed]
+        wanted += [(base / "replay" / f"{f['label']}_prev_replay.json", int(f["previous"]))
+                   for f in committed if f.get("previous") is not None]
+        records = []
+        for path, number in wanted:
+            if not path.is_file():
+                raise ValueError(f"{path}: committed segment record missing")
+            records.append((read(path), path))
+            if records[-1][0]["frame"] != number:
+                raise ValueError(f"{path}: frame {records[-1][0]['frame']} is not the reported {number}")
+        records.sort(key=lambda item: item[0]["frame"])
+        keep = {number for _, number in wanted}
+        reported = {n: e for n, e in reported.items() if n in keep}
+    else:
+        records = sorted(((read(p), p) for p in base.rglob("*replay.json") if "broken" not in p.relative_to(base).parts[:-1]),
+                         key=lambda item: item[0]["frame"])
     # gi_replay --segment-frames 拉回的段里前面的帧 (攒历史用): 清单 b<i>_w<k>_replay.json, 质检标 segment warm-up 不收。
     # 按拉回的文件认, 不按 report 的 segment: 12-08 第 4 局那一版只拉了每段最后一帧
     for replay, path in records:

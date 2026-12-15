@@ -12,6 +12,16 @@ BURST_READ = {"tone": "tonemapped", "light": "lit_hdr", "depth": "depth", "albed
               "normal": "normal", "material": "material", "mv": "motion_vectors", "ui": "ui", "uimatte": "ui_layer"}
 
 
+def read_channels(value):
+    """framedump_beauty_read 的通道串 (tone,light,depth,...) → 通道名集合。空项、不认识的名字抛 ValueError:
+    采集开工前和发布时用同一个解析, 不会一边忽略一边拒收。"""
+    names = value.split(",")
+    unknown = [n for n in names if n not in BURST_READ]
+    if unknown:
+        raise ValueError(f"读回通道串 {value!r} 里有空项或不认识的通道 {unknown}")
+    return {BURST_READ[n] for n in names}
+
+
 def burst_times(base, captured, count):
     if isinstance(count, dict):   # 原神连拍的报告: burst 是汇总
         count = count["captured"]

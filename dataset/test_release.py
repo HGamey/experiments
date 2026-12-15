@@ -233,6 +233,9 @@ class ReleaseTests(unittest.TestCase):
             if case == "broken-corrupt":
                 (where / "b0_replay.json").write_text('{"frame": 41, "fil')
             save(replay.parent / "report.json", report)
+            # a re-pull of some segment lies next to it (half written here): not read
+            (replay.parent / "repull").mkdir(exist_ok=True)
+            (replay.parent / "repull" / "b9_replay.json").write_text('{"frame": 51, "fi')
             frames, *_ = self.capture_quietly(root)
             self.assertEqual([f["frame"] for f in frames], [50, 51, 60, 61], case)
             for frame in frames:
@@ -241,6 +244,29 @@ class ReleaseTests(unittest.TestCase):
                         path = root / member["path"].split(":", 2)[2]
                         self.assertEqual(path.parent, replay, case)
                         self.assertEqual(member["sha256"], hashlib.sha256(path.read_bytes()).hexdigest(), case)
+
+    def test_genshin_staged_captures_read_each_committed_segment_by_its_label(self):
+        # a committed segment's record is replay/<label>_replay.json, nothing else: when it is gone, the same frame's record
+        # elsewhere (a re-pull) does not stand in for it; a read list with an empty item is refused, as at capture
+        import shutil
+        root, replay = self.segment_pairs()
+        for leftover in ("broken", "staging", "repull"):
+            shutil.rmtree(replay.parent / leftover, ignore_errors=True)
+        report = read(replay.parent / "report.json")
+        report["batch"]["staged"] = True
+        for f in report["batch"]["frames"]:
+            f["committed"] = True
+        save(replay.parent / "report.json", report)
+        (replay.parent / "repull").mkdir()
+        shutil.copy(replay / "b0_replay.json", replay.parent / "repull" / "b9_replay.json")
+        (replay / "b0_replay.json").unlink()
+        with self.assertRaisesRegex(ValueError, "b0_replay.json: committed segment record missing"):
+            self.capture_quietly(root)
+        shutil.move(str(replay.parent / "repull" / "b9_replay.json"), str(replay / "b0_replay.json"))
+        report["props"]["debug.knobs.framedump_beauty_read"] += ","
+        save(replay.parent / "report.json", report)
+        with self.assertRaisesRegex(ValueError, "空项或不认识的通道"):
+            self.capture_quietly(root)
 
     def capture_quietly(self, root):
         with patch("release_manifest.beauty.qc_frame", side_effect=lambda *args: (True, {"reasons": []}, {})), \
