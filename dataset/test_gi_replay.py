@@ -79,15 +79,26 @@ class SegmentFrameTests(unittest.TestCase):
             def failing(*args):
                 raise RuntimeError("设备归档失败")
 
-            for pull, error in ((failing, "设备归档失败"), (device(12), "对不上"), (device(2048, manifest=False), "对不上")):
+            kept = ["f0000000041_replay_t_a0_32x16.raw", "f0000000041_replay_v_a0_32x16.raw"]
+            # never comes back: the segment stays on the device; comes back short or without its record: the device has it so
+            for pull, error, keep in ((failing, "拉了 3 次没拉回来: 设备归档失败 (留在设备上 /data/seg/b0)", True),
+                                      (device(12), "长度不对: ['f0000000040_replay_v_a0_32x16.raw']", False),
+                                      (device(2048, manifest=False), "对不上", False)):
                 with patch("gi_replay.pull_tar", side_effect=pull):
-                    got = pull_previous("SERIAL", "/data/seg/b0", "0000000041", "0000000040", work, "b0")
+                    got, stays = pull_previous("SERIAL", "/data/seg/b0", "0000000041", "0000000040", work, "b0")
                 self.assertIn(error, got)
-                self.assertIn("/data/seg/b0/f0000000040_*", got)
-                self.assertEqual(sorted(p.name for p in Path(work).iterdir()),
-                                 ["f0000000041_replay_t_a0_32x16.raw", "f0000000041_replay_v_a0_32x16.raw"])
-            with patch("gi_replay.pull_tar", side_effect=device(2048)):
-                self.assertIsNone(pull_previous("SERIAL", "/data/seg/b0", "0000000041", "0000000040", work, "b0"))
+                self.assertEqual(stays, keep)
+                self.assertEqual(sorted(p.name for p in Path(work).iterdir()), kept)
+            # both frames cut to the same length still are not a pair
+            Path(work, "f0000000041_replay_v_a0_32x16.raw").write_bytes(bytes(12))
+            with patch("gi_replay.pull_tar", side_effect=device(12)):
+                got, _ = pull_previous("SERIAL", "/data/seg/b0", "0000000041", "0000000040", work, "b0")
+            self.assertIn("f0000000041_replay_v_a0_32x16.raw", got)
+            Path(work, "f0000000041_replay_v_a0_32x16.raw").write_bytes(bytes(2048))
+            # a transfer that fails once comes back on the next try
+            attempts = iter([failing, device(2048)])
+            with patch("gi_replay.pull_tar", side_effect=lambda *args: next(attempts)(*args)):
+                self.assertEqual(pull_previous("SERIAL", "/data/seg/b0", "0000000041", "0000000040", work, "b0"), (None, False))
             self.assertTrue(Path(work, "b0_prev_replay.json").exists())
 
     def test_segment_previous_is_the_frame_right_before_or_none(self):

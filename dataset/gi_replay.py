@@ -418,22 +418,34 @@ def pull_replay_segment(serial, seg, frame, directory, timeout=1800, present=Fal
     pull_tar(serial, seg, f"f{frame}_replay_*.raw{extra} {manifest} summary.json index.csv", directory, timeout)
 
 
-def pull_previous(serial, seg, frame, previous, directory, label, timeout=1800):
-    """--segment-pairs: 一段收的那一帧 (已拉回) 的前一帧, 读回和清单 (存成 <段>_prev_replay.json)。读回要和这一帧的一一对应、
-    一样长。拉不回或对不上时删掉拉回的前一帧文件、返回原因 (这一段不成对, 收的那一帧照常), 成了返回 None。"""
-    prev_files = lambda: [n for n in os.listdir(directory) if n.startswith(f"f{previous}_replay_") or n == f"f{previous}.replay.json"]
-    try:
-        pull_tar(serial, seg, f"f{previous}_replay_*.raw f{previous}.replay.json", directory, timeout)
-        sizes = lambda f: {n.replace(f"f{f}_", "", 1): os.path.getsize(os.path.join(directory, n))
-                           for n in os.listdir(directory) if n.startswith(f"f{f}_replay_") and n.endswith(".raw")}
-        if not os.path.exists(os.path.join(directory, f"f{previous}.replay.json")) or sizes(previous) != sizes(frame):
-            raise RuntimeError(f"前一帧的读回和这一帧的对不上: {sorted(sizes(previous).items())}")
-    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
-        for name in prev_files():
-            os.remove(os.path.join(directory, name))
-        return f"{exc} (设备上 {seg}/f{previous}_*)"
+def pull_previous(serial, seg, frame, previous, directory, label, timeout=1800, tries=3):
+    """--segment-pairs: 一段收的那一帧 (已拉回) 的前一帧, 读回和清单 (存成 <段>_prev_replay.json)。
+    返回 (原因, 留在设备上): 成了是 (None, False)。拉了 tries 次都没拉回来时 (None 以外, True): 这一段留在设备上不删, 报告记位置;
+    拉回来了但两帧的读回不是一一对应、每个 宽×高×4 字节, 或者没有清单时 (原因, False): 设备上的就是这样, 这一段不成对。
+    不成对时拉回的前一帧文件都删掉, 收的那一帧照常。"""
+    def clear():
+        for name in os.listdir(directory):
+            if name.startswith(f"f{previous}_replay_") or name == f"f{previous}.replay.json":
+                os.remove(os.path.join(directory, name))
+    for _ in range(tries):
+        clear()
+        try:
+            pull_tar(serial, seg, f"f{previous}_replay_*.raw f{previous}.replay.json", directory, timeout)
+            break
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            error = exc
+    else:
+        clear()
+        return f"拉了 {tries} 次没拉回来: {error} (留在设备上 {seg})", True
+    sizes = lambda f: {n.replace(f"f{f}_", "", 1): os.path.getsize(os.path.join(directory, n))
+                       for n in os.listdir(directory) if n.startswith(f"f{f}_replay_") and n.endswith(".raw")}
+    expected = lambda name: (lambda w, h: int(w) * int(h) * 4)(*re.search(r"_(\d+)x(\d+)\.raw$", name).groups())
+    short = [f"f{f}_{n}" for f in (previous, frame) for n, size in sizes(f).items() if size != expected(n)]
+    if not os.path.exists(os.path.join(directory, f"f{previous}.replay.json")) or sizes(previous).keys() != sizes(frame).keys() or short:
+        clear()
+        return f"前一帧和这一帧的读回对不上 (长度不对: {short}), 设备上的就是这样", False
     os.rename(os.path.join(directory, f"f{previous}.replay.json"), os.path.join(directory, f"{label}_prev_replay.json"))
-    return None
+    return None, False
 
 
 def pull_tar(serial, seg, members, directory, timeout):
@@ -1287,11 +1299,13 @@ def run_batch(a, dev, out, base, step, rec):
         names = [(manifest, "replay.json"), ("summary.json", "summary.json"), ("index.csv", "index.csv")]
         for name, kept in names:
             os.rename(os.path.join(sdir_out, name), os.path.join(sdir_out, f"{label}_{kept}"))
-        if previous:   # 前一帧拉不回或对不上: 这一段不成对 (报告记原因和设备上的位置), 收的那一帧和后面的段照常
-            error = pull_previous(serial, seg, frame, previous, sdir_out, label)
+        if previous:   # 前一帧拉不回或对不上: 这一段不成对 (报告记原因), 收的那一帧和后面的段照常
+            error, keep = pull_previous(serial, seg, frame, previous, sdir_out, label)
             if error:
                 record.update(previous=None, previous_error=error)
                 step(f"{label}: 前一帧 {previous} 没拉成, 这一段不成对: {error}")
+            if keep:   # 收尾不删这一段 (设备上的没拉回来过), restore 会记 output_dir_left
+                bat.setdefault("kept_on_device", []).append(seg)
     pulled = [f for f in os.listdir(sdir_out) if "_replay_" in f and f.endswith(".raw")]
     bytes_total = sum(os.path.getsize(os.path.join(sdir_out, f)) for f in pulled)
     bat.update({"captured": len(captured), "pulled_raw": len(pulled), "bytes": bytes_total, "replay_dir": sdir_out})
@@ -1721,7 +1735,11 @@ def main():
             except Exception as e:
                 rec["burst"]["pull_error"] = f"{type(e).__name__}: {e}"
                 step(f"连拍拉回失败: {rec['burst']['pull_error']}")
-        dev.su(f"rm -rf {base}")
+        kept = set((rec.get("batch") or {}).get("kept_on_device", []))
+        if kept:   # --segment-pairs 的前一帧没拉回来的段留在设备上 (报告 previous_error 记了位置), 别的照删
+            dev.su("rm -rf " + " ".join(shlex.quote(f"{base}/{n}") for n in dev.su(f"ls {base}").split() if f"{base}/{n}" not in kept))
+        else:
+            dev.su(f"rm -rf {base}")
         active_knobs = re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M)
         if active_knobs:
             dev.shell("; ".join(f"setprop {shlex.quote(k)} ''" for k in active_knobs))
