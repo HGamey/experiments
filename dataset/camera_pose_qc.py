@@ -30,6 +30,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from beauty_batch import decode_depth  # noqa: E402
+from capture_checks import replay_dirs  # noqa: E402
 from gi_mv_check import mv_pixels  # noqa: E402
 
 
@@ -323,7 +324,8 @@ def _find_tier_raw(directory: Path, frame: int, tag: str, height: int | None) ->
 
 
 def run_raw_dir(directory: Path, height: int | None, out_dir: Path | None) -> dict:
-    rjsons = sorted(directory.glob("*replay.json"))
+    # gi_replay 批量每段在 replay/<段>/ 里, 只读报告记了 committed 的段 (和发布一样); 每帧的 raw 在它清单所在的目录
+    rjsons = sorted(p for d in replay_dirs(directory) for p in Path(d).glob("*replay.json"))
     if not rjsons:
         raise FileNotFoundError(f"No *replay.json found in {directory}")
     frames = []
@@ -335,7 +337,7 @@ def run_raw_dir(directory: Path, height: int | None, out_dir: Path | None) -> di
 
     pose_checks = []
     for rp, mj in frames:
-        _, w, h = _find_tier_raw(directory, mj["frame"], "g_a3", height)
+        _, w, h = _find_tier_raw(rp.parent, mj["frame"], "g_a3", height)
         chk = check_pose_algebra(mj, w or None, h or None)
         chk["frame"] = mj["frame"]
         pose_checks.append(chk)
@@ -344,13 +346,13 @@ def run_raw_dir(directory: Path, height: int | None, out_dir: Path | None) -> di
     best_vis = None
     for idx in range(1, len(frames)):
         _, m_prev = frames[idx - 1]
-        _, m_curr = frames[idx]
+        rp_curr, m_curr = frames[idx]
         if m_curr["frame"] != m_prev["frame"] + 1:
             continue
         if "camera_view" not in m_curr or "camera_view" not in m_prev:
             continue
-        dp, w, h = _find_tier_raw(directory, m_curr["frame"], "g_a3", height)
-        mp, mw, mh = _find_tier_raw(directory, m_curr["frame"], "v_a0", height)
+        dp, w, h = _find_tier_raw(rp_curr.parent, m_curr["frame"], "g_a3", height)
+        mp, mw, mh = _find_tier_raw(rp_curr.parent, m_curr["frame"], "v_a0", height)
         if not dp or not mp or (w, h) != (mw, mh):
             continue
         depth = decode_depth(dp.read_bytes(), w, h)

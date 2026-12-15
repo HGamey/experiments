@@ -91,6 +91,36 @@ class TestCameraPoseQc(unittest.TestCase):
             self.assertIn("near_lt15m", ev["strata"])
             self.assertIn("mid_15_80m", ev["strata"])
 
+    def test_raw_dir_reads_committed_segments_as_the_flat_directory(self):
+        # gi_replay batches keep each segment (previous frame + kept frame) in replay/<label>/ and say in the report which
+        # are committed: the pairs checked are those of the committed segments, the same as the flat layout of their files
+        from unittest.mock import patch
+        P = _make_reverse_z_proj(45.0, 2.0)
+        meta = lambda n: {"frame": n, "camera_view": _make_view([n * 0.1, 0, 0], 15.0).ravel().tolist(),
+                          "camera_proj": P.ravel().tolist(), "camera_vp": (P @ _make_view([n * 0.1, 0, 0], 15.0)).ravel().tolist()}
+
+        def lay(directory, label, first):
+            directory.mkdir(parents=True, exist_ok=True)
+            for n, name in ((first, f"{label}_prev_replay.json"), (first + 1, f"{label}_replay.json")):
+                (directory / name).write_text(json.dumps(meta(n)) + "\n")
+                for tag in ("g_a3", "v_a0"):
+                    (directory / f"f{n:010d}_replay_{tag}_8x4.raw").write_bytes(bytes(8 * 4 * 4))
+        with tempfile.TemporaryDirectory() as work, \
+                patch.object(qc, "decode_depth", return_value=None), \
+                patch.object(qc, "decode_mv_and_dyn_mask", return_value=(None, None)), \
+                patch.object(qc, "evaluate_pair", side_effect=lambda *a, **k: {"ok": True, "err_med_px": 0.0, "mv_mag_med_px": 1.0}):
+            segmented, flat = Path(work, "seg", "replay"), Path(work, "flat", "replay")
+            for label, first in (("b0", 40), ("b1", 50), ("b2", 60)):
+                lay(segmented / label, label, first)
+            for label, first in (("b0", 40), ("b1", 50)):
+                lay(flat, label, first)
+            Path(work, "seg", "report.json").write_text(json.dumps({"batch": {"staged": True, "frames": [
+                {"label": "b0", "committed": True}, {"label": "b1", "committed": True}, {"label": "b2"}]}}))
+            pairs = lambda res: [(p["frame_prev"], p["frame_curr"]) for p in res["pairs"]]
+            seg, fl = qc.run_raw_dir(segmented, None, None), qc.run_raw_dir(flat, None, None)
+            self.assertEqual((pairs(seg), seg["n_frames"]), ([(40, 41), (50, 51)], 4))
+            self.assertEqual((pairs(fl), fl["n_frames"]), (pairs(seg), seg["n_frames"]))
+
     def test_release_manifest_propagates_camera_fields(self):
         V = _make_view([1.0, 2.0, 3.0], yaw_deg=10.0)
         P = _make_reverse_z_proj(45.0, 2.21)
