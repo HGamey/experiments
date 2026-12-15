@@ -163,39 +163,122 @@ def trigger(dev, base, lab, frames):
     return {"finished": done, "capture_wall_s": round(time.time() - t0, 2)}
 
 
+def _parse_capture_index(index_csv_path):
+    """Parse verified index.csv -> (all_raw_names, raw_frame_keys, raws_by_frame_key, frame_nums)."""
+    import csv
+
+    meta_cols = {"seq", "frame", "t_ns", "dt_ns", "gap_before", "file", "write_us"}
+    all_raws = []
+    seen_raws = set()
+    raw_frame_keys = []
+    raws_by_frame = {}
+    frame_nums = []
+    with open(index_csv_path, encoding="utf-8", newline="") as cf:
+        reader = csv.DictReader(cf)
+        if not reader.fieldnames or "frame" not in reader.fieldnames or "file" not in reader.fieldnames:
+            raise RuntimeError("index.csv missing required 'frame' or 'file' column")
+        att_cols = [c for c in reader.fieldnames if c not in meta_cols]
+        for row in reader:
+            raw_f = (row.get("frame") or "").strip()
+            if not raw_f:
+                continue
+            fnum = int(raw_f)
+            fkey = str(fnum).zfill(10)
+            frame_nums.append(fnum)
+            row_files = []
+            main_file = (row.get("file") or "").strip()
+            if main_file.endswith(".raw"):
+                row_files.append(main_file)
+                raw_frame_keys.append(fkey)
+            for col in att_cols:
+                val = (row.get(col) or "").strip()
+                if val.endswith(".raw"):
+                    row_files.append(val)
+            for name in row_files:
+                if os.path.basename(name) != name or name in (".", ".."):
+                    raise RuntimeError(f"index.csv contains unsafe raw filename: {name!r}")
+                if name not in seen_raws:
+                    seen_raws.add(name)
+                    all_raws.append(name)
+                raws_by_frame.setdefault(fkey, []).append(name)
+    return all_raws, raw_frame_keys, raws_by_frame, frame_nums
+
+
 def finish(a, dev, seg, sdir, sg, step, tag):
-    """一段: 读回 (all: 整段 tar; meta: 只要元数据和首中尾三帧) → 逐文件核验 sha256 → 删手机上的段 → 转换与检查。
+    """一段: 读回 (all: 整段 tar; meta: 只要元数据和首中尾三帧) → 核对索引与逐文件 sha256 → 删手机上的段 → 转换与检查。
     传输失败或核验不通过时不删设备原件，记录 preserved_device_dir 与 repull_command 并抛异常。"""
     t0 = time.time()
     repull_dir = f"{sdir}_repull"
+    required_meta = ("session.json", "summary.json", "index.csv")
     try:
         dev_files = list_device_dir(lambda c: dev.su(c, timeout=120), seg)
         dev_set = set(dev_files)
+        missing_meta_dir = [m for m in required_meta if m not in dev_set]
+        if missing_meta_dir:
+            raise RuntimeError(f"{tag}: device listing missing required metadata {missing_meta_dir}")
         if a.pull == "all":
             ok = pull_tar(a.serial, seg, sdir)
-            expected_files = list(dev_files)
+            if not ok:
+                raise RuntimeError(f"{tag}: device archive transfer failed; device segment preserved")
+            meta_sha = device_sha256_files(lambda c: dev.su(c, timeout=600), seg, list(required_meta))
+            verify_pulled_files(sdir, list(required_meta), expected_sha256=meta_sha)
+            indexed_raws, raw_frame_keys, _raws_by_frame, frame_nums = _parse_capture_index(
+                os.path.join(sdir, "index.csv")
+            )
+            with open(os.path.join(sdir, "summary.json"), encoding="utf-8") as sf:
+                summ_chk = json.load(sf)
+            if not isinstance(summ_chk, dict):
+                raise RuntimeError(f"{tag}: summary.json must be a JSON object")
+            if summ_chk.get("err"):
+                raise RuntimeError(f"{tag}: summary.json reports error {summ_chk['err']!r}")
+            cap_n = summ_chk.get("captured")
+            if isinstance(cap_n, int) and not isinstance(cap_n, bool) and cap_n > 0 and len(raw_frame_keys) != cap_n:
+                raise RuntimeError(
+                    f"{tag}: summary.json captured={cap_n} != index.csv raw frames={len(raw_frame_keys)}"
+                )
+            if summ_chk.get("first_frame") is not None and frame_nums and frame_nums[0] != summ_chk["first_frame"]:
+                raise RuntimeError(
+                    f"{tag}: summary.json first_frame={summ_chk['first_frame']} != index.csv first={frame_nums[0]}"
+                )
+            if summ_chk.get("last_frame") is not None and frame_nums and frame_nums[-1] != summ_chk["last_frame"]:
+                raise RuntimeError(
+                    f"{tag}: summary.json last_frame={summ_chk['last_frame']} != index.csv last={frame_nums[-1]}"
+                )
+            missing_in_dir = [n for n in indexed_raws if n not in dev_set]
+            if missing_in_dir:
+                raise RuntimeError(
+                    f"{tag}: index.csv references files missing from device directory listing: {missing_in_dir[:8]}"
+                )
+            expected_files = list(dict.fromkeys([*dev_files, *indexed_raws]))
         else:
-            meta_pull = [n for n in ("session.json", "summary.json", "index.csv", "refused.json") if n in dev_set]
+            meta_pull = [n for n in (*required_meta, "refused.json") if n in dev_set]
             ok = pull_some(a.serial, seg, sdir, meta_pull)
-            pick_files = []
-            if ok and "index.csv" in meta_pull:
-                import csv
-                with open(os.path.join(sdir, "index.csv"), encoding="utf-8") as cf:
-                    got = [r["frame"].zfill(10) for r in csv.DictReader(cf) if r["file"].endswith(".raw")]
-                pick = sorted({got[0], got[len(got) // 2], got[-1]}) if got else []
-                pick_files = [n for n in dev_files if any(n.startswith(f"f{fr}") for fr in pick)]
-                if pick_files:
-                    ok = pull_some(a.serial, seg, sdir, pick_files) and ok
+            if not ok:
+                raise RuntimeError(f"{tag}: metadata transfer failed; device segment preserved")
+            meta_sha = device_sha256_files(lambda c: dev.su(c, timeout=600), seg, meta_pull)
+            verify_pulled_files(sdir, meta_pull, expected_sha256=meta_sha)
+            _all_raws, raw_frame_keys, raws_by_frame, _frame_nums = _parse_capture_index(
+                os.path.join(sdir, "index.csv")
+            )
+            pick = sorted({raw_frame_keys[0], raw_frame_keys[len(raw_frame_keys) // 2], raw_frame_keys[-1]}) if raw_frame_keys else []
+            required_pick = list(dict.fromkeys(n for fr in pick for n in raws_by_frame.get(fr, [])))
+            missing_pick = [n for n in required_pick if n not in dev_set]
+            if missing_pick:
+                raise RuntimeError(
+                    f"{tag}: picked index.csv files missing from device directory listing: {missing_pick[:8]}"
+                )
+            pick_files = list(dict.fromkeys(
+                required_pick + [n for n in dev_files if any(n.startswith(f"f{fr}") for fr in pick)]
+            ))
+            if pick_files:
+                ok = pull_some(a.serial, seg, sdir, pick_files) and ok
+            if not ok:
+                raise RuntimeError(f"{tag}: sample frame transfer failed; device segment preserved")
             expected_files = list(dict.fromkeys(meta_pull + pick_files))
         sg["pull_s"] = round(time.time() - t0, 1)
         sg["pull_bytes"] = sum(
             os.path.getsize(os.path.join(sdir, f)) for f in os.listdir(sdir) if f.endswith(".raw")
         ) if os.path.isdir(sdir) else 0
-        if not ok:
-            raise RuntimeError(f"{tag}: device archive transfer failed; device segment preserved")
-        missing_meta = [m for m in ("summary.json", "session.json", "index.csv") if m not in expected_files]
-        if missing_meta:
-            raise RuntimeError(f"{tag}: device segment missing required metadata {missing_meta}")
         dev_sha = device_sha256_files(lambda c: dev.su(c, timeout=600), seg, expected_files)
         verify_pulled_files(sdir, expected_files, expected_sha256=dev_sha)
     except Exception:
@@ -262,7 +345,8 @@ def main():
     ap.add_argument("--keep-raw", action="store_true")
     ap.add_argument("--pull", default="all", choices=("all", "meta"))
     a = ap.parse_args()
-    out = os.path.join(os.environ.get("PF_JOB_OUT") or os.path.join(ROOT, "_runs"), f"gi_{a.scene}_{time.strftime('%Y%m%d-%H%M%S')}")
+    run_tag = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.urandom(4).hex()}"
+    out = os.path.join(os.environ.get("PF_JOB_OUT") or os.path.join(ROOT, "_runs"), f"gi_{a.scene}_{run_tag}")
     os.makedirs(out)
     dev = ab.Dev(a.serial)
     rec = {"scene": a.scene, "pkg": a.pkg, "att": a.att, "frames": a.frames, "motion": a.motion, "tiers": [], "steps": [],
@@ -282,7 +366,11 @@ def main():
     if rec["before"]["debug.vulkan.layers"] or rec["before"]["knobs"] or "Override" in rec["before"]["wm_size"]:
         step(f"手机上已有层/knobs/wm size 覆盖, 不动: {rec['before']}")
         return 1
-    base = f"/data/data/{a.pkg}/files/i3dump"
+    base = f"/data/data/{a.pkg}/files/i3dump_{run_tag}"
+    if dev.su(f"test ! -e {shlex.quote(base)} && echo absent").strip() != "absent":
+        step(f"设备端采集目录已存在，拒绝复用: {base}")
+        return 1
+    rec["device_base"] = base
     FAN = "/sys/kernel/fan/fan_enable"
     if a.fan:   # 红魔散热风扇: 采集期间打开, 收尾恢复原值 (降温, 减少 1080p 后几段的写盘丢帧)
         rec["before"]["fan"] = dev.su(f"cat {FAN} 2>/dev/null", check=False).strip()
@@ -314,7 +402,8 @@ def main():
                 t["wm_size"] = dev.shell("wm size").strip()
                 size = logical_landscape(dev)
                 t["input_size"] = list(size)
-                props = {"debug.knobs.framedump": "1", "debug.knobs.framedump_n": str(a.frames), "debug.knobs.framedump_att": a.att,
+                props = {"debug.knobs.framedump": "1", "debug.knobs.framedump_dir": base,
+                         "debug.knobs.framedump_n": str(a.frames), "debug.knobs.framedump_att": a.att,
                          "debug.knobs.framedump_slots": str(a.slots)}
                 dev.shell("; ".join(f"setprop {k} {shlex.quote(v)}" for k, v in props.items()))
                 proc = subprocess.Popen([PF, "gray-layer", "session", "--mode", "probe", "--package", a.pkg, "--serial", a.serial,

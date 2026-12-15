@@ -372,6 +372,8 @@ def _verify_staged_replay_files(stage, rep_doc, label, *, expected_sha256=None):
         raise CaptureRunError(f"{label}: replay.json listed no raw files")
     if not listed:
         return []
+    if len(set(listed)) != len(listed):
+        raise CaptureRunError(f"{label}: replay.json lists duplicate files")
     expected_sizes = {}
     for name in listed:
         m = re.search(r"_(\d+)x(\d+)\.raw$", name)
@@ -1615,7 +1617,18 @@ def burst_finish(a, out, bur, step, *, run=None, dev=None):
         entry = {"frame": manifest["frame"], "present_ns": manifest.get("present_ns"), "interval_ns": manifest.get("interval_ns"),
                  "fence_ok": manifest.get("fence_ok"), "err": manifest.get("err"), "files": {},
                  "native_history": native_history(manifest), "unreplayed": unreplayed_draws(manifest)}
-        for name in manifest.get("files", []):
+        raw_listed = manifest.get("files")
+        if not isinstance(raw_listed, list):
+            problems.append(f"f{entry['frame']}: manifest files 不是列表")
+            raw_listed = []
+        else:
+            seen_listed = set()
+            for name in raw_listed:
+                if isinstance(name, str) and name in seen_listed:
+                    problems.append(f"f{entry['frame']}: 清单重复列出 {name}")
+                elif isinstance(name, str):
+                    seen_listed.add(name)
+        for name in raw_listed:
             if not isinstance(name, str) or not name or os.path.basename(name) != name or name in (".", ".."):
                 problems.append(f"{name!r} 文件名非法")
                 continue
@@ -1632,7 +1645,7 @@ def burst_finish(a, out, bur, step, *, run=None, dev=None):
             entry["files"][name] = {"bytes": size, "sha256": digest}
         if want_channels is not None:
             ch_err = verify_frame_tiers_and_channels(
-                list(entry["files"]), entry["frame"], want_heights, want_channels, beauty=True,
+                raw_listed, entry["frame"], want_heights, want_channels, beauty=True,
             )
             if ch_err:
                 problems.append(f"f{entry['frame']}: {ch_err}")
@@ -2353,11 +2366,6 @@ def main():
         a.burst_read += ",ui"
     if a.ui_layer and a.burst and "uimatte" not in a.burst_read.split(","):
         a.burst_read += ",uimatte"
-    if a.burst:
-        try:
-            parse_burst_read_channels(a.burst_read)
-        except ValueError as exc:
-            ap.error(str(exc))
     if a.att_rule is None:
         a.att_rule = "" if a.human_play else "noui=ac24d328:0"
     if a.human_play:
@@ -2417,7 +2425,7 @@ def main():
                 raise CaptureRunError(
                     f"--knob {bare} is managed exclusively by gi_replay.py for run isolation and cannot be overridden"
                 )
-            p[f"debug.knobs.{norm}"] = value
+            p[f"debug.knobs.{bare}"] = value
         return p
 
     try:
@@ -2425,6 +2433,22 @@ def main():
     except CaptureRunError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
+    a.heights = effective_props.get("debug.knobs.framedump_replay_heights", a.heights)
+    if a.burst:
+        a.burst_read = effective_props.get("debug.knobs.framedump_beauty_read", a.burst_read)
+        try:
+            parse_burst_read_channels(a.burst_read)
+        except ValueError as exc:
+            ap.error(str(exc))
+        eff_burst_raw = effective_props.get("debug.knobs.framedump_replay_burst")
+        if eff_burst_raw is not None:
+            try:
+                eff_burst_n = int(eff_burst_raw)
+            except ValueError:
+                ap.error(f"invalid framedump_replay_burst value: {eff_burst_raw!r}")
+            if eff_burst_n <= 0:
+                ap.error(f"invalid framedump_replay_burst value: {eff_burst_raw!r}")
+            a.burst = eff_burst_n
     capture_meta = {
         "scene": a.scene,
         "heights": a.heights,
