@@ -1329,8 +1329,7 @@ def main():
                     help="beauty 批量和连拍加 ui 通道: 层把 tonemap 之后画 HUD 的送显 pass 按档重画, 读回 u (成品铺本档 tonemap); "
                          "--tone-check 诊断段的原生档画成送显尺寸, 和同一帧送显比字节")
     ap.add_argument("--ui-layer", action="store_true",
-                    help="带上 --ui, 另外每档写只有界面的一层 h (层 framedump_beauty_read 加 uimatte: 界面 pass 在透明黑底和"
-                         "不透明白底上各重画一遍, 写盘时合成 RGBA; 编码和贴回见 dataset/ui_matte.py)")
+                    help="带上 --ui, 另外每档写只有界面的一层 (RGBA, 编码和贴回见 dataset/ui_matte.py)")
     ap.add_argument("--tone-check-at", type=lambda v: {int(x) for x in v.split(",") if x}, default=set(), metavar="I,J,...",
                     help="批量: 这几段 (从 0 数) 是诊断段 (代替 --tone-check N 的前 N 段; 每个时段的第一段诊断用)")
     ap.add_argument("--seg-at", type=lambda v: [float(x) for x in v.split(",")], default=None, metavar="S0,S1,...",

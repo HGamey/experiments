@@ -42,12 +42,14 @@ class UiMatteTests(unittest.TestCase):
         self.assertEqual((row["no_ui_differs"], row["premult_over_alpha"]), (0, 0))
         self.assertEqual(summarize([row, row])["opaque_exact"], 1.0)
 
-    def test_alpha_is_255_only_where_black_and_white_agree(self):
-        # the same vectors as the layer's test_ui_matte_pack (framedump_burst_test.cpp)
-        black = np.array([[[10, 20, 30], [10, 20, 30], [10, 20, 30], [200, 200, 200], [0, 0, 0], [129, 130, 85], [129, 130, 85]]], np.uint8)
-        white = np.array([[[138, 148, 158], [138, 149, 159], [138, 148, 159], [100, 100, 100], [255, 255, 255], [129, 131, 85], [129, 130, 85]]], np.uint8)
+    def test_alpha_is_255_only_where_white_minus_black_sums_to_zero_or_less(self):
+        # mean rounded down; white darker than black (not from an over blend) or channels cancelling clamp to 255
+        black = np.array([[[10, 20, 30], [10, 20, 30], [10, 20, 30], [200, 200, 200], [0, 0, 0], [129, 130, 85], [129, 130, 85],
+                           [100, 100, 100]]], np.uint8)
+        white = np.array([[[138, 148, 158], [138, 149, 159], [138, 148, 159], [100, 100, 100], [255, 255, 255], [129, 131, 85],
+                           [129, 130, 85], [99, 101, 100]]], np.uint8)
         layer = matte(black, white)
-        self.assertEqual(layer[0, :, 3].tolist(), [127, 126, 126, 255, 0, 254, 255])
+        self.assertEqual(layer[0, :, 3].tolist(), [127, 126, 126, 255, 0, 254, 255, 255])
         self.assertTrue((layer[..., :3] == black).all())
 
     def test_additive_draw_saturates_white_and_is_counted(self):

@@ -151,6 +151,7 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(tier["depth"]["size"], [96, 48])
         self.assertIn("reverse-Z", tier["depth"]["meaning"])
         self.assertIn("OPENCV_IO_ENABLE_OPENEXR", (self.work / "out" / "README.md").read_text(encoding="utf-8"))
+        self.assertNotIn("ui_layer", (self.work / "out" / "README.md").read_text(encoding="utf-8"), "only channels exported")
         with OpenEXR.File(str(folder / tier["lit_hdr"]["file"])) as f:
             self.assertEqual(f.header()["compression"], OpenEXR.ZIP_COMPRESSION)
             self.assertEqual(f.channels()["RGB"].pixels.dtype, np.float16)

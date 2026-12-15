@@ -1,19 +1,14 @@
-"""只有界面的一层 (通道 ui_layer, 灰层 framedump_beauty_read 带 uimatte 时写的 h): 贴回本档成品, 和带界面的画面 (ui) 比。
+"""只有界面的一层 (通道 ui_layer): 编码、贴回本档成品, 以及贴回和带界面的画面 (ui) 的比较。
 
-灰层把界面 pass (先铺 tonemap 成品、再画 HUD) 在每档多画两遍, 铺底换成常量图: 透明黑 (0,0,0,0) 上画一遍 (B),
-不透明白 (1,1,1,1) 上画一遍 (W)。HUD 各 draw 的混合方式灰层不知道, 但只要是 out = 界面 + (1 - α)·底 的形式
-(普通 over、预乘 over), 就有 B = 界面 (预乘过 α 的颜色), W = B + (1 - α)·255。写盘时两张合成一张 RGBA8 (matte):
-    RGB = B,  A = 255 - (W - B) 三个通道的平均, 往透明那边取整 (向下), 超过 255 的夹到 255
-A = 255 只在黑白两张完全一样时, 这样的像素不用底, 贴回逐字节一样 (四舍五入的话一个通道透 1/255 也算成 255, 贴回差 1)。
+ui_layer 是 RGBA8, 行序从上往下。B 是界面叠在透明黑底上的结果, W 是叠在不透明白底上的结果:
+    RGB = B (预乘过 α 的界面颜色),  A = 255 - (W - B), 三个通道之和除以 3 向下取整, 超过 255 的夹到 255
+A = 255 当且仅当 W - B 三个通道之和 ≤ 0。over 混合下白底不会比黑底暗, 这时就是黑白一样、界面不透明。
 贴回 (composite): out = RGB + round(S · (255 - A) / 255), S 是本档成品 (tonemapped)。
-加法混合 (底乘 1) 在白底上会顶到 255, 那样的像素 A 偏大; over 混合下预乘颜色不会超过 A, 超过的像素单独数 (premult_over_alpha)。
-
-贴回不能和 ui 逐字节一样: 游戏每画一个半透明 draw 都把结果舍入成 8 位再画下一个, 单独一层只存一个 8 位的 RGB 和 α,
-少了中间每一步的舍入, 半透明处会差几个色阶; 不透明处 (A = 255) 不用底, 是一样的。
+加法混合在白底上会顶到 255, 那样的像素 A 偏大; over 混合下预乘颜色不会超过 A, 超过的像素单独数 (premult_over_alpha)。
 
     python3 ui_matte.py <replay 目录> [--json out.json]
 
-逐帧逐档报 (check_tier), 最后一行是全部的汇总 (summarize)。成品 t 的 raw 从下往上存, u / h 从上往下 (界面 pass 已经翻过)。
+逐帧逐档报 (check_tier), 最后一行是全部的汇总 (summarize)。成品 t 的 raw 从下往上存, u / h 从上往下。
 """
 import argparse
 import json
@@ -29,7 +24,7 @@ WHY_NOT_EXACT = ("游戏每画一个半透明 draw 都把结果舍入成 8 位�
 
 
 def matte(black, white):
-    """黑底、白底两次重画 (H x W x 3 或 4, uint8) -> 界面层 RGBA8, 和灰层 ui_matte_pack 相同。"""
+    """黑底、白底上的界面 (H x W x 3 或 4, uint8) -> 界面层 RGBA8。"""
     b, w = black[..., :3].astype(np.int32), white[..., :3].astype(np.int32)
     alpha = np.minimum((255 - (w - b)).sum(axis=2) // 3, 255)
     return np.dstack([black[..., :3], alpha.astype(np.uint8)])
