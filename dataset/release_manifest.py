@@ -11,7 +11,7 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import beauty_batch as beauty
-from capture_checks import BURST_READ, GAME_TONE, RAW, ROLES, burst_times, frame_channels, read_channels, times_differ  # noqa: F401
+from capture_checks import BURST_READ, GAME_TONE, RAW, ROLES, burst_times, frame_channels, read_channels, repeated_frames, times_differ  # noqa: F401
 import read_frame
 import translucent_qc
 import ui_matte
@@ -368,13 +368,16 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
         csv_path, times = burst_times(base, reported, report["burst"])
         clock = f"job:{job}:{csv_path.relative_to(root).as_posix()}"
         first = next(iter(times.values()))[0]
-    # gi_replay 批量每段先拉到 staging/<段>, 核对过才挪进 replay/ 并在报告里记 committed; 没收成的挪到 broken/<段>。
-    # 这样的报告 (batch.staged) 只收已提交的段 (收的那一帧和它的前一帧), staging/ 和 broken/ 都不读
+    # gi_replay 批量每段先拉到 staging/<段>, 核对过才整个改名成 replay/<段>/ 并在报告里记 committed; 没收成的挪到
+    # broken/<段>。这样的报告 (batch.staged) 只收已提交的段 (收的那一帧和它的前一帧), staging/ 和 broken/ 都不读
     staged = bool((report.get("batch") or {}).get("staged"))
-    if staged:   # 按报告里已提交的段, 直接读 replay/<段>_replay.json 和它的前帧清单; 别的目录、别的段的同帧清单不参与
+    if staged:   # 按报告里已提交的段, 直接读 replay/<段>/<段>_replay.json 和它的前帧清单; 别的目录、别的段的同帧清单不参与
         committed = [f for f in captured if f.get("committed")]
-        wanted = [(base / "replay" / f"{f['label']}_replay.json", int(f["frame"])) for f in committed]
-        wanted += [(base / "replay" / f"{f['label']}_prev_replay.json", int(f["previous"]))
+        repeated = repeated_frames(committed)
+        if repeated:   # 和采集提交前同一条规则: 两段收了同一帧号, 分不清哪份是真的, 整批不发
+            raise ValueError(f"{report_file}: frames taken by more than one segment {repeated}")
+        wanted = [(base / "replay" / f["label"] / f"{f['label']}_replay.json", int(f["frame"])) for f in committed]
+        wanted += [(base / "replay" / f["label"] / f"{f['label']}_prev_replay.json", int(f["previous"]))
                    for f in committed if f.get("previous") is not None]
         records = []
         for path, number in wanted:

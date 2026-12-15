@@ -73,3 +73,14 @@ def frame_channels(files, frame, heights, channels, roles=None, beauty=True):
         got = {f"{w}x{h}": sorted(tiers[w, h]) for w, h in sizes}
         return f"expected heights {sorted(heights)} and channels {sorted(channels)}, got {got}"
     return None
+
+
+def repeated_frames(records):
+    """批量各段要收的帧和它的前一帧 (frame、previous) 里, 出现在不止一处的帧号 → 用到它的段 (帧号按 10 位)。
+    采集提交前和发布前同一条规则: 有重复就整批不收。"""
+    where = {}
+    for record in records:
+        for key in ("frame", "previous"):
+            if record.get(key) is not None:
+                where.setdefault(f"{int(record[key]):010d}", []).append(record["label"])
+    return {frame: labels for frame, labels in sorted(where.items()) if len(labels) > 1}

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """beauty_batch.py — 批量 beauty 数据集的逐帧 QC + 登记清单生成。
 
-输入 <replay_dir> 里是多帧 (多个 framedump_go 段) 的严格配对读回文件:
+输入 <replay_dir> 里是多帧 (多个 framedump_go 段) 的严格配对读回文件 (gi_replay 批量每段在 <replay_dir>/<段>/ 里,
+早先的采集是平铺的; 同一帧同一通道同一档出现两次整批报错, 不挑一份):
   f<帧>_replay_t_a0_<W>x<H>.raw   原生 tonemapped 成片 (RGBA8; TAA 旁路/bloom 近似)   [主通道]
   f<帧>_replay_g_a3_<W>x<H>.raw   深度 (D24S8, reverse-Z)                               [主通道]
   f<帧>_replay_l_a0_<W>x<H>.raw   原生 lit-HDR 场景色 (B10G11R11_UFLOAT_PACK32)        [附带]
@@ -162,9 +163,9 @@ def sheet(tiers, path):
 
 
 def group_frames(replay_dir):
-    """返回 {frame -> {chan -> {(w,h) -> path}}}; chan in tonemapped/depth/lit_hdr/albedo。"""
+    """返回 {frame -> {chan -> {(w,h) -> path}}}; chan in tonemapped/depth/lit_hdr/albedo。子目录 (每段一个) 一起读。"""
     frames = {}
-    for f in sorted(glob.glob(os.path.join(replay_dir, "f*_replay_*_a*_*x*.raw"))):
+    for f in sorted(glob.glob(os.path.join(replay_dir, "**", "f*_replay_*_a*_*x*.raw"), recursive=True)):
         m = re.search(r"f(\d+)_replay_([glt])_a(\d+)_(\d+)x(\d+)\.raw$", os.path.basename(f))
         if not m:
             continue
@@ -173,7 +174,10 @@ def group_frames(replay_dir):
                 ("g", 0): "normal", ("g", 1): "albedo", ("g", 2): "material"}.get((role, att))
         if not chan:
             continue
-        frames.setdefault(fr, {}).setdefault(chan, {})[(w, h)] = f
+        tiers = frames.setdefault(fr, {}).setdefault(chan, {})
+        if (w, h) in tiers:
+            raise ValueError(f"帧 {fr} 的 {chan} {w}x{h} 有两份: {tiers[w, h]} 和 {f}")
+        tiers[(w, h)] = f
     return frames
 
 
@@ -391,9 +395,11 @@ def native_history(manifest):
 def manifest_flags(replay_dir):
     """{帧 -> 这一帧 replay.json 里质检要看的: unreplayed (没重放的光照 draw 数), native_history, tone_check (诊断段)}"""
     flags = {}
-    for path in glob.glob(os.path.join(replay_dir, "*replay.json")):
+    for path in sorted(glob.glob(os.path.join(replay_dir, "**", "*replay.json"), recursive=True)):
         with open(path) as f:
             manifest = json.loads(f.readline())
+        if f"{manifest['frame']:010d}" in flags:
+            raise ValueError(f"帧 {manifest['frame']} 有两份重画清单 ({path})")
         flags[f"{manifest['frame']:010d}"] = {"unreplayed": unreplayed_draws(manifest), "native_history": native_history(manifest),
                                              "tone_check": bool((manifest.get("passes") or {}).get("tone_check"))}
     return flags
@@ -406,7 +412,7 @@ def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, ve
     jobsub = jobsub or "/".join(replay_dir.rstrip("/").split("/")[-2:])   # gi_replay_<时间>/replay
     # --segment-pairs 拉回的前一帧不是单独的样本 (成对只在 release_manifest 发版时收): 这里不质检、不登记、不参与去重
     previous = set()
-    for path in glob.glob(os.path.join(replay_dir, "*_prev_replay.json")):
+    for path in glob.glob(os.path.join(replay_dir, "**", "*_prev_replay.json"), recursive=True):
         with open(path) as f:
             previous.add(f"{json.loads(f.readline())['frame']:010d}")
     fr_order = sorted((fr for fr in frames if fr not in previous), key=lambda s: int(s))
@@ -472,7 +478,7 @@ def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, ve
                 if p:
                     sz = os.path.getsize(p)
                     size_bytes += sz
-                    cell[chan] = {"path": f"{jobsub}/{os.path.basename(p)}", "size": [w, h],
+                    cell[chan] = {"path": f"{jobsub}/{os.path.relpath(p, replay_dir)}", "size": [w, h],
                                   "format": CHAN_FMT.get(chan), "bytes": sz, "sha256": sha256_of(p)}
             ftiers[t] = cell
         ds_frames.append({"frame": f"f{fr}", "align_dx_dy": [0.0, 0.0], "tiers": ftiers})

@@ -48,7 +48,7 @@ if __name__ == "__main__" and not os.environ.get("PF_LOCK_FDS") and not {"-h", "
 sys.path[:0] = [HERE, os.path.join(os.path.dirname(HERE), "selfsr")]
 import selfsr_ab as ab  # noqa: E402
 import gi_enter  # noqa: E402
-from capture_checks import burst_times, frame_channels, read_channels, times_differ  # noqa: E402
+from capture_checks import burst_times, frame_channels, read_channels, repeated_frames, times_differ  # noqa: E402
 from cruise import BUTTON_POINTS, CAM_X, CAM_Y, RED_POINTS, REVIVE_TAP, STICK, lock_fds  # noqa: E402
 from framedump_probe import game_layer  # noqa: E402
 from fd_att_probe import MOVER_CMD_TIMEOUT_S, MOVER_UP_TIMEOUT_S, Mover, pull_bytes  # noqa: E402
@@ -1403,11 +1403,11 @@ def take_failed(record, bat, stage, out, label, error, step):
     bat.setdefault("broken_frames", []).append(label)
 
 
-def take_segment(a, dev, seg, label, frame, manifest, record, directory, out, present, bat, step):
-    """批量的一段: 拉到这一段自己的暂存目录, 核对收的那一帧是谁 (segment_identity), 再和设备上的原件逐个核对 sha256
-    (check_pair_segment; --segment-pairs 时连前一帧)。核对过的才挪进 directory (replay/), 核对过才删设备上这一段 (TEAM.md
-    合并规则第 3 条)。列目录、拉取、解包、身份、核对任何一步不成, 这一段就算没收成 (broken: 采集返回失败, 发布不收), 暂存的
-    整个挪到 <out>/broken/<段> (QC 和发布都不读那里), 设备上的原件留着 (收尾挪到 KEEP_ROOT, 报告记位置)。"""
+def stage_segment(a, seg, label, frame, manifest, record, out, present, bat, step):
+    """批量的一段: 拉到这一段自己的暂存目录 <out>/staging/<段>, 核对收的那一帧是谁 (segment_identity), 再和设备上的原件
+    逐个核对 sha256 (check_pair_segment; --segment-pairs 时连前一帧)。列目录、拉取、解包、身份、核对任何一步不成, 这一段
+    就算没收成 (broken: 采集返回失败, 发布不收), 暂存的整个挪到 <out>/broken/<段> (QC 和发布都不读那里), 设备上的原件留着
+    (收尾挪到 KEEP_ROOT, 报告记位置)。返回核对结果; 没 broken 的留在暂存目录, 等全批核过帧号再提交 (commit_segment)。"""
     stage = os.path.join(out, "staging", label)
     os.makedirs(stage)
     previous = None
@@ -1433,24 +1433,19 @@ def take_segment(a, dev, seg, label, frame, manifest, record, directory, out, pr
         step(f"{label}: {check['error']}")
     if check["broken"]:
         take_failed(record, bat, stage, out, label, None, step)
-    else:
-        moved = []
-        clash = sorted(n for n in os.listdir(stage) if os.path.lexists(os.path.join(directory, n)))
-        if clash:   # replay/ 里已经有同名的 (别的段收过这一帧): 先收的留着, 这一段不收, 设备上的不删
-            return take_failed(record, bat, stage, out, label, f"和已经收下的文件重名: {clash[:3]}", step)
-        try:
-            for name in os.listdir(stage):
-                os.rename(os.path.join(stage, name), os.path.join(directory, name))
-                moved.append(name)
-            os.rmdir(stage)
-            record["committed"] = True   # 发布只收报告里记了 committed 的段
-        except OSError as exc:   # 挪到一半: 挪出去的放回暂存, 整段算没收成 (放不回的也没有 committed, 发布不收)
-            for name in moved:
-                with contextlib.suppress(OSError):
-                    os.rename(os.path.join(directory, name), os.path.join(stage, name))
-            return take_failed(record, bat, stage, out, label, f"收的那一帧没提交成: {exc}", step)
-    if record.get("committed"):   # 提交写进磁盘上的报告之后才删设备上的: 中途断掉也能照报告发布这一段
-        step(f"{label}: 帧 {int(frame)} 已核对并收下" + (f", 前一帧 {int(record['previous'])}" if record.get("previous") else ""))
+    return check
+
+
+def commit_segment(dev, seg, label, record, check, directory, out, bat, step):
+    """核对过的一段提交: 暂存目录整个改名成 <directory>/<段> (一次改名, 不会挪到一半; 每段自己一个目录, 文件名不和别的段
+    共用, 谁也盖不到谁)。报告记 committed 并落盘之后才删设备上的这一段 (TEAM.md 合并规则第 3 条; 中途断掉也能照报告发布)。"""
+    stage = os.path.join(out, "staging", label)
+    try:
+        os.rename(stage, os.path.join(directory, label))
+    except OSError as exc:
+        return take_failed(record, bat, stage, out, label, f"收的那一帧没提交成: {exc}", step)
+    record["committed"] = True   # 发布只收报告里记了 committed 的段
+    step(f"{label}: 帧 {int(record['frame'])} 已核对并收下" + (f", 前一帧 {int(record['previous'])}" if record.get("previous") else ""))
     if check["verified"]:
         dev.su(f"rm -rf {shlex.quote(seg)}")
 
@@ -1505,7 +1500,7 @@ def run_batch(a, dev, out, base, step, rec):
     """一次会话抓 a.batch 帧: 每帧一个 framedump_go 段 (灰层 start_session 每段 rp_arm 重置 beauty 捕获状态),
     段间导航变机位。只抓命中的第一帧/段 (防发热), 段间留白让上一段写完 + 降温。
     每段采之前看电池: 超过 --max-battery-c 就原地等降温 (最多 BATCH_COOL_S 秒), 还降不下来就停批。
-    等 replay.json 和 summary.json 确认读回与整段收尾。所有段的 _replay_ 文件拉到 out/replay/ (帧号不冲突)。
+    等 replay.json 和 summary.json 确认读回与整段收尾。每段拉到 out/replay/<段>/, 各段不共用目录。
     某段未命中就记进 report (batch.missed) 接着采下一段; 一段都没出文件才算失败。"""
     from framedump_probe import temps
     serial = a.serial
@@ -1662,15 +1657,29 @@ def run_batch(a, dev, out, base, step, rec):
                      f" (差 {check.get('diff_bytes')} / {check.get('bytes')} 字节)")
     sdir_out = os.path.join(out, "replay")
     os.makedirs(sdir_out, exist_ok=True)
+    staged = []
     for label, frame, manifest in captured:
         checked = next((r for r in bat["frames"] if r["label"] == label and r.get("ui_present", {}).get("ui")), None)
         record = next(r for r in bat["frames"] if r["label"] == label)
-        take_segment(a, dev, f"{base}/{label}", label, frame, manifest, record, sdir_out, out, bool(checked), bat, step)
-    pulled = [f for f in os.listdir(sdir_out) if "_replay_" in f and f.endswith(".raw")]
-    bytes_total = sum(os.path.getsize(os.path.join(sdir_out, f)) for f in pulled)
+        check = stage_segment(a, f"{base}/{label}", label, frame, manifest, record, out, bool(checked), bat, step)
+        if not check["broken"]:
+            staged.append((label, record, check))
+    # 全批各段要收的帧和前一帧, 帧号不能重复: 重复说明有段拿错了帧, 分不清哪份是真的。整批不收, 暂存的都挪到 broken/,
+    # 设备上的原件都留着 (收尾挪到 KEEP_ROOT)
+    labels = {label for label, *_ in captured}
+    repeated = repeated_frames([r for r in bat["frames"] if r["label"] in labels])
+    if repeated:
+        bat["repeated_frames"] = repeated
+        for label, record, check in staged:
+            take_failed(record, bat, os.path.join(out, "staging", label), out, label, f"这一批帧号重复 {repeated}, 整批不收", step)
+        staged = []
+    for label, record, check in staged:
+        commit_segment(dev, f"{base}/{label}", label, record, check, sdir_out, out, bat, step)
+    pulled = glob.glob(os.path.join(sdir_out, "*", "*_replay_*.raw"))
+    bytes_total = sum(os.path.getsize(f) for f in pulled)
     bat.update({"captured": len(captured), "pulled_raw": len(pulled), "bytes": bytes_total, "replay_dir": sdir_out})
-    for record in (r for r in bat["frames"] if "tone_check" in r and not r.get("broken")):
-        record["light_check"] = light_check(sdir_out, record["frame"])
+    for record in (r for r in bat["frames"] if "tone_check" in r and r.get("committed")):
+        record["light_check"] = light_check(os.path.join(sdir_out, record["label"]), record["frame"])
         step(f"{record['label']}: 诊断段, 原生档光照和游戏的光照差 {record['light_check']['diff_px']} 像素 ({record['light_check']['pct']}%)")
     try:
         bat["temps_after"] = temps(dev, "after")
@@ -1682,19 +1691,18 @@ def run_batch(a, dev, out, base, step, rec):
         step(f"没收成的帧 (设备上的原件留着, 收尾挪走并记位置): {bat['broken_frames']}")
         return 1
     if a.beauty and a.beauty_stage == "full" and not a.probe:
-        if not batch_frame_means(bat["frames"], {label for label, *_ in captured}, sdir_out,
-                                 sorted(map(int, a.heights.split(","))), step):
+        if not batch_frame_means(bat["frames"], sdir_out, sorted(map(int, a.heights.split(","))), step):
             return 1
     return 0 if captured else 1
 
 
-def batch_frame_means(records, kept, replay_dir, heights, step):
-    """批量拉回后逐帧核档位、字节数和成品色均值 (写进 record["rgb_mean"]); 有一帧不对就返回 False。
-    诊断段 (tone-check) 多画了游戏渲染尺寸那一档, 已经和游戏成品比过字节, 不在这里核。"""
+def batch_frame_means(records, replay_dir, heights, step):
+    """批量拉回后逐帧核档位、字节数和成品色均值 (写进 record["rgb_mean"]); 有一帧不对就返回 False。每段在
+    replay_dir/<段> 里, 只看已提交的段。诊断段 (tone-check) 多画了游戏渲染尺寸那一档, 已经和游戏成品比过字节, 不在这里核。"""
     from beauty_batch import group_frames
-    frames = group_frames(replay_dir)
-    for record in (r for r in records if r["label"] in kept and "tone_check" not in r):
+    for record in (r for r in records if r.get("committed") and "tone_check" not in r):
         try:
+            frames = group_frames(os.path.join(replay_dir, record["label"]))
             record["rgb_mean"] = beauty_frame_means(frames.get(record["frame"], {}), heights)
         except ValueError as exc:
             step(f"{record['label']}: {exc}")
@@ -2121,7 +2129,7 @@ def main():
         _single = os.path.join(out, "replay")   # 单帧路径 label="replay"
         if os.path.isdir(_single):
             _rdir = _single
-    if a.qc and _rdir and os.path.isdir(_rdir) and any("_replay_" in f for f in os.listdir(_rdir)):
+    if a.qc and _rdir and glob.glob(os.path.join(_rdir, "**", "*_replay_*"), recursive=True):   # 批量每段在 replay/<段>/ 里
         try:
             import beauty_batch, glob as _glob, shutil as _shutil
             rdir = _rdir
@@ -2133,7 +2141,7 @@ def main():
                 rdir, qc_out, jobid, a.scene, a.result_id, a.dataset_name, a.version,
                 supersedes=(a.supersedes or None), expect_tiers=a.expect_tiers, mindiff=a.mindiff, jobsub=jobsub)
             # 把最小档 tonemapped 拷进 batch_qc (跨帧覆盖去重用, 聚合时只下 batch_qc)
-            for sm in _glob.glob(os.path.join(rdir, "f*_replay_t_a0_*x540.raw"))[:1]:
+            for sm in _glob.glob(os.path.join(rdir, "**", "f*_replay_t_a0_*x540.raw"), recursive=True)[:1]:
                 _shutil.copy(sm, qc_out)
             rec["batch_qc"] = summary["aggregate"]
             step(f"批量 QC: 保留 {summary['aggregate']['frames_kept']}/{summary['aggregate']['frames_total']} 帧, "
