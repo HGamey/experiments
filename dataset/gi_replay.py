@@ -554,11 +554,14 @@ def run_burst(a, dev, out, base, step, rec):
     def combat_loop():
         burst_combat(a, dev, bur, stop_pan, label, out)
 
+    def climb_loop():
+        burst_climb(a, dev, bur, stop_pan, label, out)
+
     if (a.burst_roam or a.burst_combat) and drop_off_wall(a.serial, LAND):   # 开拍前在爬墙就先落下 (12-08 试跑 58feaa6913e0 整段贴在墙上)
         bur["dropped_before"] = True
         time.sleep(1.0)
 
-    pan_target = combat_loop if a.burst_combat else (roam_loop if a.burst_roam else pan_loop)
+    pan_target = climb_loop if a.burst_climb else (combat_loop if a.burst_combat else (roam_loop if a.burst_roam else pan_loop))
     pan = threading.Thread(target=pan_target, daemon=True)
     pan.start()
     time.sleep(a.burst_pan_lead)   # 镜头先转起来 / 人先跑起来 (adb 起手有延迟), 连拍里每一帧都在动
@@ -707,6 +710,93 @@ def burst_combat(a, dev, bur, stop, label, out):
             tap(DASH)
             cbt["dashes"] += 1
             stop.wait(0.35)
+
+
+def burst_climb(a, dev, bur, stop, label, out):
+    """--burst-climb: 连拍期间在城墙/悬崖上持续攀爬并叠加垂直与多轴快速甩镜，不截屏不卡顿。
+    两轮一个节拍：奇数轮向上攀爬 + 攀爬跳跃 + 斜向上/斜向下快速双轴甩镜（悬停甩镜不耗体力）；
+    偶数轮短爬 + 竖直俯仰甩镜 + 点落下安全回落地台回满体力（期间继续双轴甩镜）再贴墙复爬，避免耗尽体力摔落。"""
+    w_, h_ = LAND
+    rng = random.Random(a.nav_seed or 73)
+    clb = bur["climb"] = {
+        "cycles": 0, "climb_up_s": 0.0, "jumps": 0, "sweeps": 0, "drops": 0,
+        "pan_frac": a.burst_pan, "pitch_frac": a.burst_pitch, "sweep_s": a.burst_pan_s,
+    }
+    x_min, x_max = int(CAM_X[0] * w_), int(CAM_X[1] * w_)
+    y_min, y_max = int(0.14 * h_), int(0.86 * h_)
+    cx, cy = (x_min + x_max) // 2, (y_min + y_max) // 2
+    sweep_ms = max(800, int(round(a.burst_pan_s * 1000)))
+    dx_mag = int(round(abs(a.burst_pan) * w_))
+    dy_mag = int(round(abs(a.burst_pitch) * h_))
+
+    def clamp(v, lo, hi):
+        return max(lo, min(hi, v))
+
+    def tap(xy):
+        subprocess.run(["adb", "-s", a.serial, "shell", f"input tap {int(xy[0] * w_)} {int(xy[1] * h_)}"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, pass_fds=lock_fds())
+
+    def sweep(sx_sign, sy_sign):
+        if stop.is_set():
+            return
+        dx = sx_sign * dx_mag
+        dy = sy_sign * dy_mag
+        x0 = clamp(cx - dx // 2, x_min, x_max)
+        x1 = clamp(x0 + dx, x_min, x_max)
+        y0 = clamp(cy - dy // 2, y_min, y_max)
+        y1 = clamp(y0 + dy, y_min, y_max)
+        subprocess.run(["adb", "-s", a.serial, "shell", f"input swipe {x0} {y0} {x1} {y1} {sweep_ms}"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=a.burst_pan_s + 30, pass_fds=lock_fds())
+        clb["sweeps"] += 1
+
+    yaw_dir = 1
+    while not stop.is_set():
+        clb["cycles"] += 1
+        # 1. 向上/斜上攀爬产生真实垂直位移 (+Y)
+        up_s = rng.uniform(1.5, 2.0) if clb["cycles"] % 2 == 1 else rng.uniform(1.1, 1.5)
+        ang = rng.uniform(-16.0, 16.0)
+        with Mover(a.serial, "run", LAND, ang):
+            stop.wait(up_s)
+        clb["climb_up_s"] = round(clb["climb_up_s"] + up_s, 1)
+        if stop.is_set():
+            return
+        # 奇数轮补一次攀爬跳跃，放大垂直瞬时位移
+        if clb["cycles"] % 2 == 1:
+            tap(JUMP)
+            clb["jumps"] += 1
+            stop.wait(0.45)
+            if stop.is_set():
+                return
+        # 2. 悬墙斜向上快速多轴甩镜（仰视高墙/天空，0 体力消耗）
+        sweep(yaw_dir, -1)
+        if stop.is_set():
+            return
+        # 3. 奇数轮继续斜上攀爬并俯视甩镜；偶数轮落下回满体力并持续双轴甩镜再贴墙
+        if clb["cycles"] % 2 == 1:
+            diag_s = rng.uniform(1.2, 1.6)
+            diag_ang = yaw_dir * rng.uniform(15.0, 28.0)
+            with Mover(a.serial, "run", LAND, diag_ang):
+                stop.wait(diag_s)
+            clb["climb_up_s"] = round(clb["climb_up_s"] + diag_s, 1)
+            if stop.is_set():
+                return
+            sweep(-yaw_dir, 1)
+        else:
+            tap(ATTACK)   # 攀爬态右下主按钮为「落下」，安全回落地台回满体力
+            clb["drops"] += 1
+            stop.wait(0.65)
+            if stop.is_set():
+                return
+            sweep(-yaw_dir, 1)   # 落地回体期间继续俯仰+偏航双轴甩镜，保持逐帧相机运动
+            if stop.is_set():
+                return
+            stop.wait(0.55)
+            if stop.is_set():
+                return
+            with Mover(a.serial, "run", LAND, 0.0):   # 向前重新贴墙起爬
+                stop.wait(1.2)
+            clb["climb_up_s"] = round(clb["climb_up_s"] + 1.2, 1)
+        yaw_dir = -yaw_dir
 
 
 def burst_pull(a, dev, out, bur, step):
@@ -1197,6 +1287,10 @@ def main():
     ap.add_argument("--burst-roam", action="store_true", help="连拍期间人物一路跑着穿过场景 (只用摇杆, 代替原地来回转镜头)")
     ap.add_argument("--burst-combat", action="store_true",
                     help="连拍期间原位/短距拉近持续战斗: 普通攻击连段、长按元素战技 (E)、元素爆发 (Q) 与冲刺闪避, 不截屏不卡顿")
+    ap.add_argument("--burst-climb", action="store_true",
+                    help="连拍期间在城墙/悬崖持续攀爬 + 攀爬跳 + 垂直俯仰与水平双轴快速甩镜（隔轮安全落下回体再复爬），不截屏不卡顿")
+    ap.add_argument("--burst-pitch", type=float, default=0.18,
+                    help="--burst-climb 竖直俯仰拖镜距离（屏高比例 0–0.45，默认 0.18）")
     ap.add_argument("--burst-roam-look", type=int, default=1, metavar="N",
                     help="--burst-roam 每 N 程截一次图看爬墙和复苏页 (截图时游戏卡约 1 s; 0 = 不截图: 每程 2–4 s, 跑完盲按攻击/落下)")
     ap.add_argument("--burst-pan-lead", type=float, default=1.5, help="开始拖镜头后等多少秒再开始连拍")
@@ -1227,6 +1321,13 @@ def main():
         ap.error("--burst 要 --beauty, 与批量、多会话、真人游玩和探针互斥")
     if a.burst_combat and (not a.burst or a.burst_roam):
         ap.error("--burst-combat 要 --burst, 与 --burst-roam 互斥")
+    if a.burst_climb and (not a.burst or a.burst_roam or a.burst_combat):
+        ap.error("--burst-climb 要 --burst, 与 --burst-roam、--burst-combat 互斥")
+    if a.burst_climb and (not math.isfinite(a.burst_pitch) or not (0.0 <= a.burst_pitch <= 0.45)
+                          or not math.isfinite(a.burst_pan) or not (0.0 <= a.burst_pan <= 0.5)
+                          or (a.burst_pan == 0 and a.burst_pitch == 0)
+                          or not math.isfinite(a.burst_pan_s) or a.burst_pan_s <= 0):
+        ap.error("--burst-climb 要求 0 <= --burst-pitch <= 0.45、0 <= --burst-pan <= 0.5（不同时为 0）且 --burst-pan-s > 0")
     if a.ui and (not a.beauty or a.beauty_stage != "full" or a.probe):
         ap.error("--ui 要 --beauty (full), 不和探针一起用")
     if a.segment_frames < 1 or (a.segment_frames > 1 and (a.batch == 1 or a.burst or not a.beauty)):

@@ -141,3 +141,85 @@ class ClimbingTests(unittest.TestCase):
         self.assertTrue(gi_replay.climbing(self.shot(gi_replay.TPL_DROP)))
         self.assertFalse(gi_replay.climbing(self.shot(gi_replay.TPL_SWORD)))
         self.assertFalse(gi_replay.climbing(self.shot(0)))
+
+
+class BurstClimbTests(unittest.TestCase):
+    def test_burst_climb_cycles_record_stats_and_clamp_swipes(self):
+        import types
+
+        cmds = []
+
+        class StopAfterTwoCycles:
+            def __init__(self, bur):
+                self.bur = bur
+
+            def is_set(self):
+                return self.bur.get("climb", {}).get("cycles", 0) >= 2 and self.bur.get("climb", {}).get("drops", 0) >= 1 and len(cmds) >= 6
+
+            def wait(self, _s):
+                return self.is_set()
+
+        a = types.SimpleNamespace(
+            serial="TESTSERIAL",
+            nav_seed=7,
+            burst_pan=0.28,
+            burst_pitch=0.22,
+            burst_pan_s=1.8,
+        )
+        bur = {}
+        stop = StopAfterTwoCycles(bur)
+        with patch.object(gi_replay, "Mover") as mock_mover, \
+                patch.object(gi_replay.subprocess, "run", side_effect=lambda cmd, **kw: cmds.append(cmd[-1])):
+            mock_mover.return_value.__enter__.return_value = None
+            mock_mover.return_value.__exit__.return_value = False
+            gi_replay.burst_climb(a, None, bur, stop, "burst", "/tmp")
+
+        clb = bur["climb"]
+        self.assertEqual(clb["cycles"], 2)
+        self.assertGreaterEqual(clb["jumps"], 1)
+        self.assertGreaterEqual(clb["drops"], 1)
+        self.assertGreaterEqual(clb["sweeps"], 4)
+        self.assertGreater(clb["climb_up_s"], 0.0)
+        w_, h_ = gi_replay.LAND
+        x_lo, x_hi = int(gi_replay.CAM_X[0] * w_), int(gi_replay.CAM_X[1] * w_)
+        y_lo, y_hi = int(0.14 * h_), int(0.86 * h_)
+        swipes = [c for c in cmds if c.startswith("input swipe ")]
+        self.assertEqual(len(swipes), clb["sweeps"])
+        for sw in swipes:
+            _, _, x0, y0, x1, y1, ms = sw.split()
+            x0, y0, x1, y1, ms = int(x0), int(y0), int(x1), int(y1), int(ms)
+            self.assertTrue(x_lo <= x0 <= x_hi and x_lo <= x1 <= x_hi, sw)
+            self.assertTrue(y_lo <= y0 <= y_hi and y_lo <= y1 <= y_hi, sw)
+            self.assertNotEqual(y0, y1, "must include vertical pitch sweep")
+            self.assertGreaterEqual(ms, 800)
+
+    def test_burst_climb_cli_validation_and_help(self):
+        import subprocess
+        import sys
+
+        script = str(Path(gi_replay.__file__).resolve())
+        r_help = subprocess.run([sys.executable, script, "--help"], capture_output=True, text=True)
+        self.assertEqual(r_help.returncode, 0, r_help.stderr)
+        self.assertIn("--burst-climb", r_help.stdout)
+        self.assertIn("--burst-pitch", r_help.stdout)
+
+        # --burst-climb requires --burst
+        r1 = subprocess.run([sys.executable, script, "SERIAL", "--burst-climb"], capture_output=True, text=True)
+        self.assertNotEqual(r1.returncode, 0)
+        # mutually exclusive with --burst-roam and --burst-combat
+        r2 = subprocess.run(
+            [sys.executable, script, "SERIAL", "--beauty", "--burst", "5", "--burst-climb", "--burst-roam"],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(r2.returncode, 0)
+        r3 = subprocess.run(
+            [sys.executable, script, "SERIAL", "--beauty", "--burst", "5", "--burst-climb", "--burst-combat"],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(r3.returncode, 0)
+        # out-of-range --burst-pitch rejected
+        r4 = subprocess.run(
+            [sys.executable, script, "SERIAL", "--beauty", "--burst", "5", "--burst-climb", "--burst-pitch", "0.9"],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(r4.returncode, 0)
