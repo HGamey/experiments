@@ -426,6 +426,27 @@ def is_capture_report_doc(report):
     )
 
 
+def has_capture_run_marker(directory):
+    """Return True if directory has managed capture run files or a capture report.json (not a generic job report)."""
+    d = Path(directory)
+    if (d / OWNERSHIP_FILE).exists() or (d / MANIFEST_FILE).exists():
+        return True
+    rep_p = d / "report.json"
+    if rep_p.is_file():
+        try:
+            rep_doc = _read_json(rep_p)
+        except (OSError, ValueError):
+            return False
+        if isinstance(rep_doc, dict) and (
+            is_capture_report_doc(rep_doc)
+            or rep_doc.get("capture_manifest")
+            or rep_doc.get("capture_run")
+            or rep_doc.get("run_id")
+        ):
+            return True
+    return False
+
+
 def _assert_no_hidden_run_components(dest_path, out_root=None, *, check_leaf=True):
     """Reject hidden directory components reserved for internal staging/temporary artifacts."""
     if check_leaf and dest_path.name.startswith("."):
@@ -653,11 +674,7 @@ class CaptureRun:
             if root.exists():
                 if not root.is_dir():
                     raise CaptureRunError(f"output root exists and is not a directory: {root}")
-                if (
-                    (root / OWNERSHIP_FILE).exists()
-                    or (root / MANIFEST_FILE).exists()
-                    or (root / "report.json").exists()
-                ):
+                if has_capture_run_marker(root):
                     raise CaptureRunError(
                         f"output path {root} is already a capture run directory; "
                         "pass a parent output directory or --resume"
@@ -800,6 +817,7 @@ class CaptureRun:
                     )
         if target is None:
             raise CaptureRunError(f"cannot resume: capture run directory not found for {resume!r}")
+        _assert_no_hidden_run_components(target, out_root=out_root, check_leaf=True)
         owner_path = target / OWNERSHIP_FILE
         manifest_path = target / MANIFEST_FILE
         if not owner_path.is_file() or not manifest_path.is_file():
@@ -1100,6 +1118,8 @@ class CaptureRun:
         extra_paths=(),
         diagnostic=False,
         warmup_of=None,
+        previous_of=None,
+        segment_first=False,
     ):
         self.assert_owned()
         if isinstance(frame_num, bool) or not isinstance(frame_num, int):
@@ -1128,6 +1148,10 @@ class CaptureRun:
             entry["diagnostic"] = True
         if warmup_of is not None:
             entry["warmup_of"] = str(warmup_of)
+        if previous_of is not None:
+            entry["previous_of"] = int(previous_of)
+            if segment_first:
+                entry["segment_first"] = True
         self.frames.append(entry)
         self._recorded_segments.add(str(segment))
         self._recorded_frames.add(frame_num)
@@ -1472,6 +1496,8 @@ def load_verified_run(run_dir, report=None):
             },
             "diagnostic": diagnostic,
             "warmup_of": entry.get("warmup_of"),
+            "previous_of": entry.get("previous_of"),
+            "segment_first": bool(entry.get("segment_first")),
         })
 
     clock_rel = manifest.get("clock")

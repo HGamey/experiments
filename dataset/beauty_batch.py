@@ -433,12 +433,15 @@ def _load_verified_run_inputs(run_dir, report=None):
     flags = {}
     rel_by_path = {}
     verified_meta = {}
+    previous_frames = set()
     for vf in verified["frames"]:
         fr_key = f"{int(vf['frame']):010d}"
         with open(vf["replay_path"], encoding="utf-8") as rf:
             manifest = json.load(rf)
         if int(manifest["frame"]) != int(vf["frame"]):
             raise ValueError(f"{vf['replay_path']}: frame {manifest['frame']} differs from capture_manifest {vf['frame']}")
+        if vf.get("previous_of") is not None or str(vf["replay_path"]).endswith("_prev_replay.json"):
+            previous_frames.add(fr_key)
         flags[fr_key] = {
             "unreplayed": unreplayed_draws(manifest),
             "native_history": native_history(manifest),
@@ -456,7 +459,7 @@ def _load_verified_run_inputs(run_dir, report=None):
             frames.setdefault(fr_key, {}).setdefault(chan, {})[wh] = fpath
             rel_by_path[fpath] = rrel
             verified_meta[fpath] = (int(finfo["bytes"]), str(finfo["sha256"]))
-    return frames, flags, rel_by_path, verified_meta
+    return frames, flags, rel_by_path, verified_meta, previous_frames
 
 
 def _read_optional_report(directory, capture_run):
@@ -534,6 +537,8 @@ def _infer_run_job_prefix(effective_run_dir, replay_dir, explicit_jobsub, job=No
             rel = None
         if rel and rel != "." and rel != ".." and not rel.startswith("../"):
             return rel
+    hg_jobs_dir = os.environ.get("HG_JOBS_DIR")
+    real_hg_jobs = os.path.realpath(hg_jobs_dir) if hg_jobs_dir else None
     hex_candidates = []
     cur = os.path.dirname(real_run)
     while cur and cur != os.path.dirname(cur):
@@ -542,9 +547,10 @@ def _infer_run_job_prefix(effective_run_dir, replay_dir, explicit_jobsub, job=No
         parent_base = os.path.basename(parent_dir)
         if base == "out" and re.fullmatch(r"[0-9a-f]{12}", parent_base):
             hex_candidates.append((parent_base, cur))
-            cur = os.path.dirname(parent_dir)
-            continue
-        if re.fullmatch(r"[0-9a-f]{12}", base):
+            if real_hg_jobs and os.path.realpath(os.path.dirname(parent_dir)) == real_hg_jobs:
+                cur = os.path.dirname(parent_dir)
+                continue
+        elif re.fullmatch(r"[0-9a-f]{12}", base):
             hex_candidates.append((base, cur))
         cur = parent_dir
     if len(hex_candidates) == 1:
@@ -555,7 +561,7 @@ def _infer_run_job_prefix(effective_run_dir, replay_dir, explicit_jobsub, job=No
             return os.path.relpath(real_run, matched[0][1]).replace(os.sep, "/")
         found = [f"{cid} ({croot})" for cid, croot in hex_candidates]
         raise ValueError(
-            f"ambiguous job root for {effective_run_dir}: multiple 12-hex ancestors found ({found}); "
+            f"ambiguous job root for {effective_run_dir}: multiple candidate roots found ({found}); "
             "pass --job <job_id> or --jobsub"
         )
     return os.path.basename(real_run)
@@ -566,11 +572,16 @@ def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, ve
     effective_run_dir, report_doc = _resolve_manifest_run_dir(replay_dir, run_dir)
     rel_by_path = None
     verified_meta = None
+    # --segment-pairs 拉回的前一帧不是单独的样本 (成对只在 release_manifest 发版时收): 这里不质检、不登记、不参与去重
+    previous = set()
     if effective_run_dir is not None:
-        frames, flags, rel_by_path, verified_meta = _load_verified_run_inputs(effective_run_dir, report=report_doc)
+        frames, flags, rel_by_path, verified_meta, previous = _load_verified_run_inputs(effective_run_dir, report=report_doc)
     else:
         frames = group_frames(replay_dir)
         flags = manifest_flags(replay_dir)
+        for path in glob.glob(os.path.join(replay_dir, "*_prev_replay.json")):
+            with open(path, encoding="utf-8") as f:
+                previous.add(f"{json.loads(f.readline())['frame']:010d}")
     explicit_jobsub = jobsub
     jobsub = jobsub or "/".join(replay_dir.rstrip("/").split("/")[-2:])   # gi_replay_<时间>/replay
     if effective_run_dir is not None:
@@ -578,7 +589,7 @@ def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, ve
     else:
         run_job_prefix = "/".join(jobsub.rstrip("/").split("/")[:-1])
     os.makedirs(out_dir, exist_ok=True)
-    fr_order = sorted(frames.keys(), key=lambda s: int(s))
+    fr_order = sorted((fr for fr in frames if fr not in previous), key=lambda s: int(s))
     kept, per_frame, prev_small = [], [], None
     sharp_evidence = []
     for fr in fr_order:

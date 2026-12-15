@@ -62,6 +62,296 @@ class BatchFrameMeansTests(unittest.TestCase):
 
 
 class SegmentFrameTests(unittest.TestCase):
+    def test_segment_pairs_are_checked_against_the_device_before_anything_is_deleted(self):
+        import hashlib
+        import json as jsonlib
+        from gi_replay import check_pair_segment
+
+        def run(device, local, pulls=None, sums_fail=()):
+            """device: the segment's files on the phone; local: what the kept frame's pull brought back (its record renamed to
+            b0_replay.json); pulls: one entry per pull of the previous frame (None = transfer interrupted, else what it brings);
+            sums_fail: frames whose sha256sum on the phone exits non-zero."""
+            with tempfile.TemporaryDirectory() as work:
+                for name, data in local.items():
+                    Path(work, "b0_replay.json" if name == "f0000000041.replay.json" else name).write_bytes(data)
+                attempts = iter(pulls or [])
+
+                def sums(serial, seg, frame):
+                    if frame in sums_fail:
+                        raise RuntimeError("设备上 sha256sum 退出码 1")
+                    return {n: hashlib.sha256(d).hexdigest() for n, d in device.items() if n.startswith(f"f{frame}")}
+
+                def pull(serial, seg, members, directory, timeout):
+                    got = next(attempts)
+                    if got is None:
+                        raise RuntimeError("设备归档失败")
+                    for name, data in got.items():
+                        Path(directory, name).write_bytes(data)
+                with patch("gi_replay.device_sums", side_effect=sums), patch("gi_replay.pull_tar", side_effect=pull):
+                    result = check_pair_segment("SERIAL", "/data/seg/b0", "0000000041", "0000000040", work, "b0")
+                return result, sorted(p.name for p in Path(work).iterdir())
+
+        def frame(n, mv=2048, number=None):
+            raws = {f"f00000000{n}_replay_t_a0_32x16.raw": bytes([n]) * 2048, f"f00000000{n}_replay_v_a0_32x16.raw": bytes([n + 1]) * mv}
+            record = jsonlib.dumps({"frame": number or n, "files": sorted(raws)}).encode() + b"\n"
+            return {**raws, f"f00000000{n}.replay.json": record}
+        prev_files = lambda phone: {n: d for n, d in phone.items() if n.startswith("f0000000040")}
+        device = {**frame(40), **frame(41)}
+        main = sorted(["b0_replay.json", "f0000000041_replay_t_a0_32x16.raw", "f0000000041_replay_v_a0_32x16.raw"])
+        # a pull interrupted once comes back on the next try: paired, verified (the segment may be deleted), digests recorded
+        result, files = run(device, frame(41), [None, prev_files(device)])
+        self.assertEqual((result["error"], result["broken"], result["verified"]), (None, False, True))
+        self.assertEqual(sorted(result["previous_files"]), ["f0000000040_replay_t_a0_32x16.raw", "f0000000040_replay_v_a0_32x16.raw"])
+        self.assertEqual(result["files"]["f0000000041_replay_v_a0_32x16.raw"]["bytes"], 2048)
+        self.assertIn("b0_prev_replay.json", files)
+        # interrupted every time, or brought back different bytes: the optional previous frame is dropped, reported as such
+        for pulls in ([None, None, None], [prev_files({**frame(40, 12)})] * 3):
+            result, files = run(device, frame(41), pulls)
+            self.assertTrue(result["error"].startswith("前帧 40 缺失：传输失败 3 次，已丢弃"), result["error"])
+            self.assertEqual((result["broken"], result["verified"], files), (False, True, main))
+        # the phone's previous frame itself is short or has no record, or cannot be hashed: unpaired and not verified (kept)
+        for phone, fail in (({**frame(40, 12), **frame(41)}, ()),
+                            ({n: d for n, d in device.items() if n != "f0000000040.replay.json"}, ()),
+                            (device, ("0000000040",))):
+            result, files = run(phone, frame(41), [prev_files(phone)], fail)
+            self.assertEqual((result["broken"], result["verified"], files), (False, False, main))
+            self.assertIsNotNone(result["error"])
+        # the kept frame: a raw or its record differs from the phone, the phone has it short too, or sha256sum fails on it:
+        # broken and kept, whatever happens to the previous frame's pull (which is not even tried)
+        for phone, local, fail in ((device, frame(41, 12), ()),
+                                   (device, frame(41, number=42), ()),
+                                   ({**frame(40), **frame(41, 12)}, frame(41, 12), ()),
+                                   (device, frame(41), ("0000000041",))):
+            result, _ = run(phone, local, [None, None, None], fail)
+            self.assertEqual((result["broken"], result["verified"]), (True, False))
+            self.assertIn("收的那一帧", result["error"])
+
+    def test_pair_cleanup_deletes_only_empty_directories(self):
+        import re
+        import subprocess
+        import types
+        from gi_replay import KEEP_ROOT, dump_base, pair_cleanup
+
+        class Phone:
+            """The phone's directories as {path: set of file names}. down: kinds of command that fail (empty stdout); mv: "ok",
+            "fails", "no-receipt" (moved, empty stdout) or "timeout" (moved, then the command times out)."""
+            def __init__(self, dirs, down=(), mv="ok"):
+                self.dirs, self.down, self.mv = {k: set(v) for k, v in dirs.items()}, set(down), mv
+
+            def has(self, path):
+                return path in self.dirs
+
+            def su(self, cmd):
+                kind = cmd.lstrip("{ ").split()[0]
+                if kind in self.down:
+                    return ""
+                if kind == "rmdir":
+                    path = cmd.split()[1]
+                    if path in self.dirs and not self.dirs[path] and not any(d.startswith(path + "/") for d in self.dirs):
+                        del self.dirs[path]
+                    return ""
+                if kind == "[":
+                    path = re.search(r"-e (\S+)", cmd).group(1)
+                    if path not in self.dirs:
+                        return "clean\n"
+                    if self.dirs[path] or any(d.startswith(path + "/") for d in self.dirs):
+                        return ""
+                    del self.dirs[path]
+                    return "clean\n"
+                if kind == "ls":
+                    path = cmd.split()[1]
+                    return "\n".join(sorted(d[len(path) + 1:] for d in self.dirs if d.startswith(path + "/")))
+                if kind == "mkdir":
+                    if self.mv == "fails":
+                        return ""
+                    src, dst = re.search(r"mv (\S+) (\S+)", cmd).groups()
+                    self.dirs = {(dst + k[len(src):] if k == src or k.startswith(src + "/") else k): v for k, v in self.dirs.items()}
+                    if self.mv == "timeout":
+                        raise subprocess.TimeoutExpired(cmd, 120)
+                    return "moved\n" if self.mv == "ok" else ""
+                if kind == "if":
+                    first, second = re.findall(r"-e (\S+)", cmd)
+                    return "kept\n" if self.has(first) else "base\n" if self.has(second) else ""
+                raise AssertionError(cmd)
+
+        def clean(phone, bat):
+            steps = []
+            pair_cleanup(phone, base, bat, steps.append)
+            return steps
+
+        base = "/data/data/pkg/files/i3dump-job-1"
+        kept = f"{KEEP_ROOT}/i3dump-job-1"
+        half = {f"f0000000041_replay_{k}_a0_32x16.raw" for k in "tvgld"}   # five raws, no summary.json: missed, not empty
+        # verified segments are gone already; a missed segment with data is kept with the rest, an empty one is removed
+        phone = Phone({base: set(), f"{base}/b0": half, f"{base}/b1": set(), f"{base}/b2": {"f0000000061_replay_t_a0_32x16.raw"}})
+        bat = {"missed": ["b0", "b1"]}
+        steps = clean(phone, bat)
+        self.assertEqual(bat["kept_on_device"], {"path": kept, "candidates": [base, kept], "state": "已核实", "segments": ["b0", "b2"]})
+        self.assertEqual(phone.dirs, {kept: set(), f"{kept}/b0": half, f"{kept}/b2": {"f0000000061_replay_t_a0_32x16.raw"}})
+        self.assertIn(base, steps[0])   # both places are in the report before anything is moved
+        self.assertIn(kept, steps[0])
+        # all verified and the missed one empty, or the layer never made the directory: clean, nothing kept
+        for dirs in ({base: set(), f"{base}/b1": set()}, {}):
+            phone, bat = Phone(dirs), {"missed": ["b1"]}
+            clean(phone, bat)
+            self.assertEqual((phone.dirs, "kept_on_device" in bat), ({}, False))
+        # listing fails, the move fails, the move's receipt is lost or times out, or the phone stops answering: nothing is
+        # deleted, and the report names where the frame-41 raws are, or both places with the reason when nobody can tell
+        layout = {base: set(), f"{base}/b0": half, f"{base}/b1": {"f0000000051_replay_t_a0_32x16.raw"}}
+        for down, mv in ((("ls",), "ok"), ((), "fails"), ((), "no-receipt"), ((), "timeout"), (("if",), "no-receipt"),
+                         (("if",), "timeout"), (("rmdir", "[", "ls", "mkdir", "if"), "ok")):
+            phone, bat = Phone(layout, down, mv), {"missed": ["b0"]}
+            clean(phone, bat)
+            entry = bat["kept_on_device"]
+            where = [d for d in (base, kept) if phone.dirs.get(f"{d}/b0") == half]
+            self.assertEqual(len(where), 1)
+            self.assertEqual(entry["candidates"], [base, kept])
+            if entry["state"] == "已核实":
+                self.assertEqual(entry["path"], where[0], (down, mv))
+            else:
+                self.assertEqual((entry["path"], "if" in down), (None, True), (down, mv))
+                self.assertTrue(entry["reason"])
+        # each pairs run writes into its own directory, which the other captures (they clear i3dump) never touch
+        a = types.SimpleNamespace(pkg="pkg", segment_pairs=True)
+        with patch.dict("os.environ", {"PF_JOB_ID": "abc"}):
+            self.assertTrue(dump_base(a).startswith("/data/data/pkg/files/i3dump-abc-"))
+        self.assertEqual(dump_base(types.SimpleNamespace(pkg="pkg", segment_pairs=False)), "/data/data/pkg/files/i3dump")
+
+    def test_a_phone_that_stays_down_still_gets_a_full_report_naming_where_the_frames_are(self):
+        import json as jsonlib
+        import subprocess
+        import threading
+        import types
+        from gi_replay import finish_device, keep_dir, note_pair_dirs, restore_check
+
+        base = "/data/data/pkg/files/i3dump-job-1"
+        half = {f"f0000000041_replay_{k}_a0_32x16.raw" for k in "tvgld"}   # five raws, no summary.json: never verified
+
+        class Phone:
+            """Answers like a phone until `dead`, then every command times out. mv_then_dead: the move happens, its answer
+            never comes, and the phone stays down."""
+            def __init__(self, dead=False, mv_then_dead=False):
+                self.dirs = {base: set(), f"{base}/b0": set(half)}
+                self.dead, self.mv_then_dead = dead, mv_then_dead
+
+            def where(self):
+                return [d for d in (base, keep_dir(base)) if self.dirs.get(f"{d}/b0") == half]
+
+            def su(self, cmd):
+                if self.dead:
+                    raise subprocess.TimeoutExpired(cmd, 120)
+                if "mv " in cmd:
+                    src, dst = base, keep_dir(base)
+                    self.dirs = {(dst + k[len(src):] if k == src or k.startswith(src + "/") else k): v for k, v in self.dirs.items()}
+                    if self.mv_then_dead:
+                        self.dead = True
+                        raise subprocess.TimeoutExpired(cmd, 120)
+                    return "moved\n"
+                if cmd.startswith("ls "):
+                    return "b0\n"
+                return ""
+
+            shell = su
+
+        a = types.SimpleNamespace(pkg="pkg", serial="SERIAL", segment_pairs=True, human_play=False, fan=False)
+        for phone in (Phone(dead=True), Phone(mv_then_dead=True)):   # down from the force-stop on, or right after the move
+            with tempfile.TemporaryDirectory() as out:
+                rec = {"before": {"wakefulness": "Awake"}, "batch": {"missed": ["b0"]}, "steps": []}
+
+                def step(msg):
+                    rec["steps"].append(msg)
+                    Path(out, "report.json").write_text(jsonlib.dumps(rec, ensure_ascii=False))
+
+                note_pair_dirs(rec, base, step)
+                with patch("gi_replay.time.sleep"):
+                    finish_device(a, phone, out, base, rec, step, "/sys/fan")
+                    restore_check(a, phone, base, rec, "/sys/fan", threading.Event())
+                Path(out, "report.json").write_text(jsonlib.dumps(rec, ensure_ascii=False))
+                report = jsonlib.loads(Path(out, "report.json").read_text())
+            self.assertIn("TimeoutExpired", report["cleanup_error"] if "cleanup_error" in report else report["restore"]["error"])
+            self.assertEqual((report["restore"]["ok"], "TimeoutExpired" in report["restore"]["error"]), (False, True))
+            kept = report["batch"].get("kept_on_device")
+            places = [kept["path"]] if kept and kept["state"] == "已核实" else report["pair_dirs"]
+            self.assertIn(phone.where()[0], places)   # the five raws are at a place the report names
+
+    def test_restore_is_ok_only_when_the_phone_answers(self):
+        import re
+        import shlex
+        import subprocess
+        import threading
+        import types
+        from gi_replay import ab, finish_device, keep_dir, note_pair_dirs, restore_check
+
+        base = "/data/data/pkg/files/i3dump-job-1"
+
+        def run(fail_at):
+            """The real Dev over a stand-in adb. fail_at: None (stays online, game stopped, nothing left), "force-stop" (that
+            times out, then adb says offline), "mv" (the move goes through, then adb says offline), or "getprop" (online, but
+            listing the properties exits 1 while a framedump knob is still set)."""
+            state = {"offline": False, "moved": False}
+
+            def adb(cmd, **kw):
+                if state["offline"]:
+                    return subprocess.CompletedProcess(cmd, 1, "", "adb: device offline\n")
+                argv = shlex.split(cmd)   # adb -s SERIAL shell <command>, or adb -s SERIAL shell su -c <quoted command>
+                remote = shlex.split(argv[6])[0] if argv[4:6] == ["su", "-c"] else argv[4]
+                mark = re.search(r"; echo (\S+)\$\?$", remote)
+                if mark:
+                    remote = remote[:mark.start()]
+                code = 0
+                if "force-stop" in remote and fail_at == "force-stop":
+                    state["offline"] = True
+                    raise subprocess.TimeoutExpired(cmd, 120)
+                out = ""
+                if "[ ! -e" in remote:
+                    out = "" if fail_at else "clean\n"
+                elif remote.startswith("ls ") and base in remote and not remote.startswith("ls -d"):
+                    out = "b0\n"
+                elif " mv " in remote:
+                    state.update(moved=True, offline=fail_at == "mv")
+                    out = "moved\n"
+                elif remote.startswith("ls -d /data/app"):
+                    out = "/data/app/x/pkg-1/lib/arm64\n"
+                elif remote.startswith("ls /data/app"):
+                    out = "libgenshin.so\n"
+                elif remote.startswith("pidof "):
+                    code = 1   # the game is stopped
+                elif remote == "wm size":
+                    out = "Physical size: 1216x2688\n"
+                elif remote == "getprop":
+                    out, code = ("", 1) if fail_at == "getprop" else ("[ro.product.model]: [NX809J]\n", 0)
+                return subprocess.CompletedProcess(cmd, code if not mark else 0, out + (f"{mark.group(1)}{code}\n" if mark else ""), "")
+
+            a = types.SimpleNamespace(pkg="pkg", serial="SERIAL", segment_pairs=True, human_play=False, fan=False)
+            rec = {"before": {"wakefulness": "Awake"}, "batch": {"missed": []}, "steps": []}
+            step = lambda msg: rec["steps"].append(msg)
+            dev = ab.Dev("SERIAL")
+            with patch("gfrc_ab.subprocess.run", side_effect=adb), patch("gi_replay.gi_enter.focus", return_value=""), \
+                    patch("gi_replay.time.sleep"):
+                note_pair_dirs(rec, base, step)
+                finish_device(a, dev, "/tmp", base, rec, step, "/sys/fan")
+                restore_check(a, dev, base, rec, "/sys/fan", threading.Event())
+            return rec, state
+
+        rec, _ = run(None)   # online, game stopped, nothing left: restored
+        self.assertEqual((rec["restore"]["ok"], "error" in rec["restore"], "cleanup_error" in rec), (True, False, False), rec["restore"])
+        for fail_at in ("force-stop", "mv"):   # adb offline (exit 1, empty stdout) is not "nothing left on the phone"
+            rec, state = run(fail_at)
+            self.assertFalse(rec["restore"]["ok"], fail_at)
+            self.assertIn("设备没回话", rec["restore"]["error"])
+            kept = rec["batch"].get("kept_on_device")
+            self.assertEqual(kept["path"] if kept else rec["pair_dirs"][0], keep_dir(base) if state["moved"] else base)
+        rec, _ = run("getprop")   # the phone answers, but the property listing failed: not read, so not restored
+        self.assertFalse(rec["restore"]["ok"])
+        self.assertIn("getprop 退出码 1", rec["restore"]["error"])
+
+    def test_segment_previous_is_the_frame_right_before_or_none(self):
+        from gi_replay import segment_previous
+        self.assertEqual(segment_previous({"frame": "0000000051", "segment": ["0000000049", "0000000050", "0000000051"]}), "0000000050")
+        self.assertIsNone(segment_previous({"frame": "0000000041"}))   # the segment came back with one frame only
+        self.assertIsNone(segment_previous({"frame": "0000000051", "segment": ["0000000048", "0000000051"]}))
+        self.assertIsNone(segment_previous({"frame": "0000000041", "segment": ["0000000040", "0000000041"], "tone_check": True}))
+
     def test_single_frame_segment(self):
         names = ["session.json", "f0000000040_replay_t_a0_32x16.raw", "f0000000040.raw", "replay.json", "summary.json",
                  "index.csv"]
@@ -670,7 +960,7 @@ class BurstClimbTests(unittest.TestCase):
                 self.assertFalse(mv.t.is_alive(), motion)
             self.assertEqual(len(attempts), 1, (motion, attempts))
 
-    def test_ui_layer_takes_the_ui_channel_along(self):
+    def test_ui_layer_and_segment_pairs_options(self):
         import os
         import subprocess
         import sys
@@ -680,6 +970,10 @@ class BurstClimbTests(unittest.TestCase):
                              text=True, env={**os.environ, "PF_LOCK_FDS": "1"})
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("--ui 要 --beauty", res.stderr)
+        res = subprocess.run([sys.executable, script, "SERIAL", "--so", "/tmp/dummy.so", "--beauty", "--batch", "3", "--segment-pairs"],
+                             capture_output=True, text=True, env={**os.environ, "PF_LOCK_FDS": "1"})
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("--segment-pairs 要 --segment-frames 2", res.stderr)
 
     def test_burst_climb_cli_validation_and_help(self):
         import os

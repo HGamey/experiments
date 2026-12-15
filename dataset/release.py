@@ -62,7 +62,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from release_manifest import CHANNELS, make_manifest, read, save, ui_layer_note, with_ui_layer_note
+from release_manifest import CHANNELS, link_previous, make_manifest, read, save, ui_layer_note, with_ui_layer_note
 from translucent_qc import DEFAULT_MAX_GAP_S
 
 HERE = Path(__file__).resolve()
@@ -286,6 +286,15 @@ def compact_manifest(args):
         # dataset and name come from the platform download, export from export_compact: not manifest entry fields.
         entry = {k: v for k, v in meta.items() if k not in ("dataset", "name", "export", "tiers")}
         frames.append({**entry, "tiers": tiers})
+    # 成对的前一帧和它那一帧要一起在这一版里, 同一作业、正好差一帧、两边互相记 (追加时漏了一边或对不上就不发)
+    by = {(f["job"], f["frame"]): f for f in frames}
+    lone = [f"{f['job'][:8]}-{f['frame']}" for f in frames
+            if ("previous_of" in f and (f["previous_of"] != f["frame"] + 1 or (f["job"], f["previous_of"]) not in by
+                                         or by[f["job"], f["previous_of"]].get("previous") != f["frame"]))
+            or ("previous" in f and (f["previous"] != f["frame"] - 1 or (f["job"], f["previous"]) not in by
+                                      or by[f["job"], f["previous"]].get("previous_of") != f["frame"]))]
+    if lone:
+        raise ValueError(f"{', '.join(lone)}: not a pair with the frame right before or after it in this version; add both")
     twice = [name for name, n in Counter(frame_name(f, i) for i, f in enumerate(frames, 1)).items() if n > 1]
     if twice:
         raise ValueError(f"two frames would be named {', '.join(twice)}")
@@ -314,6 +323,9 @@ def compact_manifest(args):
     doc["limitations"] = with_ui_layer_note(doc.get("limitations", []), note)
     if note:
         doc["ui_layer"] = note
+    previous = link_previous(frames)
+    if previous:
+        doc["previous_frames"] = previous
     save(args.out, doc)
     print(f"{args.out}: {len(frames)} frames, {doc['size_bytes']} bytes, raw {doc['compact']['raw_size_bytes']}")
     print(publish_command(args.out.parent))
