@@ -420,9 +420,9 @@ def pull_replay_segment(serial, seg, frame, directory, timeout=1800, present=Fal
 
 def pull_previous(serial, seg, frame, previous, directory, label, timeout=1800, tries=3):
     """--segment-pairs: 一段收的那一帧 (已拉回) 的前一帧, 读回和清单 (存成 <段>_prev_replay.json)。
-    返回 (原因, 留在设备上): 成了是 (None, False)。拉了 tries 次都没拉回来时 (None 以外, True): 这一段留在设备上不删, 报告记位置;
-    拉回来了但两帧的读回不是一一对应、每个 宽×高×4 字节, 或者没有清单时 (原因, False): 设备上的就是这样, 这一段不成对。
-    不成对时拉回的前一帧文件都删掉, 收的那一帧照常。"""
+    返回 (不成对的原因, 收的那一帧自己坏了): 成了是 (None, False)。前一帧拉了 tries 次都没拉回来、读回和这一帧的不是一一对应、
+    不是每个 宽×高×4 字节或者没有清单时, 这一段不成对 (前一帧是可选的, 设备上的随收尾删掉, 和短段一样); 收的那一帧的读回长度不对时
+    第二项是 True, 采集算失败。不成对时拉回的前一帧文件都删掉。"""
     def clear():
         for name in os.listdir(directory):
             if name.startswith(f"f{previous}_replay_") or name == f"f{previous}.replay.json":
@@ -436,14 +436,15 @@ def pull_previous(serial, seg, frame, previous, directory, label, timeout=1800, 
             error = exc
     else:
         clear()
-        return f"拉了 {tries} 次没拉回来: {error} (留在设备上 {seg})", True
+        return f"拉了 {tries} 次没拉回来: {error}", False
     sizes = lambda f: {n.replace(f"f{f}_", "", 1): os.path.getsize(os.path.join(directory, n))
                        for n in os.listdir(directory) if n.startswith(f"f{f}_replay_") and n.endswith(".raw")}
     expected = lambda name: (lambda w, h: int(w) * int(h) * 4)(*re.search(r"_(\d+)x(\d+)\.raw$", name).groups())
     short = [f"f{f}_{n}" for f in (previous, frame) for n, size in sizes(f).items() if size != expected(n)]
     if not os.path.exists(os.path.join(directory, f"f{previous}.replay.json")) or sizes(previous).keys() != sizes(frame).keys() or short:
         clear()
-        return f"前一帧和这一帧的读回对不上 (长度不对: {short}), 设备上的就是这样", False
+        return (f"前一帧和这一帧的读回对不上 (长度不对: {short})",
+                any(name.startswith(f"f{frame}_") for name in short))
     os.rename(os.path.join(directory, f"f{previous}.replay.json"), os.path.join(directory, f"{label}_prev_replay.json"))
     return None, False
 
@@ -1300,12 +1301,12 @@ def run_batch(a, dev, out, base, step, rec):
         for name, kept in names:
             os.rename(os.path.join(sdir_out, name), os.path.join(sdir_out, f"{label}_{kept}"))
         if previous:   # 前一帧拉不回或对不上: 这一段不成对 (报告记原因), 收的那一帧和后面的段照常
-            error, keep = pull_previous(serial, seg, frame, previous, sdir_out, label)
+            error, broken = pull_previous(serial, seg, frame, previous, sdir_out, label)
             if error:
                 record.update(previous=None, previous_error=error)
                 step(f"{label}: 前一帧 {previous} 没拉成, 这一段不成对: {error}")
-            if keep:   # 收尾不删这一段 (设备上的没拉回来过), restore 会记 output_dir_left
-                bat.setdefault("kept_on_device", []).append(seg)
+            if broken:   # 收的那一帧自己的读回长度不对: 采集算失败 (发布也收不了它)
+                bat.setdefault("broken_frames", []).append(label)
     pulled = [f for f in os.listdir(sdir_out) if "_replay_" in f and f.endswith(".raw")]
     bytes_total = sum(os.path.getsize(os.path.join(sdir_out, f)) for f in pulled)
     bat.update({"captured": len(captured), "pulled_raw": len(pulled), "bytes": bytes_total, "replay_dir": sdir_out})
@@ -1319,6 +1320,9 @@ def run_batch(a, dev, out, base, step, rec):
     step(f"批量: 采 {len(captured)} 帧, 拉 {len(pulled)} raw, {bytes_total / 1e6:.0f} MB, 未命中 {bat['missed']}")
     bat["pid_end"] = game_pid()
     if a.beauty and a.beauty_stage == "full" and not a.probe:
+        if bat.get("broken_frames"):
+            step(f"读回长度不对的帧: {bat['broken_frames']}")
+            return 1
         if not batch_frame_means(bat["frames"], {label for label, *_ in captured}, sdir_out,
                                  sorted(map(int, a.heights.split(","))), step):
             return 1
@@ -1735,11 +1739,7 @@ def main():
             except Exception as e:
                 rec["burst"]["pull_error"] = f"{type(e).__name__}: {e}"
                 step(f"连拍拉回失败: {rec['burst']['pull_error']}")
-        kept = set((rec.get("batch") or {}).get("kept_on_device", []))
-        if kept:   # --segment-pairs 的前一帧没拉回来的段留在设备上 (报告 previous_error 记了位置), 别的照删
-            dev.su("rm -rf " + " ".join(shlex.quote(f"{base}/{n}") for n in dev.su(f"ls {base}").split() if f"{base}/{n}" not in kept))
-        else:
-            dev.su(f"rm -rf {base}")
+        dev.su(f"rm -rf {base}")
         active_knobs = re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M)
         if active_knobs:
             dev.shell("; ".join(f"setprop {shlex.quote(k)} ''" for k in active_knobs))
