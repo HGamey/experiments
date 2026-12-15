@@ -109,6 +109,133 @@ class ReleaseTests(unittest.TestCase):
             frames, qc, *_ = capture(root, "com.miHoYo.Yuanshen", None, True)
         self.assertEqual([(d["frame"], d["keep"]) for d in qc], [(41, True)])
 
+    def segment_pairs(self, pairs=True, read="albedo,depth,light,tone,mv"):
+        """Three two-frame segments (40/41, 50/51, 60/61) captured with --segment-pairs; b2 looks the same as b0."""
+        root = self.work / "123456abcdef"
+        replay = root / "gi_replay_sample" / "replay"
+        replay.mkdir(parents=True, exist_ok=True)
+        records = [{"label": f"b{i}", "frame": f"00000000{n + 1}", "segment": [f"00000000{n}", f"00000000{n + 1}"],
+                    **({"previous": f"00000000{n}", "previous_is_segment_first": True} if pairs else {})}
+                   for i, n in enumerate((40, 50, 60))]
+        save(replay.parent / "report.json", {"pkg": "com.miHoYo.Yuanshen", "heights": "16",
+                                             "props": {"debug.knobs.framedump_beauty_read": read},
+                                             "batch": {"scene": "s", "frames": records, **({"segment_pairs": True} if pairs else {})}})
+        left = bytes([200, 200, 200, 255] * 16 + [20, 20, 20, 255] * 16) * 16
+        keys = ("t_a0", "l_a0", "g_a3", "g_a1") + (("v_a0",) if "mv" in read else ())
+        for i, (first, tone) in enumerate({40: left, 50: left[::-1], 60: left}.items()):
+            for number, name in ((first, f"b{i}_prev_replay.json"), (first + 1, f"b{i}_replay.json")):
+                names = []
+                for key in keys:
+                    raw = f"f{number:010d}_replay_{key}_32x16.raw"
+                    (replay / raw).write_bytes(tone if key == "t_a0" else bytes(32 * 16 * 4))
+                    names.append(raw)
+                save(replay / name, {"frame": number, "files": names, "fence_ok": True})
+        return root, replay
+
+    def publish_pairs(self, root, include_rejected=False):
+        template, exclude = self.work / "template.json", self.work / "exclude.json"
+        save(template, {"labels": {"game_id": "com.miHoYo.Yuanshen"}, "dataset": {"name": "d", "version": "v"}})
+        save(exclude, {"123456abcdef:51": "known bad"})
+        out = self.work / "publish/dataset-manifest.json"
+        # the first frame of a segment reads the game's own previous frame: as a previous frame that is expected, not a reject
+        history = lambda replay: [(32, 16, "light")] if replay["frame"] % 10 == 0 else []
+        with patch("release_manifest.beauty.qc_frame", side_effect=lambda *args: (True, {"reasons": []}, {})), \
+                patch("release_manifest.beauty.native_history", side_effect=history):
+            make_manifest(SimpleNamespace(template=template, job=[str(root)], scene=None, include_rejected=include_rejected,
+                                          workers=1, out=out, render_description=None, dedupe=16, exclude=exclude))
+        return read(out), {d["frame"]: d["reasons"] for d in read(out.parent / "release-qc.json")["frames"]}
+
+    def test_genshin_segment_previous_frame_goes_with_its_frame(self):
+        root, _ = self.segment_pairs()
+        doc, reasons = self.publish_pairs(root)
+        self.assertEqual([(f["frame"], f.get("previous_of"), f.get("previous")) for f in doc["frames"]], [(40, 41, None), (41, None, 40)])
+        self.assertEqual(doc["frames"][0]["qc"]["native_history"], [[32, 16, "light"]])
+        self.assertEqual(doc["previous_frames"]["pairs"], 1)
+        self.assertEqual(reasons[50], ["previous_of 51 not kept"])
+        self.assertEqual(reasons[60], ["previous_of 61 not kept"])
+        self.assertTrue(reasons[61][0].startswith("near_duplicate of 123456abcdef f41"), reasons[61])
+        # the inspection manifest keeps the rejected pairs too: both sides point at each other, one pair is kept
+        doc, _ = self.publish_pairs(root, include_rejected=True)
+        self.assertEqual([(f["frame"], f.get("previous_of"), f.get("previous")) for f in doc["frames"]],
+                         [(40, 41, None), (41, None, 40), (50, 51, None), (51, None, 50), (60, 61, None), (61, None, 60)])
+        self.assertEqual(doc["previous_frames"]["pairs"], 1)
+
+    def test_genshin_a_dropped_previous_frame_leaves_its_frame_unpaired(self):
+        root, replay = self.segment_pairs()
+        report = read(replay.parent / "report.json")
+        report["batch"]["frames"][1].update(previous=None, previous_error="前帧 50 缺失：传输失败 3 次，已丢弃")
+        save(replay.parent / "report.json", report)
+        for path in replay.glob("f0000000050_*"):
+            path.unlink()
+        (replay / "b1_prev_replay.json").unlink()
+        template = self.work / "template.json"
+        save(template, {"labels": {"game_id": "com.miHoYo.Yuanshen"}, "dataset": {"name": "d", "version": "v"}})
+        out = self.work / "publish/dataset-manifest.json"
+        history = lambda replay: [(32, 16, "light")] if replay["frame"] % 10 == 0 else []
+        with patch("release_manifest.beauty.qc_frame", side_effect=lambda *args: (True, {"reasons": []}, {})), \
+                patch("release_manifest.beauty.native_history", side_effect=history):
+            make_manifest(SimpleNamespace(template=template, job=[str(root)], scene=None, include_rejected=False,
+                                          workers=1, out=out, render_description=None, dedupe=None, exclude=None))
+        doc = read(out)
+        self.assertEqual([(f["frame"], f.get("previous_of"), f.get("previous")) for f in doc["frames"]],
+                         [(40, 41, None), (41, None, 40), (51, None, None), (60, 61, None), (61, None, 60)])
+        self.assertEqual(doc["previous_frames"]["pairs"], 2)
+
+    def test_genshin_frames_that_failed_the_capture_check_are_not_published(self):
+        import hashlib
+        root, replay = self.segment_pairs()
+        report = read(replay.parent / "report.json")
+        report["batch"]["frames"][2].update(broken=True, previous=None, previous_error="收的那一帧拉回的和设备上的对不上")
+        digest = lambda name: {"bytes": (replay / name).stat().st_size, "sha256": hashlib.sha256((replay / name).read_bytes()).hexdigest()}
+        report["batch"]["frames"][0]["files"] = {p.name: digest(p.name) for p in replay.glob("f0000000041_replay_*.raw")}
+        report["batch"]["frames"][0]["previous_files"] = {p.name: digest(p.name) for p in replay.glob("f0000000040_replay_*.raw")}
+        save(replay.parent / "report.json", report)
+        (replay / "b2_prev_replay.json").unlink()
+        for path in replay.glob("f0000000060_*"):
+            path.unlink()
+        frames, qc, *_ = self.capture_quietly(root)
+        self.assertEqual([f["frame"] for f in frames], [40, 41, 50, 51])
+        self.assertEqual({d["frame"]: d["reasons"] for d in qc}[61], ["capture: local copy did not match the device"])
+        # the digests checked against the phone at capture are checked again: a local copy changed since stops the release
+        (replay / "f0000000040_replay_v_a0_32x16.raw").write_bytes(b"\1" * 2048)
+        with self.assertRaisesRegex(ValueError, "capture digest mismatch"):
+            self.capture_quietly(root)
+
+    def capture_quietly(self, root):
+        with patch("release_manifest.beauty.qc_frame", side_effect=lambda *args: (True, {"reasons": []}, {})), \
+                patch("release_manifest.beauty.native_history", return_value=[]):
+            return capture(root, "com.miHoYo.Yuanshen", None, False)
+
+    def test_genshin_segment_pairs_are_checked_against_the_capture_report(self):
+        root, replay = self.segment_pairs()
+        # a previous frame that is not right before its frame is a broken pull, not a pair
+        save(replay / "b0_prev_replay.json", {**read(replay / "b0_prev_replay.json"), "frame": 39})
+        with self.assertRaisesRegex(ValueError, "b0 should have previous frame 0000000040 of 41, found 39"):
+            capture(root, "com.miHoYo.Yuanshen", None, True)
+        # the report says b0 was pulled with its previous frame: a missing one stops the release
+        (replay / "b0_prev_replay.json").unlink()
+        with self.assertRaisesRegex(ValueError, "found None"):
+            capture(root, "com.miHoYo.Yuanshen", None, True)
+
+    def test_node_qc_leaves_previous_frames_out(self):
+        import json
+        import beauty_batch
+        _, replay = self.segment_pairs()
+        for path in replay.glob("*replay.json"):   # the layer writes the replay record on one line
+            path.write_text(json.dumps(read(path)) + "\n")
+        summary, *_ = beauty_batch.qc_and_manifest(str(replay), str(self.work / "qc"), "123456abcdef", "s", "rid", "ds", "v",
+                                                   expect_tiers=1, make_sheets=False)
+        self.assertEqual(summary["aggregate"]["frames_total"], 3)
+        self.assertEqual(sorted(f["frame"] for f in summary["per_frame"]), ["f0000000041", "f0000000051", "f0000000061"])
+
+    def test_genshin_previous_frames_without_pairs_in_the_report_are_not_taken(self):
+        root, _ = self.segment_pairs(pairs=False)
+        with self.assertRaisesRegex(ValueError, "inconsistent with report"):
+            capture(root, "com.miHoYo.Yuanshen", None, True)
+        root, _ = self.segment_pairs(read="albedo,depth,light,tone")
+        with self.assertRaisesRegex(ValueError, "need motion vectors"):
+            capture(root, "com.miHoYo.Yuanshen", None, True)
+
     def test_genshin_dedupe_keeps_the_earliest_of_near_identical_views(self):
         root = self.work / "123456abcdef"
         replay = root / "gi_replay_sample" / "replay"
@@ -479,6 +606,33 @@ class CompactReleaseTests(unittest.TestCase):
         self.assertEqual(len(notes), 1)
         self.assertIn("本版有界面层的 1 帧（1 档）", notes[0])
         self.assertEqual(doc["limitations"][0], "synthetic")
+
+    def test_a_previous_frame_cannot_be_appended_without_its_frame(self):
+        self.old_version([self.download(39)])
+        self.download(40)
+        meta = read(self.work / "download" / f"{JOB[:8]}-40" / "frame.json")
+        save(self.work / "download" / f"{JOB[:8]}-40" / "frame.json", {**meta, "previous_of": 41})
+        for frame in (39, 40):
+            self.convert(frame)
+        with self.assertRaisesRegex(ValueError, f"{JOB[:8]}-40: not a pair with the frame right before or after it"):
+            self.compact(self.root / "frames" / f"{JOB[:8]}-40")
+        # frames 11 apart do not make a pair even when both point at each other; 40/41 do
+        import shutil
+        for frame, refs in ((40, {"previous_of": 51}), (51, {"previous": 40}), (41, {"previous": 40})):
+            if frame != 40:
+                self.download(frame)
+            meta = read(self.work / "download" / f"{JOB[:8]}-{frame}" / "frame.json")
+            save(self.work / "download" / f"{JOB[:8]}-{frame}" / "frame.json", {**meta, **refs})
+            shutil.rmtree(self.root / "frames" / f"{JOB[:8]}-{frame}", ignore_errors=True)
+            self.convert(frame)
+        with self.assertRaisesRegex(ValueError, f"{JOB[:8]}-40, {JOB[:8]}-51: not a pair"):
+            self.compact(*(self.root / "frames" / f"{JOB[:8]}-{n}" for n in (40, 51)))
+        meta = read(self.work / "download" / f"{JOB[:8]}-40" / "frame.json")
+        save(self.work / "download" / f"{JOB[:8]}-40" / "frame.json", {**meta, "previous_of": 41})
+        shutil.rmtree(self.root / "frames" / f"{JOB[:8]}-40")
+        self.convert(40)
+        doc = self.compact(*(self.root / "frames" / f"{JOB[:8]}-{n}" for n in (40, 41)))
+        self.assertEqual(doc["previous_frames"]["pairs"], 1)
 
     def test_every_file_points_at_its_compact_copy_in_the_archive(self):
         entries = [self.download(40), self.download(41)]

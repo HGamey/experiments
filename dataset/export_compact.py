@@ -58,11 +58,15 @@ WHAT = {
 }
 UI_ROW = "| ui.png | 带界面的画面，8 位 RGBA，A 是 raw 的 alpha 原样 |\n"
 ALBEDO_EXAMPLE = 'a_rgba = np.asarray(Image.open("2388x1080/albedo.png"))                           # (H, W, 4) uint8: albedo(sRGB)=RGB, material_group=A\n'
-# 只有导出里有界面层时 README 才写它的一行和读法
+# 只有导出里有界面层 / 成对的前一帧时 README 才写它们
 UI_LAYER_ROW = """| ui_layer.png | 只有界面的一层，8 位 RGBA。RGB = 界面叠在透明黑底上的结果（预乘过 α 的界面颜色），A = 255 −（叠在不透明白底上的结果 − 叠在黑底上的结果），三通道之和除以 3 向下取整，夹到 255。贴回本档成品：`out = RGB + round(tonemapped × (255 − A) / 255)`，A = 255 的地方和 ui.png 一样；半透明处差几个色阶（游戏每画一个半透明元素都舍入成 8 位再画下一个，单独一层只有一个 8 位的颜色和 α），这一版的实测见清单的 limitations |
 """
 UI_LAYER_EXAMPLE = """layer  = np.asarray(Image.open("2388x1080/ui_layer.png")).astype(np.int32)        # (H, W, 4): 预乘界面颜色=RGB, α=A
 hud    = np.minimum(layer[..., :3] + (rgb[..., :3] * (255 - layer[..., 3:]) + 127) // 255, 255).astype(np.uint8)  # 贴回本档成品 = ui.png（半透明处差几个色阶）
+"""
+CAMERA_LINE = "若采集层支持，每帧 `frame.json` 另带"
+PREVIOUS_FRAMES = """
+带 `previous_of: N` 的帧是同一段里帧 N 的前一次呈现（连续两帧），帧 N 的 `frame.json` 记 `previous`。用帧 N 的 motion_vectors 可以把它对到前一帧：像素 (x, y) 在前一帧的位置是 (x − R, y − G)。前一帧只用来和帧 N 成对，不当单独的样本；它是段首时画质不按单独样本的标准（`qc.native_history`）。
 """
 README = """\
 # 原神多分辨率帧（无损转换版）
@@ -115,21 +119,26 @@ depth.exr 用 OpenCV 读出来是 (H, W) float32；lit_hdr.exr 读出来是 floa
 """
 
 
-def readme(channels):
-    """README.md: 这次导出里有的通道才写 (界面层)。"""
+def readme(channels, pairs=False):
+    """README.md: 这次导出里有的才写 (界面层、成对的前一帧)。"""
     text = README
     if "ui_layer" in channels:
         text = text.replace(UI_ROW, UI_ROW + UI_LAYER_ROW).replace(ALBEDO_EXAMPLE, ALBEDO_EXAMPLE + UI_LAYER_EXAMPLE)
+    if pairs:
+        line = text.index(CAMERA_LINE)
+        line = text.index("\n", line) + 1
+        text = text[:line] + PREVIOUS_FRAMES + text[line:]
     return text
 
 
 def write_readme(out):
-    """README.md 按输出包里已经导出的所有帧写 (这一批和之前批次的): 包里有的可选通道才写它的说明。"""
-    channels = set()
+    """README.md 按输出包里已经导出的所有帧写 (这一批和之前批次的): 包里有的可选通道、成对的前一帧才写它们的说明。"""
+    channels, pairs = set(), False
     for path in out.glob("*/frame.json"):
         meta = json.loads(path.read_text(encoding="utf-8"))
         channels.update(c for members in meta["tiers"].values() for c in members)
-    (out / "README.md").write_text(readme(channels), encoding="utf-8")
+        pairs = pairs or "previous_of" in meta
+    (out / "README.md").write_text(readme(channels, pairs), encoding="utf-8")
 
 
 class ExportError(Exception):

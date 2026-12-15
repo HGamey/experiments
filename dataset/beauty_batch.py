@@ -404,7 +404,12 @@ def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, ve
     os.makedirs(out_dir, exist_ok=True)
     frames = group_frames(replay_dir)
     jobsub = jobsub or "/".join(replay_dir.rstrip("/").split("/")[-2:])   # gi_replay_<时间>/replay
-    fr_order = sorted(frames.keys(), key=lambda s: int(s))
+    # --segment-pairs 拉回的前一帧不是单独的样本 (成对只在 release_manifest 发版时收): 这里不质检、不登记、不参与去重
+    previous = set()
+    for path in glob.glob(os.path.join(replay_dir, "*_prev_replay.json")):
+        with open(path) as f:
+            previous.add(f"{json.loads(f.readline())['frame']:010d}")
+    fr_order = sorted((fr for fr in frames if fr not in previous), key=lambda s: int(s))
     kept, per_frame, prev_small = [], [], None
     sharp_evidence = []
     flags = manifest_flags(replay_dir)
