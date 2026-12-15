@@ -371,17 +371,25 @@ def capture(args, out):
             local = out / "burst"
             local.mkdir(exist_ok=False)
             stop_move = threading.Event()
-            first_action = threading.Event()
+            motion_ready = threading.Event()
+            burst_triggered = threading.Event()
+            first_action_entering = threading.Event()
             move_err = []
-            motion_actions = [0]
+            action_windows = []
             mw = mh = 0
 
             def motion_worker():
                 try:
                     jx, jy = int(mw * 0.185), int(mh * 0.75)
                     px0, px1, py = int(mw * 0.54), int(mw * 0.80), int(mh * 0.45)
+                    motion_ready.set()
+                    while not burst_triggered.wait(0.05):
+                        if stop_move.is_set():
+                            return
                     k = 0
                     while not stop_move.is_set():
+                        act_start = time.monotonic()
+                        first_action_entering.set()
                         if args.burst_motion == "pan":
                             a, b = (px0, px1) if k % 2 == 0 else (px1, px0)
                             shell(f"input swipe {a} {py} {b} {py} 950", timeout=10)
@@ -400,30 +408,35 @@ def capture(args, out):
                                 shell(f"input swipe {a} {py} {b} {py} 650", timeout=10)
                             else:
                                 shell(f"input tap {int(mw * 0.795)} {int(mh * 0.77)}", timeout=10)
-                        motion_actions[0] += 1
-                        first_action.set()
+                        act_end = time.monotonic()
+                        action_windows.append((act_start, act_end))
                         k += 1
                         stop_move.wait(0.25)
                 except Exception as exc:
                     move_err.append(str(exc))
                 finally:
-                    first_action.set()
+                    motion_ready.set()
+                    first_action_entering.set()
 
             mover = None
             if args.burst_motion != "static":
                 mw, mh = landscape_size(serial)
                 mover = threading.Thread(target=motion_worker, daemon=True)
                 mover.start()
+            trigger_t = None
+            summary_t = None
             try:
                 if mover is not None:
-                    if not first_action.wait(timeout=15):
-                        raise RuntimeError(f"burst motion '{args.burst_motion}' timed out before first action")
+                    if not motion_ready.wait(timeout=15):
+                        raise RuntimeError(f"burst motion '{args.burst_motion}' failed to initialize")
+                    burst_triggered.set()
+                    if not first_action_entering.wait(timeout=15):
+                        raise RuntimeError(f"burst motion '{args.burst_motion}' timed out before starting first action")
                     if move_err:
                         raise RuntimeError(f"burst motion failed: {move_err[0]}")
-                    if motion_actions[0] < 1:
-                        raise RuntimeError(f"burst motion '{args.burst_motion}' executed 0 actions")
                 # Preserve device burst outputs from the moment the trigger can start writing them.
                 preserve_device_files = True
+                trigger_t = time.monotonic()
                 shell("setprop debug.knobs.framedump_go burst")
                 step(f"triggered continuous burst ({args.burst} frames, motion={args.burst_motion})")
                 b_deadline = time.monotonic() + max(120, 4 * args.burst)
@@ -433,6 +446,7 @@ def capture(args, out):
                     if root(f"test -e {shlex.quote(bdir)}/refused.json && echo yes || true") == "yes":
                         raise RuntimeError("burst refused: " + root(f"cat {shlex.quote(bdir)}/refused.json"))
                     if root(f"test -e {shlex.quote(bdir)}/summary.json && echo yes || true") == "yes":
+                        summary_t = time.monotonic()
                         break
                     if shell("pidof " + PACKAGE + " || true") != pid:
                         raise RuntimeError("game exited during burst")
@@ -441,16 +455,24 @@ def capture(args, out):
                     raise RuntimeError("burst timed out waiting for summary.json")
             finally:
                 stop_move.set()
+                burst_triggered.set()
                 if mover is not None:
                     mover.join(timeout=15)
             if mover is not None and mover.is_alive():
                 raise RuntimeError("burst motion thread did not finish before teardown")
             if move_err:
                 raise RuntimeError(f"burst motion failed: {move_err[0]}")
-            if args.burst_motion != "static" and motion_actions[0] < 1:
-                raise RuntimeError(f"burst motion '{args.burst_motion}' executed 0 actions")
+            overlap_actions = [
+                (a0, a1) for (a0, a1) in action_windows
+                if trigger_t is not None and summary_t is not None and a0 <= summary_t and a1 >= trigger_t
+            ]
+            if args.burst_motion != "static" and len(overlap_actions) < 1:
+                raise RuntimeError(
+                    f"burst motion '{args.burst_motion}' had 0 actions overlapping capture window "
+                    f"(total_actions={len(action_windows)})"
+                )
             report["burst_motion"] = args.burst_motion
-            report["burst_motion_actions"] = motion_actions[0]
+            report["burst_motion_actions"] = len(overlap_actions)
 
             summary = json.loads(root(f"cat {shlex.quote(bdir)}/summary.json"))
             report["capture_summary"] = summary
@@ -706,23 +728,45 @@ def capture(args, out):
         report["error"] = str(exc)
         step(f"ERROR: {exc}")
     finally:
+        recovery_errors = []
         try:
-            stop_rendering()
-            control = Path(ctrl) / "session-control.json"
-            report["recovery"] = json.loads(control.read_text())["recovery"] if control.exists() else None
+            try:
+                stop_rendering()
+            except Exception as exc:
+                recovery_errors.append(f"stop_rendering: {exc}")
+            try:
+                control = Path(ctrl) / "session-control.json"
+                report["recovery"] = json.loads(control.read_text())["recovery"] if control.exists() else None
+            except Exception as exc:
+                recovery_errors.append(f"read_recovery: {exc}")
+                report["recovery"] = None
         finally:
-            if created and not preserve_device_files:
-                root("rm -rf " + shlex.quote(base))
-            elif created and preserve_device_files:
+            if created and preserve_device_files:
                 report["preserved_device_dir"] = base
-            apply(originals)
-            base_ok = True if preserve_device_files else (root("test ! -e " + shlex.quote(base) + " && echo absent") == "absent")
-            report["restored"] = (
-                all(shell("getprop " + k) == v for k, v in originals.items())
-                and base_ok
-                and not shell("pidof " + PACKAGE + " || true")
-                and (report.get("recovery") or {}).get("status") == "reported_complete"
-            )
+            elif created and not preserve_device_files:
+                try:
+                    root("rm -rf " + shlex.quote(base))
+                except Exception as exc:
+                    recovery_errors.append(f"cleanup_base: {exc}")
+            try:
+                apply(originals)
+            except Exception as exc:
+                recovery_errors.append(f"restore_props: {exc}")
+            try:
+                base_ok = True if preserve_device_files else (root("test ! -e " + shlex.quote(base) + " && echo absent") == "absent")
+                report["restored"] = (
+                    not recovery_errors
+                    and all(shell("getprop " + k) == v for k, v in originals.items())
+                    and base_ok
+                    and not shell("pidof " + PACKAGE + " || true")
+                    and (report.get("recovery") or {}).get("status") == "reported_complete"
+                )
+            except Exception as exc:
+                recovery_errors.append(f"verify_restore: {exc}")
+                report["restored"] = False
+            if recovery_errors:
+                report["recovery_error"] = "; ".join(recovery_errors)
+                report["restored"] = False
             (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2))
     print(json.dumps({k: v for k, v in report.items() if k not in ("recovery", "steps")}, ensure_ascii=False), flush=True)
     expected_n = args.burst if args.burst else args.frames

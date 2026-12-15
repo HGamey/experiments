@@ -279,7 +279,11 @@ class YhReleasePipelineTests(unittest.TestCase):
         truncate_first_raw=False,
         fail_motion=False,
         wm_size_delay=0.0,
+        input_duration=0.0,
+        trigger_delay=0.0,
+        summary_delay=0.0,
         fail_read_summary=False,
+        disconnect_from_summary=False,
         bad_writer_bytes=0,
     ):
         """Drive real yh_replay.capture() against a local fake device directory and return (rc, out_dir, dev_burst_dir, meta)."""
@@ -293,7 +297,17 @@ class YhReleasePipelineTests(unittest.TestCase):
         dev_root.mkdir(exist_ok=True)
         out = out_dir if out_dir is not None else (root / "abcdef012345" / "yh_replay")
         out.mkdir(parents=True, exist_ok=True)
-        state = {"base": None, "props": {}, "stopped": False, "input_calls": 0, "pulled_while_running": False}
+        state = {
+            "base": None,
+            "props": {},
+            "stopped": False,
+            "input_calls": 0,
+            "input_windows": [],
+            "trigger_t": None,
+            "summary_t": None,
+            "offline": False,
+            "pulled_while_running": False,
+        }
 
         def populate_burst(bdir):
             bdir.mkdir(parents=True, exist_ok=True)
@@ -355,6 +369,8 @@ class YhReleasePipelineTests(unittest.TestCase):
         real_sleep = _time.sleep
 
         def fake_adb(_serial, *cmd_args, binary=False, timeout=90):
+            if state["offline"]:
+                raise subprocess.TimeoutExpired(["adb", *cmd_args], timeout)
             if cmd_args[:2] == ("exec-out", "screencap -p"):
                 return b"\x89PNG\r\n\x1a\n"
             if cmd_args[0] == "logcat":
@@ -373,6 +389,11 @@ class YhReleasePipelineTests(unittest.TestCase):
                             if k == "debug.knobs.framedump_dir" and v:
                                 state["base"] = v
                             if k == "debug.knobs.framedump_go" and v == "burst":
+                                if trigger_delay > 0:
+                                    real_sleep(trigger_delay)
+                                state["trigger_t"] = _time.monotonic()
+                                if summary_delay > 0:
+                                    real_sleep(summary_delay)
                                 populate_burst(map_dev(state["base"]) / "burst")
                     return ""
                 if cmd == "wm size":
@@ -384,7 +405,12 @@ class YhReleasePipelineTests(unittest.TestCase):
                 if cmd.startswith("input "):
                     if fail_motion:
                         raise subprocess.CalledProcessError(1, ["adb", "shell", cmd])
+                    t_in0 = _time.monotonic()
+                    if input_duration > 0:
+                        real_sleep(input_duration)
+                    t_in1 = _time.monotonic()
                     state["input_calls"] += 1
+                    state["input_windows"].append((t_in0, t_in1))
                     return ""
                 if cmd.startswith("su -c "):
                     import shlex
@@ -399,10 +425,15 @@ class YhReleasePipelineTests(unittest.TestCase):
                         return ""
                     if inner.startswith("test -e "):
                         target = shlex.split(inner)[2]
-                        return "yes" if map_dev(target).exists() else ""
+                        exists = map_dev(target).exists()
+                        if exists and target.endswith("/summary.json") and state["summary_t"] is None:
+                            state["summary_t"] = _time.monotonic()
+                        return "yes" if exists else ""
                     if inner.startswith("cat "):
                         target = shlex.split(inner)[1]
-                        if fail_read_summary and target.endswith("/summary.json"):
+                        if (fail_read_summary or disconnect_from_summary) and target.endswith("/summary.json"):
+                            if disconnect_from_summary:
+                                state["offline"] = True
                             raise subprocess.TimeoutExpired(["adb", "shell", cmd], timeout)
                         p = map_dev(target)
                         return p.read_text(encoding="utf-8") if p.exists() else ""
@@ -529,6 +560,22 @@ class YhReleasePipelineTests(unittest.TestCase):
             self.assertIn("preserved_device_dir", rep)
             self.assertTrue(rep["restored"])
 
+        # 2b. Persistent ADB disconnect from summary read through recovery must STILL write report.json
+        # with preserved_device_dir, original error, recovery_error, and restored=false while keeping all 8 raw files.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rc, out, dev_bdir, _ = self._run_fake_burst_capture(root, burst=2, disconnect_from_summary=True)
+            self.assertNotEqual(rc, 0)
+            self.assertTrue(dev_bdir.exists())
+            self.assertEqual(len(list(dev_bdir.glob("*.raw"))), 8)
+            rep_path = out / "report.json"
+            self.assertTrue(rep_path.exists())
+            rep = json.loads(rep_path.read_text(encoding="utf-8"))
+            self.assertIn("preserved_device_dir", rep)
+            self.assertIn("error", rep)
+            self.assertIn("recovery_error", rep)
+            self.assertFalse(rep["restored"])
+
         # 3. Truncated raw during pull must fail AND preserve device raw files
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -595,15 +642,35 @@ class YhReleasePipelineTests(unittest.TestCase):
             self.assertNotEqual(rc, 0)
             self.assertTrue(dev_bdir.exists())
 
-        # 8. Requested motion (pan): delayed wm size must still execute >=1 input before burst completes;
+        # 8. Requested motion (pan): delayed wm size + realistic 150ms swipe overlapping 50ms capture window
+        # must record an overlapping action (input_start <= summary_t and input_end >= trigger_t) and publish cleanly;
+        # an action that finished BEFORE trigger with no overlap during capture window must fail;
         # failing input must fail capture.
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            rc, out, _, state = self._run_fake_burst_capture(root, burst=2, motion="pan", wm_size_delay=0.2)
+            rc, out, _, state = self._run_fake_burst_capture(
+                root, burst=2, motion="pan", wm_size_delay=0.2, input_duration=0.15, summary_delay=0.05
+            )
             self.assertEqual(rc, 0)
             self.assertGreaterEqual(state["input_calls"], 1)
+            self.assertTrue(
+                any(a0 <= state["summary_t"] and a1 >= state["trigger_t"] for a0, a1 in state["input_windows"]),
+                f"expected input window to overlap [{state['trigger_t']}, {state['summary_t']}], got {state['input_windows']}",
+            )
             rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
             self.assertGreaterEqual(rep["burst_motion_actions"], 1)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # First action finishes immediately before trigger_delay elapses; burst completes during 250ms inter-action wait.
+            rc, out, _, state = self._run_fake_burst_capture(
+                root, burst=2, motion="pan", input_duration=0.0, trigger_delay=0.05, summary_delay=0.02
+            )
+            self.assertNotEqual(rc, 0)
+            self.assertGreaterEqual(state["input_calls"], 1)
+            self.assertTrue(all(a1 < state["trigger_t"] or a0 > state["summary_t"] for a0, a1 in state["input_windows"]))
+            rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
+            self.assertIn("0 actions overlapping capture window", rep["error"])
 
         with tempfile.TemporaryDirectory() as td:
             rc, _, _, _ = self._run_fake_burst_capture(Path(td), burst=2, motion="pan", fail_motion=True)
