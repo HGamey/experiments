@@ -37,23 +37,29 @@ def times_differ(times, number, *records):
     return any((r.get("present_ns"), r.get("interval_ns")) != times[number] for r in records)
 
 
-def frame_channels(files, frame, heights, channels):
-    """一帧清单 files 里的读回, 档位和通道是不是正好 heights x channels (同 release_manifest.inventory: tone-check 诊断段
-    多画的游戏尺寸那一档、不在 channels 里的界面对照不算, 送显原图这类不是读回的文件不算)。对不上返回原因, 齐了返回 None。"""
+def frame_channels(files, frame, heights, channels, roles=None, beauty=True):
+    """一帧清单 files 里的读回: 档位按完整宽高分, 每档正好是 channels、不重复, 档位的高正好是 heights。tone-check 诊断段多画的
+    游戏尺寸那一档、不要求 ui 时的界面对照不算, 送显原图这类不是读回的文件不算。release_manifest.inventory 发布前先用它,
+    gi_replay 删手机上的原件前也用它, 两边同一条规则。对不上返回原因, 齐了返回 None。"""
+    roles = ROLES if roles is None else roles
     check = any(GAME_TONE.fullmatch(n) for n in files)
     tiers = {}
     for name in files:
         match = RAW.fullmatch(name)
         if not match:
             continue
-        number, stage, att, _width, height = match.groups()
+        number, stage, att, width, height = match.groups()
         if (check and int(height) not in heights) or (stage == "u" and "ui" not in channels):
             continue
-        channel = ROLES.get((stage or "") + att)
-        if not stage or channel not in channels or int(number) != int(frame):
-            return f"多出来的读回 {name}"
-        tiers.setdefault(int(height), set()).add(channel)
-    if sorted(tiers) != sorted(heights) or any(got != set(channels) for got in tiers.values()):
-        missing = {h: sorted(set(channels) - tiers.get(h, set())) for h in heights if set(channels) - tiers.get(h, set())}
-        return f"档位 {sorted(tiers)} 不是 {sorted(heights)}, 或缺通道 {missing}"
+        channel = roles.get((stage or "") + att)
+        if channel not in channels or (beauty and not stage) or int(number) != int(frame):
+            return f"unexpected attachment {name}"
+        tier = tiers.setdefault((int(width), int(height)), set())
+        if channel in tier:
+            return f"duplicate {width}x{height}/{channel}"
+        tier.add(channel)
+    sizes = sorted(tiers, key=lambda size: size[1])
+    if [h for _, h in sizes] != sorted(heights) or any(tiers[size] != set(channels) for size in sizes):
+        got = {f"{w}x{h}": sorted(tiers[w, h]) for w, h in sizes}
+        return f"expected heights {sorted(heights)} and channels {sorted(channels)}, got {got}"
     return None

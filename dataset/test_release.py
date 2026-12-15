@@ -201,24 +201,46 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "capture digest mismatch"):
             self.capture_quietly(root)
 
-    def test_genshin_segments_set_aside_at_capture_do_not_block_the_good_ones(self):
-        # gi_replay moved what it pulled of a failed segment to broken/<segment> and marked it broken with set_aside: the
-        # release reads neither the files there (even a half-written record) nor that frame number, and publishes the rest
-        for leftover in ("whole", "corrupt"):
+    def test_genshin_staged_captures_publish_committed_segments_only(self):
+        # gi_replay pulls each segment into staging/<segment> and moves it into replay/ only once checked, marking it
+        # committed in the report; a failed one goes to broken/<segment>. The release takes committed segments only, never
+        # reads staging/ or broken/, and every published file is the replay/ one with the digest checked at capture.
+        import hashlib
+        import shutil
+        for case in ("broken", "broken-corrupt", "stopped-in-staging", "stopped-half-moved"):
             root, replay = self.segment_pairs()
+            for leftover in ("broken", "staging"):
+                shutil.rmtree(replay.parent / leftover, ignore_errors=True)   # the sample capture is rebuilt in place
             report = read(replay.parent / "report.json")
-            report["batch"]["frames"][0].update(broken=True, previous=None, previous_error="收的那一帧没收成: 设备归档失败",
-                                                set_aside=str(replay.parent / "broken" / "b0"))
+            report["batch"]["staged"] = True
+            for f in report["batch"]["frames"]:
+                f["committed"] = True
+            b0 = report["batch"]["frames"][0]
+            b0.pop("committed")
+            b0_files = [*replay.glob("f000000004*"), replay / "b0_replay.json", replay / "b0_prev_replay.json"]
+            if case.startswith("broken"):
+                b0.update(broken=True, previous=None, previous_error="收的那一帧没收成: 设备归档失败",
+                          set_aside=str(replay.parent / "broken" / "b0"))
+                where = replay.parent / "broken" / "b0"
+            else:   # the run stopped before b0 was checked (staging) or while it was being moved into replay/
+                where = replay.parent / "staging" / "b0"
+            where.mkdir(parents=True)
+            for i, path in enumerate(b0_files):
+                if case != "stopped-half-moved" or i % 2:
+                    path.rename(where / path.name)
+            raw = next(where.glob("f0000000041_replay_t_*"), None) or next(replay.glob("f0000000041_replay_t_*"))
+            raw.write_bytes(bytes([raw.read_bytes()[0] ^ 1]) + raw.read_bytes()[1:])   # not what the phone has
+            if case == "broken-corrupt":
+                (where / "b0_replay.json").write_text('{"frame": 41, "fil')
             save(replay.parent / "report.json", report)
-            aside = replay.parent / "broken" / "b0"
-            __import__("shutil").rmtree(aside, ignore_errors=True)   # the sample capture is rebuilt in the same place
-            aside.mkdir(parents=True)
-            for path in [*replay.glob("f000000004*"), replay / "b0_replay.json", replay / "b0_prev_replay.json"]:
-                path.rename(aside / path.name)
-            if leftover == "corrupt":
-                (aside / "b0_replay.json").write_text('{"frame": 41, "fil')
             frames, *_ = self.capture_quietly(root)
-            self.assertEqual([f["frame"] for f in frames], [50, 51, 60, 61], leftover)
+            self.assertEqual([f["frame"] for f in frames], [50, 51, 60, 61], case)
+            for frame in frames:
+                for tier in frame["tiers"].values():
+                    for member in tier.values():
+                        path = root / member["path"].split(":", 2)[2]
+                        self.assertEqual(path.parent, replay, case)
+                        self.assertEqual(member["sha256"], hashlib.sha256(path.read_bytes()).hexdigest(), case)
 
     def capture_quietly(self, root):
         with patch("release_manifest.beauty.qc_frame", side_effect=lambda *args: (True, {"reasons": []}, {})), \

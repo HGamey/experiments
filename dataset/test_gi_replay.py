@@ -1,5 +1,6 @@
 """File-only checks for gi_replay: the burst manifest's native-size comparisons and the batch frame check."""
 
+import os
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -436,7 +437,7 @@ class SegmentFrameTests(unittest.TestCase):
         self.assertIn("不是这一段的末帧", record["previous_error"])
         # listed in full: 41 with 40 as its previous frame, checked against the phone, then the segment is deleted
         record, kept = taken(run(phone, 41, "f0000000041.replay.json", True, ["0000000040", "0000000041"]), "pair")
-        self.assertEqual((record["previous"], len(record["files"])), ("0000000040", 5))
+        self.assertEqual((record["previous"], len(record["files"]), record["committed"]), ("0000000040", 5, True))
         self.assertIn("b0_prev_replay.json", kept)
         # the listing (complete as far as ls could tell) left 40 out: the index says the segment is 40, 41, so 40 is still
         # pulled and paired, not lost
@@ -457,6 +458,20 @@ class SegmentFrameTests(unittest.TestCase):
         self.assertEqual((record.get("broken"), record["previous"], removed, aside), (None, None, [], []))
         self.assertEqual(kept, sorted(["b0_replay.json", "b0_summary.json", "b0_index.csv",
                                        *(n for n in phone if n.startswith("f0000000041_replay_"))]))
+        # the move into replay/ fails part way (I/O error on the second file): nothing of it stays in replay/, the segment
+        # is not committed and stays on the phone
+        real_rename, calls = os.rename, []
+
+        def flaky(src, dst):
+            if "/replay/" in str(dst):
+                calls.append(dst)
+                if len(calls) == 2:
+                    raise OSError(5, "Input/output error")
+            return real_rename(src, dst)
+        with patch("gi_replay.os.rename", side_effect=flaky):
+            record = failed(run(phone, 41, "f0000000041.replay.json", True, ["0000000040", "0000000041"]), "commit EIO")
+        self.assertNotIn("committed", record)
+        self.assertIn("没提交成", record["previous_error"])
         # default batch (no --segment-frames): --n presents, the replay is the first hit, not the segment's last present
         window = {**frame(41, "replay.json"), **index(list(range(41, 57)))}
         record, kept = taken(run(window, 41, "replay.json", False, ["0000000041"]), "first hit of 41-56")
@@ -477,13 +492,15 @@ class SegmentFrameTests(unittest.TestCase):
         import types
         from gi_replay import burst_pull, finish_device
 
-        def burst(raw=2048, gap=0, with_index=True, mv=False, no_mv=(), shift=0):
+        def burst(raw=2048, gap=0, with_index=True, mv=False, no_mv=(), shift=0, narrow_mv=(), twice_mv=()):
             phone = {"summary.json": b'{"first_frame":500,"last_frame":502}\n'}
             rows = "seq,frame,t_ns,dt_ns,gap_before\n"
             for i, n in enumerate(range(500, 503)):
-                names = [f"f{n:010d}_replay_t_a0_32x16.raw"] + ([f"f{n:010d}_replay_v_a0_32x16.raw"] if mv and n not in no_mv else [])
+                v = f"f{n:010d}_replay_v_a0_{30 if n in narrow_mv else 32}x16.raw"
+                names = [f"f{n:010d}_replay_t_a0_32x16.raw"] + ([v] if mv and n not in no_mv else [])
                 for name in names:
-                    phone[name] = bytes([i]) * raw
+                    phone[name] = bytes([i]) * (raw * 30 // 32 if "_30x16" in name else raw)
+                names += [v] if n in twice_mv else []
                 phone[f"f{n:010d}.replay.json"] = jsonlib.dumps({"frame": n, "present_ns": 1000 * (i + 1), "interval_ns": 1000,
                                                                  "fence_ok": True, "err": "", "files": names}).encode() + b"\n"
                 rows += f"{i},{n},{1000 * (i + 1) + shift},1000,{gap if i == 1 else 0}\n"
@@ -550,6 +567,19 @@ class SegmentFrameTests(unittest.TestCase):
         bur, removed, error, _ = run(burst(mv=True, no_mv=(501,)), read="tone,mv")
         self.assertEqual((removed, bur["finish_rc"]), ([], 1))
         self.assertTrue(any("f501" in p and "motion_vectors" in p for p in bur["problems"]), bur["problems"])
+        # tiers are full sizes, as in the release: an mv at 30x16 next to the 32x16 others, or an mv listed twice, is not
+        # a complete 16-high tier
+        for kw in ({"narrow_mv": (501,)}, {"twice_mv": (501,)}):
+            bur, removed, error, _ = run(burst(mv=True, **kw), read="tone,mv")
+            self.assertEqual((removed, bur["finish_rc"]), ([], 1), kw)
+        # --knob framedump_beauty_read= overrides --burst-read on the phone: the acceptance takes what was set there
+        from gi_replay import apply_knobs
+        a = types.SimpleNamespace(knob=["framedump_beauty_read=tone"], burst=3, burst_read="tone,mv")
+        props = {"debug.knobs.framedump_beauty_read": "tone,mv"}
+        apply_knobs(a, props)
+        self.assertEqual((a.burst_read, props["debug.knobs.framedump_beauty_read"]), ("tone", "tone"))
+        bur, removed, error, _ = run(burst(), read=a.burst_read)
+        self.assertEqual((error, bur["finish_rc"]), (None, 0))
         # a burst that could not be pulled stays on the phone: the run's directory is moved aside, never rm -rf
         commands = []
 

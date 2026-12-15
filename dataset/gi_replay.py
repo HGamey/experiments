@@ -1181,7 +1181,7 @@ def burst_finish(a, out, bur, step):
     started = time.monotonic()
     frames, problems = [], []
     heights = sorted(int(h) for h in str(a.heights).split(","))   # 每帧要有的档位和通道 (层按 --burst-read 读回)
-    channels = {BURST_READ[r] for r in a.burst_read.split(",")}
+    channels = {BURST_READ[r] for r in a.burst_read.split(",") if r}
     for path in sorted(glob.glob(os.path.join(local, "f*.replay.json"))):
         with open(path) as f:
             manifest = json.loads(f.readline())
@@ -1373,6 +1373,28 @@ def segment_identity(directory, label, frame, multi):
     return [f"{n:010d}" for n in frames]
 
 
+def apply_knobs(a, props):
+    """--knob 另设的 debug.knobs.* 覆盖算好的属性。连拍验收和连拍清单按实际下发的读回通道 (--knob 能覆盖 --burst-read),
+    和发布读报告里的 props 一致。"""
+    for item in a.knob:
+        name, value = item.split("=", 1)
+        props[f"debug.knobs.{name}"] = value
+    if a.burst:
+        a.burst_read = props["debug.knobs.framedump_beauty_read"]
+
+
+def take_failed(record, bat, stage, out, label, error, step):
+    """这一段没收成: 暂存目录整个挪到 <out>/broken/<段> (QC 和发布都不读), 报告记 broken; 设备上的原件不删。"""
+    if error:
+        record.update(previous=None, previous_error=error)
+        step(f"{label}: {error}")
+    aside = os.path.join(out, "broken", label)
+    os.makedirs(os.path.dirname(aside), exist_ok=True)
+    os.rename(stage, aside)
+    record.update(broken=True, set_aside=aside)
+    bat.setdefault("broken_frames", []).append(label)
+
+
 def take_segment(a, dev, seg, label, frame, manifest, record, directory, out, present, bat, step):
     """批量的一段: 拉到这一段自己的暂存目录, 核对收的那一帧是谁 (segment_identity), 再和设备上的原件逐个核对 sha256
     (check_pair_segment; --segment-pairs 时连前一帧)。核对过的才挪进 directory (replay/), 核对过才删设备上这一段 (TEAM.md
@@ -1402,15 +1424,20 @@ def take_segment(a, dev, seg, label, frame, manifest, record, directory, out, pr
         record.update(previous=None, previous_error=check["error"])
         step(f"{label}: {check['error']}")
     if check["broken"]:
-        aside = os.path.join(out, "broken", label)
-        os.makedirs(os.path.dirname(aside), exist_ok=True)
-        os.rename(stage, aside)
-        record.update(broken=True, set_aside=aside)
-        bat.setdefault("broken_frames", []).append(label)
+        take_failed(record, bat, stage, out, label, None, step)
     else:
-        for name in os.listdir(stage):
-            os.rename(os.path.join(stage, name), os.path.join(directory, name))
-        os.rmdir(stage)
+        moved = []
+        try:
+            for name in os.listdir(stage):
+                os.rename(os.path.join(stage, name), os.path.join(directory, name))
+                moved.append(name)
+            os.rmdir(stage)
+            record["committed"] = True   # 发布只收报告里记了 committed 的段
+        except OSError as exc:   # 挪到一半: 挪出去的放回暂存, 整段算没收成 (放不回的也没有 committed, 发布不收)
+            for name in moved:
+                with contextlib.suppress(OSError):
+                    os.rename(os.path.join(directory, name), os.path.join(stage, name))
+            return take_failed(record, bat, stage, out, label, f"收的那一帧没提交成: {exc}", step)
     if check["verified"]:
         dev.su(f"rm -rf {shlex.quote(seg)}")
 
@@ -1473,7 +1500,7 @@ def run_batch(a, dev, out, base, step, rec):
     bat = {"planned": a.batch, "gap_s": a.batch_gap, "scene": a.scene, "n": a.n,
            "nav": (f"roam{'-far' if a.roam_far else ''}(seed={a.nav_seed})" if a.roam else f"varied(seed={a.nav_seed})") if rng else "cam_turn(0.10)+short_run",
            "frames": [], "roam": {"legs": 0, "run_s": 0.0, "jumps": 0, "drops": 0, "swims": 0}, "revives": 0,
-           **({"segment_pairs": True} if a.segment_pairs else {})}
+           **({"segment_pairs": True} if a.segment_pairs else {}), "staged": True}
     far = {} if a.roam_far else None   # --roam-far: 段间走动在一局里保持大致朝向
     rec["batch"] = bat
     try:
@@ -1851,9 +1878,7 @@ def main():
             props["debug.knobs.framedump_replay_atts"] = a.atts
         if a.att_rule:
             props["debug.knobs.framedump_att"] = a.att_rule
-        for item in a.knob:
-            name, value = item.split("=", 1)
-            props[f"debug.knobs.{name}"] = value
+        apply_knobs(a, props)
         if a.batch > 1 or a.burst:
             props["debug.knobs.framedump_dir"] = base
         dev.shell("; ".join(f"setprop {k} {shlex.quote(v)}" for k, v in props.items()))

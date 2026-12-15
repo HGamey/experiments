@@ -11,7 +11,7 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import beauty_batch as beauty
-from capture_checks import BURST_READ, GAME_TONE, RAW, ROLES, burst_times, times_differ  # noqa: F401
+from capture_checks import BURST_READ, GAME_TONE, RAW, ROLES, burst_times, frame_channels, times_differ  # noqa: F401
 import read_frame
 import translucent_qc
 import ui_matte
@@ -71,6 +71,9 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_
     # 这几个尺寸没要的话不算进档位
     check = any(GAME_TONE.fullmatch(n) for n in replay["files"])
     active_roles = roles if roles is not None else (ROLES if beauty_pass else {"0": "depth", "1": "lit_hdr", "t1": "tonemapped", "u1": "ui"})
+    why = frame_channels(replay["files"], replay["frame"], heights, channels, active_roles, beauty_pass)   # 和采集验收同一条规则
+    if why:
+        raise ValueError(f"{path}: {why}")
     for name in replay["files"]:
         match = RAW.fullmatch(name)
         if not match:  # e.g. the optional native-size source comparison
@@ -365,10 +368,16 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
         csv_path, times = burst_times(base, reported, report["burst"])
         clock = f"job:{job}:{csv_path.relative_to(root).as_posix()}"
         first = next(iter(times.values()))[0]
-    # gi_replay 没收成的段 (报告里标 broken) 本地拉回的挪在 broken/ 下: 不读; 它们的帧号也不要求有清单
-    records = sorted(((read(p), p) for p in base.rglob("*replay.json") if "broken" not in p.relative_to(base).parts[:-1]),
-                     key=lambda item: item[0]["frame"])
-    reported = {n: e for n, e in reported.items() if not (e.get("broken") and e.get("set_aside"))}
+    # gi_replay 批量每段先拉到 staging/<段>, 核对过才挪进 replay/ 并在报告里记 committed; 没收成的挪到 broken/<段>。
+    # 这样的报告 (batch.staged) 只收已提交的段 (收的那一帧和它的前一帧), staging/ 和 broken/ 都不读
+    staged = bool((report.get("batch") or {}).get("staged"))
+    records = sorted(((read(p), p) for p in base.rglob("*replay.json")
+                      if not {"broken", "staging"} & set(p.relative_to(base).parts[:-1])), key=lambda item: item[0]["frame"])
+    if staged:
+        committed = {int(f["frame"]) for f in captured if f.get("committed")}
+        committed |= {int(f["previous"]) for f in captured if f.get("committed") and f.get("previous") is not None}
+        reported = {n: e for n, e in reported.items() if n in committed}
+        records = [(replay, path) for replay, path in records if replay["frame"] in committed]
     # gi_replay --segment-frames 拉回的段里前面的帧 (攒历史用): 清单 b<i>_w<k>_replay.json, 质检标 segment warm-up 不收。
     # 按拉回的文件认, 不按 report 的 segment: 12-08 第 4 局那一版只拉了每段最后一帧
     for replay, path in records:
@@ -382,7 +391,7 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
         if "motion_vectors" not in channels:
             raise ValueError(f"{report_file}: segment pairs need motion vectors, the capture did not read mv")
         for f in captured:
-            if f.get("previous") is None:
+            if f.get("previous") is None or (staged and not f.get("committed")):
                 continue
             prev, main = named.get(f"{f['label']}_prev_replay.json"), int(f["frame"])
             if prev is None or prev["frame"] != int(f["previous"]) or prev["frame"] != main - 1:
