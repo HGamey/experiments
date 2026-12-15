@@ -11,6 +11,7 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import beauty_batch as beauty
+import capture_run
 import read_frame
 import translucent_qc
 
@@ -44,12 +45,18 @@ def save(path, value):
     Path(f.name).replace(path)
 
 
-def job_roots(paths):
+def parse_job_specs(paths, run_selectors=None):
+    """Parse --job arguments (12-hex job ID, <job_dir>, or <job_dir>/<run_dir>) and optional --run selectors.
+
+    Returns (roots_by_jid, selected_runs_by_jid).
+    """
     roots = {}
+    selected = {}
     jobs_dir = os.environ.get("HG_JOBS_DIR")
     for path in paths:
         raw = str(path)
         root = Path(path)
+        run_hint = None
         if re.fullmatch(r"[0-9a-f]{12}", raw) and not root.is_dir() and jobs_dir:
             cand = Path(jobs_dir) / raw / "out"
             if cand.is_dir():
@@ -58,15 +65,59 @@ def job_roots(paths):
                 raise ValueError(f"job {raw} not found under HG_JOBS_DIR ({cand})")
         elif re.fullmatch(r"[0-9a-f]{12}", root.name) and root.is_dir():
             jid = root.name
+        elif root.is_dir() and root.name == "out" and re.fullmatch(r"[0-9a-f]{12}", root.parent.name):
+            jid = root.parent.name
+        elif (
+            root.is_dir()
+            and re.fullmatch(r"[0-9a-f]{12}", root.parent.name)
+            and ((root / "report.json").is_file() or (root / capture_run.OWNERSHIP_FILE).is_file())
+        ):
+            jid, run_hint, root = root.parent.name, root.name, root.parent
+        elif (
+            root.is_dir()
+            and root.parent.name == "out"
+            and re.fullmatch(r"[0-9a-f]{12}", root.parent.parent.name)
+            and ((root / "report.json").is_file() or (root / capture_run.OWNERSHIP_FILE).is_file())
+        ):
+            jid, run_hint, root = root.parent.parent.name, root.name, root.parent
         else:
             raise ValueError(f"expected a downloaded job directory named by its 12-digit hex ID: {root}")
         if jid in roots:
             raise ValueError(f"duplicate job {jid}")
         roots[jid] = root
+        if run_hint is not None:
+            selected[jid] = run_hint
+
+    bare_selectors = []
+    for item in run_selectors or ():
+        text = str(item).strip()
+        if not text:
+            raise ValueError("empty --run selector")
+        if "=" in text:
+            jid_key, rid_val = text.split("=", 1)
+            if jid_key not in roots:
+                raise ValueError(f"--run references unknown job {jid_key!r}")
+            if jid_key in selected and selected[jid_key] != rid_val:
+                raise ValueError(f"conflicting run selectors for job {jid_key}: {selected[jid_key]!r} vs {rid_val!r}")
+            selected[jid_key] = rid_val
+        else:
+            bare_selectors.append(text)
+    if bare_selectors:
+        if len(bare_selectors) > 1 or len(roots) != 1:
+            raise ValueError("when supplying multiple jobs, qualify --run as <job_id>=<run_id>")
+        only_jid = next(iter(roots))
+        if only_jid in selected and selected[only_jid] != bare_selectors[0]:
+            raise ValueError(f"conflicting run selectors for job {only_jid}: {selected[only_jid]!r} vs {bare_selectors[0]!r}")
+        selected[only_jid] = bare_selectors[0]
+    return roots, selected
+
+
+def job_roots(paths):
+    roots, _ = parse_job_specs(paths)
     return roots
 
 
-def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_id=None, roles=None, top_first=False, samples=None):
+def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_id=None, roles=None, top_first=False, samples=None, require_evidence=False):
     job = job_id or root.name
     tiers, paths = {}, {}
     # 原神 tone-check 诊断段在游戏渲染尺寸多画一档, 和游戏的成品 T 比字节 (带 ui 时界面按送显尺寸画, 和送显比);
@@ -92,6 +143,8 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_
         source = path.parent / name
         size = source.stat().st_size
         sha = beauty.sha256_of(source)
+        if require_evidence and (evidence is None or name not in evidence):
+            raise ValueError(f"{source}: raw file is not listed in capture manifest")
         if size != w * h * 4 or (
             evidence is not None and evidence.get(name) != {"bytes": size, "sha256": sha}
         ):
@@ -178,10 +231,10 @@ def beauty_qc(path, replay, paths, heights, burst=False, warmup=False):
     return out
 
 
-def burst_times(base, captured, count):
+def burst_times(base, captured, count, *, csv_path=None):
     if isinstance(count, dict):   # 原神连拍的报告: burst 是汇总
         count = count["captured"]
-    csv_path = base / "burst" / "index.csv"
+    csv_path = Path(csv_path) if csv_path is not None else (base / "burst" / "index.csv")
     with csv_path.open() as f:
         rows = sorted(csv.DictReader(f), key=lambda row: int(row["frame"]))
     numbers = [int(r["frame"]) for r in rows]
@@ -198,7 +251,7 @@ def burst_times(base, captured, count):
     return csv_path, times
 
 
-def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst, scene, times, first, job_id=None, roles=None, top_first=False, samples=None):
+def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst, scene, times, first, job_id=None, roles=None, top_first=False, samples=None, require_evidence=False):
     """One replay record: inventory (sizes and digests) and, for beauty, the per-frame QC decision."""
     job, number = job_id or root.name, replay["frame"]
     if replay.get("fence_ok") is not True:
@@ -211,7 +264,7 @@ def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst
     evidence = entry.get("files")
     tiers, paths = inventory(
         root, path, replay, channels, heights, is_beauty, evidence if isinstance(evidence, dict) else None,
-        job_id=job, roles=roles, top_first=top_first, samples=samples,
+        job_id=job, roles=roles, top_first=top_first, samples=samples, require_evidence=require_evidence,
     )
     segment = path.name.removesuffix("_replay.json") if path.name.endswith("_replay.json") else path.parent.name
     frame = {"job": job, "frame": number, "scene": scene, "segment": segment, "tiers": tiers}
@@ -259,10 +312,9 @@ def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst
     return frame, decision
 
 
-def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None):
-    job = job_id or root.name
+def _select_capture_report(root, run_id=None):
     reports = []
-    for path in root.glob("*/report.json"):
+    for path in sorted(root.glob("*/report.json")):
         report = read(path)
         if (
             {"height_tiers", "package"} <= report.keys()
@@ -270,12 +322,47 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
             or {"heights", "package", "sig"} <= report.keys()
         ):
             reports.append((path, report))
+    if run_id is not None:
+        matched = []
+        for path, report in reports:
+            base = path.parent
+            owner_run_id = None
+            owner_path = base / capture_run.OWNERSHIP_FILE
+            if owner_path.is_file():
+                try:
+                    owner_run_id = read(owner_path).get("run_id")
+                except (OSError, ValueError):
+                    owner_run_id = None
+            if (
+                base.name == run_id
+                or report.get("run_id") == run_id
+                or owner_run_id == run_id
+                or base.name.endswith("_" + run_id)
+            ):
+                matched.append((path, report))
+        if len(matched) != 1:
+            found = [f"{p.parent.name}(run_id={r.get('run_id')})" for p, r in reports]
+            raise ValueError(f"{root}: --run {run_id!r} matched {len(matched)} capture reports; found {found}")
+        return matched[0]
     if len(reports) != 1:
-        raise ValueError(f"{root}: expected one replay capture report, found {len(reports)}")
-    ((report_file, report),) = reports
+        found = [p.parent.name for p, _ in reports]
+        hint = "; pass --run <run_id> or a specific run directory" if len(reports) > 1 else ""
+        raise ValueError(f"{root}: expected one replay capture report, found {len(reports)} ({found}){hint}")
+    return reports[0]
+
+
+def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None, run_id=None):
+    job = job_id or root.name
+    report_file, report = _select_capture_report(root, run_id=run_id)
     base = report_file.parent
     is_beauty = "pkg" in report
     package = report["pkg" if is_beauty else "package"]
+    if not is_beauty and package == YH_PACKAGE and report.get("burst"):
+        if report.get("error"):
+            raise ValueError(f"{report_file}: refusing to publish failed capture: {report['error']}")
+        if report.get("restored") is not True:
+            raise ValueError(f"{report_file}: refusing to publish capture without restored=true")
+    verified_run = capture_run.load_verified_run(base, report=report)
     # Platform game IDs can also be logical catalog slugs, distinct from the Android package.
     if "." in game_id and package != game_id:
         raise ValueError(f"{report_file}: package {package} differs from template game_id")
@@ -296,11 +383,6 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
                     else BEAUTY_CHANNELS)
     burst = is_beauty and isinstance(report.get("burst"), dict)   # 原神连拍: 每帧的文件和 sha 在 burst_manifest.json
     if not is_beauty:
-        if package == YH_PACKAGE and report.get("burst"):
-            if report.get("error"):
-                raise ValueError(f"{report_file}: refusing to publish failed capture: {report['error']}")
-            if report.get("restored") is not True:
-                raise ValueError(f"{report_file}: refusing to publish capture without restored=true")
         heights = [int(h) for h in (report.get("height_tiers") or report["heights"])]
         if isinstance(report.get("attachment_roles"), dict):
             roles = {str(k): v for k, v in report["attachment_roles"].items()}
@@ -324,7 +406,12 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
         if report.get("source_size"):
             render["source_size"] = report["source_size"]
     if burst:
-        captured = read(base / "burst" / "burst_manifest.json")["frames"]
+        if verified_run is not None:
+            if "burst/burst_manifest.json" not in verified_run["files"]:
+                raise ValueError(f"{base}: burst/burst_manifest.json is missing from capture_manifest.json")
+            captured = read(verified_run["files"]["burst/burst_manifest.json"]["path"])["frames"]
+        else:
+            captured = read(base / "burst" / "burst_manifest.json")["frames"]
     else:
         captured = report.get("frames", report.get("batch", {}).get("frames", []))
     # A missed batch segment has a null frame and no replay sidecar.
@@ -345,21 +432,53 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
         reported[int(fnum)] = entry
     clock, times, first = None, {}, None
     if report.get("burst"):
-        csv_path, times = burst_times(base, reported, report["burst"])
+        clock_override = verified_run["clock_path"] if verified_run is not None else None
+        if verified_run is not None and clock_override is None:
+            raise ValueError(f"{base}: burst capture_manifest.json is missing required clock entry")
+        csv_path, times = burst_times(base, reported, report["burst"], csv_path=clock_override)
         clock = f"job:{job}:{csv_path.relative_to(root).as_posix()}"
         first = next(iter(times.values()))[0]
-    records = sorted(((read(p), p) for p in base.rglob("*replay.json")), key=lambda item: item[0]["frame"])
-    # gi_replay --segment-frames 拉回的段里前面的帧 (攒历史用): 清单 b<i>_w<k>_replay.json, 质检标 segment warm-up 不收。
-    # 按拉回的文件认, 不按 report 的 segment: 12-08 第 4 局那一版只拉了每段最后一帧
-    for replay, path in records:
-        warm = re.fullmatch(r"(b\d+)_w\d+_replay\.json", path.name)
-        if warm:
-            reported[replay["frame"]] = {"warmup_of": warm.group(1)}
-    ids = [r["frame"] for r, p in records]
-    if not records or len(set(ids)) != len(ids) or (captured and set(ids) != set(reported)):
-        raise ValueError(f"{base}: replay records missing, duplicated or inconsistent with report")
+    require_evidence = verified_run is not None
+    if verified_run is not None:
+        report_frame_ids = set(reported)
+        records = []
+        non_warmup_ids = set()
+        for vf in verified_run["frames"]:
+            replay_path = vf["replay_path"]
+            replay = read(replay_path)
+            if int(replay["frame"]) != vf["frame"]:
+                raise ValueError(f"{replay_path}: frame {replay['frame']} differs from capture_manifest frame {vf['frame']}")
+            for rrel in vf["raw_rels"]:
+                if verified_run["files"][rrel]["path"].parent.resolve() != replay_path.parent.resolve():
+                    raise ValueError(f"{replay_path}: manifest raw file {rrel} is not adjacent to its replay.json")
+            entry = dict(reported.get(vf["frame"], {}))
+            if vf["warmup_of"] is not None:
+                entry["warmup_of"] = vf["warmup_of"]
+            else:
+                non_warmup_ids.add(vf["frame"])
+            report_files = entry.get("files")
+            if isinstance(report_files, dict) and report_files != vf["raw_evidence"]:
+                raise ValueError(f"{replay_path}: report files/digests differ from capture_manifest.json")
+            entry["files"] = dict(vf["raw_evidence"])
+            reported[vf["frame"]] = entry
+            records.append((replay, replay_path))
+        records.sort(key=lambda item: item[0]["frame"])
+        ids = [r["frame"] for r, _ in records]
+        if not records or len(set(ids)) != len(ids) or (captured and non_warmup_ids != report_frame_ids):
+            raise ValueError(f"{base}: capture_manifest frames missing, duplicated or inconsistent with report")
+    else:
+        records = sorted(((read(p), p) for p in base.rglob("*replay.json")), key=lambda item: item[0]["frame"])
+        # gi_replay --segment-frames 拉回的段里前面的帧 (攒历史用): 清单 b<i>_w<k>_replay.json, 质检标 segment warm-up 不收。
+        # 按拉回的文件认, 不按 report 的 segment: 12-08 第 4 局那一版只拉了每段最后一帧
+        for replay, path in records:
+            warm = re.fullmatch(r"(b\d+)_w\d+_replay\.json", path.name)
+            if warm:
+                reported[replay["frame"]] = {"warmup_of": warm.group(1)}
+        ids = [r["frame"] for r, p in records]
+        if not records or len(set(ids)) != len(ids) or (captured and set(ids) != set(reported)):
+            raise ValueError(f"{base}: replay records missing, duplicated or inconsistent with report")
     work = [
-        (root, path, replay, reported.get(replay["frame"], {}), channels, heights, is_beauty, burst, scene, times, first, job, roles, top_first, samples)
+        (root, path, replay, reported.get(replay["frame"], {}), channels, heights, is_beauty, burst, scene, times, first, job, roles, top_first, samples, require_evidence)
         for replay, path in records
     ]
     if workers > 1:   # 长连拍上千帧: 逐帧核对 sha 和 QC 分到多个进程, 结果按帧号顺序
@@ -425,11 +544,12 @@ def make_manifest(args):
     template = read(args.template)
     dataset = template["dataset"]
     frames, qc, sizes, formats, renderers, clocks = [], [], {}, {}, {}, []
-    roots = job_roots(args.job)
+    roots, selected_runs = parse_job_specs(args.job, getattr(args, "run_ids", None))
     packages = set()
     for job, root in roots.items():
         group, decisions, render, clock, package = capture(
-            root, template["labels"]["game_id"], args.scene, args.include_rejected, args.workers, job_id=job
+            root, template["labels"]["game_id"], args.scene, args.include_rejected, args.workers,
+            job_id=job, run_id=selected_runs.get(job),
         )
         packages.add(package)
         if len(packages) != 1:

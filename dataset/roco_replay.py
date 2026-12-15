@@ -19,6 +19,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+from capture_run import CaptureRun, CaptureRunError
 import gi_replay as replay
 
 PACKAGE = "com.tencent.nrc"
@@ -274,16 +275,27 @@ def validate_segment(segment, local, heights, compare_source, acquired_files=Non
 
 
 def capture(args, out):
-    out = Path(out)
-    if out.exists() and any(out.iterdir()):
-        print(
-            json.dumps(
-                {"error": f"output directory already exists and is non-empty: {out}", "restored": True},
-                ensure_ascii=False,
-            ),
-            flush=True,
-        )
-        return 1
+    if isinstance(out, CaptureRun):
+        run = out
+    else:
+        try:
+            run = CaptureRun.open(
+                run_dir=Path(out),
+                resume=getattr(args, "resume", None),
+                prefix="roco_replay",
+                script="roco_replay.py",
+                package=PACKAGE,
+                device_parent=f"/storage/emulated/0/Android/data/{PACKAGE}/files",
+                device_prefix="roco_replay",
+                allow_empty_dir=True,
+            )
+        except CaptureRunError as exc:
+            print(
+                json.dumps({"error": str(exc), "restored": True}, ensure_ascii=False),
+                flush=True,
+            )
+            return 1
+    out = run.run_dir
     use_session = (not args.direct_mount) and phonefarm_supports_gles_api()
     ctrl_path = out.parent / f"{out.name}_control"
     if use_session and ctrl_path.exists() and any(ctrl_path.iterdir()):
@@ -295,7 +307,6 @@ def capture(args, out):
             flush=True,
         )
         return 1
-    out.mkdir(parents=True, exist_ok=True)
 
     serial = args.serial
 
@@ -305,8 +316,7 @@ def capture(args, out):
     def root(cmd):
         return shell("su -c " + shlex.quote(cmd))
 
-    label = "roco_replay_" + str(time.time_ns())
-    base = f"/storage/emulated/0/Android/data/{PACKAGE}/files/{label}"
+    base = run.device_base
     heights = (720,) if args.compare_source else args.heights
     ctrl = str(ctrl_path)
 
@@ -328,6 +338,7 @@ def capture(args, out):
         shell(" && ".join(f"setprop {k} {shlex.quote(v)}" for k, v in values.items()))
 
     report = {
+        "run_id": run.run_id,
         "package": PACKAGE,
         "sig": DEFAULT_SIG,
         "pass_signature": DEFAULT_SIG,
@@ -342,6 +353,14 @@ def capture(args, out):
         "frames": [],
         "steps": [],
     }
+    if run.resumed_count > 0 and (out / "report.json").is_file():
+        try:
+            prev_report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+            if isinstance(prev_report.get("frames"), list):
+                report["frames"] = list(prev_report["frames"])
+        except (OSError, ValueError):
+            pass
+    prior_frames = len(report["frames"])
 
     def step(msg):
         report["steps"].append({"t": round(time.time(), 1), "msg": msg})
@@ -428,7 +447,7 @@ def capture(args, out):
                 raise RuntimeError("could not resolve legacyNativeLibraryDir for " + PACKAGE)
             ndir = legacy_dirs[0] + "/arm64"
             cand_installed = ndir + "/" + GLES_SO_NAME
-            cand_staging = f"/data/local/tmp/roco-gles-{os.getpid()}"
+            cand_staging = f"/data/local/tmp/roco-gles-{run.device_tag}-{os.getpid()}"
             if root("test ! -e " + shlex.quote(cand_installed) + " && echo absent") != "absent":
                 raise RuntimeError(f"target already has {cand_installed}; refusing overwrite")
             if root("test ! -e " + shlex.quote(cand_staging) + " && echo absent") != "absent":
@@ -546,15 +565,13 @@ def capture(args, out):
             if shell("pidof " + PACKAGE) != pid:
                 raise RuntimeError("game exited before capture segment")
 
-            segment = f"seg_{i + 1}"
-            local = out / segment
-            if local.exists():
-                raise RuntimeError(f"{segment}: segment output directory already exists: {local}")
-            local.mkdir(parents=True, exist_ok=False)
+            segment = f"seg_{prior_frames + i + 1}"
+            dev_label = run.device_segment_label(segment)
+            local = run.reserve_segment_dir(segment)
             acquired_files = set()
             if use_session:
-                req_path = ctrl_path / f"action_{segment}.json"
-                request_id = f"replay-{segment}"
+                req_path = ctrl_path / f"action_{dev_label}.json"
+                request_id = f"replay-{dev_label}"
                 ctrl_meta = session_info.get("controller") or {}
                 req_doc = {
                     "schema": "phonefarm/gray-control-action@1",
@@ -564,17 +581,17 @@ def capture(args, out):
                     "control_epoch": int(ctrl_meta.get("epoch", 1)),
                     "action": "replay",
                     "params": {
-                        "label": segment,
+                        "label": dev_label,
                         "heights": list(heights),
                         "timeout_seconds": 60,
                     },
                 }
                 req_path.write_text(json.dumps(req_doc))
-                step(f"triggered {segment} via managed session-action")
+                step(f"triggered {segment} ({dev_label}) via managed session-action")
                 act_code, act_res = run_managed_action(ctrl, req_path, request_id, proc=proc, timeout=180.0)
                 if act_code != 0 or act_res.get("status") != "completed":
                     raise RuntimeError(f"{segment}: managed replay action failed: code={act_code} res={act_res}")
-                art_dir = ctrl_path / "gray-control" / "artifacts" / f"replay-{segment}"
+                art_dir = ctrl_path / "gray-control" / "artifacts" / f"replay-{dev_label}"
                 if not art_dir.is_dir():
                     raise RuntimeError(f"{segment}: managed replay artifact directory missing: {art_dir}")
                 for item in sorted(art_dir.iterdir()):
@@ -586,9 +603,9 @@ def capture(args, out):
                             shutil.copy2(item, dst)
                         acquired_files.add(item.name)
             else:
-                seg_dir = base + "/" + segment
-                shell("setprop debug.knobs.gles_replay_go " + segment)
-                step(f"triggered {segment}")
+                seg_dir = run.device_segment_dir(segment)
+                shell("setprop debug.knobs.gles_replay_go " + dev_label)
+                step(f"triggered {segment} ({dev_label})")
 
                 seg_deadline = time.monotonic() + 60
                 files = []
@@ -606,6 +623,15 @@ def capture(args, out):
                 root(f"rm -rf {shlex.quote(seg_dir)}")
 
             entry = validate_segment(segment, local, heights, args.compare_source, acquired_files=acquired_files)
+            entry["device_segment"] = dev_label
+            entry["files"] = run.record_frame(
+                entry["frame"],
+                segment=segment,
+                replay_path=local / "replay.json",
+                raw_paths=[local / name for name in sorted(entry["files"])],
+                summary_path=local / "replay_summary.json",
+            )
+            run.write_manifest(status="in_progress")
             report["frames"].append(entry)
             step(f"{segment} done (frame={entry['frame']} files={len(entry['checks'])})")
     except Exception as exc:
@@ -686,10 +712,12 @@ def capture(args, out):
         if cleanup_errors:
             report["cleanup_errors"] = cleanup_errors
         report["restored"] = bool(verified) and not cleanup_errors
-        (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2))
+        ok = bool(report.get("restored") and not report.get("error") and len(report["frames"]) >= prior_frames + args.frames)
+        run.finalize(ok=ok)
+        report = run.write_report(report)
 
-    print(json.dumps({k: v for k, v in report.items() if k not in ("recovery", "steps")}, ensure_ascii=False), flush=True)
-    return 0 if report.get("restored") and not report.get("error") and len(report["frames"]) == args.frames else 1
+    print(json.dumps({k: v for k, v in report.items() if k not in ("recovery", "steps", "run_files")}, ensure_ascii=False), flush=True)
+    return 0 if report.get("restored") and not report.get("error") and len(report["frames"]) >= prior_frames + args.frames else 1
 
 
 def main():
@@ -708,7 +736,9 @@ def main():
     ap.add_argument("--interval", type=float, default=4.0, help="Seconds between segments")
     ap.add_argument("--walk", action="store_true", help="Gentle movement/pan between segments in novice area")
     ap.add_argument("--session-seconds", type=int, default=360, help="Managed gray-layer session timeout")
-    ap.add_argument("--out", default=None, help="Output root directory (defaults to PF_JOB_OUT)")
+    ap.add_argument("--out", default=None, help="Output root directory (defaults to PF_JOB_OUT); creates exclusive roco_replay_<run_id>")
+    ap.add_argument("--run-dir", default=None, help="Explicit exclusive run directory (refused if it already exists unless --resume is set)")
+    ap.add_argument("--resume", default=None, help="Explicitly resume an existing owned run by run_id or directory path")
     args = ap.parse_args()
 
     try:
@@ -729,13 +759,22 @@ def main():
         )
 
     out_root = args.out or os.environ.get("PF_JOB_OUT")
-    if not out_root:
-        ap.error("--out or PF_JOB_OUT is required")
-    out = Path(out_root) / "roco_replay"
+    if not out_root and not args.run_dir and not args.resume:
+        ap.error("--out, --run-dir, --resume, or PF_JOB_OUT is required")
     try:
-        out.mkdir(parents=True, exist_ok=False)
-    except FileExistsError:
-        print(f"ERROR: output directory already exists: {out}", file=sys.stderr)
+        run = CaptureRun.open(
+            out_root=out_root,
+            prefix="roco_replay",
+            script="roco_replay.py",
+            package=PACKAGE,
+            run_dir=args.run_dir,
+            resume=args.resume,
+            device_parent=f"/storage/emulated/0/Android/data/{PACKAGE}/files",
+            device_prefix="roco_replay",
+            allow_empty_dir=False,
+        )
+    except CaptureRunError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
     def stop(_signum, _frame):
@@ -745,7 +784,7 @@ def main():
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    return capture(args, out)
+    return capture(args, run)
 
 
 if __name__ == "__main__":

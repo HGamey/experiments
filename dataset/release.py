@@ -338,6 +338,7 @@ def center_publish(args):
         workers=args.workers,
         exclude=args.exclude,
         dedupe=args.dedupe,
+        run_ids=getattr(args, "run_ids", None),
     )
     make_manifest(m_args)
     p_args = argparse.Namespace(
@@ -357,7 +358,14 @@ def main():
     m.add_argument(
         "--template", type=Path, required=True, help="登记模板，读取 dataset、labels 和 limitations"
     )
-    m.add_argument("--job", action="append", required=True, help="下载的作业目录，可重复")
+    m.add_argument("--job", action="append", required=True, help="下载的作业目录（或作业下的具体本轮采集目录），可重复")
+    m.add_argument(
+        "--run",
+        dest="run_ids",
+        action="append",
+        default=[],
+        help="同一作业目录下存在多轮采集时指定本轮运行 ID（多作业时用 <作业ID>=<运行ID>）",
+    )
     m.add_argument("--scene", help="场景名称，缺省读取采集报告的 batch.scene")
     m.add_argument("--render-description", help="前向主 pass 的采集说明，写入 render.description")
     m.add_argument(
@@ -449,7 +457,14 @@ def main():
         help="在中心机直接执行 manifest + previews（--job 可直接传 12 位作业 ID，通过 HG_JOBS_DIR 定位 raw）并输出到 --out-dir",
     )
     cp.add_argument("--template", type=Path, required=True, help="登记模板")
-    cp.add_argument("--job", action="append", required=True, help="作业目录或 12 位作业 ID（读 HG_JOBS_DIR/<id>/out）")
+    cp.add_argument("--job", action="append", required=True, help="作业目录、具体本轮采集目录或 12 位作业 ID（读 HG_JOBS_DIR/<id>/out）")
+    cp.add_argument(
+        "--run",
+        dest="run_ids",
+        action="append",
+        default=[],
+        help="同一作业目录下存在多轮采集时指定本轮运行 ID（多作业时用 <作业ID>=<运行ID>）",
+    )
     cp.add_argument("--scene", help="场景名称，缺省读取采集报告的 batch.scene")
     cp.add_argument("--render-description", help="前向主 pass 采集说明")
     cp.add_argument("--workers", type=int, default=4, help="并发进程数")

@@ -488,13 +488,15 @@ class RocoReleasePipelineTests(unittest.TestCase):
                 rc = roco_replay.capture(_base_args(None, direct_mount=False), out)
 
             self.assertEqual(rc, 0)
-            self.assertEqual(status_polls.get("replay-seg_1"), 2)
+            rep = json.loads((out / "report.json").read_text())
+            dev_seg = rep["frames"][0]["device_segment"]
+            self.assertTrue(dev_seg.endswith("_seg_1"), dev_seg)
+            self.assertEqual(status_polls.get(f"replay-{dev_seg}"), 2)
             self.assertEqual(len(captured_cmds), 1)
             self.assertIn("--api", captured_cmds[0])
             self.assertIn("gles", captured_cmds[0])
             self.assertIn("replay", captured_cmds[0])
             self.assertIn("gles_replay_heights=20,40", captured_cmds[0])
-            rep = json.loads((out / "report.json").read_text())
             self.assertTrue(rep["restored"])
             self.assertEqual(len(rep["frames"]), 1)
             self.assertEqual(rep["frames"][0]["frame"], 950)
@@ -502,7 +504,7 @@ class RocoReleasePipelineTests(unittest.TestCase):
             # Control dir lives outside roco_replay; every receipt path & hash stays readable,
             # while roco_replay itself has exactly one replay.json for release.py.
             ctrl_root = job_dir / "roco_replay_control"
-            art_dir = ctrl_root / "gray-control" / "artifacts" / "replay-seg_1"
+            art_dir = ctrl_root / "gray-control" / "artifacts" / f"replay-{dev_seg}"
             rm = json.loads((art_dir / "replay-manifest.json").read_text())
             self.assertTrue((art_dir / "marker.json").is_file())
             self.assertTrue((ctrl_root / rm["summary_path"]).is_file())
@@ -721,13 +723,14 @@ class RocoReleasePipelineTests(unittest.TestCase):
             self.assertEqual((out / "report.json").read_bytes(), orig_report_bytes)
             self.assertEqual((out / "title.png").read_bytes(), orig_title)
 
-            # main() also refuses reusing an existing --out directory exclusively
-            with mock.patch.object(roco_replay.replay, "lock_fds", return_value=[3]), \
-                 mock.patch.object(sys, "argv", ["roco_replay.py", "TESTSER", "--direct-mount", "--so", str(fake_so), "--scene", "错误新场景", "--out", str(job_dir)]):
-                rc_main = roco_replay.main()
-            self.assertEqual(rc_main, 1)
-            self.assertEqual((out / "report.json").read_bytes(), orig_report_bytes)
-            self.assertEqual((out / "title.png").read_bytes(), orig_title)
+            # main() also refuses reusing an existing run directory directly (--run-dir or --out pointing at it)
+            for flag in ("--run-dir", "--out"):
+                with mock.patch.object(roco_replay.replay, "lock_fds", return_value=[3]), \
+                     mock.patch.object(sys, "argv", ["roco_replay.py", "TESTSER", "--direct-mount", "--so", str(fake_so), "--scene", "错误新场景", flag, str(out)]):
+                    rc_main = roco_replay.main()
+                self.assertEqual(rc_main, 1)
+                self.assertEqual((out / "report.json").read_bytes(), orig_report_bytes)
+                self.assertEqual((out / "title.png").read_bytes(), orig_title)
 
             # release.py manifest still publishes the original capture with original scene
             tpl = root / "template_retry.json"

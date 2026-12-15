@@ -302,6 +302,7 @@ class YhReleasePipelineTests(unittest.TestCase):
         out.mkdir(parents=True, exist_ok=True)
         state = {
             "base": None,
+            "burst_label": None,
             "props": {},
             "stopped": False,
             "input_calls": 0,
@@ -312,7 +313,7 @@ class YhReleasePipelineTests(unittest.TestCase):
             "pulled_while_running": False,
         }
 
-        def populate_burst(bdir):
+        def populate_burst(bdir, label="burst"):
             bdir.mkdir(parents=True, exist_ok=True)
             t0, dt = 1_000_000_000, 200_000_000
             if omit_gap_before_col:
@@ -356,7 +357,7 @@ class YhReleasePipelineTests(unittest.TestCase):
                     csv_lines.append(f"{idx},{fnum},{ts},{dt},{gb},f{fnum:010d}.replay.json,0")
             (bdir / "index.csv").write_text("\n".join(csv_lines) + "\n", encoding="utf-8")
             summary = {
-                "label": "burst",
+                "label": label,
                 "first_frame": first_frame,
                 "last_frame": first_frame + burst - 1,
                 "replay_frames_written": burst,
@@ -391,22 +392,23 @@ class YhReleasePipelineTests(unittest.TestCase):
                             state["props"][k] = v
                             if k == "debug.knobs.framedump_dir" and v:
                                 state["base"] = v
-                            if k == "debug.knobs.framedump_go" and v == "burst":
+                            if k == "debug.knobs.framedump_go" and v and v.endswith("_burst"):
+                                state["burst_label"] = v
                                 if trigger_delay > 0:
                                     real_sleep(trigger_delay)
                                 state["trigger_t"] = _time.monotonic()
-                                target_bdir = map_dev(state["base"]) / "burst"
+                                target_bdir = map_dev(state["base"]) / v
                                 if summary_after_setprop > 0:
                                     import threading as _threading
-                                    def _delayed_write(d=target_bdir, delay=summary_after_setprop):
+                                    def _delayed_write(d=target_bdir, lbl=v, delay=summary_after_setprop):
                                         real_sleep(delay)
-                                        populate_burst(d)
+                                        populate_burst(d, label=lbl)
                                         state["device_summary_t"] = _time.monotonic()
                                     _threading.Thread(target=_delayed_write, daemon=True).start()
                                 else:
                                     if summary_delay > 0:
                                         real_sleep(summary_delay)
-                                    populate_burst(target_bdir)
+                                    populate_burst(target_bdir, label=v)
                                     state["device_summary_t"] = _time.monotonic()
                     return ""
                 if cmd == "wm size":
@@ -529,7 +531,7 @@ class YhReleasePipelineTests(unittest.TestCase):
             mock.patch.object(yh_replay.time, "sleep", side_effect=fake_sleep),
         ):
             rc = yh_replay.capture(args, out)
-        dev_bdir = (map_dev(state["base"]) / "burst") if state["base"] else None
+        dev_bdir = (map_dev(state["base"]) / (state["burst_label"] or "burst")) if state["base"] else None
         return rc, out, dev_bdir, state
 
     def test_capture_burst_end_to_end_and_failure_guards(self):
@@ -551,8 +553,9 @@ class YhReleasePipelineTests(unittest.TestCase):
             self.assertEqual([f["frame"] for f in doc1["frames"]], [500, 501])
             self.assertEqual(len(doc1["segments"]), 1)
             rep1_before = (out / "report.json").read_text(encoding="utf-8")
-            # Reusing the populated output directory must raise FileExistsError before overwriting report.json
-            with self.assertRaises(FileExistsError):
+            # Reusing the populated output directory must raise CaptureRunError before overwriting report.json
+            import yh_replay as _yh_replay
+            with self.assertRaises(_yh_replay.CaptureRunError):
                 self._run_fake_burst_capture(root, out_dir=out, first_frame=600, burst=1, motion="static")
             self.assertEqual((out / "report.json").read_text(encoding="utf-8"), rep1_before)
             # Capturing into a fresh second job directory must succeed and publish only frame 600
