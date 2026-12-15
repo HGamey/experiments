@@ -126,6 +126,72 @@ class SegmentFrameTests(unittest.TestCase):
             self.assertEqual((result["broken"], result["verified"]), (True, False))
             self.assertIn("收的那一帧", result["error"])
 
+    def test_pair_cleanup_deletes_only_empty_directories(self):
+        import re
+        import types
+        from gi_replay import KEEP_ROOT, dump_base, pair_cleanup
+
+        class Phone:
+            """The phone's directories as {path: set of file names}; down = every command fails (empty stdout)."""
+            def __init__(self, dirs, down=(), mv_fails=False):
+                self.dirs, self.down, self.mv_fails = {k: set(v) for k, v in dirs.items()}, set(down), mv_fails
+
+            def su(self, cmd):
+                kind = cmd.lstrip("{ ").split()[0]
+                if kind in self.down:
+                    return ""
+                if kind == "rmdir":
+                    path = cmd.split()[1]
+                    if path in self.dirs and not self.dirs[path] and not any(d.startswith(path + "/") for d in self.dirs):
+                        del self.dirs[path]
+                    return ""
+                if kind == "[":
+                    path = re.search(r"-e (\S+)", cmd).group(1)
+                    if path not in self.dirs:
+                        return "clean\n"
+                    if self.dirs[path] or any(d.startswith(path + "/") for d in self.dirs):
+                        return ""
+                    del self.dirs[path]
+                    return "clean\n"
+                if kind == "ls":
+                    path = cmd.split()[1]
+                    return "\n".join(sorted(d[len(path) + 1:] for d in self.dirs if d.startswith(path + "/")))
+                if kind == "mkdir":
+                    if self.mv_fails:
+                        return ""
+                    src, dst = re.search(r"mv (\S+) (\S+)", cmd).groups()
+                    self.dirs = {(dst + k[len(src):] if k == src or k.startswith(src + "/") else k): v for k, v in self.dirs.items()}
+                    return "moved\n"
+                raise AssertionError(cmd)
+
+        base = "/data/data/pkg/files/i3dump-job-1"
+        half = {"f0000000041_replay_t_a0_32x16.raw", "f0000000041.replay.json"}   # no summary.json: missed, not empty
+        # verified segments are gone already; a missed segment with data is kept with the rest, an empty one is removed
+        phone = Phone({base: set(), f"{base}/b0": half, f"{base}/b1": set(), f"{base}/b2": {"f0000000061_replay_t_a0_32x16.raw"}})
+        bat = {"missed": ["b0", "b1"]}
+        pair_cleanup(phone, base, bat, lambda _m: None)
+        kept = f"{KEEP_ROOT}/i3dump-job-1"
+        self.assertEqual(bat["kept_on_device"], {"path": kept, "segments": ["b0", "b2"]})
+        self.assertEqual(phone.dirs, {kept: set(), f"{kept}/b0": half, f"{kept}/b2": {"f0000000061_replay_t_a0_32x16.raw"}})
+        # all verified and the missed one empty, or the layer never made the directory: clean, nothing kept
+        for dirs in ({base: set(), f"{base}/b1": set()}, {}):
+            phone, bat = Phone(dirs), {"missed": ["b1"]}
+            pair_cleanup(phone, base, bat, lambda _m: None)
+            self.assertEqual((phone.dirs, "kept_on_device" in bat), ({}, False))
+        # listing fails, or every command fails, or the move fails: nothing on the phone is deleted
+        layout = {base: set(), f"{base}/b0": half, f"{base}/b1": {"f0000000051_replay_t_a0_32x16.raw"}}
+        for down, mv_fails in ((("ls",), False), (("rmdir", "[", "ls", "mkdir"), False), ((), True)):
+            phone, bat = Phone(layout, down, mv_fails), {"missed": ["b0"]}
+            pair_cleanup(phone, base, bat, lambda _m: None)
+            moved = {(kept + k[len(base):]): v for k, v in layout.items()}
+            self.assertIn(phone.dirs, (layout, moved))
+            self.assertIn(bat["kept_on_device"]["path"], (base, kept))
+        # each pairs run writes into its own directory, which the other captures (they clear i3dump) never touch
+        a = types.SimpleNamespace(pkg="pkg", segment_pairs=True)
+        with patch.dict("os.environ", {"PF_JOB_ID": "abc"}):
+            self.assertTrue(dump_base(a).startswith("/data/data/pkg/files/i3dump-abc-"))
+        self.assertEqual(dump_base(types.SimpleNamespace(pkg="pkg", segment_pairs=False)), "/data/data/pkg/files/i3dump")
+
     def test_segment_previous_is_the_frame_right_before_or_none(self):
         from gi_replay import segment_previous
         self.assertEqual(segment_previous({"frame": "0000000051", "segment": ["0000000049", "0000000050", "0000000051"]}), "0000000050")

@@ -509,16 +509,24 @@ def check_pair_segment(serial, seg, frame, previous, directory, label, tries=3):
     return {**result, "verified": True}
 
 
+def dump_base(a):
+    """层写段的目录。--segment-pairs 用本轮独占的目录: 别的采集和 restore 只删 i3dump, 这里没核对过的段它们碰不到。"""
+    base = f"/data/data/{a.pkg}/files/i3dump"
+    if a.segment_pairs:
+        base += f"-{os.environ.get('PF_JOB_ID') or 'local'}-{time.strftime('%Y%m%d-%H%M%S')}"
+    return base
+
+
 def pair_cleanup(dev, base, bat, step):
-    """--segment-pairs 收尾: 核对过的段已经当场删了, i3dump 里剩下的 (没核对上的、中途出错没轮到的) 都没核对过, 整个挪到
-    本轮独占的 KEEP_ROOT/<作业> (以后的采集不会删), 报告记路径; 没命中的段 (没有数据) 先删掉。挪不走就留在原处 (restore 会记)。"""
+    """--segment-pairs 收尾: base 是本轮独占的目录 (别的采集和 restore 只删 i3dump, 碰不到它)。核对过的段已经当场删了;
+    没命中的段只删空目录, 有东西的 (比如缺 summary 的半段) 和没核对上的段一样没核对过。目录空了 (或根本没建) 就算干净;
+    否则整个挪到 KEEP_ROOT, 报告记路径; 挪不走就留在原处。只用 rmdir 删, 设备命令失败时什么也不删。"""
     for label in bat.get("missed", []):
-        dev.su(f"rm -rf {shlex.quote(f'{base}/{label}')}")
-    left = dev.su(f"ls {base} 2>/dev/null").split()
-    if not left:
-        dev.su(f"rm -rf {base}")
+        dev.su(f"rmdir {shlex.quote(f'{base}/{label}')} 2>/dev/null")
+    if dev.su(f"{{ [ ! -e {base} ] || rmdir {base}; }} 2>/dev/null && echo clean").strip().endswith("clean"):
         return
-    kept = f"{KEEP_ROOT}/{os.environ.get('PF_JOB_ID') or time.strftime('%Y%m%d-%H%M%S')}"
+    left = dev.su(f"ls {base} 2>/dev/null").split()
+    kept = f"{KEEP_ROOT}/{os.path.basename(base)}"
     if dev.su(f"mkdir -p {KEEP_ROOT} && mv {base} {shlex.quote(kept)} && echo moved").strip().endswith("moved"):
         bat["kept_on_device"] = {"path": kept, "segments": left}
         step(f"没核对过的段 {left} 留在设备 {kept} (可以重拉)")
@@ -1581,14 +1589,7 @@ def main():
         if a.human_play and rec["before"]["fan"] not in ("0", "1"):
             step("无法读取风扇原状态，结束真人作业")
             return 1
-    base = f"/data/data/{a.pkg}/files/i3dump"
-    if a.segment_pairs and dev.su(f"ls -d {base} 2>/dev/null").strip():   # 上一轮留下的段 (可能没核对过): 先挪走, 挪不走不开工
-        left = f"{KEEP_ROOT}/leftover-{time.strftime('%Y%m%d-%H%M%S')}"
-        if not dev.su(f"mkdir -p {KEEP_ROOT} && mv {base} {shlex.quote(left)} && echo moved").strip().endswith("moved"):
-            step(f"设备上有上一轮留下的 {base}, 挪不走, 不开工")
-            return 1
-        rec["leftover_kept"] = left
-        step(f"设备上有上一轮留下的 {base}, 挪到 {left}")
+    base = dump_base(a)
     proc, sdir = None, os.path.join(out, "session")
     if cancelled.is_set():
         return 130
@@ -1622,6 +1623,8 @@ def main():
         for item in a.knob:
             name, value = item.split("=", 1)
             props[f"debug.knobs.{name}"] = value
+        if a.segment_pairs:
+            props["debug.knobs.framedump_dir"] = base
         dev.shell("; ".join(f"setprop {k} {shlex.quote(v)}" for k, v in props.items()))
         rec["props"] = props
         # 多会话 (--sessions) 每次冷启动进世界 ~2-3 分钟, 灰层会话上限要够长; 否则默认 1800s
