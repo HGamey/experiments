@@ -555,8 +555,8 @@ def make_manifest(args):
         doc["previous_frames"] = {
             "frames": pairs,
             "meaning": "previous_of = N 的帧是同一段里帧 N 的前一次呈现 (连续两帧), 帧 N 记 previous; 帧 N 的 motion_vectors "
-                       "把它的像素对到前一帧: 像素 (x, y) 在前一帧的位置是 (x - R, y - G)。前一帧是段里的第一帧, 时域 pass 读的是"
-                       "游戏原生尺寸的上一帧 (qc.native_history), 只拿来和帧 N 成对, 不当单独的样本",
+                       "把它的像素对到前一帧: 像素 (x, y) 在前一帧的位置是 (x - R, y - G)。前一帧是段里的第一帧, 画质不按单独样本的标准"
+                       " (qc.native_history), 只拿来和帧 N 成对",
         }
     note = ui_layer_note(frames)
     doc["limitations"] = with_ui_layer_note(doc["limitations"], note)

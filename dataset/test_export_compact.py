@@ -151,7 +151,9 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(tier["depth"]["size"], [96, 48])
         self.assertIn("reverse-Z", tier["depth"]["meaning"])
         self.assertIn("OPENCV_IO_ENABLE_OPENEXR", (self.work / "out" / "README.md").read_text(encoding="utf-8"))
-        self.assertNotIn("ui_layer", (self.work / "out" / "README.md").read_text(encoding="utf-8"), "only channels exported")
+        readme = (self.work / "out" / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("ui_layer", readme, "only channels exported")
+        self.assertNotIn("previous_of", readme, "only when previous frames are exported")
         with OpenEXR.File(str(folder / tier["lit_hdr"]["file"])) as f:
             self.assertEqual(f.header()["compression"], OpenEXR.ZIP_COMPRESSION)
             self.assertEqual(f.channels()["RGB"].pixels.dtype, np.float16)
@@ -169,6 +171,15 @@ class ExportTests(unittest.TestCase):
         for source in (frame, folder):
             self.assertEqual(load_frame(source)["8x4"]["ui_layer"].tobytes(), layer.tobytes())
         self.assertIn("ui_layer.png", (self.work / "out" / "README.md").read_text(encoding="utf-8"))
+
+    def test_previous_frames_are_explained_when_exported(self):
+        frame = write_frame(self.work / "in" / "ds-test-123456ab-40", {(8, 4): {"tonemapped": self.rgba(8, 4).tobytes()}})
+        meta = json.loads((frame / "frame.json").read_text(encoding="utf-8"))
+        (frame / "frame.json").write_text(json.dumps({**meta, "previous_of": 41}), encoding="utf-8")
+        code, out = run(frame, "--out", self.work / "out", "--workers", 1)
+        self.assertEqual(code, 0, out)
+        self.assertIn("previous_of", (self.work / "out" / "README.md").read_text(encoding="utf-8"))
+        self.assertEqual(exported(self.work / "out", "ds-test-123456ab-40")[1]["previous_of"], 41)
 
     def test_every_depth_code_survives_float32(self):
         """All 2^24 depth codes in one 4096×4096 tier: float32 of code / (2^24 − 1) tells every code apart."""
