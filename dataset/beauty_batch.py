@@ -440,7 +440,7 @@ def _load_verified_run_inputs(run_dir, report=None):
             manifest = json.load(rf)
         if int(manifest["frame"]) != int(vf["frame"]):
             raise ValueError(f"{vf['replay_path']}: frame {manifest['frame']} differs from capture_manifest {vf['frame']}")
-        if vf.get("previous_of") is not None or str(vf["replay_path"]).endswith("_prev_replay.json"):
+        if vf.get("previous_of") is not None:
             previous_frames.add(fr_key)
         flags[fr_key] = {
             "unreplayed": unreplayed_draws(manifest),

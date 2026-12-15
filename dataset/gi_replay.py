@@ -691,9 +691,10 @@ def check_pair_segment(serial, seg, frame, previous, directory, label, tries=3):
     (收的那一帧核对上了, 前一帧成对、没有、或传输失败 tries 次按 TEAM.md 第 3 条的例外丢掉); files / previous_files 核对过的
     {读回: {bytes, sha256}} (写进报告, 发布再核一遍)。成对时前一帧的清单存成 <段>_prev_replay.json, 不成对时拉回的前一帧文件都删掉。"""
     expected = lambda name: (lambda w, h: int(w) * int(h) * 4)(*re.search(r"_(\d+)x(\d+)\.raw$", name).groups())
-    def listed(path):   # 清单 files 里列的读回
-        with open(path) as f:
-            return set(json.loads(f.readline())["files"])
+    def read_record(path):
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+        return doc["frame"], set(doc["files"])
     evidence = lambda names: {n: {"bytes": os.path.getsize(os.path.join(directory, n)), "sha256": s}
                               for n, s in file_sums(directory, names).items()}
     result = {"error": None, "broken": False, "verified": False}
@@ -701,10 +702,17 @@ def check_pair_segment(serial, seg, frame, previous, directory, label, tries=3):
     try:
         device = device_sums(serial, seg, frame)
         raws = {n: s for n, s in device.items() if n.endswith(".raw")}
-        ok = (set(raws) == listed(main_json) and file_sums(directory, raws) == raws
-              and file_sums(directory, [f"{label}_replay.json"]).get(f"{label}_replay.json") == device.get(f"f{frame}.replay.json")
-              and all(os.path.getsize(os.path.join(directory, n)) == expected(n) for n in raws))
-    except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        main_frame_num, main_listed = read_record(main_json)
+        ok = (
+            not isinstance(main_frame_num, bool)
+            and isinstance(main_frame_num, int)
+            and main_frame_num == int(frame)
+            and set(raws) == main_listed
+            and file_sums(directory, raws) == raws
+            and file_sums(directory, [f"{label}_replay.json"]).get(f"{label}_replay.json") == device.get(f"f{frame}.replay.json")
+            and all(os.path.getsize(os.path.join(directory, n)) == expected(n) for n in raws)
+        )
+    except (RuntimeError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         ok, raws = False, {}
         result["error"] = f"收的那一帧没法和设备上的核对: {exc}"
     if not ok:
@@ -738,7 +746,26 @@ def check_pair_segment(serial, seg, frame, previous, directory, label, tries=3):
     else:
         clear()
         return {**result, "verified": True, "error": f"前帧 {int(previous)} 缺失：传输失败 {tries} 次，已丢弃（最后一次：{error}）"}
-    if listed(os.path.join(directory, prev_json)) != set(prev_raws) or not all(
+    try:
+        prev_frame_num, prev_listed = read_record(os.path.join(directory, prev_json))
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        clear()
+        return {**result, "error": f"前一帧清单解析失败 (设备上的就是这样): {exc}"}
+    if (
+        isinstance(prev_frame_num, bool)
+        or not isinstance(prev_frame_num, int)
+        or prev_frame_num != int(previous)
+        or prev_frame_num != int(frame) - 1
+    ):
+        clear()
+        return {
+            **result,
+            "error": (
+                f"前一帧清单帧号 {prev_frame_num!r} 与预期前帧 {int(previous)} "
+                f"(主帧 {int(frame)} - 1) 不一致 (设备上的就是这样)"
+            ),
+        }
+    if prev_listed != set(prev_raws) or not all(
             os.path.getsize(os.path.join(directory, n)) == expected(n) for n in prev_raws):
         clear()
         return {**result, "error": "前一帧的清单和读回对不上, 或者长度不对 (设备上的就是这样)"}
@@ -1981,6 +2008,11 @@ def run_batch(a, dev, out, base, step, rec, *, run=None):
             record["files"] = file_digests
             if a.segment_pairs and pair_check and "previous_files" in pair_check and previous is not None:
                 prev_rj = os.path.join(seg_out_dir, f"{label}_prev_replay.json")
+                with open(prev_rj, encoding="utf-8") as _pf:
+                    prev_doc = json.load(_pf)
+                if prev_doc.get("frame") != int(previous) or int(previous) != rep_frame - 1:
+                    run.fail_device_segment(label, f"previous replay.json frame {prev_doc.get('frame')!r} != {int(previous)}")
+                    raise CaptureRunError(f"{label}: previous replay.json frame {prev_doc.get('frame')!r} != {int(previous)}")
                 prev_digests = run.record_frame(
                     int(previous),
                     segment=label,
@@ -2670,7 +2702,8 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
                 else:
                     run.fail_device_segment("burst", rec["burst"]["verify_error"])
         preserve_device = bool(rec.pop("_preserve_device_files", False)) or run.should_preserve_device_base
-        props_out = run_cleanup("getprop_cleanup", lambda: dev.shell("getprop"), default="") or ""
+        chk_cleanup = Answered(dev)
+        props_out = run_cleanup("getprop_cleanup", lambda: chk_cleanup.shell("getprop"), default="") or ""
         active_knobs = re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", props_out, re.M)
         if active_knobs:
             run_cleanup("clear_knobs", lambda: dev.shell("; ".join(f"setprop {shlex.quote(k)} ''" for k in active_knobs)))
@@ -2682,25 +2715,35 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
         run_cleanup("restore_sleep", lambda: dev.shell("cmd power sleep" if a.human_play else "input keyevent KEYCODE_SLEEP"))
     if not a.human_play or rec["before"]["wakefulness"] != "Awake":
         time.sleep(2)
-    layer_res = run_cleanup("layer_absent", lambda: ab.layer_absent(dev, a.pkg), default=(False, {}))
+    chk = Answered(dev)
+
+    def _check_layer_absent():
+        libs = chk.su(f"ls -d /data/app/*/{a.pkg}-*/lib/arm64").split()
+        if not libs:
+            raise RuntimeError(f"未找到应用库目录: {a.pkg}")
+        has_so = any("libVkLayer_refknobs" in n for d in libs for n in chk.su(f"ls {shlex.quote(d)}").split())
+        dv = chk.prop("debug.vulkan.layers")
+        return (not has_so and dv == ""), {"so_present": has_so, "debug.vulkan.layers": dv}
+
+    layer_res = run_cleanup("layer_absent", _check_layer_absent, default=(False, {}))
     layer_ok, info = layer_res if isinstance(layer_res, tuple) and len(layer_res) == 2 else (False, {})
     focus_out = run_cleanup("focus", lambda: gi_enter.focus(a.serial), default="") or ""
-    wm_out = (run_cleanup("wm_size", lambda: dev.shell("wm size"), default="") or "").strip()
-    gp_after = run_cleanup("getprop_after", lambda: dev.shell("getprop"), default="") or ""
-    pid_after = (run_cleanup("pidof_after", lambda: dev.shell(f"pidof {a.pkg}"), default="") or "").strip()
+    wm_out = (run_cleanup("wm_size", lambda: chk.shell("wm size"), default="") or "").strip()
+    gp_after = run_cleanup("getprop_after", lambda: chk.shell("getprop"), default="") or ""
+    pid_after = (run_cleanup("pidof_after", lambda: chk.shell(f"pidof {a.pkg}", ok=(0, 1)), default="") or "").strip()
     rec["restore"] = {"focus": focus_out[-160:], "wm_size": wm_out,
                       "layer_removed": layer_ok, "layer_info": info,
                       "knobs_left": re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", gp_after, re.M),
                       "output_dir_left": "",
                       "game_running": bool(pid_after)}
     if a.fan:
-        rec["restore"]["fan"] = (run_cleanup("fan_after", lambda: dev.su(f"cat {fan_path} 2>/dev/null"), default="") or "").strip()
+        rec["restore"]["fan"] = (run_cleanup("fan_after", lambda: chk.su(f"cat {fan_path} 2>/dev/null"), default="") or "").strip()
     pre_base_ok = bool(not cleanup_errors and layer_ok and not rec["restore"]["knobs_left"]
                        and "Override" not in rec["restore"]["wm_size"] and not rec["restore"]["game_running"])
     if a.human_play:
         play = rec["human_play"]
         play.setdefault("end_reason", "cancelled" if cancelled.is_set() else "error")
-        power_after = run_cleanup("dumpsys_power_after", lambda: dev.shell("dumpsys power"), default="") or ""
+        power_after = run_cleanup("dumpsys_power_after", lambda: chk.shell("dumpsys power"), default="") or ""
         after = re.search(r"mWakefulness=(\w+)", power_after)
         rec["restore"]["wakefulness"] = after.group(1) if after else None
         pre_base_ok &= (bool(after) and (after.group(1) == "Awake") == (rec["before"]["wakefulness"] == "Awake")
@@ -2715,12 +2758,13 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
                 rec["burst"]["preserved_device_dir"] = rec["burst"]["seg"]
         else:
             run_cleanup("remove_base", lambda: dev.su(f"rm -rf {shlex.quote(base)}"))
-    dir_left = (run_cleanup("ls_base_after", lambda: dev.su(f"ls -d {base} 2>/dev/null"), default="") or "").strip()
+    dir_left = (run_cleanup("ls_base_after", lambda: chk.su(f"if [ -e {shlex.quote(base)} ]; then echo {shlex.quote(base)}; fi"), default="") or "").strip()
     rec["restore"]["output_dir_left"] = dir_left
     base_ok = preserve_device or (not dir_left)
     rec["restore"]["ok"] = bool(pre_base_ok and not cleanup_errors and base_ok)
     if cleanup_errors:
         rec["cleanup_errors"] = cleanup_errors
+        rec["restore"]["error"] = "; ".join(cleanup_errors)
     step("收尾完成")
     print(json.dumps(rec["restore"], ensure_ascii=False))
     burst_dir = os.path.join(out, "burst")

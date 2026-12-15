@@ -69,19 +69,35 @@ def parse_job_specs(paths, run_selectors=None):
                 raise ValueError(f"job {raw} not found under HG_JOBS_DIR ({cand})")
         else:
             root = raw_path.resolve()
+            resolved_jobs_dir = Path(jobs_dir).resolve() if jobs_dir else None
+
+            def _is_center_job_out(d):
+                return (
+                    d.name == "out"
+                    and re.fullmatch(r"[0-9a-f]{12}", d.parent.name) is not None
+                    and resolved_jobs_dir is not None
+                    and d.parent.parent == resolved_jobs_dir
+                )
+
             has_run_marker = root.is_dir() and capture_run.has_capture_run_marker(root)
             if re.fullmatch(r"[0-9a-f]{12}", root.name) and root.is_dir() and not has_run_marker:
                 jid = root.name
             elif root.is_dir() and root.name == "out" and re.fullmatch(r"[0-9a-f]{12}", root.parent.name) and not has_run_marker:
-                jid = root.parent.name
+                if _is_center_job_out(root):
+                    jid = root.parent.name
+                else:
+                    raise ValueError(
+                        f"ambiguous job root {path}: '{root.parent.name}/out' could be a center job output "
+                        f"directory (set HG_JOBS_DIR={root.parent.parent}) or a grouping subdirectory inside "
+                        f"{root.parent}; pass --job {root.parent} --run <run_id>"
+                    )
             elif root.is_dir() and has_run_marker:
-                resolved_jobs_dir = Path(jobs_dir).resolve() if jobs_dir else None
                 job_candidates = []
                 cur = root.parent
                 while cur != cur.parent:
                     if cur.name == "out" and re.fullmatch(r"[0-9a-f]{12}", cur.parent.name):
                         job_candidates.append((cur.parent.name, root.relative_to(cur).as_posix(), cur))
-                        if resolved_jobs_dir is not None and cur.parent.parent == resolved_jobs_dir:
+                        if _is_center_job_out(cur):
                             cur = cur.parent.parent
                             continue
                     elif re.fullmatch(r"[0-9a-f]{12}", cur.name):

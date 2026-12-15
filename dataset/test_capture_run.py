@@ -62,6 +62,45 @@ def _fake_probe_seg(cmd, get_names_fn):
     return "\n".join([*sorted(names), capture_run._SEG_OK_TOKEN])
 
 
+def _wrap_fake_dev(dev_cls):
+    """Wrap a FakeDev test double so it answers Answered(dev)'s '; echo __hgamey_done__$?' suffix like Android shell."""
+    mark = gi_replay.Answered.MARK
+    suffix = f"; echo {mark}$?"
+
+    class _AnsweredFakeDev(dev_cls):
+        def shell(self, cmd, *args, **kwargs):
+            if isinstance(cmd, str) and cmd.endswith(suffix):
+                inner = cmd[:-len(suffix)]
+                if inner.startswith("getprop "):
+                    prop_name = inner.split(None, 1)[1].strip()
+                    super().shell("getprop")
+                    out = super().prop(prop_name)
+                    return f"{out}\n{mark}0\n"
+                out = super().shell(inner, *args, **kwargs)
+                code = 1 if (inner.startswith("pidof ") and not str(out).strip()) else 0
+                return f"{out}\n{mark}{code}\n"
+            return super().shell(cmd, *args, **kwargs)
+
+        def su(self, cmd, *args, **kwargs):
+            if isinstance(cmd, str) and cmd.endswith(suffix):
+                inner = cmd[:-len(suffix)]
+                if inner.startswith("ls -d /data/app/"):
+                    super().su("__probe_online__")
+                    return f"/data/app/x/pkg-1/lib/arm64\n{mark}0\n"
+                if inner.startswith("ls /data/app/"):
+                    super().su("__probe_online__")
+                    return f"libgenshin.so\n{mark}0\n"
+                if inner.startswith("if [ -e ") and "]; then echo " in inner:
+                    target = inner.split("if [ -e ", 1)[1].split(" ]; then", 1)[0].strip()
+                    out = super().su(f"ls -d {target} 2>/dev/null", *args, **kwargs)
+                    return f"{out}\n{mark}0\n"
+                out = super().su(inner, *args, **kwargs)
+                return f"{out}\n{mark}0\n"
+            return super().su(cmd, *args, **kwargs)
+
+    return _AnsweredFakeDev
+
+
 class CaptureRunUnitTests(unittest.TestCase):
     def test_exclusive_dirs_ownership_resume_and_tamper_detection(self):
         with tempfile.TemporaryDirectory() as td:
@@ -517,7 +556,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
         ]
         with mock.patch.object(sys, "argv", argv), \
              mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
-             mock.patch.object(gi_replay.ab, "Dev", FakeDev), \
+             mock.patch.object(gi_replay.ab, "Dev", _wrap_fake_dev(FakeDev)), \
              mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
              mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
              mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
@@ -1367,7 +1406,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             ]
             with mock.patch.object(sys, "argv", argv), \
                  mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
-                 mock.patch.object(gi_replay.ab, "Dev", FakeBurstDev), \
+                 mock.patch.object(gi_replay.ab, "Dev", _wrap_fake_dev(FakeBurstDev)), \
                  mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
                  mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
                  mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
@@ -1920,7 +1959,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             ]
             with mock.patch.object(sys, "argv", argv_b), \
                  mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
-                 mock.patch.object(gi_replay.ab, "Dev", FakeSessDev), \
+                 mock.patch.object(gi_replay.ab, "Dev", _wrap_fake_dev(FakeSessDev)), \
                  mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
                  mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
                  mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
@@ -1950,7 +1989,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             ]
             with mock.patch.object(sys, "argv", argv_b2), \
                  mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
-                 mock.patch.object(gi_replay.ab, "Dev", FakeSessDev), \
+                 mock.patch.object(gi_replay.ab, "Dev", _wrap_fake_dev(FakeSessDev)), \
                  mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
                  mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
                  mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
@@ -2089,7 +2128,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                     ]
                     with mock.patch.object(sys, "argv", argv_c), \
                          mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
-                         mock.patch.object(gi_replay.ab, "Dev", FakeTruncBurstDev), \
+                         mock.patch.object(gi_replay.ab, "Dev", _wrap_fake_dev(FakeTruncBurstDev)), \
                          mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
                          mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
                          mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
@@ -2223,7 +2262,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                     ]
                     with mock.patch.object(sys, "argv", argv), \
                          mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
-                         mock.patch.object(gi_replay.ab, "Dev", FakeBatchDev), \
+                         mock.patch.object(gi_replay.ab, "Dev", _wrap_fake_dev(FakeBatchDev)), \
                          mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
                          mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
                          mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
@@ -2644,7 +2683,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                 "--move", "none", "--scene", "缺摘要保源", "--out", str(job_a),
             ]), \
                  mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
-                 mock.patch.object(gi_replay.ab, "Dev", FakeIncDev), \
+                 mock.patch.object(gi_replay.ab, "Dev", _wrap_fake_dev(FakeIncDev)), \
                  mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
                  mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
                  mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
@@ -2757,7 +2796,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                 "--move", "none", "--scene", "清单篡改保源", "--out", str(job_b),
             ]), \
                  mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
-                 mock.patch.object(gi_replay.ab, "Dev", FakeTamperMetaDev), \
+                 mock.patch.object(gi_replay.ab, "Dev", _wrap_fake_dev(FakeTamperMetaDev)), \
                  mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
                  mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
                  mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
@@ -2934,7 +2973,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                 "--move", "none", "--scene", "ADB故障保源", "--out", str(job_a),
             ]), \
                  mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
-                 mock.patch.object(gi_replay.ab, "Dev", FakeAdbDropDev), \
+                 mock.patch.object(gi_replay.ab, "Dev", _wrap_fake_dev(FakeAdbDropDev)), \
                  mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
                  mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
                  mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
@@ -3037,7 +3076,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                 "--scene", "单帧缺元数据保源", "--out", str(job_b),
             ]), \
                  mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
-                 mock.patch.object(gi_replay.ab, "Dev", FakeSingleDev), \
+                 mock.patch.object(gi_replay.ab, "Dev", _wrap_fake_dev(FakeSingleDev)), \
                  mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
                  mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
                  mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
@@ -3127,7 +3166,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                 "--scene", "探针损坏保源", "--out", str(job_c),
             ]), \
                  mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
-                 mock.patch.object(gi_replay.ab, "Dev", FakeProbeDev), \
+                 mock.patch.object(gi_replay.ab, "Dev", _wrap_fake_dev(FakeProbeDev)), \
                  mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
                  mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
                  mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
@@ -3285,7 +3324,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                 "--scene", "触发超时保源", "--out", str(job_s),
             ]), \
                  mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
-                 mock.patch.object(gi_replay.ab, "Dev", FakeSessTimeoutDev), \
+                 mock.patch.object(gi_replay.ab, "Dev", _wrap_fake_dev(FakeSessTimeoutDev)), \
                  mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
                  mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
                  mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
@@ -3397,7 +3436,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                         "--move", "none", "--scene", f"迟到写盘_{late_write}", "--out", str(job_l),
                     ]), \
                          mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
-                         mock.patch.object(gi_replay.ab, "Dev", FakeLateDev), \
+                         mock.patch.object(gi_replay.ab, "Dev", _wrap_fake_dev(FakeLateDev)), \
                          mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
                          mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
                          mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
@@ -3603,7 +3642,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                 "--move", "none", "--scene", "停写失败保源", "--out", str(job_fs),
             ]), \
                  mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
-                 mock.patch.object(gi_replay.ab, "Dev", FakeForceStopFailDev), \
+                 mock.patch.object(gi_replay.ab, "Dev", _wrap_fake_dev(FakeForceStopFailDev)), \
                  mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
                  mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
                  mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
@@ -3796,7 +3835,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                 "--scene", "探针仅session保源", "--out", str(job_sp),
             ]), \
                  mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
-                 mock.patch.object(gi_replay.ab, "Dev", FakeSessionOnlyProbeDev), \
+                 mock.patch.object(gi_replay.ab, "Dev", _wrap_fake_dev(FakeSessionOnlyProbeDev)), \
                  mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
                  mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
                  mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
@@ -3933,7 +3972,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                 "--move", "none", "--resume", run_id, "--scene", "断线回滚恢复", "--out", str(job_dir),
             ]), \
                  mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
-                 mock.patch.object(gi_replay.ab, "Dev", FakeDisconnectResumeDev), \
+                 mock.patch.object(gi_replay.ab, "Dev", _wrap_fake_dev(FakeDisconnectResumeDev)), \
                  mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
                  mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
                  mock.patch.object(gi_replay.ab, "layer_absent", side_effect=subprocess.TimeoutExpired(["adb"], 30)), \
@@ -4095,7 +4134,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                 ]
                 with mock.patch.object(sys, "argv", argv), \
                      mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
-                     mock.patch.object(gi_replay.ab, "Dev", PersistentDev), \
+                     mock.patch.object(gi_replay.ab, "Dev", _wrap_fake_dev(PersistentDev)), \
                      mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
                      mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
                      mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
@@ -4608,7 +4647,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                 ]
                 with mock.patch.object(sys, "argv", argv), \
                      mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
-                     mock.patch.object(gi_replay.ab, "Dev", PersistentQcDev), \
+                     mock.patch.object(gi_replay.ab, "Dev", _wrap_fake_dev(PersistentQcDev)), \
                      mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
                      mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
                      mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
@@ -4951,7 +4990,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                 ]
                 with mock.patch.object(sys, "argv", argv), \
                      mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3", "PF_JOB_OUT": str(job_dir), "PF_JOB_ID": job_dir.name}, clear=False), \
-                     mock.patch.object(gi_replay.ab, "Dev", NestedDev), \
+                     mock.patch.object(gi_replay.ab, "Dev", _wrap_fake_dev(NestedDev)), \
                      mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
                      mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
                      mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
@@ -5215,15 +5254,27 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             self.assertEqual(outg_raws, 8)
 
             # Direct --job <job_dir>/out/take without HG_JOBS_DIR MUST fail with ambiguity instead of dropping 'out/'!
+            env_no_jobs = {k: v for k, v in os.environ.items() if k != "HG_JOBS_DIR"}
             res_outg_ambig = subprocess.run([
                 sys.executable, str(HERE / "release.py"), "manifest",
                 "--template", str(tpl), "--job", str(out_group_dir),
                 "--out", str(root / "pub_outg_ambig" / "dataset-manifest.json"),
-            ], capture_output=True, text=True, env={k: v for k, v in os.environ.items() if k != "HG_JOBS_DIR"})
+            ], capture_output=True, text=True, env=env_no_jobs)
             self.assertNotEqual(res_outg_ambig.returncode, 0)
             self.assertIn("ambiguous", res_outg_ambig.stderr)
 
-            # When HG_JOBS_DIR explicitly points at job_dir's parent (center _jobs/<id>/out layout), direct --job succeeds
+            # Direct --job <job_dir>/out (with or without --run) without HG_JOBS_DIR MUST also fail with ambiguity!
+            for extra_run in (["--run", outg_run_id], []):
+                res_out_root_ambig = subprocess.run([
+                    sys.executable, str(HERE / "release.py"), "manifest",
+                    "--template", str(tpl), "--job", str(job_dir / "out"), *extra_run,
+                    "--out", str(root / "pub_out_root_ambig" / "dataset-manifest.json"),
+                ], capture_output=True, text=True, env=env_no_jobs)
+                self.assertNotEqual(res_out_root_ambig.returncode, 0)
+                self.assertIn("ambiguous", res_out_root_ambig.stderr)
+
+            # When HG_JOBS_DIR explicitly points at job_dir's parent (center _jobs/<id>/out layout), both direct
+            # --job <id>/out/take and --job <id>/out --run <rid> succeed with paths relative to <id>/out.
             pub_center_out = root / "pub_center_out" / "dataset-manifest.json"
             res_center_out = subprocess.run([
                 sys.executable, str(HERE / "release.py"), "manifest",
@@ -5232,6 +5283,19 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             self.assertEqual(res_center_out.returncode, 0, res_center_out.stderr)
             center_out_doc = json.loads(pub_center_out.read_text(encoding="utf-8"))
             for fr in center_out_doc["frames"]:
+                for item in fr["tiers"]["32x16"].values():
+                    self.assertTrue(item["path"].startswith(f"job:{job_dir.name}:take/replay/"), item["path"])
+
+            pub_center_out_root = root / "pub_center_out_root" / "dataset-manifest.json"
+            res_center_out_root = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(job_dir / "out"), "--run", outg_run_id,
+                "--out", str(pub_center_out_root),
+            ], capture_output=True, text=True, env={**os.environ, "HG_JOBS_DIR": str(root)})
+            self.assertEqual(res_center_out_root.returncode, 0, res_center_out_root.stderr)
+            center_out_root_doc = json.loads(pub_center_out_root.read_text(encoding="utf-8"))
+            self.assertEqual(len(center_out_root_doc["frames"]), 2)
+            for fr in center_out_root_doc["frames"]:
                 for item in fr["tiers"]["32x16"].values():
                     self.assertTrue(item["path"].startswith(f"job:{job_dir.name}:take/replay/"), item["path"])
 
@@ -5402,7 +5466,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             ]
             with mock.patch.object(sys, "argv", argv), \
                  mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3", "PF_JOB_OUT": str(job_dir), "PF_JOB_ID": job_dir.name}, clear=False), \
-                 mock.patch.object(gi_replay.ab, "Dev", PairDev), \
+                 mock.patch.object(gi_replay.ab, "Dev", _wrap_fake_dev(PairDev)), \
                  mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
                  mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
                  mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
@@ -5468,6 +5532,394 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                  mock.patch.object(sys, "stderr", err_mismatch):
                 self.assertEqual(gi_replay.main(), 1)
             self.assertIn("capture settings differ", err_mismatch.getvalue())
+
+            # Finding 3: tampered previous_of=999 on primary frame 41 in capture_manifest.json MUST make
+            # both load_verified_run and standalone beauty_batch.py fail closed (never silently drop frame 41).
+            man_path = run_dir / capture_run.MANIFEST_FILE
+            orig_man_bytes = man_path.read_bytes()
+            rep_doc = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
+            try:
+                tampered = json.loads(orig_man_bytes.decode("utf-8"))
+                for fr in tampered["frames"]:
+                    if fr["frame"] == 41:
+                        fr["previous_of"] = 999
+                man_path.write_text(json.dumps(tampered, ensure_ascii=False, indent=2), encoding="utf-8")
+                with self.assertRaises(capture_run.CaptureRunError) as ctx_prev:
+                    capture_run.load_verified_run(run_dir, report=rep_doc)
+                self.assertIn("previous_of", str(ctx_prev.exception))
+
+                bad_qc_out = root / "bad_qc_tampered_prev"
+                res_bad_qc = subprocess.run([
+                    sys.executable, str(HERE / "beauty_batch.py"), str(run_dir / "replay"),
+                    "--out", str(bad_qc_out), "--expect-tiers", "1", "--mindiff", "0",
+                ], capture_output=True, text=True)
+                self.assertNotEqual(res_bad_qc.returncode, 0)
+                self.assertIn("previous_of", res_bad_qc.stderr)
+                self.assertFalse(bad_qc_out.exists())
+
+                # Also reject stripping previous_of from a _prev_replay.json entry
+                tampered2 = json.loads(orig_man_bytes.decode("utf-8"))
+                for fr in tampered2["frames"]:
+                    if fr["frame"] == 40:
+                        fr.pop("previous_of", None)
+                man_path.write_text(json.dumps(tampered2, ensure_ascii=False, indent=2), encoding="utf-8")
+                bad_qc_out2 = root / "bad_qc_missing_prev"
+                res_bad_qc2 = subprocess.run([
+                    sys.executable, str(HERE / "beauty_batch.py"), str(run_dir / "replay"),
+                    "--out", str(bad_qc_out2), "--expect-tiers", "1", "--mindiff", "0",
+                ], capture_output=True, text=True)
+                self.assertNotEqual(res_bad_qc2.returncode, 0)
+                self.assertIn("previous_of", res_bad_qc2.stderr)
+                self.assertFalse(bad_qc_out2.exists())
+            finally:
+                man_path.write_bytes(orig_man_bytes)
+
+            # Finding 2: wrong internal frame number (39 inside f0000000040.replay.json when main is 41)
+            # with matching device/local bytes & SHA-256 MUST fail capture and preserve the device segment!
+            job_bad_prev = root / "ee22dd33cc44"
+            job_bad_prev.mkdir()
+            dev_fs_bad = root / "dev_fs_bad_prev"
+            dev_fs_bad.mkdir()
+            seg_idx_bad = [0]
+            props_bad = {}
+
+            def _dev_path_bad(p):
+                return dev_fs_bad / str(p).lstrip("/")
+
+            class BadPrevFramePairDev:
+                def __init__(self, _s):
+                    pass
+                def prop(self, name):
+                    return props_bad.get(name, "")
+                def shell(self, cmd):
+                    if "dumpsys package" in cmd:
+                        return "versionName=5.0"
+                    if cmd == "wm size":
+                        return "Physical size: 1216x2688"
+                    if "getprop |" in cmd:
+                        return ""
+                    if cmd == "getprop":
+                        return "\n".join(f"[{k}]: [{v}]" for k, v in props_bad.items() if v)
+                    if "dumpsys power" in cmd:
+                        return "mWakefulness=Awake"
+                    if cmd.startswith("pidof "):
+                        return "7777" if props_bad.get("debug.knobs.framedump") == "1" else ""
+                    if "setprop " in cmd:
+                        for part in cmd.split(";"):
+                            toks = part.strip().split(None, 2)
+                            if len(toks) >= 2 and toks[0] == "setprop":
+                                k, v = toks[1], (toks[2].strip("'\"") if len(toks) >= 3 else "")
+                                props_bad[k] = v
+                                if k == "debug.knobs.framedump_go" and v:
+                                    f_prev, f_main = segments_spec[seg_idx_bad[0]]
+                                    seg_idx_bad[0] += 1
+                                    seg_d = _dev_path_bad(f"{props_bad['debug.knobs.framedump_dir']}/{v}")
+                                    seg_d.mkdir(parents=True, exist_ok=True)
+                                    for fnum in (f_prev, f_main):
+                                        raw_names = []
+                                        for ci, ch in enumerate(chans):
+                                            rn = f"f{fnum:010d}_replay_{ch}_32x16.raw"
+                                            if ch == "v_a0":
+                                                mv_word = (512 << 20) | (512 << 10)
+                                                raw_bytes = np.full((16, 32), mv_word, dtype=np.uint32).tobytes()
+                                            else:
+                                                raw_bytes = _make_gi_raw(32, 16, (fnum + ci) % 15 + 1)
+                                            (seg_d / rn).write_bytes(raw_bytes)
+                                            raw_names.append(rn)
+                                        # Inject wrong JSON frame number 39 inside f0000000040.replay.json
+                                        json_frame = 39 if fnum == 40 else fnum
+                                        (seg_d / f"f{fnum:010d}.replay.json").write_text(json.dumps({
+                                            "frame": json_frame, "fence_ok": True, "files": raw_names,
+                                            "passes": {"gbuf": True, "light": True, "tone": True, "mv": True},
+                                        }), encoding="utf-8")
+                                    (seg_d / "summary.json").write_text(json.dumps({
+                                        "label": v, "err": "", "first_frame": f_prev, "last_frame": f_main,
+                                    }), encoding="utf-8")
+                                    (seg_d / "index.csv").write_text(
+                                        f"frame,t_ns,dt_ns,gap_before\n{f_prev},1000,16,0\n{f_main},1016,16,0\n",
+                                        encoding="utf-8",
+                                    )
+                    return ""
+                def su(self, cmd, timeout=30):
+                    if capture_run._SEG_OK_TOKEN in cmd:
+                        return _fake_probe_seg(
+                            cmd,
+                            lambda d: [x.name for x in _dev_path_bad(d).iterdir()] if _dev_path_bad(d).is_dir() else None,
+                        )
+                    if "&& sha256sum " in cmd:
+                        return _fake_sha256sum(cmd, lambda d, n: (_dev_path_bad(d) / n).read_bytes())
+                    if "test ! -e " in cmd and "echo absent" in cmd:
+                        target = shlex.split(cmd.split("test ! -e ", 1)[1].split("&&", 1)[0])[0]
+                        return "" if _dev_path_bad(target).exists() else "absent"
+                    if cmd.startswith("rm -rf "):
+                        for t in shlex.split(cmd)[2:]:
+                            shutil.rmtree(_dev_path_bad(t), ignore_errors=True)
+                        return ""
+                    if cmd.startswith("ls -d "):
+                        t = shlex.split(cmd)[2]
+                        return t if _dev_path_bad(t).exists() else ""
+                    if cmd.startswith("ls "):
+                        t = shlex.split(cmd)[1]
+                        p = _dev_path_bad(t)
+                        return "\n".join(sorted(x.name for x in p.iterdir())) if p.is_dir() else ""
+                    return ""
+
+            class FakeProcBadPrev:
+                def poll(self):
+                    return None
+                def wait(self, timeout=None):
+                    props_bad.clear()
+                    return 0
+
+            def fake_device_sums_bad(_serial, seg, frame):
+                seg_d = _dev_path_bad(seg)
+                out = {}
+                for p in sorted(seg_d.iterdir()):
+                    if p.name.startswith(f"f{frame}_replay_") or p.name == f"f{frame}.replay.json":
+                        out[p.name] = hashlib.sha256(p.read_bytes()).hexdigest()
+                return out
+
+            def fake_pull_tar_bad(_serial, seg, members, directory, timeout):
+                seg_d = _dev_path_bad(seg)
+                for tok in members.split():
+                    for p in seg_d.glob(tok):
+                        (Path(directory) / p.name).write_bytes(p.read_bytes())
+
+            argv_bad = [
+                "gi_replay.py", "TESTSER", "--so", str(fake_so), "--beauty",
+                "--heights", "16", "--batch", "2", "--segment-frames", "2", "--segment-pairs",
+                "--batch-gap", "0", "--settle", "0", "--move", "none",
+                "--scene", "前帧号不符", "--out", str(job_bad_prev),
+            ]
+            with mock.patch.object(sys, "argv", argv_bad), \
+                 mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3", "PF_JOB_OUT": str(job_bad_prev), "PF_JOB_ID": job_bad_prev.name}, clear=False), \
+                 mock.patch.object(gi_replay.ab, "Dev", _wrap_fake_dev(BadPrevFramePairDev)), \
+                 mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                 mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
+                 mock.patch.object(gi_replay.ab, "batt_temp_c", return_value=30.0), \
+                 mock.patch.object(gi_replay.subprocess, "Popen", return_value=FakeProcBadPrev()), \
+                 mock.patch.object(gi_replay.gi_enter, "enter_world", return_value=(True, 1.0, 0)), \
+                 mock.patch.object(gi_replay.gi_enter, "save_png", return_value=None), \
+                 mock.patch.object(gi_replay.gi_enter, "focus", return_value="com.miHoYo.Yuanshen"), \
+                 mock.patch.object(gi_replay, "lenient_in_world", return_value=(True, 4, 80.0)), \
+                 mock.patch.object(gi_replay, "navigate_between", return_value=None), \
+                 mock.patch.object(gi_replay, "device_sums", side_effect=fake_device_sums_bad), \
+                 mock.patch.object(gi_replay, "pull_tar", side_effect=fake_pull_tar_bad), \
+                 mock.patch.object(gi_replay.time, "sleep", return_value=None):
+                rc_bad = gi_replay.main()
+            self.assertEqual(rc_bad, 1)
+            bad_run_dir = next(job_bad_prev.iterdir())
+            bad_man = json.loads((bad_run_dir / capture_run.MANIFEST_FILE).read_text(encoding="utf-8"))
+            self.assertEqual(bad_man["status"], "failed")
+            self.assertNotIn(40, [f["frame"] for f in bad_man["frames"]])
+            bad_rep = json.loads((bad_run_dir / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual([s["segment"] for s in bad_rep["preserved_device_segments"]], ["b0"])
+            self.assertIn("39", bad_rep["preserved_device_segments"][0]["reason"])
+            self.assertIn("40", bad_rep["preserved_device_segments"][0]["reason"])
+            self.assertIn("adb -s <SERIAL> exec-out", bad_rep["repull_command"])
+            # Device segment b0 and its originals MUST still exist on device (NOT deleted)!
+            b0_dev_dir = _dev_path_bad(bad_rep["preserved_device_segments"][0]["device_dir"])
+            self.assertTrue((b0_dev_dir / "f0000000040.replay.json").is_file())
+            self.assertTrue((b0_dev_dir / "f0000000040_replay_t_a0_32x16.raw").is_file())
+
+    def test_gi_main_restore_getprop_failure_returns_2_and_preserves_device(self):
+        """Real gi_replay.ab.Dev + Answered teardown: getprop exit 1 / empty stdout MUST fail restore (rc=2)."""
+        import re as _re
+        import shutil
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_so = root / "libVkLayer_refknobs.so"
+            fake_so.write_bytes(b"\x7fELF" + b"\x00" * 64)
+            chans = ("t_a0", "l_a0", "g_a3", "g_a1", "v_a0")
+
+            def _run_real_dev(job_hex, *, fail_teardown_getprop):
+                job_dir = root / job_hex
+                job_dir.mkdir()
+                dev_fs = root / f"dev_fs_{job_hex}"
+                dev_fs.mkdir()
+                props = {}
+                segments_spec = [(40, 41), (50, 51)]
+                seg_idx = [0]
+                in_teardown = [False]
+                rm_cmds = []
+
+                def _dp(p):
+                    return dev_fs / str(p).lstrip("/")
+
+                def _exec_remote(remote, is_su):
+                    code = 0
+                    out = ""
+                    if is_su:
+                        if capture_run._SEG_OK_TOKEN in remote:
+                            out = _fake_probe_seg(
+                                remote,
+                                lambda d: [x.name for x in _dp(d).iterdir()] if _dp(d).is_dir() else None,
+                            )
+                        elif "&& sha256sum " in remote:
+                            out = _fake_sha256sum(remote, lambda d, n: (_dp(d) / n).read_bytes())
+                        elif "test ! -e " in remote and "echo absent" in remote:
+                            target = shlex.split(remote.split("test ! -e ", 1)[1].split("&&", 1)[0])[0]
+                            out = "" if _dp(target).exists() else "absent"
+                        elif remote.startswith("rm -rf "):
+                            rm_cmds.append(remote)
+                            for t in shlex.split(remote)[2:]:
+                                shutil.rmtree(_dp(t), ignore_errors=True)
+                        elif remote.startswith("ls -d /data/app"):
+                            out = "/data/app/x/pkg-1/lib/arm64"
+                        elif remote.startswith("ls /data/app"):
+                            out = "libgenshin.so"
+                        elif remote.startswith("if [ -e ") and "]; then echo " in remote:
+                            t = shlex.split(remote.split("if [ -e ", 1)[1].split(" ]; then", 1)[0])[0]
+                            out = t if _dp(t).exists() else ""
+                        elif remote.startswith("ls -d "):
+                            t = shlex.split(remote)[2]
+                            out = t if _dp(t).exists() else ""
+                        elif remote.startswith("ls "):
+                            t = shlex.split(remote)[1]
+                            p = _dp(t)
+                            out = "\n".join(sorted(x.name for x in p.iterdir())) if p.is_dir() else ""
+                    else:
+                        if "dumpsys package" in remote:
+                            out = "versionName=5.0"
+                        elif remote == "wm size":
+                            out = "Physical size: 1216x2688"
+                        elif "getprop |" in remote:
+                            out = ""
+                        elif remote.startswith("getprop "):
+                            out = props.get(remote.split(None, 1)[1].strip(), "")
+                        elif remote == "getprop":
+                            if fail_teardown_getprop and in_teardown[0]:
+                                return None  # Simulate adb rc=1, empty stdout (no completion marker)
+                            out = "\n".join(f"[{k}]: [{v}]" for k, v in props.items() if v)
+                        elif "dumpsys power" in remote:
+                            out = "mWakefulness=Awake"
+                        elif remote.startswith("pidof "):
+                            if props.get("debug.knobs.framedump") == "1":
+                                out = "7777"
+                            else:
+                                out, code = "", 1
+                        elif "setprop " in remote:
+                            for part in remote.split(";"):
+                                toks = part.strip().split(None, 2)
+                                if len(toks) >= 2 and toks[0] == "setprop":
+                                    k, v = toks[1], (toks[2].strip("'\"") if len(toks) >= 3 else "")
+                                    props[k] = v
+                                    if k == "debug.knobs.framedump_go" and v:
+                                        f_prev, f_main = segments_spec[seg_idx[0]]
+                                        seg_idx[0] += 1
+                                        seg_d = _dp(f"{props['debug.knobs.framedump_dir']}/{v}")
+                                        seg_d.mkdir(parents=True, exist_ok=True)
+                                        for fnum in (f_prev, f_main):
+                                            raw_names = []
+                                            for ci, ch in enumerate(chans):
+                                                rn = f"f{fnum:010d}_replay_{ch}_32x16.raw"
+                                                if ch == "v_a0":
+                                                    mv_word = (512 << 20) | (512 << 10)
+                                                    raw_bytes = np.full((16, 32), mv_word, dtype=np.uint32).tobytes()
+                                                else:
+                                                    raw_bytes = _make_gi_raw(32, 16, (fnum + ci) % 15 + 1)
+                                                (seg_d / rn).write_bytes(raw_bytes)
+                                                raw_names.append(rn)
+                                            (seg_d / f"f{fnum:010d}.replay.json").write_text(json.dumps({
+                                                "frame": fnum, "fence_ok": True, "files": raw_names,
+                                                "passes": {"gbuf": True, "light": True, "tone": True, "mv": True},
+                                            }), encoding="utf-8")
+                                        (seg_d / "summary.json").write_text(json.dumps({
+                                            "label": v, "err": "", "first_frame": f_prev, "last_frame": f_main,
+                                        }), encoding="utf-8")
+                                        (seg_d / "index.csv").write_text(
+                                            f"frame,t_ns,dt_ns,gap_before\n{f_prev},1000,16,0\n{f_main},1016,16,0\n",
+                                            encoding="utf-8",
+                                        )
+                    return out, code
+
+                def fake_adb_run(cmd, **_kw):
+                    # gfrc_ab.Dev.shell: "adb -s TESTSER shell <shlex.quote(remote)>"
+                    # gfrc_ab.Dev.su:    "adb -s TESTSER shell su -c <shlex.quote(shlex.quote(remote))>"
+                    toks = shlex.split(cmd) if isinstance(cmd, str) else list(cmd)
+                    if len(toks) >= 7 and toks[3:6] == ["shell", "su", "-c"]:
+                        is_su, full_remote = True, shlex.split(toks[6])[0]
+                    else:
+                        is_su, full_remote = False, toks[4]
+                    mark_m = _re.search(r"; echo (__hgamey_done__)\$\?$", full_remote)
+                    inner = full_remote[:mark_m.start()] if mark_m else full_remote
+                    res = _exec_remote(inner, is_su)
+                    if res is None:
+                        return subprocess.CompletedProcess(cmd, 1, "", "")
+                    out, code = res
+                    if mark_m:
+                        stdout = (out + "\n" if out else "") + f"{mark_m.group(1)}{code}\n"
+                        return subprocess.CompletedProcess(cmd, 0, stdout, "")
+                    return subprocess.CompletedProcess(cmd, code, out + ("\n" if out else ""), "")
+
+                class FakeProcReal:
+                    def poll(self):
+                        return None
+                    def wait(self, timeout=None):
+                        props.clear()
+                        in_teardown[0] = True
+                        return 0
+
+                def fake_device_sums_r(_serial, seg, frame):
+                    seg_d = _dp(seg)
+                    out = {}
+                    for p in sorted(seg_d.iterdir()):
+                        if p.name.startswith(f"f{frame}_replay_") or p.name == f"f{frame}.replay.json":
+                            out[p.name] = hashlib.sha256(p.read_bytes()).hexdigest()
+                    return out
+
+                def fake_pull_tar_r(_serial, seg, members, directory, timeout):
+                    seg_d = _dp(seg)
+                    for tok in members.split():
+                        for p in seg_d.glob(tok):
+                            (Path(directory) / p.name).write_bytes(p.read_bytes())
+
+                argv = [
+                    "gi_replay.py", "TESTSER", "--so", str(fake_so), "--beauty",
+                    "--heights", "16", "--batch", "2", "--segment-frames", "2", "--segment-pairs",
+                    "--batch-gap", "0", "--settle", "0", "--move", "none",
+                    "--scene", "真实Dev恢复校验", "--out", str(job_dir),
+                ]
+                with mock.patch.object(sys, "argv", argv), \
+                     mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3", "PF_JOB_OUT": str(job_dir), "PF_JOB_ID": job_hex}, clear=False), \
+                     mock.patch.object(sys.modules[gi_replay.ab.Dev.__module__].subprocess, "run", side_effect=fake_adb_run), \
+                     mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                     mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
+                     mock.patch.object(gi_replay.ab, "batt_temp_c", return_value=30.0), \
+                     mock.patch.object(gi_replay.subprocess, "Popen", return_value=FakeProcReal()), \
+                     mock.patch.object(gi_replay.gi_enter, "enter_world", return_value=(True, 1.0, 0)), \
+                     mock.patch.object(gi_replay.gi_enter, "save_png", return_value=None), \
+                     mock.patch.object(gi_replay.gi_enter, "focus", return_value="com.miHoYo.Yuanshen"), \
+                     mock.patch.object(gi_replay, "lenient_in_world", return_value=(True, 4, 80.0)), \
+                     mock.patch.object(gi_replay, "navigate_between", return_value=None), \
+                     mock.patch.object(gi_replay, "device_sums", side_effect=fake_device_sums_r), \
+                     mock.patch.object(gi_replay, "pull_tar", side_effect=fake_pull_tar_r), \
+                     mock.patch.object(gi_replay.time, "sleep", return_value=None):
+                    rc = gi_replay.main()
+                run_dir = next(job_dir.iterdir())
+                rep = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
+                man = json.loads((run_dir / capture_run.MANIFEST_FILE).read_text(encoding="utf-8"))
+                return rc, rep, man, _dp, rm_cmds
+
+            # Failure case: teardown getprop exits 1 with empty stdout -> MUST exit 2, restore.ok=False, manifest failed, base preserved
+            rc_fail, rep_fail, man_fail, dp_fail, rm_fail = _run_real_dev("aa11bb22cc33", fail_teardown_getprop=True)
+            self.assertEqual(rc_fail, 2)
+            self.assertFalse(rep_fail["restore"]["ok"])
+            self.assertIn("getprop", rep_fail["restore"]["error"])
+            self.assertTrue(any("getprop" in e for e in rep_fail.get("cleanup_errors", [])))
+            self.assertEqual(man_fail["status"], "failed")
+            self.assertIn("preserved_device_dir", rep_fail)
+            self.assertIn("repull_command", rep_fail)
+            self.assertTrue(dp_fail(rep_fail["device_base"]).is_dir())
+            self.assertFalse(any(cmd.strip().endswith(rep_fail["device_base"]) for cmd in rm_fail))
+
+            # Healthy control case via real Dev + Answered -> MUST exit 0, restore.ok=True, manifest completed, base removed
+            rc_ok, rep_ok, man_ok, dp_ok, _rm_ok = _run_real_dev("bb22cc33dd44", fail_teardown_getprop=False)
+            self.assertEqual(rc_ok, 0)
+            self.assertTrue(rep_ok["restore"]["ok"])
+            self.assertNotIn("error", rep_ok["restore"])
+            self.assertEqual(man_ok["status"], "completed")
+            self.assertFalse(dp_ok(rep_ok["device_base"]).exists())
 
 
 if __name__ == "__main__":

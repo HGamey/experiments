@@ -1484,6 +1484,16 @@ def load_verified_run(run_dir, report=None):
         for rrel in raw_rels:
             if rrel not in verified_files:
                 raise CaptureRunError(f"{manifest_path}: frame {fnum} raw file {rrel!r} not in manifest files")
+        prev_of = entry.get("previous_of")
+        if prev_of is not None and (isinstance(prev_of, bool) or not isinstance(prev_of, int)):
+            raise CaptureRunError(f"{manifest_path}: frame {fnum} invalid previous_of {prev_of!r}")
+        is_prev_name = Path(replay_rel).name.endswith("_prev_replay.json")
+        if is_prev_name and prev_of is None:
+            raise CaptureRunError(f"{manifest_path}: previous replay file {replay_rel!r} is missing previous_of")
+        if prev_of is not None and not is_prev_name:
+            raise CaptureRunError(
+                f"{manifest_path}: frame {fnum} declares previous_of={prev_of} on non-previous replay file {replay_rel!r}"
+            )
         verified_frames.append({
             "frame": fnum,
             "segment": entry.get("segment"),
@@ -1496,9 +1506,38 @@ def load_verified_run(run_dir, report=None):
             },
             "diagnostic": diagnostic,
             "warmup_of": entry.get("warmup_of"),
-            "previous_of": entry.get("previous_of"),
+            "previous_of": prev_of,
             "segment_first": bool(entry.get("segment_first")),
         })
+
+    by_frame = {vf["frame"]: vf for vf in verified_frames}
+    seen_prev_targets = set()
+    for vf in verified_frames:
+        prev_of = vf["previous_of"]
+        if prev_of is None:
+            continue
+        fnum = vf["frame"]
+        if prev_of != fnum + 1:
+            raise CaptureRunError(
+                f"{manifest_path}: frame {fnum} previous_of={prev_of} is not adjacent (expected {fnum + 1})"
+            )
+        target = by_frame.get(prev_of)
+        if target is None:
+            raise CaptureRunError(
+                f"{manifest_path}: frame {fnum} references missing previous_of target frame {prev_of}"
+            )
+        if target["previous_of"] is not None or target["diagnostic"] or target["warmup_of"] is not None:
+            raise CaptureRunError(
+                f"{manifest_path}: frame {fnum} previous_of target frame {prev_of} is not a primary capture frame"
+            )
+        if not vf["segment"] or target["segment"] != vf["segment"]:
+            raise CaptureRunError(
+                f"{manifest_path}: frame {fnum} (segment={vf['segment']!r}) previous_of={prev_of} "
+                f"is in different segment {target['segment']!r}"
+            )
+        if prev_of in seen_prev_targets:
+            raise CaptureRunError(f"{manifest_path}: multiple frames declare previous_of={prev_of}")
+        seen_prev_targets.add(prev_of)
 
     clock_rel = manifest.get("clock")
     clock_path = None
@@ -1527,6 +1566,31 @@ def load_verified_run(run_dir, report=None):
         }
         if report.get("run_files") != expected_rf:
             raise CaptureRunError(f"{base}/report.json: missing or mismatched run_files vs {MANIFEST_FILE}")
+        manifest_prev_of = {
+            vf["frame"]: (vf["previous_of"], vf["segment"], bool(vf["segment_first"]))
+            for vf in verified_frames
+            if vf["previous_of"] is not None
+        }
+        batch_doc = report.get("batch") if isinstance(report.get("batch"), dict) else None
+        if batch_doc is not None and batch_doc.get("segment_pairs"):
+            expected_prev_of = {}
+            for fr in batch_doc.get("frames") or ():
+                if not isinstance(fr, dict) or fr.get("broken") or fr.get("previous") is None or fr.get("frame") is None:
+                    continue
+                try:
+                    prev_num = int(fr["previous"])
+                    main_num = int(fr["frame"])
+                except (TypeError, ValueError) as exc:
+                    raise CaptureRunError(f"{base}/report.json: invalid pair frame numbers in {fr!r}") from exc
+                expected_prev_of[prev_num] = (main_num, fr.get("label"), bool(fr.get("previous_is_segment_first")))
+            if manifest_prev_of != expected_prev_of:
+                raise CaptureRunError(
+                    f"{manifest_path}: previous_of pairs {manifest_prev_of} differ from report.json {expected_prev_of}"
+                )
+        elif manifest_prev_of:
+            raise CaptureRunError(
+                f"{manifest_path}: declares previous_of pairs {manifest_prev_of} but report.json has no segment_pairs"
+            )
         if isinstance(owner_meta, dict):
             if "scene" in owner_meta:
                 rep_scene = report.get("scene") if "scene" in report else (report.get("batch") or {}).get("scene")
