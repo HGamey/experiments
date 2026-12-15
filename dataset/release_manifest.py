@@ -23,9 +23,9 @@ CHANNEL_ENCODINGS = {
     "normal": "G-buffer g_a0 (R8G8B8A8_UNORM): RGB=world unit normal (N*0.5+0.5, decode N=RGB/255*2-1), A=smoothness (0..255)",
     "material": "G-buffer g_a2 (R8G8B8A8_SRGB): RGB=specular F0 (terrain const 56~0.04 linear) / foliage tint / character lit toon color, A=discrete shading model ID (0=PBR terrain, 2=foliage, 4=character toon, 5=character outline)",
     "albedo": "G-buffer g_a1 (R8G8B8A8_SRGB): RGB=BaseColor/Albedo (sRGB), A=entity/material group tag (0=terrain, 1=foliage, 57..60=character)",
-    "ui_layer": "UI only (R8G8B8A8_UNORM, top_first): B = the UI over transparent black, W = over opaque white; "
-                "RGB=B (UI colour premultiplied by alpha), A=255-(W-B) summed over RGB, divided by 3 rounded down, clamped to 255; "
-                "composite over tonemapped S: out = RGB + round(S*(255-A)/255)",
+    "ui_layer": "UI only (R8G8B8A8_UNORM, top_first): RGB = UI colour premultiplied by alpha (the UI over transparent black), "
+                "A = UI opacity (measured against a redraw over opaque white); composite over tonemapped S: "
+                "out = RGB + round(S*(255-A)/255)",
 }
 
 
@@ -189,21 +189,30 @@ UI_LAYER_NOTE = "ui_layer（只有界面的一层）："   # 工具生成的那�
 
 
 def ui_layer_note(frames):
-    """有界面层的版本: 这一版的帧贴回实测 (ui_matte.summarize) 和写进 limitations 的一条 (编码、贴回公式、实测、为什么不能逐字节)。"""
+    """有界面层的版本: 这一版的帧贴回实测 (ui_matte.summarize) 和写进 limitations 的一条 (编码、贴回公式、实测)。舍入只解释
+    半透明处差在 ui_matte.TRANSLUCENT_MAX 以内的; 不透明处不一样、半透明处差得更多的单独写出来, 说这些像素上贴回不可信,
+    不归到舍入 (12-15 波 10: 差到 79 的是发光界面在白底上被夹, 写成舍入误导了需求方)。"""
     compared = [f for f in frames if (f.get("qc") or {}).get("ui_layer")]
     rows = [r for f in compared for r in f["qc"]["ui_layer"].values()]
     if not rows:
         return None
     m = ui_matte.summarize(rows)
     pct = lambda x: "无" if x is None else f"{x * 100:.3f}%".replace(".000%", "%")
-    text = (f"{UI_LAYER_NOTE}RGBA8，从上往下。RGB = 界面叠在透明黑底上的结果（预乘过 α 的界面颜色），"
-            f"A = 255 −（叠在不透明白底上的结果 − 叠在黑底上的结果），三通道之和除以 3 向下取整，夹到 255；"
-            f"贴回：out = RGB + round(tonemapped ×（255 − A）/ 255)。本版有界面层的 {len(compared)} 帧（{m['tiers']} 档）贴回和 ui 比："
+    within = m[f"translucent_within_{ui_matte.TRANSLUCENT_MAX}"]
+    text = (f"{UI_LAYER_NOTE}RGBA8，从上往下。RGB = 预乘过 α 的界面颜色（界面叠在透明黑底上的结果），A = 界面的不透明度"
+            f"（和叠在不透明白底上的那次重画对比测得）；贴回：out = RGB + round(tonemapped ×（255 − A）/ 255)。"
+            f"本版有界面层的 {len(compared)} 帧（{m['tiers']} 档）贴回和 ui 比："
             f"A = 255 的像素逐字节一样 {pct(m['opaque_exact'])}，半透明像素（占界面 {pct(m['translucent_share_of_ui'])}）"
-            f"差 ≤{ui_matte.TRANSLUCENT_MAX} 的 {pct(m[f'translucent_within_{ui_matte.TRANSLUCENT_MAX}'])}、最大差 {m['translucent_max_diff']}；"
-            f"全画面逐字节一样 {pct(m['exact'])}、差 ≤1 的 {pct(m['within_1'])}、最大差 {m['max_diff']}（8 位）。"
-            f"{ui_matte.WHY_NOT_EXACT}。")
-    return {"frames": len(compared), "measured": m, "limitation": text}
+            f"差 ≤{ui_matte.TRANSLUCENT_MAX} 的 {pct(within)}、最大差 {m['translucent_max_diff']}；"
+            f"全画面逐字节一样 {pct(m['exact'])}、差 ≤1 的 {pct(m['within_1'])}、最大差 {m['max_diff']}（8 位）。")
+    untrusted = []
+    if m["opaque_exact"] is not None and m["opaque_exact"] < 1:
+        untrusted.append(f"A = 255 的像素有 {pct(1 - m['opaque_exact'])} 和 ui 不一样")
+    if within is not None and within < 1:
+        untrusted.append(f"另有 {pct(1 - within)} 的半透明像素差 >{ui_matte.TRANSLUCENT_MAX}（最大 {m['translucent_max_diff']}）")
+    if untrusted:
+        text += "；".join(untrusted) + "，在这些像素上 ui_layer 贴回不可信。半透明处差在 3 以内的是舍入："
+    return {"frames": len(compared), "measured": m, "limitation": f"{text}{ui_matte.WHY_NOT_EXACT}。"}
 
 
 def with_ui_layer_note(limitations, note):

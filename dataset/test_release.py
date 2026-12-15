@@ -574,7 +574,7 @@ class ReleaseTests(unittest.TestCase):
         tier = frames[0]["tiers"]["32x16"]
         self.assertEqual(list(tier), ["tonemapped", "ui", "ui_layer"])
         self.assertEqual((tier["ui_layer"]["format"], tier["ui_layer"]["row_order"]), ("R8G8B8A8_UNORM(37)", "top_first"))
-        self.assertIn("RGB=B", tier["ui_layer"]["encoding"])
+        self.assertIn("premultiplied", tier["ui_layer"]["encoding"])
         row = frames[0]["qc"]["ui_layer"]["32x16"]
         self.assertEqual((row["opaque"], row["opaque_exact"]), (32, 32))
         self.assertEqual((row["translucent"], row["translucent_within"]), (64, 64))
@@ -582,7 +582,18 @@ class ReleaseTests(unittest.TestCase):
         note = ui_layer_note(frames)
         self.assertEqual(note["measured"]["opaque_exact"], 1.0)
         self.assertIn("A = 255 的像素逐字节一样 100%", note["limitation"])
-        self.assertIn("向下取整", note["limitation"])
+        self.assertIn("界面的不透明度", note["limitation"])
+        self.assertNotIn("不可信", note["limitation"])
+        # pixels off by more than 3 (12-15 wave 10: glow clipped on the white redraw, up to 79) are written out as not to
+        # be trusted, not put down to rounding; opaque pixels that differ likewise
+        bad = {**row, "translucent_within": row["translucent"] - 2, "translucent_max_diff": 79, "max_diff": 79}
+        worse = {**bad, "opaque_exact": row["opaque"] - 1}
+        for rows, says in (([row, bad], ["另有 1.562% 的半透明像素差 >3（最大 79）"]),
+                           ([worse], ["A = 255 的像素有 3.125% 和 ui 不一样", "另有 3.125% 的半透明像素差 >3（最大 79）"])):
+            text = ui_layer_note([{"qc": {"ui_layer": {f"t{i}": r for i, r in enumerate(rows)}}}])["limitation"]
+            for said in says:
+                self.assertIn(said, text)
+            self.assertIn("在这些像素上 ui_layer 贴回不可信。半透明处差在 3 以内的是舍入", text)
         # the preview puts the layer over a checkerboard: the opaque box keeps its colour, the rest shows the board
         shown = np.asarray(pictures(frames[0], {root.name: root})["32x16"]["ui_layer"])
         self.assertEqual(shown[0, 0].tolist(), hud(black, draws)[0, 0].tolist())

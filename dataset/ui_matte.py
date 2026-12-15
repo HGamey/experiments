@@ -28,7 +28,7 @@ from capture_checks import committed_frames  # noqa: E402
 RAW = re.compile(r"f(\d{10})_replay_([tuh])_a0_(\d+)x(\d+)\.raw\Z")
 TRANSLUCENT_MAX = 3   # 验收: 不透明处逐字节一样, 半透明处差不超过 3 (8 位)
 WHY_NOT_EXACT = ("游戏每画一个半透明 draw 都把结果舍入成 8 位再画下一个，单独一层只有一个 8 位的预乘颜色和 α，"
-                 "少了中间每一步的舍入，所以半透明处贴回会差几个色阶；不透明处不用底，逐字节一样")
+                 "少了中间每一步的舍入，所以半透明处贴回会差几个色阶")   # 只解释差在 TRANSLUCENT_MAX 以内的
 
 
 def matte(black, white):
