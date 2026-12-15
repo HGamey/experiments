@@ -211,11 +211,11 @@ class SegmentFrameTests(unittest.TestCase):
             else:
                 self.assertEqual((entry["path"], "if" in down), (None, True), (down, mv))
                 self.assertTrue(entry["reason"])
-        # each batch run writes into its own directory, which the other captures (they clear i3dump) never touch
-        a = types.SimpleNamespace(pkg="pkg", batch=4)
+        # each batch or burst run writes into its own directory, which the other captures (they clear i3dump) never touch
         with patch.dict("os.environ", {"PF_JOB_ID": "abc"}):
-            self.assertTrue(dump_base(a).startswith("/data/data/pkg/files/i3dump-abc-"))
-        self.assertEqual(dump_base(types.SimpleNamespace(pkg="pkg", batch=1)), "/data/data/pkg/files/i3dump")
+            for a in (types.SimpleNamespace(pkg="pkg", batch=4, burst=0), types.SimpleNamespace(pkg="pkg", batch=1, burst=240)):
+                self.assertTrue(dump_base(a).startswith("/data/data/pkg/files/i3dump-abc-"))
+        self.assertEqual(dump_base(types.SimpleNamespace(pkg="pkg", batch=1, burst=0)), "/data/data/pkg/files/i3dump")
 
     def test_a_phone_that_stays_down_still_gets_a_full_report_naming_where_the_frames_are(self):
         import json as jsonlib
@@ -417,6 +417,67 @@ class SegmentFrameTests(unittest.TestCase):
         single = {**frame(41, "replay.json"), "summary.json": b'{"last_frame":41}\n', "index.csv": meta["index.csv"]}
         record, bat, removed, kept, aside = run(single, "0000000041", "replay.json", False, ["0000000041"])
         self.assertEqual((record.get("broken"), removed, len(record["files"])), (None, ["rm -rf /data/seg/b0"], 5))
+
+    def test_a_burst_is_deleted_on_the_phone_only_after_every_file_matches(self):
+        import hashlib
+        import types
+        from gi_replay import burst_pull, finish_device
+
+        phone = {f"f{500 + n:010d}_replay_t_a0_32x16.raw": bytes([n]) * 2048 for n in range(3)}
+        phone.update({"summary.json": b'{"first_frame":500,"last_frame":502}\n', "index.csv": b"seq,frame\n0,500\n"})
+        sums = {n: hashlib.sha256(d).hexdigest() for n, d in phone.items()}
+
+        def run(pull=None, device=None):
+            """pull: what the transfer brings back (None = it breaks off); device: the phone's sha256 listing, or an
+            exception when find/sha256sum does not finish."""
+            removed = []
+            dev = types.SimpleNamespace(su=lambda cmd: removed.append(cmd) or "")
+
+            def tar(serial, seg, members, directory, timeout):
+                if pull is None:
+                    raise RuntimeError("设备归档失败")
+                for name, data in pull.items():
+                    Path(directory, name).write_bytes(data)
+
+            def listing(serial, seg, timeout=600):
+                if isinstance(device, Exception):
+                    raise device
+                return device if device is not None else sums
+            with tempfile.TemporaryDirectory() as out:
+                bur = {"seg": "/data/seg/burst", "summary": {"replay_bytes_written": 6144}}
+                with patch("gi_replay.pull_tar", side_effect=tar), patch("gi_replay.segment_sums", side_effect=listing):
+                    try:
+                        burst_pull(types.SimpleNamespace(serial="SERIAL"), dev, out, bur, lambda _m: None)
+                        error = None
+                    except Exception as exc:
+                        error = exc
+            return bur, removed, error
+
+        bur, removed, error = run(pull=phone)   # everything matches: deleted, and burst_finish will run (pull_s)
+        self.assertEqual((error, removed, bur["pull_verified_files"], "pull_s" in bur), (None, ["rm -rf /data/seg/burst"], 5, True))
+        short = {n: d for n, d in phone.items() if not n.startswith("f0000000502")}
+        bent = {**phone, "f0000000501_replay_t_a0_32x16.raw": bytes(2048)}
+        for pull, device in ((None, None),                                     # the transfer breaks off
+                             (short, None),                                    # a file did not come back
+                             (bent, None),                                     # a file came back different
+                             (phone, RuntimeError("手机上列文件或 sha256sum 退出码 1")),   # the phone's listing failed part way
+                             (phone, {n: s for n, s in sums.items() if "502" not in n})):  # the phone listed fewer files
+            bur, removed, error = run(pull, device)
+            self.assertIsNotNone(error)
+            self.assertEqual((removed, "pull_s" in bur), ([], False))
+        # a burst that could not be pulled stays on the phone: the run's directory is moved aside, never rm -rf
+        commands = []
+
+        def su(cmd):
+            commands.append(cmd)
+            return "moved\n" if " mv " in cmd else "burst\n" if cmd.startswith("ls ") else ""
+        a = types.SimpleNamespace(pkg="pkg", serial="SERIAL", segment_pairs=False, fan=False)
+        rec = {"before": {}, "burst": {"seg": "/data/data/pkg/files/i3dump-abc-1/burst", "summary": {}}, "steps": []}
+        with tempfile.TemporaryDirectory() as out, patch("gi_replay.pull_tar", side_effect=RuntimeError("设备归档失败")):
+            finish_device(a, types.SimpleNamespace(su=su, shell=su), out, "/data/data/pkg/files/i3dump-abc-1", rec, lambda _m: None, "/sys/fan")
+        self.assertIn("设备归档失败", rec["burst"]["pull_error"])
+        self.assertFalse([c for c in commands if c.startswith("rm -rf")])
+        self.assertEqual(rec["burst"]["kept_on_device"]["state"], "已核实")
 
     def test_segment_previous_is_the_frame_right_before_or_none(self):
         from gi_replay import segment_previous

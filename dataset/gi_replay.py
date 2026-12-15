@@ -433,6 +433,24 @@ def device_sums(serial, seg, frame, manifest=None):
     return {name.strip(): sha for sha, name in (line.split(None, 1) for line in done.stdout.splitlines() if line.strip())}
 
 
+def segment_sums(serial, seg, timeout=600):
+    """手机上这一段目录里的所有文件 (含子目录): {相对路径: sha256}。find/sha256sum 没全部成功 (退出码不是 0) 时抛 RuntimeError,
+    只列出一部分的结果不会被拿去核对。"""
+    cmd = f"cd {shlex.quote(seg)} && find . -type f -exec sha256sum {{}} +"
+    done = subprocess.run(["adb", "-s", serial, "exec-out", f"su -c {shlex.quote(cmd)}"], capture_output=True, text=True,
+                          timeout=timeout, pass_fds=lock_fds())
+    if done.returncode:
+        raise RuntimeError(f"手机上列文件或 sha256sum 退出码 {done.returncode}")
+    sums = {}
+    for line in done.stdout.splitlines():
+        if line.strip():
+            sha, name = line.split(None, 1)
+            sums[os.path.normpath(name.strip())] = sha
+    if not sums:
+        raise RuntimeError("手机上这一段是空的")
+    return sums
+
+
 def file_sums(directory, names):
     """本地拉回的这些文件: {文件名: sha256} (没有的不列)。"""
     sums = {}
@@ -512,10 +530,10 @@ def check_pair_segment(serial, seg, frame, previous, directory, label, tries=3, 
 
 
 def dump_base(a):
-    """层写段的目录。批量 (--batch K, 含 --segment-pairs) 用本轮独占的目录: 别的采集和 restore 只删 i3dump, 这里没核对过的段
-    它们碰不到。"""
+    """层写段的目录。批量 (--batch K, 含 --segment-pairs) 和连拍 (--burst) 用本轮独占的目录: 别的采集和 restore 只删 i3dump,
+    这里没核对过的段它们碰不到。"""
     base = f"/data/data/{a.pkg}/files/i3dump"
-    if a.batch > 1:
+    if a.batch > 1 or a.burst:
         base += f"-{os.environ.get('PF_JOB_ID') or 'local'}-{time.strftime('%Y%m%d-%H%M%S')}"
     return base
 
@@ -576,8 +594,8 @@ def finish_device(a, dev, out, base, rec, step, fan_path):
             except Exception as e:
                 rec["burst"]["pull_error"] = f"{type(e).__name__}: {e}"
                 step(f"连拍拉回失败: {rec['burst']['pull_error']}")
-        if rec.get("batch"):
-            pair_cleanup(dev, base, rec["batch"], step)
+        if rec.get("batch") or rec.get("burst"):   # 核对过的段已经删了, 剩下的留着并记位置
+            pair_cleanup(dev, base, rec.get("batch") or rec["burst"], step)
         else:
             dev.su(f"rm -rf {base}")
         active_knobs = re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M)
@@ -638,7 +656,7 @@ def restore_check(a, dev, base, rec, fan_path, cancelled):
                           "layer_removed": layer_ok, "layer_info": info,
                           "knobs_left": re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", chk.shell("getprop"), re.M),
                           "output_dir_left": chk.su(f"if [ -e {base} ]; then echo {base}; fi").strip(),
-                          "kept_on_device": (rec.get("batch") or {}).get("kept_on_device"),
+                          "kept_on_device": (rec.get("batch") or rec.get("burst") or {}).get("kept_on_device"),
                           "game_running": bool(chk.shell(f"pidof {a.pkg}", ok=(0, 1)).strip())}
         if a.fan:
             rec["restore"]["fan"] = chk.su(f"cat {fan_path} 2>/dev/null").strip()
@@ -652,7 +670,7 @@ def restore_check(a, dev, base, rec, fan_path, cancelled):
                                      and (not a.fan or rec["restore"]["fan"] == rec["before"]["fan"]))
     except (subprocess.SubprocessError, OSError, RuntimeError) as exc:
         rec["restore"] = {**rec.get("restore", {}), "ok": False, "error": f"{type(exc).__name__}: {exc}",
-                          "kept_on_device": (rec.get("batch") or {}).get("kept_on_device")}
+                          "kept_on_device": (rec.get("batch") or rec.get("burst") or {}).get("kept_on_device")}
 
 
 def pull_tar(serial, seg, members, directory, timeout):
@@ -1088,21 +1106,24 @@ def burst_climb(a, dev, bur, stop, label, out):
 
 
 def burst_pull(a, dev, out, bur, step):
-    """灰层会话结束、游戏关掉之后, 把手机上的连拍段打包拉回 out/burst 并删掉手机上的。"""
+    """灰层会话结束、游戏关掉之后, 把手机上的连拍段打包拉回 out/burst, 和手机上的原件逐个核对 (文件一个不多一个不少、sha256
+    相同, 长度随 sha256 一起) 之后才删手机上的 (TEAM.md 合并规则第 3 条)。拉取或核对不成就抛异常、不删, 也不记 pull_s
+    (burst_finish 不跑, 采集算失败); 手机上的原件收尾时挪到 KEEP_ROOT, 报告记位置。"""
     local = os.path.join(out, "burst")
     os.makedirs(local)
     started = time.monotonic()
-    archive = f"cd {shlex.quote(bur['seg'])} && tar -cf - ."
-    with subprocess.Popen(["adb", "-s", a.serial, "exec-out", f"su -c {shlex.quote(archive)}"],
-                          stdout=subprocess.PIPE, pass_fds=lock_fds()) as proc:
-        written = bur["summary"].get("replay_bytes_written") or 0
-        subprocess.run(["tar", "-C", local, "-xf", "-"], stdin=proc.stdout, check=True, timeout=max(3600, written / 5e6))
-        if proc.wait(timeout=120):
-            raise RuntimeError("设备归档失败")
+    written = bur["summary"].get("replay_bytes_written") or 0
+    pull_tar(a.serial, bur["seg"], ".", local, max(3600, written / 5e6))
+    device = segment_sums(a.serial, bur["seg"], timeout=max(600, written / 5e7))
+    pulled = {os.path.relpath(os.path.join(d, n), local) for d, _, names in os.walk(local) for n in names}
+    if pulled != set(device) or file_sums(local, device) != device:
+        missing, extra = sorted(set(device) - pulled), sorted(pulled - set(device))
+        raise RuntimeError(f"拉回的和手机上的对不上: 少 {missing[:5]} 多 {extra[:5]} 或 sha256 不同")
     bur["pull_s"] = round(time.monotonic() - started, 1)
-    bur["pull_bytes"] = sum(os.path.getsize(os.path.join(local, f)) for f in os.listdir(local))
+    bur["pull_bytes"] = sum(os.path.getsize(os.path.join(local, n)) for n in device)
+    bur["pull_verified_files"] = len(device)
     dev.su(f"rm -rf {bur['seg']}")
-    step(f"连拍拉回: {bur['pull_bytes'] / 1e9:.2f} GB, {bur['pull_s']} 秒")
+    step(f"连拍拉回: {bur['pull_bytes'] / 1e9:.2f} GB, {len(device)} 个文件和手机上的核对过, {bur['pull_s']} 秒")
 
 
 def native_checks(local, manifest, files):
@@ -1749,7 +1770,7 @@ def main():
             step("无法读取风扇原状态，结束真人作业")
             return 1
     base = dump_base(a)
-    if a.batch > 1:
+    if a.batch > 1 or a.burst:
         note_dump_dirs(rec, base, step)
     proc, sdir = None, os.path.join(out, "session")
     if cancelled.is_set():
@@ -1784,7 +1805,7 @@ def main():
         for item in a.knob:
             name, value = item.split("=", 1)
             props[f"debug.knobs.{name}"] = value
-        if a.batch > 1:
+        if a.batch > 1 or a.burst:
             props["debug.knobs.framedump_dir"] = base
         dev.shell("; ".join(f"setprop {k} {shlex.quote(v)}" for k, v in props.items()))
         rec["props"] = props
