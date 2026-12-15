@@ -411,6 +411,53 @@ def _commit_segment_dir(stage, sdir_out, run, label):
     return sdir_out, _commit_staged_files(stage, sdir_out)
 
 
+def _renameat2_exchange(path_a, path_b):
+    """Atomically exchange two existing same-filesystem paths via Linux renameat2(RENAME_EXCHANGE)."""
+    import ctypes
+    import errno
+    import platform
+
+    AT_FDCWD = -100
+    RENAME_EXCHANGE = 2
+    libc = ctypes.CDLL(None, use_errno=True)
+    enc_a = os.fsencode(path_a)
+    enc_b = os.fsencode(path_b)
+    fn = getattr(libc, "renameat2", None)
+    if fn is not None:
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        rc = fn(AT_FDCWD, enc_a, AT_FDCWD, enc_b, RENAME_EXCHANGE)
+    else:
+        sys_nr = {"x86_64": 316, "aarch64": 276}.get(platform.machine())
+        if sys_nr is None:
+            raise OSError(errno.ENOSYS, "renameat2 unavailable on this platform")
+        syscall = libc.syscall
+        syscall.argtypes = [ctypes.c_long, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        syscall.restype = ctypes.c_long
+        rc = syscall(sys_nr, AT_FDCWD, enc_a, AT_FDCWD, enc_b, RENAME_EXCHANGE)
+    if rc != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), path_a, None, path_b)
+
+
+def _atomic_publish_dir(stage_dir, target_dir):
+    """Atomically publish stage_dir at target_dir in a single syscall so target_dir is never absent.
+
+    Returns the path holding the superseded old target_dir for post-swap cleanup, or None if target_dir was new.
+    """
+    import errno
+
+    if os.path.exists(target_dir) or os.path.islink(target_dir):
+        try:
+            _renameat2_exchange(stage_dir, target_dir)
+            return stage_dir
+        except OSError as exc:
+            if exc.errno != errno.ENOENT:
+                raise
+    os.rename(stage_dir, target_dir)
+    return None
+
+
 def run_sessions(a, dev, out, base, step, rec, *, run=None):
     """单帧/会话 × N (已验证路径): 每次 force-stop 游戏 → 冷启动进世界 → 采前导航(变机位) → 开一段抓 1 帧 →
     拉回 → force-stop(丢弃该段状态, 规避多段 stall)。所有帧落 out/replay/。防发热靠单帧 + 会话间冷启动留白。"""
@@ -2403,7 +2450,6 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
             return
         _rdir = rec.get("sessions", {}).get("replay_dir") or rec.get("batch", {}).get("replay_dir") or os.path.join(out, "replay")
         qc_stage = None
-        qc_backup = None
         try:
             import beauty_batch, shutil as _shutil
             rdir = _rdir
@@ -2422,23 +2468,10 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
                 if run.files[rel].get("kind") == "raw" and re.fullmatch(r"f\d+_replay_t_a0_\d+x540\.raw", os.path.basename(rel)):
                     _shutil.copy(os.path.join(out, rel), qc_stage)
                     break
-            if os.path.exists(qc_out) or os.path.islink(qc_out):
-                qc_backup = os.path.join(out, f".batch_qc_old_{os.getpid()}_{int(time.time() * 1000)}")
-                os.replace(qc_out, qc_backup)
-            try:
-                os.replace(qc_stage, qc_out)
+            qc_stage = _atomic_publish_dir(qc_stage, qc_out)
+            if qc_stage and os.path.exists(qc_stage):
+                _shutil.rmtree(qc_stage, ignore_errors=True)
                 qc_stage = None
-            except BaseException:
-                if qc_backup and os.path.exists(qc_backup) and not os.path.exists(qc_out):
-                    try:
-                        os.replace(qc_backup, qc_out)
-                        qc_backup = None
-                    except OSError:
-                        pass
-                raise
-            if qc_backup and os.path.exists(qc_backup):
-                _shutil.rmtree(qc_backup, ignore_errors=True)
-                qc_backup = None
             rec["batch_qc"] = summary["aggregate"]
             step(f"批量 QC: 保留 {summary['aggregate']['frames_kept']}/{summary['aggregate']['frames_total']} 帧, "
                  f"档 {summary['aggregate']['tiers']}, 通道 {summary['aggregate']['channels']}")

@@ -4726,6 +4726,101 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                 self.assertIn("/replay_r2_b2/", pub_f60[chan]["path"])
                 self.assertEqual(pub_f60[chan]["sha256"], f60_tier[chan]["sha256"])
 
+            # Finding 1 (standalone beauty_batch CLI fail-closed on managed run missing capture_manifest.json):
+            # Place unregistered frame 99 in replay/ alongside verified [40, 41, 60(in replay_r2_b2), 61].
+            raw99_names = []
+            for ci, ch in enumerate(chans):
+                rn99 = f"f0000000099_replay_{ch}_32x16.raw"
+                (run_dir / "replay" / rn99).write_bytes(_make_gi_raw(32, 16, (99 + ci) % 15 + 1))
+                raw99_names.append(rn99)
+            (run_dir / "replay" / "b99_replay.json").write_text(json.dumps({
+                "frame": 99, "fence_ok": True, "files": raw99_names,
+                "passes": {"gbuf": True, "light": True, "tone": True},
+            }), encoding="utf-8")
+
+            # (a) With intact capture_manifest.json, standalone CLI keeps ONLY [40, 41, 60, 61] and ignores 99
+            cli_ok_out = root / "cli_qc_ok"
+            res_cli_ok = subprocess.run([
+                sys.executable, str(HERE / "beauty_batch.py"), str(run_dir / "replay"),
+                "--out", str(cli_ok_out), "--job", "SELF", "--scene", "QC一致性",
+                "--result-id", "cli-ok", "--expect-tiers", "1", "--mindiff", "0",
+            ], capture_output=True, text=True)
+            self.assertEqual(res_cli_ok.returncode, 0, res_cli_ok.stderr)
+            cli_ok_ds = json.loads((cli_ok_out / "cli-ok-dataset.json").read_text(encoding="utf-8"))
+            self.assertEqual([f["frame"] for f in cli_ok_ds["frames"]], ["f0000000040", "f0000000041", "f0000000060", "f0000000061"])
+
+            # (b) Move capture_manifest.json away (capture_run.json + report.json remain) -> MUST fail closed & write nothing!
+            man_path = run_dir / capture_run.MANIFEST_FILE
+            man_backup = root / "capture_manifest.json.bak"
+            os.replace(man_path, man_backup)
+            cli_bad1_out = root / "cli_qc_missing_manifest"
+            res_cli_bad1 = subprocess.run([
+                sys.executable, str(HERE / "beauty_batch.py"), str(run_dir / "replay"),
+                "--out", str(cli_bad1_out), "--job", "SELF", "--scene", "QC一致性",
+                "--result-id", "cli-bad1", "--expect-tiers", "1", "--mindiff", "0",
+            ], capture_output=True, text=True)
+            self.assertNotEqual(res_cli_bad1.returncode, 0)
+            self.assertIn(capture_run.MANIFEST_FILE, res_cli_bad1.stderr)
+            self.assertFalse(cli_bad1_out.exists(), "must not create output directory or dataset on missing manifest")
+
+            # (c) Also move capture_run.json away (only report.json referencing manifest remains) -> MUST still fail closed!
+            owner_path = run_dir / capture_run.OWNERSHIP_FILE
+            owner_backup = root / "capture_run.json.bak"
+            os.replace(owner_path, owner_backup)
+            cli_bad2_out = root / "cli_qc_missing_owner"
+            res_cli_bad2 = subprocess.run([
+                sys.executable, str(HERE / "beauty_batch.py"), str(run_dir / "replay"),
+                "--out", str(cli_bad2_out), "--job", "SELF", "--scene", "QC一致性",
+                "--result-id", "cli-bad2", "--expect-tiers", "1", "--mindiff", "0",
+            ], capture_output=True, text=True)
+            self.assertNotEqual(res_cli_bad2.returncode, 0)
+            self.assertIn(capture_run.OWNERSHIP_FILE, res_cli_bad2.stderr)
+            self.assertFalse(cli_bad2_out.exists(), "must not create output directory or dataset on missing owner")
+
+            # Restore markers for Finding 2 crash-boundary checks
+            os.replace(owner_backup, owner_path)
+            os.replace(man_backup, man_path)
+
+            # Finding 2 (atomic swap of existing batch_qc under sudden process termination at swap boundary):
+            # Seed batch_qc with the 2-frame snapshot, stage a fresh 4-frame QC, and kill child processes via os._exit
+            # right BEFORE and right AFTER the single kernel exchange syscall — batch_qc/ must NEVER disappear!
+            qc_live = run_dir / "batch_qc"
+            shutil.rmtree(qc_live)
+            qc_live.mkdir()
+            for rel, content in qc1_snap.items():
+                dst = qc_live / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(content)
+
+            for crash_phase, expected_frames in (("before_exchange", 2), ("after_exchange", 4)):
+                stage_dir = run_dir / f".batch_qc_stage_{crash_phase}"
+                shutil.copytree(cli_ok_out, stage_dir)
+                child_code = (
+                    f"import os, sys; sys.path.insert(0, {str(HERE)!r}); import gi_replay\n"
+                    "real_ex = gi_replay._renameat2_exchange\n"
+                    f"phase = {crash_phase!r}\n"
+                    "def wrapped(a, b):\n"
+                    "    if phase == 'before_exchange': os._exit(99)\n"
+                    "    real_ex(a, b)\n"
+                    "    if phase == 'after_exchange': os._exit(99)\n"
+                    "gi_replay._renameat2_exchange = wrapped\n"
+                    f"gi_replay._atomic_publish_dir({str(stage_dir)!r}, {str(qc_live)!r})\n"
+                )
+                child = subprocess.run([sys.executable, "-c", child_code], capture_output=True, text=True)
+                self.assertEqual(child.returncode, 99, child.stderr)
+                # Formal batch_qc/ path MUST exist and contain a complete, readable version!
+                self.assertTrue(qc_live.is_dir(), f"batch_qc vanished on {crash_phase}")
+                live_sum = json.loads((qc_live / "qc_summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(live_sum["aggregate"]["frames_kept"], expected_frames)
+                ds_files = sorted(qc_live.glob("*-dataset.json"))
+                self.assertEqual(len(ds_files), 1)
+                live_ds = json.loads(ds_files[0].read_text(encoding="utf-8"))
+                self.assertEqual(len(live_ds["frames"]), expected_frames)
+                if expected_frames == 4:
+                    f60_live = next(f for f in live_ds["frames"] if f["frame"] == "f0000000060")["tiers"]["32x16"]
+                    self.assertEqual(f60_live["tonemapped"]["sha256"], sha3[(60, eio_raw)])
+                    self.assertIn("/replay_r2_b2/", f60_live["tonemapped"]["path"])
+
 
 if __name__ == "__main__":
     unittest.main()

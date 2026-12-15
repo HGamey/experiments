@@ -416,14 +416,19 @@ def manifest_flags(replay_dir):
     return flags
 
 
-def _load_verified_run_inputs(run_dir):
+def _load_verified_run_inputs(run_dir, report=None):
     """Load frame paths, replay flags, relative paths, and verified (bytes, sha256) strictly from capture_manifest.json."""
     here = os.path.dirname(os.path.abspath(__file__))
     if here not in sys.path:
         sys.path.insert(0, here)
     import capture_run
 
-    verified = capture_run.load_verified_run(run_dir)
+    verified = capture_run.load_verified_run(run_dir, report=report)
+    if verified is None:
+        raise capture_run.CaptureRunError(
+            f"{run_dir}: managed capture directory is missing required "
+            f"{capture_run.OWNERSHIP_FILE} or {capture_run.MANIFEST_FILE}"
+        )
     frames = {}
     flags = {}
     rel_by_path = {}
@@ -454,41 +459,79 @@ def _load_verified_run_inputs(run_dir):
     return frames, flags, rel_by_path, verified_meta
 
 
+def _read_optional_report(directory, capture_run):
+    report_path = os.path.join(directory, "report.json")
+    if not (os.path.exists(report_path) or os.path.islink(report_path)):
+        return None
+    try:
+        with open(report_path, encoding="utf-8") as rf:
+            doc = json.load(rf)
+    except (OSError, ValueError) as exc:
+        raise capture_run.CaptureRunError(
+            f"{report_path}: unreadable or malformed report.json; refusing legacy fallback ({exc})"
+        ) from exc
+    return doc if isinstance(doc, dict) else None
+
+
+def _has_managed_run_markers(directory, report_doc, capture_run):
+    for marker in (capture_run.OWNERSHIP_FILE, capture_run.MANIFEST_FILE, capture_run.LOCK_FILE):
+        p = os.path.join(directory, marker)
+        if os.path.exists(p) or os.path.islink(p):
+            return True
+    if glob.glob(os.path.join(directory, "report.resume_*.failed.json")):
+        return True
+    if isinstance(report_doc, dict) and (
+        report_doc.get("capture_manifest") or report_doc.get("capture_run") or report_doc.get("run_id")
+    ):
+        return True
+    return False
+
+
 def _resolve_manifest_run_dir(replay_dir, run_dir):
-    if run_dir is not None:
-        return os.path.abspath(str(run_dir))
+    """Return (run_dir, report_doc) when replay_dir belongs to a managed CaptureRun, or (None, None) ONLY for legacy dirs."""
     here = os.path.dirname(os.path.abspath(__file__))
     if here not in sys.path:
         sys.path.insert(0, here)
     import capture_run
 
+    if run_dir is not None:
+        resolved = os.path.abspath(str(run_dir))
+        return resolved, _read_optional_report(resolved, capture_run)
+
     abs_replay = os.path.abspath(str(replay_dir))
-    if os.path.isfile(os.path.join(abs_replay, capture_run.MANIFEST_FILE)):
-        return abs_replay
     parent = os.path.dirname(abs_replay)
-    if os.path.isfile(os.path.join(parent, capture_run.MANIFEST_FILE)):
-        return parent
-    return None
+    candidates = [abs_replay]
+    if parent and parent != abs_replay:
+        candidates.append(parent)
+    for cand in candidates:
+        rep = _read_optional_report(cand, capture_run)
+        if _has_managed_run_markers(cand, rep, capture_run):
+            return cand, rep
+    return None, None
 
 
 def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, version,
                     supersedes=None, expect_tiers=4, mindiff=1.5, make_sheets=True, jobsub=None, run_dir=None):
-    os.makedirs(out_dir, exist_ok=True)
-    effective_run_dir = _resolve_manifest_run_dir(replay_dir, run_dir)
+    effective_run_dir, report_doc = _resolve_manifest_run_dir(replay_dir, run_dir)
     rel_by_path = None
     verified_meta = None
     if effective_run_dir is not None:
-        frames, flags, rel_by_path, verified_meta = _load_verified_run_inputs(effective_run_dir)
+        frames, flags, rel_by_path, verified_meta = _load_verified_run_inputs(effective_run_dir, report=report_doc)
     else:
         frames = group_frames(replay_dir)
         flags = manifest_flags(replay_dir)
+    os.makedirs(out_dir, exist_ok=True)
     explicit_jobsub = jobsub
     jobsub = jobsub or "/".join(replay_dir.rstrip("/").split("/")[-2:])   # gi_replay_<时间>/replay
     if effective_run_dir is not None:
         run_name = os.path.basename(effective_run_dir)
         if explicit_jobsub:
             js = explicit_jobsub.rstrip("/")
-            if js.endswith("/replay"):
+            abs_replay = os.path.abspath(str(replay_dir))
+            sub_suffix = "/" + os.path.basename(abs_replay) if abs_replay != effective_run_dir else "/replay"
+            if js.endswith(sub_suffix):
+                run_job_prefix = js[:-len(sub_suffix)]
+            elif js.endswith("/replay"):
                 run_job_prefix = js[:-len("/replay")]
             else:
                 run_job_prefix = js
