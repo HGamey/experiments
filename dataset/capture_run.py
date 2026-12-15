@@ -457,12 +457,18 @@ class CaptureRun:
         self._prior_manifest_bytes = prior_manifest_bytes
         self._prior_report_bytes = prior_report_bytes
         self._prior_files = set(self.files)
+        self._prior_frame_count = len(self.frames)
         self._new_files = []
         self._new_dirs = []
         self._preserved_device_segments = {}
         self._multi_repull_dir = None
+        self._salvaged_local_info = None
         self._recorded_segments = {str(f.get("segment")) for f in self.frames if f.get("segment") is not None}
         self._recorded_frames = {int(f["frame"]) for f in self.frames if isinstance(f.get("frame"), int)}
+
+    @property
+    def has_new_attempt_frames(self):
+        return len(self.frames) > self._prior_frame_count
 
     def has_frame(self, frame_num):
         return int(frame_num) in self._recorded_frames
@@ -892,6 +898,24 @@ class CaptureRun:
             delete_fn()
         self._preserved_device_segments.pop(key, None)
 
+    def _fresh_salvage_dir(self):
+        """Return a non-existent, attempt-scoped directory inside run_dir for salvaging verified rolled-back frames."""
+        base_name = f"failed_resume_r{self.resumed_count}_salvage"
+        cand = self.run_dir / base_name
+        idx = 2
+        while cand.exists() or cand.is_symlink():
+            cand = self.run_dir / f"{base_name}_{idx}"
+            idx += 1
+        return cand
+
+    def preserve_device_base_fallback(self, reason):
+        """Ensure device_base is preserved with a repull_command when teardown/restore fails after segments completed."""
+        if not self.device_base:
+            return
+        if not self._preserved_device_segments:
+            self.mark_device_segment_pending("base", self.device_base)
+            self.fail_device_segment("base", reason)
+
     @property
     def should_preserve_device_base(self):
         return bool(self._preserved_device_segments)
@@ -1014,13 +1038,49 @@ class CaptureRun:
                 except OSError:
                     pass
                 raise
-        for rel in reversed(self._new_files):
-            try:
-                p = _validate_rel_path(self.run_dir, rel)
-                if p.is_file():
-                    p.unlink()
-            except (CaptureRunError, OSError):
-                pass
+        new_frames = list(self.frames[self._prior_frame_count:])
+        if new_frames:
+            salvage_dir = self._fresh_salvage_dir()
+            salvage_dir.mkdir(parents=True, exist_ok=False)
+            salvaged_files = {}
+            for rel in self._new_files:
+                try:
+                    src = _validate_rel_path(self.run_dir, rel)
+                    if not src.is_file():
+                        continue
+                    dst = salvage_dir / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(src, dst)
+                    sz, sha = sha256_file(dst)
+                    salvaged_files[rel] = {"path": str(dst), "bytes": sz, "sha256": sha}
+                except (CaptureRunError, OSError):
+                    pass
+            salvage_manifest_path = salvage_dir / "salvage_manifest.json"
+            _save_json_atomic(
+                salvage_manifest_path,
+                {
+                    "schema": "hgamey/capture-salvage@1",
+                    "run_id": self.run_id,
+                    "resumed_count": self.resumed_count,
+                    "salvage_dir": str(salvage_dir),
+                    "frames": new_frames,
+                    "files": salvaged_files,
+                },
+            )
+            self._salvaged_local_info = {
+                "salvaged_local_dir": str(salvage_dir),
+                "salvaged_manifest": str(salvage_manifest_path),
+                "salvaged_frames": [f["frame"] for f in new_frames],
+                "salvaged_files": salvaged_files,
+            }
+        else:
+            for rel in reversed(self._new_files):
+                try:
+                    p = _validate_rel_path(self.run_dir, rel)
+                    if p.is_file():
+                        p.unlink()
+                except (CaptureRunError, OSError):
+                    pass
         self._new_files.clear()
         for seg_dir in reversed(self._new_dirs):
             try:
@@ -1077,15 +1137,21 @@ class CaptureRun:
         self.assert_owned()
         target = self.run_dir / filename
         preserved = self.preserved_device_info()
+        salvaged = self._salvaged_local_info
         if not force and self._prior_status == "completed" and (
             getattr(self, "_preserved_prior", False)
             or (not self._dirty and target.is_file())
             or (self.manifest_path.is_file() and _read_json(self.manifest_path).get("files") != self.files)
         ):
-            if preserved and getattr(self, "_preserved_prior", False):
+            if getattr(self, "_preserved_prior", False) and (
+                preserved or salvaged or report.get("error") or report.get("cleanup_errors")
+            ):
                 sidecar = dict(report)
                 sidecar["run_id"] = self.run_id
-                sidecar.update(preserved)
+                if preserved:
+                    sidecar.update(preserved)
+                if salvaged:
+                    sidecar.update(salvaged)
                 _save_json_atomic(self.run_dir / f"report.resume_r{self.resumed_count}.failed.json", sidecar)
             if target.is_file():
                 return _read_json(target)

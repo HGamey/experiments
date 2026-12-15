@@ -3981,6 +3981,166 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             verified_final = capture_run.load_verified_run(run_dir)
             self.assertEqual([f["frame"] for f in verified_final["frames"]], [40, 41, 60, 61])
 
+    def test_gi_resume_restore_wm_size_timeout_salvages_verified_frames_preserves_base_and_allows_retry(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            job_dir = root / "ab12cd34ef56"
+            job_dir.mkdir()
+            fake_so = root / "libVkLayer_refknobs.so"
+            fake_so.write_bytes(b"\x7fELF" + b"\x00" * 64)
+            chans = ("t_a0", "l_a0", "g_a3", "g_a1")
+
+            # Step 1: Run 1 completes cleanly with frames 40, 41
+            rc1, run_dir, _, _ = self._run_gi_capture_via_main(
+                job_dir, fake_so, heights=[16],
+                frames_spec=[(40, [16], chans), (41, [16], chans)],
+                ui=False, extra_args=("--scene", "恢复超时保帧"),
+            )
+            self.assertEqual(rc1, 0)
+            rep1_before = (run_dir / "report.json").read_bytes()
+            man1_before = (run_dir / capture_run.MANIFEST_FILE).read_bytes()
+            run_id = json.loads(rep1_before)["run_id"]
+
+            # Step 2: Resume requesting 60, 61 -> BOTH pass size + device sha256sum,
+            #         ONLY the final `wm size` restore check raises TimeoutExpired!
+            props_w, bases_w, rm_w, payloads_w = {}, [], [], {}
+            expected_raw_sha = {}
+            idx_w = [0]
+            wm_calls = [0]
+            frames_w = [60, 61]
+
+            class FakeWmTimeoutDev:
+                def __init__(self, _s):
+                    pass
+                def prop(self, name):
+                    return props_w.get(name, "")
+                def shell(self, cmd):
+                    if "dumpsys package" in cmd:
+                        return "versionName=5.0"
+                    if cmd == "wm size":
+                        wm_calls[0] += 1
+                        if wm_calls[0] >= 2:  # fail ONLY on the final restore check!
+                            raise subprocess.TimeoutExpired(["adb", "shell", "wm size"], 30)
+                        return "Physical size: 1216x2688"
+                    if "getprop |" in cmd:
+                        return ""
+                    if cmd == "getprop":
+                        return "\n".join(f"[{k}]: [{v}]" for k, v in props_w.items() if v)
+                    if "dumpsys power" in cmd:
+                        return "mWakefulness=Awake"
+                    if cmd.startswith("pidof "):
+                        return "7777" if props_w.get("debug.knobs.framedump") == "1" else ""
+                    if "setprop " in cmd:
+                        for part in cmd.split(";"):
+                            toks = part.strip().split(None, 2)
+                            if len(toks) >= 2 and toks[0] == "setprop":
+                                k, v = toks[1], (toks[2].strip("'\"") if len(toks) >= 3 else "")
+                                props_w[k] = v
+                                if k == "debug.knobs.framedump_dir" and v:
+                                    bases_w.append(v)
+                                if k == "debug.knobs.framedump_go" and v:
+                                    fnum = frames_w[idx_w[0]]
+                                    idx_w[0] += 1
+                                    fmap = {}
+                                    raw_names = []
+                                    for ch in chans:
+                                        rn = f"f{fnum:010d}_replay_{ch}_32x16.raw"
+                                        raw_bytes = _make_gi_raw(32, 16, fnum)
+                                        fmap[rn] = raw_bytes
+                                        expected_raw_sha[rn] = hashlib.sha256(raw_bytes).hexdigest()
+                                        raw_names.append(rn)
+                                    fmap["replay.json"] = json.dumps({
+                                        "frame": fnum, "fence_ok": True, "files": raw_names,
+                                        "passes": {"gbuf": True, "light": True, "tone": True},
+                                    }).encode("utf-8")
+                                    fmap["summary.json"] = json.dumps({"label": v, "err": "", "first_frame": fnum, "last_frame": fnum}).encode("utf-8")
+                                    fmap["index.csv"] = f"frame,t_ns,dt_ns,gap_before\n{fnum},1000,16,0\n".encode("utf-8")
+                                    payloads_w[f"{props_w['debug.knobs.framedump_dir']}/{v}"] = fmap
+                    return ""
+                def su(self, cmd, timeout=30):
+                    if capture_run._SEG_OK_TOKEN in cmd:
+                        return _fake_probe_seg(cmd, lambda d: list(payloads_w[d]) if d in payloads_w else None)
+                    if "&& sha256sum " in cmd:
+                        return _fake_sha256sum(cmd, lambda d, n: payloads_w[d][n])
+                    if "test ! -e " in cmd and "echo absent" in cmd:
+                        return "absent"
+                    if cmd.startswith("rm -rf "):
+                        rm_w.append(cmd)
+                        return ""
+                    if cmd.startswith("ls -d "):
+                        return bases_w[-1] if (bases_w and not rm_w) else ""
+                    if cmd.startswith("ls "):
+                        target = cmd.split()[1].strip("'\"")
+                        return "\n".join(sorted(payloads_w.get(target, {})))
+                    return ""
+
+            class FakeProcW:
+                def poll(self):
+                    return None
+                def wait(self, timeout=None):
+                    props_w.clear()
+                    return 0
+
+            with mock.patch.object(sys, "argv", [
+                "gi_replay.py", "TESTSER", "--so", str(fake_so), "--beauty",
+                "--heights", "16", "--batch", "2", "--batch-gap", "0", "--settle", "0",
+                "--move", "none", "--resume", run_id, "--scene", "恢复超时保帧", "--out", str(job_dir),
+            ]), \
+                 mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
+                 mock.patch.object(gi_replay.ab, "Dev", FakeWmTimeoutDev), \
+                 mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                 mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
+                 mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
+                 mock.patch.object(gi_replay.ab, "batt_temp_c", return_value=30.0), \
+                 mock.patch.object(gi_replay.subprocess, "Popen", return_value=FakeProcW()), \
+                 mock.patch.object(gi_replay.gi_enter, "enter_world", return_value=(True, 1.0, 0)), \
+                 mock.patch.object(gi_replay.gi_enter, "save_png", return_value=None), \
+                 mock.patch.object(gi_replay.gi_enter, "focus", return_value="com.miHoYo.Yuanshen"), \
+                 mock.patch.object(gi_replay, "lenient_in_world", return_value=(True, 4, 80.0)), \
+                 mock.patch.object(gi_replay, "navigate_between", return_value=None), \
+                 mock.patch.object(gi_replay, "pull_replay_segment", side_effect=lambda _s, seg, _fr, d, **_kw: [
+                     (Path(d) / n).write_bytes(b) for n, b in payloads_w[seg].items()
+                 ]), \
+                 mock.patch.object(gi_replay.time, "sleep", return_value=None):
+                rc_w = gi_replay.main()
+
+            self.assertEqual(rc_w, 2)
+            # Device base MUST NOT be deleted when restore verification fails!
+            self.assertEqual(rm_w, [])
+            # Prior completed report & manifest MUST remain byte-identical and verifiable
+            self.assertEqual((run_dir / "report.json").read_bytes(), rep1_before)
+            self.assertEqual((run_dir / capture_run.MANIFEST_FILE).read_bytes(), man1_before)
+            self.assertEqual([f["frame"] for f in capture_run.load_verified_run(run_dir)["frames"]], [40, 41])
+            # replay/ MUST be clean so retry works immediately
+            self.assertFalse((run_dir / "replay" / "b2_index.csv").exists())
+            self.assertEqual(list((run_dir / "replay").glob("f000000006*")), [])
+
+            # Failed resume report MUST exist and locate verifiable salvaged local copies + device repull
+            failed_rep = json.loads((run_dir / "report.resume_r1.failed.json").read_text(encoding="utf-8"))
+            self.assertEqual(failed_rep["preserved_device_dir"], bases_w[0])
+            self.assertIn("adb -s <SERIAL> exec-out", failed_rep["repull_command"])
+            self.assertEqual(failed_rep["salvaged_frames"], [60, 61])
+            salvage_manifest = json.loads(Path(failed_rep["salvaged_manifest"]).read_text(encoding="utf-8"))
+            self.assertEqual([f["frame"] for f in salvage_manifest["frames"]], [60, 61])
+            # Every single raw file of frames 60 & 61 is readable at its reported salvage path with matching SHA-256!
+            for raw_name, exp_sha in expected_raw_sha.items():
+                rel_key = f"replay/{raw_name}"
+                self.assertIn(rel_key, failed_rep["salvaged_files"])
+                info = failed_rep["salvaged_files"][rel_key]
+                salvaged_path = Path(info["path"])
+                self.assertTrue(salvaged_path.is_file())
+                self.assertEqual(hashlib.sha256(salvaged_path.read_bytes()).hexdigest(), exp_sha)
+                self.assertEqual(info["sha256"], exp_sha)
+
+            # Step 3: Retrying the exact same --resume run_id MUST succeed cleanly!
+            rc_retry, _, _, _ = self._run_gi_capture_via_main(
+                job_dir, fake_so, heights=[16],
+                frames_spec=[(60, [16], chans), (61, [16], chans)],
+                ui=False, extra_args=("--resume", run_id, "--scene", "恢复超时保帧"),
+            )
+            self.assertEqual(rc_retry, 0)
+            self.assertEqual([f["frame"] for f in capture_run.load_verified_run(run_dir)["frames"]], [40, 41, 60, 61])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2249,13 +2249,6 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
                 else:
                     run.fail_device_segment("burst", rec["burst"]["verify_error"])
         preserve_device = bool(rec.pop("_preserve_device_files", False)) or run.should_preserve_device_base
-        if created_base:
-            if preserve_device:
-                rec["preserved_device_dir"] = base
-                if isinstance(rec.get("burst"), dict) and rec["burst"].get("seg"):
-                    rec["burst"]["preserved_device_dir"] = rec["burst"]["seg"]
-            else:
-                run_cleanup("remove_base", lambda: dev.su(f"rm -rf {shlex.quote(base)}"))
         props_out = run_cleanup("getprop_cleanup", lambda: dev.shell("getprop"), default="") or ""
         active_knobs = re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", props_out, re.M)
         if active_knobs:
@@ -2273,26 +2266,38 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
     focus_out = run_cleanup("focus", lambda: gi_enter.focus(a.serial), default="") or ""
     wm_out = (run_cleanup("wm_size", lambda: dev.shell("wm size"), default="") or "").strip()
     gp_after = run_cleanup("getprop_after", lambda: dev.shell("getprop"), default="") or ""
-    dir_left = (run_cleanup("ls_base_after", lambda: dev.su(f"ls -d {base} 2>/dev/null"), default="") or "").strip()
     pid_after = (run_cleanup("pidof_after", lambda: dev.shell(f"pidof {a.pkg}"), default="") or "").strip()
     rec["restore"] = {"focus": focus_out[-160:], "wm_size": wm_out,
                       "layer_removed": layer_ok, "layer_info": info,
                       "knobs_left": re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", gp_after, re.M),
-                      "output_dir_left": dir_left,
+                      "output_dir_left": "",
                       "game_running": bool(pid_after)}
     if a.fan:
         rec["restore"]["fan"] = (run_cleanup("fan_after", lambda: dev.su(f"cat {fan_path} 2>/dev/null"), default="") or "").strip()
-    base_ok = preserve_device or (not rec["restore"]["output_dir_left"])
-    rec["restore"]["ok"] = bool(not cleanup_errors and layer_ok and not rec["restore"]["knobs_left"] and base_ok
-                                and "Override" not in rec["restore"]["wm_size"] and not rec["restore"]["game_running"])
+    pre_base_ok = bool(not cleanup_errors and layer_ok and not rec["restore"]["knobs_left"]
+                       and "Override" not in rec["restore"]["wm_size"] and not rec["restore"]["game_running"])
     if a.human_play:
         play = rec["human_play"]
         play.setdefault("end_reason", "cancelled" if cancelled.is_set() else "error")
         power_after = run_cleanup("dumpsys_power_after", lambda: dev.shell("dumpsys power"), default="") or ""
         after = re.search(r"mWakefulness=(\w+)", power_after)
         rec["restore"]["wakefulness"] = after.group(1) if after else None
-        rec["restore"]["ok"] &= (bool(after) and (after.group(1) == "Awake") == (rec["before"]["wakefulness"] == "Awake")
-                                 and (not a.fan or rec["restore"]["fan"] == rec["before"]["fan"]))
+        pre_base_ok &= (bool(after) and (after.group(1) == "Awake") == (rec["before"]["wakefulness"] == "Awake")
+                        and (not a.fan or rec["restore"]["fan"] == rec["before"]["fan"]))
+    if created_base:
+        if not preserve_device and (not pre_base_ok or result != 0) and run.has_new_attempt_frames:
+            preserve_device = True
+            run.preserve_device_base_fallback("device restore verification failed; preserving device base")
+        if preserve_device:
+            rec["preserved_device_dir"] = base
+            if isinstance(rec.get("burst"), dict) and rec["burst"].get("seg"):
+                rec["burst"]["preserved_device_dir"] = rec["burst"]["seg"]
+        else:
+            run_cleanup("remove_base", lambda: dev.su(f"rm -rf {shlex.quote(base)}"))
+    dir_left = (run_cleanup("ls_base_after", lambda: dev.su(f"ls -d {base} 2>/dev/null"), default="") or "").strip()
+    rec["restore"]["output_dir_left"] = dir_left
+    base_ok = preserve_device or (not dir_left)
+    rec["restore"]["ok"] = bool(pre_base_ok and not cleanup_errors and base_ok)
     if cleanup_errors:
         rec["cleanup_errors"] = cleanup_errors
     step("收尾完成")
