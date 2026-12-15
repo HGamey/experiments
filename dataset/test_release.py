@@ -596,8 +596,15 @@ class ReleaseTests(unittest.TestCase):
         # be trusted, not put down to rounding; opaque pixels that differ likewise
         bad = {**row, "translucent_within": row["translucent"] - 2, "translucent_max_diff": 79, "max_diff": 79}
         worse = {**bad, "opaque_exact": row["opaque"] - 1}
-        for rows, says in (([row, bad], ["另有 1.562% 的半透明像素差 >3（最大 79）"]),
-                           ([worse], ["A = 255 的像素有 3.125% 和 ui 不一样", "另有 3.125% 的半透明像素差 >3（最大 79）"])):
+        # one bad pixel in two million: counted, never rounded to 0% or 100%
+        big = 2097152
+        rare = {**bad, "pixels": 2 * big, "ui_pixels": 2 * big, "opaque": big, "opaque_exact": big - 1, "translucent": big,
+                "translucent_within": big - 1, "exact": 2 * big - 2, "within_1": 2 * big - 2}
+        for rows, says in (([row, bad], ["另有 2 个（1.562%）半透明像素差 >3（最大 79）"]),
+                           ([worse], ["A = 255 的像素有 1 个（3.125%）和 ui 不一样", "另有 2 个（3.125%）半透明像素差 >3（最大 79）"]),
+                           ([rare], ["A = 255 的像素逐字节一样 >99.999%", "差 ≤3 的 >99.999%",
+                                     "A = 255 的像素有 1 个（<0.001%）和 ui 不一样", "另有 1 个（<0.001%）半透明像素差 >3（最大 79）",
+                                     "被夹到 255 的半透明像素占 <0.001%", "占半透明像素的 <0.001%"])):
             text = ui_layer_note([{"qc": {"ui_layer": {f"t{i}": r for i, r in enumerate(rows)}}}])["limitation"]
             for said in says:
                 self.assertIn(said, text)

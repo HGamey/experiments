@@ -70,6 +70,9 @@ def summarize(rows):
     recorded = [r for r in rows if "from_ui" in r]   # 层记下了 A 怎么测的档 (replay.json 的 ui_matte)
     measured = {k: sum(r[k] for r in recorded) for k in ("translucent", "white_clipped", "from_ui")}
     return {
+        "counts": {**total, "translucent_max_diff": max((r["translucent_max_diff"] for r in rows), default=0),   # 判断用整数
+                   **({"recorded_translucent": measured["translucent"], "white_clipped": measured["white_clipped"],
+                       "from_ui": measured["from_ui"]} if recorded else {})},
         "white_clipped": frac(measured["white_clipped"], measured["translucent"]) if recorded else None,
         "from_ui": frac(measured["from_ui"], measured["translucent"]) if recorded else None,
         "from_ui_tiers": len(recorded),

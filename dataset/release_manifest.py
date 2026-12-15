@@ -201,23 +201,34 @@ def ui_layer_note(frames):
     if not rows:
         return None
     m = ui_matte.summarize(rows)
+    n = m["counts"]
     pct = lambda x: "无" if x is None else f"{x * 100:.3f}%".replace(".000%", "%")
-    within = m[f"translucent_within_{ui_matte.TRANSLUCENT_MAX}"]
+
+    def share(part, whole):   # 不是正好 0 或全部的, 不显示成 0% 或 100%
+        if not whole:
+            return "无"
+        x = part / whole
+        return ("100%" if part == whole else "0%" if not part else ">99.999%" if x > 0.99999 else "<0.001%" if x < 0.00001
+                else pct(x))
     text = (f"{UI_LAYER_NOTE}RGBA8，从上往下。RGB = 预乘过 α 的界面颜色（界面叠在透明黑底上的结果），A = 界面的不透明度"
             f"（和叠在不透明白底上的那次重画对比测得）；贴回：out = RGB + round(tonemapped ×（255 − A）/ 255)。"
             f"本版有界面层的 {len(compared)} 帧（{m['tiers']} 档）贴回和 ui 比："
-            f"A = 255 的像素逐字节一样 {pct(m['opaque_exact'])}，半透明像素（占界面 {pct(m['translucent_share_of_ui'])}）"
-            f"差 ≤{ui_matte.TRANSLUCENT_MAX} 的 {pct(within)}、最大差 {m['translucent_max_diff']}；"
-            f"全画面逐字节一样 {pct(m['exact'])}、差 ≤1 的 {pct(m['within_1'])}、最大差 {m['max_diff']}（8 位）。")
-    untrusted = []
-    if m["opaque_exact"] is not None and m["opaque_exact"] < 1:
-        untrusted.append(f"A = 255 的像素有 {pct(1 - m['opaque_exact'])} 和 ui 不一样")
-    if within is not None and within < 1:
-        untrusted.append(f"另有 {pct(1 - within)} 的半透明像素差 >{ui_matte.TRANSLUCENT_MAX}（最大 {m['translucent_max_diff']}）")
+            f"A = 255 的像素逐字节一样 {share(n['opaque_exact'], n['opaque'])}，半透明像素（占界面 {share(n['translucent'], n['ui_pixels'])}）"
+            f"差 ≤{ui_matte.TRANSLUCENT_MAX} 的 {share(n['translucent_within'], n['translucent'])}、最大差 {n['translucent_max_diff']}；"
+            f"全画面逐字节一样 {share(n['exact'], n['pixels'])}、差 ≤1 的 {share(n['within_1'], n['pixels'])}、最大差 {m['max_diff']}（8 位）。")
     if m["from_ui"] is not None:
-        text += (f"白底三个通道都被夹到 255 的半透明像素占 {pct(m['white_clipped'])}，其中 A 由 ui 反推（ui = RGB + tonemapped ×"
-                 f"（255 − A）/ 255，比白底测的上界小才用）的占半透明像素的 {pct(m['from_ui'])}，这些像素贴回和 ui 比不是独立的检查"
+        text += (f"白底三个通道都被夹到 255 的半透明像素占 {share(n['white_clipped'], n['recorded_translucent'])}，其中 A 由 ui"
+                 f" 反推（ui = RGB + tonemapped ×（255 − A）/ 255，比白底测的上界小才用）的占半透明像素的"
+                 f" {share(n['from_ui'], n['recorded_translucent'])}，这些像素贴回和 ui 比不是独立的检查"
                  + ("" if m["from_ui_tiers"] == m["tiers"] else f"（{m['from_ui_tiers']}/{m['tiers']} 档有记录）") + "。")
+    untrusted = []
+    if n["opaque_exact"] < n["opaque"]:
+        bad = n["opaque"] - n["opaque_exact"]
+        untrusted.append(f"A = 255 的像素有 {bad} 个（{share(bad, n['opaque'])}）和 ui 不一样")
+    if n["translucent_within"] < n["translucent"]:
+        over = n["translucent"] - n["translucent_within"]
+        untrusted.append(f"另有 {over} 个（{share(over, n['translucent'])}）半透明像素差 >{ui_matte.TRANSLUCENT_MAX}"
+                         f"（最大 {n['translucent_max_diff']}）")
     if untrusted:
         text += "；".join(untrusted) + "，在这些像素上 ui_layer 贴回不可信。半透明处差在 3 以内的是舍入："
     return {"frames": len(compared), "measured": m, "limitation": f"{text}{ui_matte.WHY_NOT_EXACT}。"}

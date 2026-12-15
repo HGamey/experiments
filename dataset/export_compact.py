@@ -62,7 +62,7 @@ ALBEDO_EXAMPLE = 'a_rgba = np.asarray(Image.open("2388x1080/albedo.png"))       
 UI_LAYER_ROW = """| ui_layer.png | 只有界面的一层，8 位 RGBA。RGB = 界面叠在透明黑底上的结果（预乘过 α 的界面颜色），A = 界面的不透明度（和叠在不透明白底上的那次重画对比测得）。贴回本档成品：`out = RGB + round(tonemapped × (255 − A) / 255)`；舍入会让半透明处差几个色阶（游戏每画一个半透明元素都舍入成 8 位再画下一个，单独一层只有一个 8 位的颜色和 α）。这一版贴回和 ui.png 的实测，包括差得更多、贴回不可信的像素，见清单的 limitations |
 """
 UI_LAYER_EXAMPLE = """layer  = np.asarray(Image.open("2388x1080/ui_layer.png")).astype(np.int32)        # (H, W, 4): 预乘界面颜色=RGB, α=A
-hud    = np.minimum(layer[..., :3] + (rgb[..., :3] * (255 - layer[..., 3:]) + 127) // 255, 255).astype(np.uint8)  # 贴回本档成品 = ui.png（半透明处差几个色阶）
+hud    = np.minimum(layer[..., :3] + (rgb[..., :3] * (255 - layer[..., 3:]) + 127) // 255, 255).astype(np.uint8)  # 贴回本档成品（和 ui.png 比的实测、贴回不可信的像素见清单的 limitations）
 """
 CAMERA_LINE = "若采集层支持，每帧 `frame.json` 另带"
 PREVIOUS_FRAMES = """
@@ -204,15 +204,22 @@ def read_raw(source, item):
 
 # ---- 每个通道: raw -> 要存的数组 ----
 
+def png_meaning(channel, fmt):
+    """PNG 通道在 frame.json 里的说明: 由通道和存法定 (续导时已经转好的帧也按它更新, 见 refresh_meanings)。"""
+    if fmt == "PNG 8 位 RGB":
+        return f"{WHAT[channel]}; 值是 raw 的 R G B 字节原样。raw 的 alpha 全是 255, 没存"
+    return f"{WHAT[channel]}; 值是 raw 的 R G B A 字节原样"
+
+
 def rgba8(channel, item, data):
     """-> (PNG 的像素, 说明)。RGB 是 read_frame 的数组; alpha 也走 decode (每个字节都换成 alpha), 行序规则只有一份。"""
     decoded = decode(channel, item, data)
     if decoded.shape[-1] == 4:
-        return decoded, ("PNG 8 位 RGBA", f"{WHAT[channel]}; 值是 raw 的 R G B A 字节原样")
+        return decoded, ("PNG 8 位 RGBA", png_meaning(channel, "PNG 8 位 RGBA"))
     alpha = decode(channel, item, np.repeat(np.frombuffer(data, np.uint8)[3::4], 4).tobytes())[..., 0]
     if channel not in FORCE_RGBA8 and (alpha == 255).all():
-        return decoded, ("PNG 8 位 RGB", f"{WHAT[channel]}; 值是 raw 的 R G B 字节原样。raw 的 alpha 全是 255, 没存")
-    return np.dstack([decoded, alpha]), ("PNG 8 位 RGBA", f"{WHAT[channel]}; 值是 raw 的 R G B A 字节原样")
+        return decoded, ("PNG 8 位 RGB", png_meaning(channel, "PNG 8 位 RGB"))
+    return np.dstack([decoded, alpha]), ("PNG 8 位 RGBA", png_meaning(channel, "PNG 8 位 RGBA"))
 
 
 def lit_hdr(item, data):
@@ -373,6 +380,24 @@ def already_done(out_root, name, meta):
     return True
 
 
+def refresh_meanings(out_root, name):
+    """续导时已经转好的帧: frame.json 里 PNG 通道的说明换成现在的写法 (12-15 ui_layer 的说明改过, 沿用的老帧还是旧的,
+    精简清单从 frame.json 读)。PNG 和 raw 的摘要不动; 说明没变就不写。"""
+    path = Path(out_root) / name / "frame.json"
+    meta = json.loads(path.read_text(encoding="utf-8"))
+    changed = False
+    for members in meta["tiers"].values():
+        for channel, item in members.items():
+            if channel in WHAT and item.get("format") in ("PNG 8 位 RGBA", "PNG 8 位 RGB"):
+                meaning = png_meaning(channel, item["format"])
+                changed |= item.get("meaning") != meaning
+                item["meaning"] = meaning
+    if changed:
+        tmp = path.with_name(".frame.json.tmp")
+        tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+
+
 def _results(todo, out, workers):
     if workers <= 1:
         for job in todo:
@@ -407,6 +432,8 @@ def main(argv=None):
             jobs.append(job)
     a.out.mkdir(parents=True, exist_ok=True)
     todo = [job for job in jobs if not already_done(a.out, job[0], job[1])]
+    for name in {job[0] for job in jobs} - {job[0] for job in todo}:
+        refresh_meanings(a.out, name)
     print(f"{len(jobs)} 帧: {len(jobs) - len(todo)} 帧已经转好, 跳过; 转 {len(todo)} 帧, {a.workers} 个进程")
     totals = {}
     start = time.monotonic()
