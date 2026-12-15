@@ -55,7 +55,7 @@ def _fake_sha256sum(cmd, get_bytes_fn):
 
 def _fake_probe_seg(cmd, get_names_fn):
     """Answer `probe_device_segment_files` shell probe in fake device mocks."""
-    seg_path = shlex.split(cmd.split("if [ ! -e ", 1)[1].split(" ];", 1)[0])[0]
+    seg_path = shlex.split(cmd.split("if [ -d ", 1)[1].split(" ];", 1)[0])[0]
     names = get_names_fn(seg_path)
     if names is None:
         return capture_run._SEG_ABSENT_TOKEN
@@ -3145,6 +3145,287 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             self.assertEqual([s["segment"] for s in rep_c["preserved_device_segments"]], ["replay_probe"])
             self.assertIn("adb -s <SERIAL> exec-out", rep_c["repull_command"])
             self.assertNotEqual(json.loads((run_c / capture_run.MANIFEST_FILE).read_text(encoding="utf-8"))["status"], "completed")
+
+    def test_probe_permissions_sessions_trigger_timeout_and_late_batch_writes(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_so = root / "libVkLayer_refknobs.so"
+            fake_so.write_bytes(b"\x7fELF" + b"\x00" * 64)
+            chans = ("t_a0", "l_a0", "g_a3", "g_a1")
+
+            # (a) Real /bin/sh permission matrix for probe_device_segment_files:
+            #     parent missing +x (chmod 0600/0400/0000) MUST NOT report absent; only readable+traversable
+            #     parent/grandparent confirming non-existence may report (True, []).
+            def _run_real_sh(cmd):
+                proc = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True)
+                return proc.stdout
+
+            gp = root / "dev_files"
+            parent = gp / "i3d_base"
+            seg = parent / "r1234_b0"
+            seg.mkdir(parents=True)
+            (seg / "f0000000040_replay_t_a0_32x16.raw").write_bytes(b"\x11" * 16)
+            ok_present, files_present = capture_run.probe_device_segment_files(_run_real_sh, str(seg))
+            self.assertTrue(ok_present)
+            self.assertEqual(files_present, ["f0000000040_replay_t_a0_32x16.raw"])
+
+            # Strip +x (or +r/+x) on parent -> MUST fail-closed (False, []), never absent!
+            if os.geteuid() != 0:
+                for mode in (0o600, 0o400, 0o000):
+                    os.chmod(parent, mode)
+                    try:
+                        ok_denied, files_denied = capture_run.probe_device_segment_files(_run_real_sh, str(seg))
+                        self.assertFalse(ok_denied, f"mode={oct(mode)} should fail-closed")
+                        self.assertEqual(files_denied, [])
+                    finally:
+                        os.chmod(parent, 0o755)
+                # Unreadable seg dir -> fail-closed
+                os.chmod(seg, 0o000)
+                try:
+                    ok_seg_denied, _ = capture_run.probe_device_segment_files(_run_real_sh, str(seg))
+                    self.assertFalse(ok_seg_denied)
+                finally:
+                    os.chmod(seg, 0o755)
+            # File still intact after permission restoration
+            self.assertTrue((seg / "f0000000040_replay_t_a0_32x16.raw").is_file())
+            # Regular file at seg path -> fail-closed
+            reg_seg = parent / "r1234_reg"
+            reg_seg.write_bytes(b"data")
+            ok_reg, _ = capture_run.probe_device_segment_files(_run_real_sh, str(reg_seg))
+            self.assertFalse(ok_reg)
+            # Truly absent seg under readable+traversable parent -> (True, [])
+            ok_abs1, files_abs1 = capture_run.probe_device_segment_files(_run_real_sh, str(parent / "r1234_missing"))
+            self.assertTrue(ok_abs1)
+            self.assertEqual(files_abs1, [])
+            # Truly absent base under readable+traversable grandparent -> (True, [])
+            ok_abs2, files_abs2 = capture_run.probe_device_segment_files(_run_real_sh, str(gp / "i3d_never_created" / "r1234_b0"))
+            self.assertTrue(ok_abs2)
+            self.assertEqual(files_abs2, [])
+
+            # (b) --sessions 1: device executes setprop framedump_go (writes frame 40 raw + metadata),
+            #     then host raises TimeoutExpired waiting for setprop reply -> MUST preserve s0 & base!
+            job_s = root / "cc11dd22ee33"
+            job_s.mkdir()
+            props_s, bases_s, rm_s, payloads_s = {}, [], [], {}
+
+            class FakeSessTimeoutDev:
+                def __init__(self, _s):
+                    pass
+                def prop(self, name):
+                    return props_s.get(name, "")
+                def shell(self, cmd):
+                    if "dumpsys package" in cmd:
+                        return "versionName=5.0"
+                    if cmd == "wm size":
+                        return "Physical size: 1216x2688"
+                    if "getprop |" in cmd:
+                        return ""
+                    if cmd == "getprop":
+                        return "\n".join(f"[{k}]: [{v}]" for k, v in props_s.items() if v)
+                    if "dumpsys power" in cmd:
+                        return "mWakefulness=Awake"
+                    if cmd.startswith("pidof "):
+                        return "7777" if props_s.get("debug.knobs.framedump") == "1" else ""
+                    if "setprop " in cmd:
+                        for part in cmd.split(";"):
+                            toks = part.strip().split(None, 2)
+                            if len(toks) >= 2 and toks[0] == "setprop":
+                                k, v = toks[1], (toks[2].strip("'\"") if len(toks) >= 3 else "")
+                                props_s[k] = v
+                                if k == "debug.knobs.framedump_dir" and v:
+                                    bases_s.append(v)
+                                if k == "debug.knobs.framedump_go" and v:
+                                    fmap = {}
+                                    raw_names = []
+                                    for ch in chans:
+                                        rn = f"f0000000040_replay_{ch}_32x16.raw"
+                                        fmap[rn] = _make_gi_raw(32, 16, 40)
+                                        raw_names.append(rn)
+                                    fmap["replay.json"] = json.dumps({"frame": 40, "fence_ok": True, "files": raw_names}).encode("utf-8")
+                                    fmap["summary.json"] = json.dumps({"label": v, "err": "", "first_frame": 40, "last_frame": 40}).encode("utf-8")
+                                    fmap["index.csv"] = b"frame,t_ns,dt_ns,gap_before\n40,1000,16,0\n"
+                                    payloads_s[f"{props_s['debug.knobs.framedump_dir']}/{v}"] = fmap
+                                    # Device accepted trigger and wrote files, but host timed out waiting for reply
+                                    raise subprocess.TimeoutExpired(["adb", "shell", cmd], 120)
+                    return ""
+                def su(self, cmd, timeout=30):
+                    if capture_run._SEG_OK_TOKEN in cmd:
+                        return _fake_probe_seg(cmd, lambda d: list(payloads_s[d]) if d in payloads_s else None)
+                    if "test ! -e " in cmd and "echo absent" in cmd:
+                        return "absent"
+                    if cmd.startswith("rm -rf "):
+                        rm_s.append(cmd)
+                        return ""
+                    if cmd.startswith("ls -d "):
+                        return bases_s[-1] if (bases_s and not rm_s) else ""
+                    return ""
+
+            class FakeMover:
+                def __init__(self, *_a, **_kw):
+                    self.exited = False
+                def __enter__(self):
+                    return self
+                def __exit__(self, *_a):
+                    self.exited = True
+
+            class FakeProcSimple2:
+                def __init__(self, props_map):
+                    self._props = props_map
+                def poll(self):
+                    return None
+                def wait(self, timeout=None):
+                    self._props.clear()
+                    return 0
+
+            with mock.patch.object(sys, "argv", [
+                "gi_replay.py", "TESTSER", "--so", str(fake_so), "--beauty",
+                "--heights", "16", "--sessions", "1", "--settle", "0", "--move", "none",
+                "--scene", "触发超时保源", "--out", str(job_s),
+            ]), \
+                 mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
+                 mock.patch.object(gi_replay.ab, "Dev", FakeSessTimeoutDev), \
+                 mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                 mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
+                 mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
+                 mock.patch.object(gi_replay.subprocess, "Popen", return_value=FakeProcSimple2(props_s)), \
+                 mock.patch.object(gi_replay, "Mover", FakeMover), \
+                 mock.patch.object(gi_replay.gi_enter, "enter_world", return_value=(True, 1.0, 0)), \
+                 mock.patch.object(gi_replay.gi_enter, "save_png", return_value=None), \
+                 mock.patch.object(gi_replay.gi_enter, "focus", return_value="com.miHoYo.Yuanshen"), \
+                 mock.patch.object(gi_replay.time, "sleep", return_value=None):
+                rc_s = gi_replay.main()
+            self.assertEqual(rc_s, 1)
+            self.assertEqual(rm_s, [])
+            run_s = next(job_s.iterdir())
+            rep_s = json.loads((run_s / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep_s["preserved_device_dir"], bases_s[0])
+            self.assertEqual([s["segment"] for s in rep_s["preserved_device_segments"]], ["s0"])
+            self.assertIn("TimeoutExpired", rep_s["preserved_device_segments"][0]["reason"])
+            self.assertIn("adb -s <SERIAL> exec-out", rep_s["repull_command"])
+
+            # (c) Batch late-write race: b0 is genuinely absent at polling timeout (probe returns absent),
+            #     then device writes late b0 frame 40 while b1 (frame 41) runs and succeeds ->
+            #     post-stop reconciliation MUST detect late b0, preserve base, return 1, and record repull_command.
+            #     Control: when b0 remains genuinely absent after stop, base IS deleted and rc == 0.
+            for late_write in (True, False):
+                with self.subTest(batch_late_write=late_write):
+                    job_l = root / (f"dd11ee22ff{'01' if late_write else '02'}")
+                    job_l.mkdir()
+                    props_l, bases_l, rm_l, payloads_l = {}, [], [], {}
+                    b0_path_l = []
+                    idx_l = [0]
+
+                    class FakeLateDev:
+                        def __init__(self, _s):
+                            pass
+                        def prop(self, name):
+                            return props_l.get(name, "")
+                        def shell(self, cmd):
+                            if "dumpsys package" in cmd:
+                                return "versionName=5.0"
+                            if cmd == "wm size":
+                                return "Physical size: 1216x2688"
+                            if "getprop |" in cmd:
+                                return ""
+                            if cmd == "getprop":
+                                return "\n".join(f"[{k}]: [{v}]" for k, v in props_l.items() if v)
+                            if "dumpsys power" in cmd:
+                                return "mWakefulness=Awake"
+                            if cmd.startswith("pidof "):
+                                return "7777" if props_l.get("debug.knobs.framedump") == "1" else ""
+                            if "setprop " in cmd:
+                                for part in cmd.split(";"):
+                                    toks = part.strip().split(None, 2)
+                                    if len(toks) >= 2 and toks[0] == "setprop":
+                                        k, v = toks[1], (toks[2].strip("'\"") if len(toks) >= 3 else "")
+                                        props_l[k] = v
+                                        if k == "debug.knobs.framedump_dir" and v:
+                                            bases_l.append(v)
+                                        if k == "debug.knobs.framedump_go" and v:
+                                            seg_path = f"{props_l['debug.knobs.framedump_dir']}/{v}"
+                                            cur = idx_l[0]
+                                            idx_l[0] += 1
+                                            if cur == 0:
+                                                # b0 is genuinely absent during its polling window!
+                                                b0_path_l.append(seg_path)
+                                            else:
+                                                # b1 succeeds normally; if late_write, b0 ALSO arrives late now!
+                                                for fnum, sp in ([(40, b0_path_l[0]), (41, seg_path)] if late_write else [(41, seg_path)]):
+                                                    fmap = {}
+                                                    raw_names = []
+                                                    for ch in chans:
+                                                        rn = f"f{fnum:010d}_replay_{ch}_32x16.raw"
+                                                        fmap[rn] = _make_gi_raw(32, 16, fnum)
+                                                        raw_names.append(rn)
+                                                    fmap["replay.json"] = json.dumps({
+                                                        "frame": fnum, "fence_ok": True, "files": raw_names,
+                                                        "passes": {"gbuf": True, "light": True, "tone": True},
+                                                    }).encode("utf-8")
+                                                    fmap["summary.json"] = json.dumps({"label": sp.rsplit("/", 1)[1], "err": "", "first_frame": fnum, "last_frame": fnum}).encode("utf-8")
+                                                    fmap["index.csv"] = f"frame,t_ns,dt_ns,gap_before\n{fnum},1000,16,0\n".encode("utf-8")
+                                                    payloads_l[sp] = fmap
+                            return ""
+                        def su(self, cmd, timeout=30):
+                            if capture_run._SEG_OK_TOKEN in cmd:
+                                return _fake_probe_seg(cmd, lambda d: list(payloads_l[d]) if d in payloads_l else None)
+                            if "&& sha256sum " in cmd:
+                                return _fake_sha256sum(cmd, lambda d, n: payloads_l[d][n])
+                            if "test ! -e " in cmd and "echo absent" in cmd:
+                                return "absent"
+                            if cmd.startswith("rm -rf "):
+                                rm_l.append(cmd)
+                                return ""
+                            if cmd.startswith("ls -d "):
+                                return bases_l[-1] if (bases_l and not rm_l) else ""
+                            if cmd.startswith("ls "):
+                                target = cmd.split()[1].strip("'\"")
+                                return "\n".join(sorted(payloads_l.get(target, {})))
+                            return ""
+
+                    t_mono_l = [0.0]
+                    def mono_l():
+                        t_mono_l[0] += 40.0
+                        return t_mono_l[0]
+
+                    with mock.patch.object(sys, "argv", [
+                        "gi_replay.py", "TESTSER", "--so", str(fake_so), "--beauty",
+                        "--heights", "16", "--batch", "2", "--batch-gap", "0", "--settle", "0",
+                        "--move", "none", "--scene", f"迟到写盘_{late_write}", "--out", str(job_l),
+                    ]), \
+                         mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
+                         mock.patch.object(gi_replay.ab, "Dev", FakeLateDev), \
+                         mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                         mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
+                         mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
+                         mock.patch.object(gi_replay.ab, "batt_temp_c", return_value=30.0), \
+                         mock.patch.object(gi_replay.subprocess, "Popen", return_value=FakeProcSimple2(props_l)), \
+                         mock.patch.object(gi_replay.gi_enter, "enter_world", return_value=(True, 1.0, 0)), \
+                         mock.patch.object(gi_replay.gi_enter, "save_png", return_value=None), \
+                         mock.patch.object(gi_replay.gi_enter, "focus", return_value="com.miHoYo.Yuanshen"), \
+                         mock.patch.object(gi_replay, "lenient_in_world", return_value=(True, 4, 80.0)), \
+                         mock.patch.object(gi_replay, "navigate_between", return_value=None), \
+                         mock.patch.object(gi_replay, "pull_bytes", return_value=b""), \
+                         mock.patch.object(gi_replay, "pull_replay_segment", side_effect=lambda _s, seg, _fr, d, **_kw: [
+                             (Path(d) / n).write_bytes(b) for n, b in payloads_l[seg].items()
+                         ]), \
+                         mock.patch.object(gi_replay.time, "monotonic", side_effect=mono_l), \
+                         mock.patch.object(gi_replay.time, "sleep", return_value=None):
+                        rc_l = gi_replay.main()
+                    run_l = next(job_l.iterdir())
+                    rep_l = json.loads((run_l / "report.json").read_text(encoding="utf-8"))
+                    man_l = json.loads((run_l / capture_run.MANIFEST_FILE).read_text(encoding="utf-8"))
+                    if late_write:
+                        self.assertEqual(rc_l, 1)
+                        self.assertEqual(rm_l, [])
+                        self.assertEqual([s["segment"] for s in rep_l["preserved_device_segments"]], ["b0"])
+                        self.assertIn("late device files", rep_l["preserved_device_segments"][0]["reason"])
+                        self.assertIn("adb -s <SERIAL> exec-out", rep_l["repull_command"])
+                        self.assertNotEqual(man_l["status"], "completed")
+                    else:
+                        self.assertEqual(rc_l, 0)
+                        self.assertEqual(len(rm_l), 1)
+                        self.assertNotIn("preserved_device_segments", rep_l)
+                        self.assertEqual(man_l["status"], "completed")
 
 
 if __name__ == "__main__":

@@ -15,7 +15,7 @@ import shlex
 import shutil
 import tempfile
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 OWNERSHIP_FILE = "capture_run.json"
 MANIFEST_FILE = "capture_manifest.json"
@@ -115,14 +115,37 @@ def has_device_capture_files(names):
 def probe_device_segment_files(run_root_fn, device_dir):
     """Fail-closed device directory listing returning (confirmed_ok, names).
 
-    Only returns confirmed_ok=True when the device explicitly echoes an absent or ok sentinel;
-    empty stdout from an ADB/su failure returns (False, []) so callers never treat errors as empty.
+    Only returns confirmed_ok=True when the device explicitly echoes an ok sentinel for a readable
+    directory, or confirms absence by listing a readable+traversable parent (or grandparent) and
+    verifying the segment/base name is not present. Empty stdout or permission/traversal errors
+    (e.g. parent missing +x) return (False, []) so callers never treat errors as empty/absent.
     """
-    q = shlex.quote(str(device_dir))
-    cmd = (
-        f"if [ ! -e {q} ]; then echo {_SEG_ABSENT_TOKEN}; "
-        f"elif [ -d {q} ]; then ls -A {q} && echo {_SEG_OK_TOKEN}; fi"
-    )
+    p = PurePosixPath(str(device_dir))
+    parent = str(p.parent)
+    seg_name = p.name
+    grandparent = str(p.parent.parent)
+    parent_name = p.parent.name
+    q_seg = shlex.quote(str(device_dir))
+    q_parent = shlex.quote(parent)
+    q_name = shlex.quote(seg_name)
+    cmd_parts = [
+        f"if [ -d {q_seg} ]; then ls -A {q_seg} && echo {_SEG_OK_TOKEN};",
+        (
+            f"elif [ -d {q_parent} ] && [ -r {q_parent} ] && [ -x {q_parent} ] && ls -A {q_parent} >/dev/null 2>&1; then "
+            f"if ls -A {q_parent} | grep -Fx -- {q_name} >/dev/null 2>&1; then exit 1; "
+            f"else echo {_SEG_ABSENT_TOKEN}; fi;"
+        ),
+    ]
+    if parent_name and grandparent != parent:
+        q_gp = shlex.quote(grandparent)
+        q_pname = shlex.quote(parent_name)
+        cmd_parts.append(
+            f"elif [ -d {q_gp} ] && [ -r {q_gp} ] && [ -x {q_gp} ] && ls -A {q_gp} >/dev/null 2>&1; then "
+            f"if ls -A {q_gp} | grep -Fx -- {q_pname} >/dev/null 2>&1; then exit 1; "
+            f"else echo {_SEG_ABSENT_TOKEN}; fi;"
+        )
+    cmd_parts.append("fi")
+    cmd = " ".join(cmd_parts)
     try:
         out = run_root_fn(cmd)
     except Exception:
@@ -784,12 +807,38 @@ class CaptureRun:
         """Attach a failure reason to a preserved device segment without releasing it."""
         key = str(segment)
         if key in self._preserved_device_segments:
+            self._preserved_device_segments[key].pop("_deferred_unwritten", None)
             self._preserved_device_segments[key]["reason"] = str(reason)
 
     def fail_pending_device_segments(self, reason):
         """Attach a fallback failure reason to any still-preserved device segments."""
         for entry in self._preserved_device_segments.values():
             entry.setdefault("reason", str(reason))
+
+    def defer_unwritten_device_segment(self, segment, reason=None):
+        """Mark a triggered-but-empty segment for post-stop re-check before releasing it."""
+        key = str(segment)
+        if key in self._preserved_device_segments:
+            self._preserved_device_segments[key]["_deferred_unwritten"] = True
+            if reason is not None:
+                self._preserved_device_segments[key]["reason"] = str(reason)
+
+    def reconcile_deferred_unwritten_segments(self, run_root_fn):
+        """Re-check deferred unwritten segments AFTER the writer has stopped; release only if still confirmed empty."""
+        for key in list(self._preserved_device_segments):
+            entry = self._preserved_device_segments.get(key)
+            if not entry or not entry.get("_deferred_unwritten"):
+                continue
+            probe_ok, names = probe_device_segment_files(run_root_fn, entry["device_dir"])
+            if probe_ok and not has_device_capture_files(names):
+                self._preserved_device_segments.pop(key, None)
+            else:
+                entry.pop("_deferred_unwritten", None)
+                entry["reason"] = (
+                    "post-stop device ls probe failed; preserving segment"
+                    if not probe_ok
+                    else f"late device files found after writer stopped (ls={names[:12]})"
+                )
 
     def discard_unwritten_device_segment(self, segment):
         """Release a pending segment that never produced capture outputs (e.g. refused.json or empty miss)."""
@@ -813,7 +862,7 @@ class CaptureRun:
     def preserved_device_info(self):
         if not self._preserved_device_segments:
             return None
-        segs = [dict(v) for v in self._preserved_device_segments.values()]
+        segs = [{k: v for k, v in entry.items() if not k.startswith("_")} for entry in self._preserved_device_segments.values()]
         primary_dir = segs[0]["device_dir"] if len(segs) == 1 else (self.device_base or segs[0]["device_dir"])
         if len(segs) == 1:
             repull_cmd = segs[0]["repull_command"]

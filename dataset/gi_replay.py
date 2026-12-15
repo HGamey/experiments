@@ -430,9 +430,15 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
         mover = Mover(a.serial, "static", LAND)   # 采集时轻点空白保持 60fps (单帧路径同款)
         mover.__enter__()
         time.sleep(2)                              # 先让游戏稳定在 60fps 再开段 (与单帧路径一致)
-        dev.shell(f"setprop debug.knobs.framedump_go {dev_label}")
         if run is not None:
             run.mark_device_segment_pending(label, seg, local_dir=sdir_out)
+        try:
+            dev.shell(f"setprop debug.knobs.framedump_go {dev_label}")
+        except BaseException as exc:
+            mover.__exit__()
+            if run is not None:
+                run.fail_device_segment(label, f"trigger failed: {type(exc).__name__}: {exc}")
+            raise
         frame, rf = None, []
         deadline = time.time() + 80
         while time.time() < deadline:
@@ -445,10 +451,11 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
             time.sleep(1)
         mover.__exit__()
         if frame is None:
+            dev.shell(f"am force-stop {a.pkg}")
             probe_ok, seg_ls = probe_device_segment_files(lambda c: dev.su(c, timeout=60), seg)
             if run is not None:
                 if probe_ok and not has_device_capture_files(seg_ls):
-                    run.discard_unwritten_device_segment(label)
+                    run.defer_unwritten_device_segment(label, "missed session segment; awaiting post-stop confirmation")
                 else:
                     reason = (
                         "cannot confirm device segment is empty (ls probe failed)"
@@ -458,7 +465,6 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
                     run.fail_device_segment(label, reason)
             step(f"{label}: 未命中/未读回")
             ses["frames"].append({"i": prior_offset + i, "frame": None, "reason": "no_capture", "seg_ls": seg_ls[:12]})
-            dev.shell(f"am force-stop {a.pkg}")
             continue
         time.sleep(2)
         rf = [x.strip() for x in dev.su(f"ls {seg} 2>/dev/null").split() if "_replay_" in x]
@@ -616,12 +622,11 @@ def capture_play_segment(a, dev, out, base, label, deadline, cancelled, seen, *,
         if "refused.json" in names:
             reason = pull_bytes(a.serial, seg + "/refused.json").decode().strip()
             probe_ok, probed = probe_device_segment_files(lambda c: dev.su(c, timeout=60), seg)
-            if probe_ok and not has_device_capture_files(probed) and not has_device_capture_files(names):
-                if run is not None:
-                    run.discard_unwritten_device_segment(label)
-                dev.su(f"rm -rf {shlex.quote(seg)}")
-            elif run is not None:
-                run.fail_device_segment(label, f"refused with unconfirmed/present capture files: {reason}")
+            if run is not None:
+                if probe_ok and not has_device_capture_files(probed) and not has_device_capture_files(names):
+                    run.defer_unwritten_device_segment(label, f"refused: {reason}")
+                else:
+                    run.fail_device_segment(label, f"refused with unconfirmed/present capture files: {reason}")
             raise ValueError(f"层拒绝采集：{reason}")
         if {"summary.json", "replay.json"} <= names:
             break
@@ -632,7 +637,7 @@ def capture_play_segment(a, dev, out, base, label, deadline, cancelled, seen, *,
         if run is not None:
             probe_ok, probed = probe_device_segment_files(lambda c: dev.su(c, timeout=60), seg)
             if probe_ok and not has_device_capture_files(probed) and not has_device_capture_files(names):
-                run.discard_unwritten_device_segment(label)
+                run.defer_unwritten_device_segment(label, "timed out empty; awaiting post-stop confirmation")
             else:
                 run.fail_device_segment(
                     label,
@@ -807,7 +812,7 @@ def run_burst(a, dev, out, base, step, rec, *, run=None):
             probe_ok, probed = probe_device_segment_files(lambda c: dev.su(c, timeout=60), seg)
             if probe_ok and not has_device_capture_files(probed) and not has_device_capture_files(names):
                 rec["_preserve_device_files"] = False
-                run.discard_unwritten_device_segment("burst")
+                run.defer_unwritten_device_segment("burst", "burst refused; awaiting post-stop confirmation")
             else:
                 run.fail_device_segment("burst", "burst refused with unconfirmed/present capture files")
         elif not has_device_capture_files(names):
@@ -1514,7 +1519,7 @@ def run_batch(a, dev, out, base, step, rec, *, run=None):
             probe_ok, ls = probe_device_segment_files(lambda c: dev.su(c, timeout=60), seg)
             if run is not None:
                 if probe_ok and not has_device_capture_files(ls) and not has_device_capture_files(names):
-                    run.discard_unwritten_device_segment(label)
+                    run.defer_unwritten_device_segment(label, "missed segment; awaiting post-stop confirmation")
                 else:
                     reason = (
                         f"cannot confirm device segment is empty (ls probe failed; poll_ls={names[:12]})"
@@ -2108,12 +2113,12 @@ def main():
                 run.write_manifest(status="in_progress")
                 run.complete_device_segment(label, allow_unrecorded=True)
             elif not has_device_capture_files(allf):
-                run.discard_unwritten_device_segment(label)
+                run.defer_unwritten_device_segment(label, "probe empty; awaiting post-stop confirmation")
             else:
                 run.fail_device_segment(label, f"unverified probe device files remain: {allf[:12]}")
         elif not done:
             if not has_device_capture_files(allf):
-                run.discard_unwritten_device_segment(label)
+                run.defer_unwritten_device_segment(label, "single-frame empty; awaiting post-stop confirmation")
             else:
                 run.fail_device_segment(label, f"incomplete device segment (done={done}; ls={allf[:12]})")
         # 从灰层 marker 读 replay 段 (recorded_cmds/done) —— 红魔 logcat 是空的, 不能靠它
@@ -2165,6 +2170,7 @@ def main():
                 proc.terminate()
                 proc.wait(timeout=60)
         dev.shell(f"am force-stop {a.pkg}")
+        run.reconcile_deferred_unwritten_segments(lambda c: dev.su(c, timeout=60))
         burst_finished = None
         if rec.get("burst", {}).get("seg"):   # 连拍段在会话结束、游戏关掉之后才拉回并本地核验，核验通过才删设备原件
             try:

@@ -708,7 +708,7 @@ def capture(args, out):
                     if "refused.json" in files:
                         probe_ok, probed = probe_device_segment_files(lambda c: root(c, timeout=60), seg_dir)
                         if probe_ok and not has_device_capture_files(probed) and not has_device_capture_files(files):
-                            run.discard_unwritten_device_segment(segment)
+                            run.defer_unwritten_device_segment(segment, "refused; awaiting post-stop confirmation")
                         raise RuntimeError(f"{segment} refused: " + root(f"cat {shlex.quote(seg_dir)}/refused.json"))
                     if "summary.json" in files:
                         if args.probe or "replay.json" in files:
@@ -847,6 +847,7 @@ def capture(args, out):
                 recovery_errors.append(f"read_recovery: {exc}")
                 report["recovery"] = None
         finally:
+            run.reconcile_deferred_unwritten_segments(lambda c: root(c, timeout=60))
             preserve_base = preserve_device_files or run.should_preserve_device_base
             if created and preserve_base:
                 report["preserved_device_dir"] = base
