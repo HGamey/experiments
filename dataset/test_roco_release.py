@@ -747,6 +747,342 @@ class RocoReleasePipelineTests(unittest.TestCase):
             self.assertEqual(len(doc["frames"]), 1)
             self.assertEqual(doc["frames"][0]["scene"], "新手湖")
 
+    def _make_fake_burst_device_files(self, dev_bdir, tiers, frames=(1000, 1001, 1002), gap_at=None, gl_errors=0, err=""):
+        dev_bdir.mkdir(parents=True, exist_ok=True)
+        rows = ["seq,frame,t_ns,dt_ns,gap_before,file,write_us"]
+        t0 = 2435000000000000
+        dt_step = 200000000
+        total_raw = 0
+        for idx, fnum in enumerate(frames):
+            ts = t0 + idx * dt_step
+            dt = 0 if idx == 0 else dt_step
+            raw_files = []
+            for w, h in tiers:
+                for suffix, ch, data in [
+                    ("t_a0", "tonemapped", _make_top_bright_rgba8(w, h)),
+                    ("l_a0", "lit_hdr", _make_top_bright_hdr(w, h)),
+                    ("g_a3", "depth", _make_top_near_depth(w, h)),
+                ]:
+                    name = f"f{fnum:010d}_replay_{suffix}_{w}x{h}.raw"
+                    (dev_bdir / name).write_bytes(data)
+                    raw_files.append(name)
+                    total_raw += len(data)
+            mname = f"f{fnum:010d}.replay.json"
+            mdoc = {
+                "frame": fnum,
+                "present_ns": ts,
+                "interval_ns": dt,
+                "wall_ns": 1797367000000000000 + idx * dt_step,
+                "fence_ok": True,
+                "native_size": list(tiers[0]),
+                "row_order": "top_first",
+                "gl_errors": 0,
+                "preexisting_gl_errors": 0,
+                "files": raw_files,
+            }
+            (dev_bdir / mname).write_text(json.dumps(mdoc), encoding="utf-8")
+            gb = 1 if gap_at == fnum else 0
+            rows.append(f"{idx},{fnum},{ts},{dt},{gb},{mname},72000")
+        (dev_bdir / "index.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+        summary = {
+            "schema": "gles_refknobs/burst_summary@1",
+            "tag": "burst",
+            "mode": "unified_rec_replay_p02_p06_p22",
+            "burst_requested": len(frames),
+            "first_frame": frames[0],
+            "last_frame": frames[-1],
+            "replay_frames_written": len(frames),
+            "replay_bytes_written": total_raw,
+            "peak_frames_inflight": 1,
+            "gl_errors": gl_errors,
+            "preexisting_gl_errors": 1,
+            "native_size": list(tiers[0]),
+            "err": err,
+        }
+        (dev_bdir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+        return summary
+
+    def test_burst_managed_session_end_to_end_and_release(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            job_dir = root / "b1c2d3e4f5a6"
+            out = job_dir / "roco_replay"
+            ctrl = job_dir / "roco_replay_control"
+            dev_bdir = root / "fake_device_burst"
+            tiers = [(44, 20), (88, 40)]
+            self._make_fake_burst_device_files(dev_bdir, tiers, frames=(1000, 1001, 1002))
+
+            events = []
+            summary_probes = [0]
+            base_deleted = [False]
+            sess_cmd_seen = []
+
+            class FakeProc:
+                def __init__(self, cmd, **_kw):
+                    sess_cmd_seen.extend(cmd)
+                    self._rc = None
+
+                def poll(self):
+                    return self._rc
+
+                def send_signal(self, _sig):
+                    events.append("stop_session")
+                    self._rc = 0
+                    (ctrl / "session-control.json").write_text(
+                        json.dumps({"recovery": {"status": "reported_complete"}}),
+                        encoding="utf-8",
+                    )
+
+                def wait(self, timeout=None):
+                    self._rc = 0
+                    return 0
+
+            def fake_adb(_serial, *args, binary=False, timeout=90):
+                if binary:
+                    return b"\x89PNG"
+                cmd = " ".join(args)
+                if "test ! -e" in cmd and "rb_" in cmd:
+                    return "absent"
+                if "pidof" in cmd:
+                    return "33333"
+                if "wm size" in cmd:
+                    return "Physical size: 1272x2800"
+                if "gles_layer_out.json" in cmd:
+                    return json.dumps({"frames": 100, "last_frame_draws": 220})
+                if "setprop debug.knobs.gles_replay_go burst" in cmd:
+                    events.append("trigger_burst")
+                    return ""
+                if "input swipe" in cmd:
+                    events.append("swipe")
+                    return ""
+                if "refused.json" in cmd:
+                    return ""
+                if "test -e" in cmd and "summary.json" in cmd:
+                    summary_probes[0] += 1
+                    # Keep burst active until at least 1 swipe happened, then report summary.json ready
+                    if summary_probes[0] >= 3 and "swipe" in events:
+                        return "yes"
+                    return ""
+                if "cat " in cmd and "summary.json" in cmd:
+                    return (dev_bdir / "summary.json").read_text(encoding="utf-8")
+                if "ls " in cmd and "/burst" in cmd:
+                    return "\n".join(sorted(p.name for p in dev_bdir.iterdir()))
+                if "rm -f " in cmd:
+                    events.append("rm_frame_raw")
+                    return ""
+                if "rm -rf " in cmd:
+                    base_deleted[0] = True
+                    return ""
+                if "logcat" in cmd:
+                    return "BURST DONE"
+                return ""
+
+            def fake_pull(_serial, _directory, local, names):
+                events.append("pull:" + (names[0] if names else ""))
+                # Ensure session was stopped BEFORE pulling any raw files!
+                if any(n.endswith(".raw") for n in names):
+                    self.assertIn("stop_session", events)
+                for n in names:
+                    (Path(local) / n).write_bytes((dev_bdir / n).read_bytes())
+                return set(names)
+
+            args = _base_args(None, direct_mount=False, burst=3, burst_motion="pan", scene="星月村广场")
+            with mock.patch.object(roco_replay, "phonefarm_supports_gles_api", return_value=True), \
+                 mock.patch.object(roco_replay.subprocess, "Popen", side_effect=FakeProc), \
+                 mock.patch.object(roco_replay.replay.ab, "pf_json", return_value=(0, {"phase": "ready", "session_id": "s1"})), \
+                 mock.patch.object(roco_replay, "adb", side_effect=fake_adb), \
+                 mock.patch.object(roco_replay, "pull_files_staged", side_effect=fake_pull):
+                rc = roco_replay.capture(args, out)
+
+            self.assertEqual(rc, 0)
+            self.assertIn("--mode", sess_cmd_seen)
+            self.assertEqual(sess_cmd_seen[sess_cmd_seen.index("--mode") + 1], "probe")
+            self.assertIn("--keep-prop", sess_cmd_seen)
+            self.assertIn("gles_replay_burst=3", sess_cmd_seen)
+            self.assertTrue(base_deleted[0])
+
+            rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
+            self.assertTrue(rep["restored"])
+            self.assertEqual(rep["burst"], 3)
+            self.assertEqual(rep["burst_motion"], "pan")
+            self.assertGreaterEqual(rep["burst_motion_actions"], 1)
+            self.assertEqual([f["frame"] for f in rep["frames"]], [1000, 1001, 1002])
+            self.assertEqual(rep["timing"]["frames"], 3)
+            self.assertEqual(rep["timing"]["median_ms"], 200.0)
+
+            # Full release.py manifest + previews integration on burst output
+            tpl = root / "tpl_burst.json"
+            tpl.write_text(json.dumps({
+                "result_id": "roco-burst-test-v1",
+                "title": "洛克王国连拍测试",
+                "labels": {"game_id": "com.tencent.nrc"},
+                "dataset": {"name": "洛克王国连拍测试", "version": "20261215", "purpose": "连拍测试"},
+                "limitations": ["测试"],
+            }), encoding="utf-8")
+            pub_dir = root / "pub_burst"
+            manifest = pub_dir / "dataset-manifest.json"
+            subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(job_dir), "--out", str(manifest),
+            ], check=True)
+            doc = json.loads(manifest.read_text(encoding="utf-8"))
+            self.assertEqual(len(doc["frames"]), 3)
+            self.assertEqual(doc["timing"]["source"], "job:b1c2d3e4f5a6:roco_replay/burst/index.csv")
+            self.assertIn("eglSwapBuffers", doc["timing"]["present_ns"])
+            self.assertEqual(len(doc["segments"]), 1)
+            self.assertEqual([f["frame"] for f in doc["frames"]], [1000, 1001, 1002])
+            self.assertEqual([f["elapsed_ns"] for f in doc["frames"]], [0, 200000000, 400000000])
+            subprocess.run([
+                sys.executable, str(HERE / "release.py"), "previews",
+                "--manifest", str(manifest), "--job", str(job_dir), "--legacy-previews",
+            ], check=True)
+            prev = json.loads((pub_dir / "previews.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(prev["frames"]), 3)
+
+    def test_burst_rejects_discontinuity_refusal_and_unrestored_release(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tiers = [(44, 20)]
+
+            # Case 1: gap_before=1 in index.csv fails closed and preserves device dir
+            dev_gap = root / "dev_gap"
+            self._make_fake_burst_device_files(dev_gap, tiers, frames=(200, 201), gap_at=201)
+            out_gap = root / "job_gap" / "roco_replay"
+            ctrl_gap = root / "job_gap" / "roco_replay_control"
+
+            class FakeProcSimple:
+                def __init__(self, *_a, **_kw):
+                    self._rc = None
+                def poll(self):
+                    return self._rc
+                def send_signal(self, _s):
+                    self._rc = 0
+                    (ctrl_gap / "session-control.json").write_text(json.dumps({"recovery": {"status": "reported_complete"}}))
+                def wait(self, timeout=None):
+                    return 0
+
+            def fake_adb_gap(_s, *args, binary=False, timeout=90):
+                if binary:
+                    return b"\x89PNG"
+                cmd = " ".join(args)
+                if "test ! -e" in cmd:
+                    return "absent"
+                if "pidof" in cmd:
+                    return "44444"
+                if "wm size" in cmd:
+                    return "Physical size: 1272x2800"
+                if "gles_layer_out.json" in cmd:
+                    return json.dumps({"frames": 50, "last_frame_draws": 180})
+                if "refused.json" in cmd:
+                    return ""
+                if "test -e" in cmd and "summary.json" in cmd:
+                    return "yes"
+                if "cat " in cmd and "summary.json" in cmd:
+                    return (dev_gap / "summary.json").read_text()
+                if "ls " in cmd:
+                    return "\n".join(sorted(p.name for p in dev_gap.iterdir()))
+                return ""
+
+            def fake_pull_gap(_s, _d, local, names):
+                for n in names:
+                    (Path(local) / n).write_bytes((dev_gap / n).read_bytes())
+                return set(names)
+
+            with mock.patch.object(roco_replay, "phonefarm_supports_gles_api", return_value=True), \
+                 mock.patch.object(roco_replay.subprocess, "Popen", side_effect=FakeProcSimple), \
+                 mock.patch.object(roco_replay.replay.ab, "pf_json", return_value=(0, {"phase": "ready", "session_id": "s2"})), \
+                 mock.patch.object(roco_replay, "adb", side_effect=fake_adb_gap), \
+                 mock.patch.object(roco_replay, "pull_files_staged", side_effect=fake_pull_gap):
+                rc = roco_replay.capture(_base_args(None, direct_mount=False, heights=(20,), burst=2, burst_motion="static"), out_gap)
+            self.assertEqual(rc, 1)
+            rep_gap = json.loads((out_gap / "report.json").read_text())
+            self.assertIn("discontinuity", rep_gap["error"])
+            self.assertIn("preserved_device_dir", rep_gap)
+
+            # Case 2: release_manifest refuses to publish a failed or unrestored Roco burst report
+            job_bad = root / "d4e5f6a1b2c3"
+            out_bad = job_bad / "roco_replay"
+            out_bad.mkdir(parents=True)
+            (out_bad / "report.json").write_text(json.dumps({
+                "package": roco_replay.PACKAGE,
+                "sig": roco_replay.DEFAULT_SIG,
+                "heights": [20],
+                "height_tiers": [20],
+                "scene": "测试",
+                "burst": 2,
+                "restored": False,
+                "frames": [],
+            }))
+            tpl = root / "tpl_bad.json"
+            tpl.write_text(json.dumps({
+                "result_id": "roco-bad-v1",
+                "title": "坏连拍",
+                "labels": {"game_id": "com.tencent.nrc"},
+                "dataset": {"name": "坏连拍", "version": "20261215", "purpose": "测试"},
+                "limitations": ["测试"],
+            }))
+            res = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(job_bad), "--out", str(root / "bad_m.json"),
+            ], capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("restored=true", res.stderr + res.stdout)
+
+    def test_pull_files_staged_sha_mismatch_and_cleanup_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src"
+            dst = root / "dst"
+            src.mkdir()
+            payload = b"hello roco burst payload"
+            (src / "a.raw").write_bytes(payload)
+            good_sha = hashlib.sha256(payload).hexdigest()
+            bad_sha = "0" * 64
+            stage_cleaned = []
+
+            def make_fake_adb(sha_to_report, fail_cleanup=False):
+                def _fake_adb(_serial, *args, binary=False, timeout=90):
+                    cmd = " ".join(args)
+                    if "stat -c" in cmd:
+                        return f"{len(payload)} a.raw"
+                    if "sha256sum" in cmd:
+                        return f"{sha_to_report}  a.raw"
+                    if "rm -rf" in cmd and "roco_pull_" in cmd:
+                        if fail_cleanup:
+                            raise subprocess.CalledProcessError(1, ["adb"], stderr="rm failed")
+                        stage_cleaned.append(cmd)
+                        return ""
+                    return ""
+                return _fake_adb
+
+            def fake_sub_pull(cmd, **_kw):
+                tmp_dst = Path(cmd[-1])
+                (tmp_dst / "a.raw").write_bytes(payload)
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            # 1. Good pull succeeds & cleans stage
+            with mock.patch.object(roco_replay, "adb", side_effect=make_fake_adb(good_sha)), \
+                 mock.patch.object(roco_replay.subprocess, "run", side_effect=fake_sub_pull):
+                got = roco_replay.pull_files_staged("SER", "/data/dev", dst, ["a.raw"])
+            self.assertEqual(got, {"a.raw"})
+            self.assertEqual((dst / "a.raw").read_bytes(), payload)
+            self.assertEqual(len(stage_cleaned), 1)
+
+            # 2. SHA-256 mismatch aborts before os.replace (dst2 stays empty)
+            dst2 = root / "dst2"
+            with mock.patch.object(roco_replay, "adb", side_effect=make_fake_adb(bad_sha)), \
+                 mock.patch.object(roco_replay.subprocess, "run", side_effect=fake_sub_pull):
+                with self.assertRaisesRegex(RuntimeError, "sha256 mismatch"):
+                    roco_replay.pull_files_staged("SER", "/data/dev", dst2, ["a.raw"])
+            self.assertFalse((dst2 / "a.raw").exists())
+
+            # 3. Stage cleanup failure raises StageCleanupError
+            dst3 = root / "dst3"
+            with mock.patch.object(roco_replay, "adb", side_effect=make_fake_adb(good_sha, fail_cleanup=True)), \
+                 mock.patch.object(roco_replay.subprocess, "run", side_effect=fake_sub_pull):
+                with self.assertRaises(roco_replay.StageCleanupError):
+                    roco_replay.pull_files_staged("SER", "/data/dev", dst3, ["a.raw"])
+
 
 if __name__ == "__main__":
     unittest.main()

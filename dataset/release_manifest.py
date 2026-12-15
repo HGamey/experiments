@@ -18,6 +18,7 @@ import translucent_qc
 import ui_matte
 
 YH_PACKAGE = "com.hottagames.yh.laohu"
+ROCO_PACKAGE = "com.tencent.nrc"
 YH_DEFAULT_ATT_ROLES = {"0": "lit_hdr", "4": "depth"}
 YH_CHANNEL_FORMATS = {
     "lit_hdr": beauty.CHAN_FMT["lit_hdr"],
@@ -367,7 +368,7 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
         channels = beauty_channels(report["props"])   # 层按 framedump_beauty_read 读回的通道
     burst = is_beauty and isinstance(report.get("burst"), dict)   # 原神连拍: 每帧的文件和 sha 在 burst_manifest.json
     if not is_beauty:
-        if package == YH_PACKAGE:
+        if package in (YH_PACKAGE, ROCO_PACKAGE):
             if report.get("error"):
                 raise ValueError(f"{report_file}: refusing to publish failed capture: {report['error']}")
             if (report.get("burst") and report.get("restored") is not True) or report.get("restored") is False:
@@ -670,9 +671,14 @@ def make_manifest(args):
         doc["render"] = {**render, "raw_layout": raw_layout}
     if clocks:
         max_gap_s = getattr(args, "max_gap_s", translucent_qc.DEFAULT_MAX_GAP_S)
+        present_desc = (
+            "设备单调时钟上的 eglSwapBuffers 调用时间"
+            if packages == {ROCO_PACKAGE}
+            else "设备单调时钟上的 vkQueuePresentKHR 调用时间"
+        )
         timing = {
             "unit": "ns",
-            "present_ns": "设备单调时钟上的 vkQueuePresentKHR 调用时间",
+            "present_ns": present_desc,
             "interval_ns": "距上一次呈现的时间，首帧参照连拍前的最后一次呈现",
             "elapsed_ns": "从本段首帧开始的时间",
             "source": clocks[0] if len(clocks) == 1 else clocks,
