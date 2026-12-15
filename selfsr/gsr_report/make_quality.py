@@ -4,11 +4,13 @@
 
 四张图 = 盲评 ev-c77643309f48 的素材（pf-node research media ev-c77643309f48 A|B|C|D --revision 1 --output img_X.png）。
 """
+import os
 import sys
 from PIL import Image, ImageDraw, ImageFont
 
 M = sys.argv[1]          # 盲评用的四张图: img_A 原生, img_B 自研超分, img_C 双线性, img_D SGSR1
 OUT = sys.argv[2]
+os.makedirs(OUT, exist_ok=True)
 FONT = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
 f = lambda s: ImageFont.truetype(FONT, s, index=2)
 INK, MUTED, BG = (11, 11, 11), (82, 81, 78), (252, 252, 251)

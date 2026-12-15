@@ -2,10 +2,11 @@
 
     python3 selfsr/gsr_report/make_cost.py <作业目录> <输出目录>    # 需要 matplotlib
 
-作业目录下是 pf-node out 拉回的 <任务>/out/<轮>/<组>/report.json（673fdb6b4bb8、5a16d958e032、992d08f623eb、68479be85a17）。
+作业目录下是 pf-node out 拉回的 <任务>/<轮>/<组>/report.json（673fdb6b4bb8、5a16d958e032、992d08f623eb、68479be85a17）。
 """
 import glob
 import json
+import os
 import sys
 
 import matplotlib
@@ -13,7 +14,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib import font_manager
 
-J, OUT = sys.argv[1], sys.argv[2]   # J = 下载的作业目录 (<任务>/out/<轮>/<组>/report.json)
+J, OUT = sys.argv[1], sys.argv[2]   # J = pf-node out 的下载目录 (缺省 ./pf-node-out, 下面是 <任务>/<轮>/<组>/report.json)
 font_manager.fontManager.addfont("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")
 plt.rcParams["font.family"] = "Noto Sans CJK JP"
 SURF, INK, INK2, GRID = "#fcfcfb", "#0b0b0b", "#52514e", "#e4e3df"
@@ -25,7 +26,7 @@ PANELS = [("每帧 GPU 时间", "6 对", PERF, "gpu_active_ms"), ("整机功耗"
 
 
 def metric(job, group, key):
-    m = json.load(open(glob.glob(f"{J}/{job}/out/*/{group}/report.json")[0]))["metrics"][key]
+    m = json.load(open(glob.glob(f"{J}/{job}/*/{group}/report.json")[0]))["metrics"][key]
     a = m["a_mean"]
     return m["diff_pct"], [100 * v / a for v in m["ci95"]]
 
@@ -57,4 +58,5 @@ for ax, (title, n, jobs, key) in zip(axes, PANELS):
 axes[0].set_yticks(range(len(SCHEMES)))
 axes[0].set_yticklabels([s[0] for s in reversed(SCHEMES)], fontsize=12, color=INK)
 fig.tight_layout(w_pad=2.5)
+os.makedirs(OUT, exist_ok=True)
 fig.savefig(f"{OUT}/fig3_cost.png", dpi=150, facecolor=SURF)
