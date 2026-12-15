@@ -377,6 +377,19 @@ def main():
         dev.su(f"echo 1 > {FAN}")
         step(f"风扇: {rec['before']['fan']} -> {dev.su(f'cat {FAN} 2>/dev/null', check=False).strip()}")
     any_preserved = False
+    cleanup_errors = []
+
+    def _write_report():
+        with open(os.path.join(out, "report.json"), "w", encoding="utf-8") as _rf:
+            json.dump(rec, _rf, ensure_ascii=False, indent=1)
+
+    def run_cleanup(name, fn, default=None):
+        try:
+            return fn()
+        except Exception as exc:
+            cleanup_errors.append(f"{name}: {type(exc).__name__}: {exc}")
+            return default
+
     try:
         seen = {}
         for n, tier in enumerate(a.tiers.split(",")):
@@ -449,6 +462,9 @@ def main():
                                     sg.update(trigger(dev, base, lab, a.frames))
                                 except BaseException as exc:
                                     sg["error"] = f"{type(exc).__name__}: {exc}"
+                                    seg_path = f"{base}/{lab}"
+                                    sg.setdefault("preserved_device_dir", seg_path)
+                                    sg.setdefault("repull_command", format_repull_command(seg_path, local_dir=os.path.join(tdir, f"repull_{lab}")))
                                     raise
                                 finally:
                                     nav.segment_end()
@@ -468,6 +484,9 @@ def main():
                                 sg.update(trigger(dev, base, lab, a.frames))
                             except BaseException as exc:
                                 sg["error"] = f"{type(exc).__name__}: {exc}"
+                                seg_path = f"{base}/{lab}"
+                                sg.setdefault("preserved_device_dir", seg_path)
+                                sg.setdefault("repull_command", format_repull_command(seg_path, local_dir=os.path.join(tdir, f"repull_{lab}")))
                                 raise
                 t["temps_after"] = temps(dev, "after")
                 t["data_free_after"] = data_free(dev)
@@ -495,15 +514,7 @@ def main():
                     tier_preserved = True
                 step(f"{tier}: {t['error']}")
             finally:
-                if proc and proc.poll() is None:
-                    ab.session_action(PF, sdir, "stop")
-                if proc:
-                    try:
-                        proc.wait(timeout=300)
-                    except subprocess.TimeoutExpired:
-                        proc.terminate()
-                        proc.wait(timeout=60)
-                dev.shell(f"am force-stop {a.pkg}")
+                # 先汇总并落盘所有未核验/可能已写出的设备段及重拉命令，再碰设备收尾，避免后续断线/超时导致报告缺重拉位置
                 unpulled = [sg for sg in t.get("segments", []) if not sg.get("pull_ok")]
                 if tier_preserved or unpulled:
                     any_preserved = True
@@ -518,29 +529,51 @@ def main():
                         t["repull_command"] = preserved_list[0]["repull_command"]
                     rec["preserved_device_dir"] = base
                     rec.setdefault("preserved_device_segments", []).extend(preserved_list)
-                    with open(os.path.join(out, "report.json"), "w", encoding="utf-8") as _rf:
-                        json.dump(rec, _rf, ensure_ascii=False, indent=1)
-                elif not any_preserved:
-                    dev.su(f"rm -rf {shlex.quote(base)}")
-                for k2 in re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M):
-                    dev.shell(f"setprop {k2} ''")
+                    if preserved_list and "repull_command" not in rec:
+                        rec["repull_command"] = preserved_list[0]["repull_command"]
+                    _write_report()
+                if proc and proc.poll() is None:
+                    run_cleanup("stop_session", lambda: ab.session_action(PF, sdir, "stop"))
+                if proc:
+                    def _wait_proc():
+                        try:
+                            proc.wait(timeout=300)
+                        except subprocess.TimeoutExpired:
+                            proc.terminate()
+                            proc.wait(timeout=60)
+                    run_cleanup("wait_session", _wait_proc)
+                run_cleanup("force_stop", lambda: dev.shell(f"am force-stop {a.pkg}"))
+                if not (tier_preserved or unpulled) and not any_preserved:
+                    run_cleanup("remove_base", lambda: dev.su(f"rm -rf {shlex.quote(base)}"))
+                props_cleanup = run_cleanup("getprop_cleanup", lambda: dev.shell("getprop"), default="") or ""
+                for k2 in re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", props_cleanup, re.M):
+                    run_cleanup(f"clear_knob:{k2}", lambda k=k2: dev.shell(f"setprop {k} ''"))
     finally:
-        dev.shell("wm size reset")
-        dev.shell("input keyevent KEYCODE_HOME")
+        run_cleanup("wm_size_reset", lambda: dev.shell("wm size reset"))
+        run_cleanup("keyevent_home", lambda: dev.shell("input keyevent KEYCODE_HOME"))
         if a.fan and rec["before"].get("fan") in ("0", "1"):
-            dev.su(f"echo {rec['before']['fan']} > {FAN}")
+            run_cleanup("restore_fan", lambda: dev.su(f"echo {rec['before']['fan']} > {FAN}"))
         if rec["before"]["wakefulness"] != "Awake":
-            dev.shell("input keyevent KEYCODE_SLEEP")
+            run_cleanup("restore_sleep", lambda: dev.shell("input keyevent KEYCODE_SLEEP"))
     time.sleep(2)
-    layer_ok, info = ab.layer_absent(dev, a.pkg)
-    rec["restore"] = {"focus": gi_enter.focus(a.serial)[-160:], "wm_size": dev.shell("wm size").strip(), "layer_removed": layer_ok,
-                      "layer_info": info, "knobs_left": re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M),
-                      "output_dir_left": dev.su(f"ls {base} 2>/dev/null", check=False).strip(), "game_running": bool(dev.shell(f"pidof {a.pkg}", ok=(0, 1)).strip())}
+    layer_res = run_cleanup("layer_absent", lambda: ab.layer_absent(dev, a.pkg), default=(False, {}))
+    layer_ok, info = layer_res if isinstance(layer_res, tuple) and len(layer_res) == 2 else (False, {})
+    focus_out = run_cleanup("focus", lambda: gi_enter.focus(a.serial), default="") or ""
+    wm_out = (run_cleanup("wm_size", lambda: dev.shell("wm size"), default="") or "").strip()
+    gp_after = run_cleanup("getprop_after", lambda: dev.shell("getprop"), default="") or ""
+    dir_left = (run_cleanup("ls_base_after", lambda: dev.su(f"ls {base} 2>/dev/null", check=False), default="") or "").strip()
+    pid_after = (run_cleanup("pidof_after", lambda: dev.shell(f"pidof {a.pkg}", ok=(0, 1)), default="") or "").strip()
+    rec["restore"] = {"focus": focus_out[-160:], "wm_size": wm_out, "layer_removed": layer_ok,
+                      "layer_info": info, "knobs_left": re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", gp_after, re.M),
+                      "output_dir_left": dir_left, "game_running": bool(pid_after)}
     if a.fan:
-        rec["restore"]["fan"] = dev.su(f"cat {FAN} 2>/dev/null", check=False).strip()
+        rec["restore"]["fan"] = (run_cleanup("fan_after", lambda: dev.su(f"cat {FAN} 2>/dev/null", check=False), default="") or "").strip()
     base_ok = any_preserved or not rec["restore"]["output_dir_left"]
-    rec["restore"]["ok"] = bool(layer_ok and not rec["restore"]["knobs_left"] and base_ok
+    rec["restore"]["ok"] = bool(not cleanup_errors and layer_ok and not rec["restore"]["knobs_left"] and base_ok
                                 and "Override" not in rec["restore"]["wm_size"] and not rec["restore"]["game_running"])
+    if cleanup_errors:
+        rec["cleanup_errors"] = cleanup_errors
+        rec["restore"]["error"] = "; ".join(cleanup_errors)
     step("收尾完成")
     print(json.dumps([{k: t.get(k) for k in ("tier", "present", "segment_finished", "per_100_frames_s", "error")} for t in rec["tiers"]], ensure_ascii=False))
     print(json.dumps(rec["restore"], ensure_ascii=False))

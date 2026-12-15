@@ -8331,14 +8331,18 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             shared_dev_fs = root / "shared_gi_dev"
             gi_out = root / "shared_gi_out"
             gi_out.mkdir()
-            state = {"fail_tar": True, "cur_seg": None, "trigger_timeout": False, "base_dir": None}
+            state = {"fail_tar": True, "cur_seg": None, "trigger_timeout": False, "stay_offline": False, "offline": False, "base_dir": None}
 
             class SharedGiDev:
                 def __init__(self, _s):
                     pass
                 def prop(self, name):
+                    if state["offline"]:
+                        raise subprocess.TimeoutExpired(["adb", "shell", f"getprop {name}"], 30)
                     return ""
                 def shell(self, cmd, timeout=30, **_kw):
+                    if state["offline"]:
+                        raise subprocess.TimeoutExpired(["adb", "shell", cmd], 30)
                     if "dumpsys package" in cmd:
                         return "versionName=5.0"
                     if "wm size" in cmd:
@@ -8369,9 +8373,13 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                                         encoding="utf-8",
                                     )
                                     (sd / "f0000000041.raw").write_bytes(raw41)
+                                    if state["stay_offline"]:
+                                        state["offline"] = True
                                     raise subprocess.TimeoutExpired(["adb", "shell", cmd], 120)
                     return ""
                 def su(self, cmd, timeout=30, **_kw):
+                    if state["offline"]:
+                        raise subprocess.TimeoutExpired(["adb", "shell", "su", "-c", cmd], 30)
                     if isinstance(cmd, str) and cmd.endswith(suffix):
                         inner = cmd[:-len(suffix)]
                         if inner.startswith("ls "):
@@ -8521,6 +8529,50 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             self.assertEqual((preserved3_dir / "f0000000041.raw").read_bytes(), raw41)
             self.assertEqual(json.loads((preserved3_dir / "summary.json").read_text(encoding="utf-8"))["last_frame"], 41)
             self.assertTrue((preserved3_dir / "index.csv").is_file())
+
+            # (4) Same trigger timeout, EXCEPT device stays continuously offline through all cleanup calls
+            #     (am force-stop, wm size reset, layer_absent, etc. all raise TimeoutExpired) ->
+            #     MUST NOT crash, MUST write preserved_device_segments + repull_command + restore.ok=False
+            #     + cleanup_errors while preserving original trigger error and device originals!
+            state["trigger_timeout"] = True
+            state["stay_offline"] = True
+            state["offline"] = False
+            before_dirs4 = set(gi_out.iterdir())
+            with mock.patch.object(sys, "argv", [
+                "gi_capture.py", "TESTSER", "--scene", "scene_stay_off", "--att", "noui=ac24d328:0",
+                "--tiers", "native", "--frames", "1", "--pull", "all", "--keep-raw",
+            ]), \
+                 mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3", "PF_JOB_OUT": str(gi_out)}, clear=False), \
+                 mock.patch.object(gi_capture.ab, "Dev", SharedGiDev), \
+                 mock.patch.object(gi_capture.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                 mock.patch.object(gi_capture.ab, "session_action", side_effect=lambda *_a, **_kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(["pf"], 30)) if state["offline"] else (0, {})), \
+                 mock.patch.object(gi_capture.ab, "layer_absent", side_effect=lambda *_a, **_kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(["adb"], 30)) if state["offline"] else (True, {})), \
+                 mock.patch.object(gi_capture.subprocess, "Popen", side_effect=_shared_popen), \
+                 mock.patch.object(gi_capture, "enter", return_value={"ok": True}), \
+                 mock.patch.object(gi_capture, "Mover", FakeMover2), \
+                 mock.patch.object(gi_capture, "temps", return_value={}), \
+                 mock.patch.object(gi_capture.gi_enter, "save_png", return_value=None), \
+                 mock.patch.object(gi_capture.gi_enter, "focus", side_effect=lambda *_a, **_kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(["adb"], 30)) if state["offline"] else "com.miHoYo.Yuanshen"), \
+                 mock.patch.object(gi_capture.time, "sleep", return_value=None):
+                rc4 = gi_capture.main()
+            dir4 = next(iter(set(gi_out.iterdir()) - before_dirs4))
+            rep4 = json.loads((dir4 / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rc4, 2)
+            self.assertFalse(rep4["restore"]["ok"])
+            self.assertTrue(rep4["restore"].get("error"))
+            self.assertIn("TimeoutExpired", rep4["tiers"][0].get("error", ""))
+            self.assertIn("TimeoutExpired", rep4["tiers"][0]["segments"][0].get("error", ""))
+            self.assertEqual(rep4.get("preserved_device_dir"), rep4["device_base"])
+            self.assertIn("adb -s <SERIAL> exec-out", rep4.get("repull_command", ""))
+            self.assertEqual(len(rep4.get("preserved_device_segments", [])), 1)
+            preserved4_seg = rep4["preserved_device_segments"][0]["device_dir"]
+            self.assertIn("adb -s <SERIAL> exec-out", rep4["preserved_device_segments"][0]["repull_command"])
+            self.assertTrue(any("force_stop" in e for e in rep4.get("cleanup_errors", [])))
+            self.assertTrue(any("wm_size_reset" in e for e in rep4.get("cleanup_errors", [])))
+            preserved4_dir = shared_dev_fs / preserved4_seg.lstrip("/")
+            self.assertEqual((preserved4_dir / "f0000000041.raw").read_bytes(), raw41)
+            self.assertEqual(json.loads((preserved4_dir / "summary.json").read_text(encoding="utf-8"))["last_frame"], 41)
+            self.assertTrue((preserved4_dir / "index.csv").is_file())
 
     def test_gi_burst_duplicate_channel_rejected_and_knob_override_honored(self):
         """Findings #3 & #4 (60247f91): duplicate file entry in burst manifest['files'] MUST fail & preserve

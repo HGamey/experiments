@@ -190,6 +190,15 @@ def main():
     libdir = dev.shell(f"dumpsys package {a.pkg} | sed -n 's/.*legacyNativeLibraryDir=//p'").strip() + "/arm64"
     rec["libdir"] = libdir
     ok = False
+    cleanup_errors = []
+
+    def run_cleanup(name, fn, default=None):
+        try:
+            return fn()
+        except Exception as exc:
+            cleanup_errors.append(f"{name}: {type(exc).__name__}: {exc}")
+            return default
+
     try:
         dev.shell("input keyevent KEYCODE_WAKEUP; am kill-all")
         dev.shell(f"am force-stop {a.pkg}")
@@ -246,34 +255,39 @@ def main():
             raise RuntimeError("没抓到帧")
     except Exception as e:   # 走不通也要收尾, 写清卡在哪
         rec["error"] = f"{type(e).__name__}: {e}"
+        rec.setdefault("preserved_device_dir", RD)
         print(rec["error"], file=sys.stderr, flush=True)
     finally:
-        dev.shell(f"am force-stop {a.pkg}")
-        dev.su(f"rm -f {libdir}/{LAYER}")
-        dev.su("setprop debug.vulkan.layers ''; setprop debug.rdoc.IGNORE_LAYERS ''")
+        run_cleanup("force_stop", lambda: dev.shell(f"am force-stop {a.pkg}"))
+        run_cleanup("remove_layer", lambda: dev.su(f"rm -f {libdir}/{LAYER}"))
+        run_cleanup("clear_props", lambda: dev.su("setprop debug.vulkan.layers ''; setprop debug.rdoc.IGNORE_LAYERS ''"))
         step("游戏已停, 层已摘")
 
     # 回放导出: 游戏已停, 手机内存够 (回放一帧约 1.2 GB)
     for k, c in enumerate(rec["captures"]):
         d = f"{RD}/out/cap{k}"
         local_cap = os.path.join(out, f"cap{k}")
-        dev.su(f"mkdir -p {d}/passes")
-        t = time.time()
-        r = dev.su(f"cd {RD} && ./rdtool info cap{k}.rdc {d}/info.json 2>&1 | tail -5", timeout=1800)
-        c["info"] = {"seconds": round(time.time() - t, 1), "out": r.strip()[-500:]}
-        if k == 0:
+        try:
+            dev.su(f"mkdir -p {d}/passes")
             t = time.time()
-            r = dev.su(f"cd {RD} && ./rdtool passes cap{k}.rdc {d}/passes {a.minw} 2>&1 | tail -3", timeout=3600)
-            c["passes"] = {"seconds": round(time.time() - t, 1), "out": r.strip()[-500:]}
-        tar_ok = pull_tar(a.serial, d, local_cap)
-        if tar_ok:
-            try:
-                _verify_pulled_tree(dev, d, local_cap, required_files=("info.json",))
-            except Exception as exc:
-                tar_ok = False
-                c["pull_error"] = str(exc)
-        else:
-            c["pull_error"] = f"pull_tar failed for {d}"
+            r = dev.su(f"cd {RD} && ./rdtool info cap{k}.rdc {d}/info.json 2>&1 | tail -5", timeout=1800)
+            c["info"] = {"seconds": round(time.time() - t, 1), "out": r.strip()[-500:]}
+            if k == 0:
+                t = time.time()
+                r = dev.su(f"cd {RD} && ./rdtool passes cap{k}.rdc {d}/passes {a.minw} 2>&1 | tail -3", timeout=3600)
+                c["passes"] = {"seconds": round(time.time() - t, 1), "out": r.strip()[-500:]}
+            tar_ok = pull_tar(a.serial, d, local_cap)
+            if tar_ok:
+                try:
+                    _verify_pulled_tree(dev, d, local_cap, required_files=("info.json",))
+                except Exception as exc:
+                    tar_ok = False
+                    c["pull_error"] = str(exc)
+            else:
+                c["pull_error"] = f"pull_tar failed for {d}"
+        except Exception as exc:
+            tar_ok = False
+            c["pull_error"] = f"{type(exc).__name__}: {exc}"
         c["pulled"] = bool(tar_ok)
         if not c["pulled"]:
             c["preserved_device_dir"] = d
@@ -310,30 +324,36 @@ def main():
     all_tar_ok = bool(rec["captures"]) and all(c.get("pulled") for c in rec["captures"])
     all_rdc_ok = a.no_pull_rdc or (bool(rec["captures"]) and all((c.get("rdc_pulled") or {}).get("ok") for c in rec["captures"]))
     ok = ("error" not in rec) and all_tar_ok and all_rdc_ok
+    if not ok:
+        rec["preserved_device_dir"] = RD if (a.clean or not all_rdc_ok or "error" in rec) else f"{RD}/out"
+    for c in rec["captures"]:
+        cap_rdc_ok = a.no_pull_rdc or bool((c.get("rdc_pulled") or {}).get("ok"))
+        if not (c.get("pulled") and cap_rdc_ok):
+            c.setdefault("preserved_game_path", c["path"])
     if a.clean:
         if ok:
-            dev.su(f"rm -rf {RD}")
-        else:
-            rec["preserved_device_dir"] = RD
+            run_cleanup("clean_rd", lambda: dev.su(f"rm -rf {RD}"))
     else:
         if all_tar_ok:
-            dev.su(f"rm -rf {RD}/out")
-        else:
-            rec["preserved_device_dir"] = f"{RD}/out"
+            run_cleanup("clean_rd_out", lambda: dev.su(f"rm -rf {RD}/out"))
     for c in rec["captures"]:   # 仅在本地完整核验通过后删游戏目录原件
         cap_rdc_ok = a.no_pull_rdc or bool((c.get("rdc_pulled") or {}).get("ok"))
         if c.get("pulled") and cap_rdc_ok:
-            dev.su(f"rm -f {shlex.quote(c['path'])}")
-        else:
-            c.setdefault("preserved_game_path", c["path"])
-    dev.shell("input keyevent KEYCODE_HOME")   # 清掉游戏空间、弹窗等残留界面
+            run_cleanup(f"rm_game_rdc:{c['path']}", lambda p=c["path"]: dev.su(f"rm -f {shlex.quote(p)}"))
+    run_cleanup("keyevent_home", lambda: dev.shell("input keyevent KEYCODE_HOME"))   # 清掉游戏空间、弹窗等残留界面
     if rec["before"]["wakefulness"] != "Awake":
-        dev.shell("input keyevent KEYCODE_SLEEP")
-    left = dev.su(f"ls {libdir} | grep -c {LAYER}", ok=(0, 1)).strip()
-    rec["restore"] = {"focus": gi_enter.focus(a.serial)[-160:], "layer_in_libdir": left, "debug.vulkan.layers": dev.prop("debug.vulkan.layers"),
-                      "game_running": bool(dev.shell(f"pidof {a.pkg}", ok=(0, 1)).strip()),
-                      "rd_dir_left": dev.su(f"ls {RD} 2>/dev/null", check=False).split()}
-    rec["restore"]["ok"] = left in ("0", "") and rec["restore"]["debug.vulkan.layers"] == "" and not rec["restore"]["game_running"]
+        run_cleanup("restore_sleep", lambda: dev.shell("input keyevent KEYCODE_SLEEP"))
+    left = (run_cleanup("layer_check", lambda: dev.su(f"ls {libdir} | grep -c {LAYER}", ok=(0, 1)), default="") or "").strip()
+    focus_out = run_cleanup("focus", lambda: gi_enter.focus(a.serial), default="") or ""
+    dv_after = run_cleanup("prop_layers", lambda: dev.prop("debug.vulkan.layers"), default=None)
+    pid_after = (run_cleanup("pidof_after", lambda: dev.shell(f"pidof {a.pkg}", ok=(0, 1)), default="") or "").strip()
+    rd_left = (run_cleanup("ls_rd_after", lambda: dev.su(f"ls {RD} 2>/dev/null", check=False), default="") or "").split()
+    rec["restore"] = {"focus": focus_out[-160:], "layer_in_libdir": left, "debug.vulkan.layers": dv_after,
+                      "game_running": bool(pid_after), "rd_dir_left": rd_left}
+    rec["restore"]["ok"] = bool(not cleanup_errors and left in ("0", "") and dv_after == "" and not rec["restore"]["game_running"])
+    if cleanup_errors:
+        rec["cleanup_errors"] = cleanup_errors
+        rec["restore"]["error"] = "; ".join(cleanup_errors)
     step("收尾完成")
     print(json.dumps({"captures": [{k: c.get(k) for k in ("frame", "size", "sha256")} for c in rec["captures"]],
                       "error": rec.get("error"), "restore": rec["restore"]}, ensure_ascii=False))
