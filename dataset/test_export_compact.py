@@ -170,6 +170,18 @@ class ExportTests(unittest.TestCase):
             self.assertEqual(load_frame(source)["8x4"]["ui_layer"].tobytes(), layer.tobytes())
         self.assertIn("ui_layer.png", (self.work / "out" / "README.md").read_text(encoding="utf-8"))
 
+    def test_the_readme_covers_every_frame_in_the_output_including_earlier_runs(self):
+        layer = self.rgba(8, 4, self.rng.integers(0, 256, (4, 8))).tobytes()
+        with_layer = write_frame(self.work / "in" / "ds-test-123456ab-41", {(8, 4): {"ui_layer": layer}}, "123456ab-41")
+        plain = write_frame(self.work / "in" / "ds-test-123456ab-40", {(8, 4): {"tonemapped": self.rgba(8, 4).tobytes()}})
+        for first, second in ((with_layer, plain), (plain, with_layer)):
+            out = self.work / f"out-{first.name}"
+            for frame in (first, second, first):   # the last run skips the frame it already converted
+                code, log = run(frame, "--out", out, "--workers", 1)
+                self.assertEqual(code, 0, log)
+                if frame is with_layer or (out / "ds-test-123456ab-41").exists():
+                    self.assertIn("ui_layer.png", (out / "README.md").read_text(encoding="utf-8"))
+
     def test_every_depth_code_survives_float32(self):
         """All 2^24 depth codes in one 4096×4096 tier: float32 of code / (2^24 − 1) tells every code apart."""
         depth = np.arange(1 << 24, dtype=np.uint32).reshape(4096, 4096)

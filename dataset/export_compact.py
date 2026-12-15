@@ -62,7 +62,7 @@ ALBEDO_EXAMPLE = 'a_rgba = np.asarray(Image.open("2388x1080/albedo.png"))       
 UI_LAYER_ROW = """| ui_layer.png | 只有界面的一层，8 位 RGBA。RGB = 界面叠在透明黑底上的结果（预乘过 α 的界面颜色），A = 255 −（叠在不透明白底上的结果 − 叠在黑底上的结果），三通道之和除以 3 向下取整，夹到 255。贴回本档成品：`out = RGB + round(tonemapped × (255 − A) / 255)`，A = 255 的地方和 ui.png 一样；半透明处差几个色阶（游戏每画一个半透明元素都舍入成 8 位再画下一个，单独一层只有一个 8 位的颜色和 α），这一版的实测见清单的 limitations |
 """
 UI_LAYER_EXAMPLE = """layer  = np.asarray(Image.open("2388x1080/ui_layer.png")).astype(np.int32)        # (H, W, 4): 预乘界面颜色=RGB, α=A
-hud    = layer[..., :3] + (rgb[..., :3] * (255 - layer[..., 3:]) + 127) // 255     # 贴回本档成品 = ui.png（半透明处差几个色阶）
+hud    = np.minimum(layer[..., :3] + (rgb[..., :3] * (255 - layer[..., 3:]) + 127) // 255, 255).astype(np.uint8)  # 贴回本档成品 = ui.png（半透明处差几个色阶）
 """
 README = """\
 # 原神多分辨率帧（无损转换版）
@@ -121,6 +121,15 @@ def readme(channels):
     if "ui_layer" in channels:
         text = text.replace(UI_ROW, UI_ROW + UI_LAYER_ROW).replace(ALBEDO_EXAMPLE, ALBEDO_EXAMPLE + UI_LAYER_EXAMPLE)
     return text
+
+
+def write_readme(out):
+    """README.md 按输出包里已经导出的所有帧写 (这一批和之前批次的): 包里有的可选通道才写它的说明。"""
+    channels = set()
+    for path in out.glob("*/frame.json"):
+        meta = json.loads(path.read_text(encoding="utf-8"))
+        channels.update(c for members in meta["tiers"].values() for c in members)
+    (out / "README.md").write_text(readme(channels), encoding="utf-8")
 
 
 class ExportError(Exception):
@@ -364,20 +373,21 @@ def main(argv=None):
             seen[job[0]] = path
             jobs.append(job)
     a.out.mkdir(parents=True, exist_ok=True)
-    channels = {c for _, meta, _ in jobs for members in meta["tiers"].values() for c in members}
-    (a.out / "README.md").write_text(readme(channels), encoding="utf-8")
     todo = [job for job in jobs if not already_done(a.out, job[0], job[1])]
     print(f"{len(jobs)} 帧: {len(jobs) - len(todo)} 帧已经转好, 跳过; 转 {len(todo)} 帧, {a.workers} 个进程")
     totals = {}
     start = time.monotonic()
-    for number, (name, (sizes, seconds)) in enumerate(_results(todo, a.out, a.workers), 1):
-        raw, out = (sum(s[k] for s in sizes.values()) for k in (0, 1))
-        print(f"[{number}/{len(todo)}] {name}: {_mb(raw)} -> {_mb(out)} ({raw / out:.2f} 倍), {seconds:.1f} 秒",
-              flush=True)
-        for channel, (r, o) in sizes.items():
-            total = totals.setdefault(channel, [0, 0])
-            total[0] += r
-            total[1] += o
+    try:
+        for number, (name, (sizes, seconds)) in enumerate(_results(todo, a.out, a.workers), 1):
+            raw, out = (sum(s[k] for s in sizes.values()) for k in (0, 1))
+            print(f"[{number}/{len(todo)}] {name}: {_mb(raw)} -> {_mb(out)} ({raw / out:.2f} 倍), {seconds:.1f} 秒",
+                  flush=True)
+            for channel, (r, o) in sizes.items():
+                total = totals.setdefault(channel, [0, 0])
+                total[0] += r
+                total[1] += o
+    finally:
+        write_readme(a.out)   # 中途出错时已经转好的帧也有说明
     if totals:
         print(f"完成 {len(todo)} 帧, {time.monotonic() - start:.1f} 秒。各通道 raw -> 输出:")
         for channel, (r, o) in totals.items():

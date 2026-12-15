@@ -448,7 +448,6 @@ class CompactReleaseTests(unittest.TestCase):
         save(self.old, {"schema": "hgamey/dataset-manifest@1", "dataset": "ds", "version": "v1", "game_id": "example.game",
                         "pairing": "real", "scenes": ["meadow"], "scene_frame_counts": {"meadow": len(entries)},
                         "jobs": [JOB], "tiers": {"8x4": [8, 4], "16x8": [16, 8]}, "limitations": ["synthetic"],
-                        "channels": {c: item["format"] for f in entries for t in f["tiers"].values() for c, item in t.items()},
                         "render": {"raw_layout": "4 bytes per pixel"}, "frames": entries,
                         "size_bytes": sum(a["bytes"] for f in entries for t in f["tiers"].values() for a in t.values())})
 
@@ -464,7 +463,8 @@ class CompactReleaseTests(unittest.TestCase):
         old = self.download(40, ("tonemapped", "ui"))
         self.old_version([old])
         doc = read(self.old)
-        save(self.old, {**doc, "limitations": [*doc["limitations"], UI_LAYER_NOTE + "an older version's numbers"]})
+        save(self.old, {**doc, "limitations": [*doc["limitations"], UI_LAYER_NOTE + "an older version's numbers"],
+                        "channels": {"tonemapped": "R8G8B8A8_UNORM(37)", "ui": "R8G8B8A8_UNORM(37)"}})
         self.download(41, ("tonemapped", "ui", "ui_layer"))
         meta = read(self.work / "download" / f"{JOB[:8]}-41" / "frame.json")
         flat = np.zeros((8, 16, 4), np.uint8)

@@ -306,9 +306,10 @@ def compact_manifest(args):
             "原 raw 的格式、字节数、sha256、位置记在 raw 里",
         },
     )
-    # 追加的帧可能带旧版没有的通道 (比如界面层): 通道目录和界面层实测都按这一版的帧
-    present = {c: item["raw"]["format"] for f in frames for t in f["tiers"].values() for c, item in t.items()}
-    doc["channels"] = {c: doc["channels"].get(c, present.get(c)) for c in CHANNELS if c in doc["channels"] or c in present}
+    # 追加的帧可能带旧版没有的通道 (比如界面层): 通道目录 (旧清单可以没有) 和界面层实测都按这一版的帧
+    if "channels" in doc:
+        present = {c: item["raw"]["format"] for f in frames for t in f["tiers"].values() for c, item in t.items()}
+        doc["channels"] = {c: doc["channels"].get(c, present.get(c)) for c in CHANNELS if c in doc["channels"] or c in present}
     note = ui_layer_note(frames)
     doc["limitations"] = with_ui_layer_note(doc.get("limitations", []), note)
     if note:
