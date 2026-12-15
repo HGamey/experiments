@@ -167,6 +167,10 @@ def beauty_qc(path, replay, paths, heights, burst=False, warmup=False, segment_f
         if (w, h) in paths.get("tonemapped", {}) and (w, h) in paths.get("ui", {}):
             load = lambda c: ui_matte.load(paths[c][w, h], w, h)
             layer[f"{w}x{h}"] = ui_matte.check_tier(load("tonemapped")[::-1], load("ui"), load("ui_layer"))
+            # 层记下的 A 怎么测的 (replay.json 的 ui_matte, internal #11 起): 白底三个通道都被夹的、A 取自 ui 反推的
+            measured = (replay.get("ui_matte") or {}).get(paths["ui_layer"][w, h].name)
+            if measured:
+                layer[f"{w}x{h}"].update(white_clipped=measured["white_clipped"], from_ui=measured["from_ui"])
     out = {
         **stats,
         "keep": keep and not stats["reasons"],
@@ -210,6 +214,10 @@ def ui_layer_note(frames):
         untrusted.append(f"A = 255 的像素有 {pct(1 - m['opaque_exact'])} 和 ui 不一样")
     if within is not None and within < 1:
         untrusted.append(f"另有 {pct(1 - within)} 的半透明像素差 >{ui_matte.TRANSLUCENT_MAX}（最大 {m['translucent_max_diff']}）")
+    if m["from_ui"] is not None:
+        text += (f"白底三个通道都被夹到 255 的半透明像素占 {pct(m['white_clipped'])}，其中 A 由 ui 反推（ui = RGB + tonemapped ×"
+                 f"（255 − A）/ 255，比白底测的上界小才用）的占半透明像素的 {pct(m['from_ui'])}，这些像素贴回和 ui 比不是独立的检查"
+                 + ("" if m["from_ui_tiers"] == m["tiers"] else f"（{m['from_ui_tiers']}/{m['tiers']} 档有记录）") + "。")
     if untrusted:
         text += "；".join(untrusted) + "，在这些像素上 ui_layer 贴回不可信。半透明处差在 3 以内的是舍入："
     return {"frames": len(compared), "measured": m, "limitation": f"{text}{ui_matte.WHY_NOT_EXACT}。"}

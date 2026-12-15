@@ -568,7 +568,9 @@ class ReleaseTests(unittest.TestCase):
             name = f"f0000000040_replay_{key}_32x16.raw"
             (replay / name).write_bytes(np.ascontiguousarray(pixels).tobytes())
             names.append(name)
-        save(replay / "b0_replay.json", {"frame": 40, "files": names, "fence_ok": True})
+        # the layer records how it measured each layer's alpha (internal #11): every white channel clipped, alpha from ui
+        save(replay / "b0_replay.json", {"frame": 40, "files": names, "fence_ok": True, "ui_matte": {
+            "f0000000040_replay_h_a0_32x16.raw": {"translucent": 64, "white_clipped": 16, "from_ui": 8}}})
         with patch("release_manifest.beauty.qc_frame", side_effect=lambda *args: (True, {"reasons": []}, {})):
             frames, *_ = capture(root, "com.miHoYo.Yuanshen", None, False)
         tier = frames[0]["tiers"]["32x16"]
@@ -584,6 +586,12 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("A = 255 的像素逐字节一样 100%", note["limitation"])
         self.assertIn("界面的不透明度", note["limitation"])
         self.assertNotIn("不可信", note["limitation"])
+        self.assertEqual((row["white_clipped"], row["from_ui"]), (16, 8))
+        self.assertIn("白底三个通道都被夹到 255 的半透明像素占 25%，其中 A 由 ui 反推", note["limitation"])
+        self.assertIn("的占半透明像素的 12.500%，这些像素贴回和 ui 比不是独立的检查", note["limitation"])
+        # a layer that did not record it (before internal #11): nothing said about it, rather than guessed from the pixels
+        self.assertNotIn("反推", ui_layer_note([{"qc": {"ui_layer": {"t": {k: v for k, v in row.items()
+                                                                          if k not in ("white_clipped", "from_ui")}}}}])["limitation"])
         # pixels off by more than 3 (12-15 wave 10: glow clipped on the white redraw, up to 79) are written out as not to
         # be trusted, not put down to rounding; opaque pixels that differ likewise
         bad = {**row, "translucent_within": row["translucent"] - 2, "translucent_max_diff": 79, "max_diff": 79}

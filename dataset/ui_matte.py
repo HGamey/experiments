@@ -67,7 +67,12 @@ def summarize(rows):
                                                    "translucent_within", "exact", "within_1", "premult_over_alpha",
                                                    "no_ui_differs")}
     frac = lambda n, d: round(n / d, 6) if d else None
+    recorded = [r for r in rows if "from_ui" in r]   # 层记下了 A 怎么测的档 (replay.json 的 ui_matte)
+    measured = {k: sum(r[k] for r in recorded) for k in ("translucent", "white_clipped", "from_ui")}
     return {
+        "white_clipped": frac(measured["white_clipped"], measured["translucent"]) if recorded else None,
+        "from_ui": frac(measured["from_ui"], measured["translucent"]) if recorded else None,
+        "from_ui_tiers": len(recorded),
         "tiers": len(rows), "ui_pixels": frac(total["ui_pixels"], total["pixels"]),
         "opaque_exact": frac(total["opaque_exact"], total["opaque"]),
         "translucent_share_of_ui": frac(total["translucent"], total["ui_pixels"]),
