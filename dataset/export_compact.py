@@ -81,6 +81,8 @@ README = """\
 
 若采集层支持，每帧 `frame.json` 另带 `engine_dt_s`/`wall_ns` 与行主序 4×4 相机矩阵 `camera_view`/`camera_proj`/`camera_vp`（`p_clip = P @ V @ p_world`）及 `camera_pos`。
 
+带 `previous_of: N` 的帧是同一段里帧 N 的前一次呈现（连续两帧），帧 N 的 `frame.json` 记 `previous`。用帧 N 的 motion_vectors 可以把它对到前一帧：像素 (x, y) 在前一帧的位置是 (x − R, y − G)。前一帧是段里的第一帧，时域 pass 读的是游戏原生尺寸的上一帧，只用来和帧 N 成对，不要当单独的样本。
+
 ## Python（numpy、Pillow、`pip install OpenEXR`）
 
 `dataset/read_frame.py` 也能直接读这里的帧（`load_frame("<帧目录>")`，或命令行），数组和读 raw 时的完全相同。

@@ -129,14 +129,14 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_
     return {f"{w}x{h}": {c: tiers[f"{w}x{h}"][c] for c in channels} for w, h in sizes}, paths
 
 
-def beauty_qc(path, replay, paths, heights, burst=False, warmup=False):
+def beauty_qc(path, replay, paths, heights, burst=False, warmup=False, previous=False):
     keep, stats, _ = beauty.qc_frame(str(replay["frame"]), paths, len(heights))
     skipped = beauty.unreplayed_draws(replay)
     history = beauty.native_history(replay)
     diagnostic = bool((replay.get("passes") or {}).get("tone_check"))
     if skipped:
         stats["reasons"].append(f"{skipped} unreplayed lighting draw(s)")
-    if history and not burst:   # 连拍里只有段首帧会这样, 保留并标出
+    if history and not (burst or previous):   # 连拍里只有段首帧会这样; 前一帧是段里的第一帧, 本来就读游戏原生的: 保留并标出
         stats["reasons"].append("native_history")
     if diagnostic:
         stats["reasons"].append("tone_check diagnostic")
@@ -280,7 +280,9 @@ def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst
     decision = None
     if is_beauty:
         frame["qc"] = beauty_qc(source, replay, paths, heights, burst,
-                                "warmup_of" in entry)
+                                "warmup_of" in entry, "previous_of" in entry)
+        if "previous_of" in entry:
+            frame["previous_of"] = entry["previous_of"]
         if "tags" in frame["qc"]:
             frame["tags"] = list(frame["qc"]["tags"])
         decision = {**frame["qc"], "job": job, "frame": number}
@@ -383,6 +385,14 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
         warm = re.fullmatch(r"(b\d+)_w\d+_replay\.json", path.name)
         if warm:
             reported[replay["frame"]] = {"warmup_of": warm.group(1)}
+    # gi_replay --segment-pairs 拉回的段里收的那一帧的前一帧 (<段>_prev_replay.json): 一起收, 标 previous_of 那一帧
+    kept = {m.group(1): replay["frame"] for replay, path in records if (m := re.fullmatch(r"(b\d+)_replay\.json", path.name))}
+    for replay, path in records:
+        prev = re.fullmatch(r"(b\d+)_prev_replay\.json", path.name)
+        if prev:
+            if kept.get(prev.group(1)) != replay["frame"] + 1:
+                raise ValueError(f"{path}: frame {replay['frame']} is not right before {prev.group(1)} ({kept.get(prev.group(1))})")
+            reported[replay["frame"]] = {"previous_of": replay["frame"] + 1}
     ids = [r["frame"] for r, p in records]
     if not records or len(set(ids)) != len(ids) or (captured and set(ids) != set(reported)):
         raise ValueError(f"{base}: replay records missing, duplicated or inconsistent with report")
@@ -449,6 +459,22 @@ def near_duplicates(frames, roots, threshold):
     return dropped
 
 
+def pair_previous(frames, qc):
+    """前一帧 (previous_of) 跟着它那一帧走: 那一帧没进这一版 (质检、排除、去重), 前一帧也不收; 两帧都收时那一帧记 previous。"""
+    kept = {(f["job"], f["frame"]) for f in frames if f.get("qc", {}).get("keep", True)}
+    decided = {(d["job"], d["frame"]): d for d in qc}
+    for f in frames:
+        key, main = (f["job"], f["frame"]), (f["job"], f.get("previous_of"))
+        if "previous_of" in f and f["qc"]["keep"] and main not in kept:
+            for item in (f["qc"], decided[key]):
+                item["keep"] = False
+                item["reasons"] = [*item["reasons"], f"previous_of {f['previous_of']} not kept"]
+    previous = {(f["job"], f["previous_of"]): f["frame"] for f in frames if "previous_of" in f and f["qc"]["keep"]}
+    for f in frames:
+        if (f["job"], f["frame"]) in previous:
+            f["previous"] = previous[f["job"], f["frame"]]
+
+
 def make_manifest(args):
     template = read(args.template)
     dataset = template["dataset"]
@@ -476,7 +502,8 @@ def make_manifest(args):
                 item["reasons"] = [*item["reasons"], f"excluded: {excluded[key]}"]
         frames = [f for f in frames if f.get("qc", {}).get("keep", True) or args.include_rejected]
     if args.dedupe:
-        dropped = near_duplicates([f for f in frames if f.get("qc", {}).get("keep", True)], roots, args.dedupe)
+        dropped = near_duplicates([f for f in frames if f.get("qc", {}).get("keep", True) and "previous_of" not in f],
+                                  roots, args.dedupe)
         for item, key in [(f["qc"], (f["job"], f["frame"])) for f in frames if "qc" in f] + [(d, (d["job"], d["frame"])) for d in qc]:
             if key in dropped:
                 job, number, diff = dropped[key]
@@ -486,6 +513,8 @@ def make_manifest(args):
             f for f in frames
             if (f["qc"]["keep"] if "qc" in f else (f["job"], f["frame"]) not in dropped) or args.include_rejected
         ]
+    pair_previous(frames, qc)
+    frames = [f for f in frames if f.get("qc", {}).get("keep", True) or args.include_rejected]
     for frame in frames:
         for tier, members in frame["tiers"].items():
             sizes[tier] = next(iter(members.values()))["size"]
@@ -511,6 +540,14 @@ def make_manifest(args):
         "frames": frames,
         "size_bytes": sum(a["bytes"] for f in frames for t in f["tiers"].values() for a in t.values()),
     }
+    pairs = sum("previous_of" in f for f in frames)
+    if pairs:
+        doc["previous_frames"] = {
+            "frames": pairs,
+            "meaning": "previous_of = N 的帧是同一段里帧 N 的前一次呈现 (连续两帧), 帧 N 记 previous; 帧 N 的 motion_vectors "
+                       "把它的像素对到前一帧: 像素 (x, y) 在前一帧的位置是 (x - R, y - G)。前一帧是段里的第一帧, 时域 pass 读的是"
+                       "游戏原生尺寸的上一帧 (qc.native_history), 只拿来和帧 N 成对, 不当单独的样本",
+        }
     note = ui_layer_note(frames)
     if note:
         doc["ui_layer"] = note

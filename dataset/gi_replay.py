@@ -413,8 +413,10 @@ def run_sessions(a, dev, out, base, step, rec):
     return 0 if captured else 1
 
 
-def pull_replay_segment(serial, seg, frame, directory, timeout=1800, present=False, manifest="replay.json"):
+def pull_replay_segment(serial, seg, frame, directory, timeout=1800, present=False, manifest="replay.json", previous=None):
     extra = f" f{frame}.raw" if present else ""
+    if previous:   # --segment-pairs: 段里收的那一帧的前一帧, 读回和它的清单
+        extra += f" f{previous}_replay_*.raw f{previous}.replay.json"
     archive = f"cd {shlex.quote(seg)} && tar -cf - f{frame}_replay_*.raw{extra} {manifest} summary.json index.csv"
     with subprocess.Popen(["adb", "-s", serial, "exec-out", f"su -c {shlex.quote(archive)}"],
                           stdout=subprocess.PIPE, pass_fds=lock_fds()) as proc:
@@ -1246,9 +1248,14 @@ def run_batch(a, dev, out, base, step, rec):
     for label, frame, manifest in captured:
         seg = f"{base}/{label}"
         checked = next((r for r in bat["frames"] if r["label"] == label and r.get("ui_present", {}).get("ui")), None)
-        # 每段连拍时前面的帧只给本档攒时域历史, 不拉回 (帧号记在 report 的 segment 里)
-        pull_replay_segment(serial, seg, frame, sdir_out, present=bool(checked), manifest=manifest)
+        # 每段连拍时前面的帧只给本档攒时域历史, 不拉回 (帧号记在 report 的 segment 里); --segment-pairs 拉回紧挨着的前一帧,
+        # 清单 <段>_prev_replay.json, 发布时标成这一帧的前一帧 (使用方拿这一帧的运动矢量对这一对)。诊断段不拉
+        record = next(r for r in bat["frames"] if r["label"] == label)
+        previous = record["segment"][-2] if a.segment_pairs and "tone_check" not in record else None
+        pull_replay_segment(serial, seg, frame, sdir_out, present=bool(checked), manifest=manifest, previous=previous)
         names = [(manifest, "replay.json"), ("summary.json", "summary.json"), ("index.csv", "index.csv")]
+        if previous:
+            names.append((f"f{previous}.replay.json", "prev_replay.json"))
         for name, kept in names:
             os.rename(os.path.join(sdir_out, name), os.path.join(sdir_out, f"{label}_{kept}"))
     pulled = [f for f in os.listdir(sdir_out) if "_replay_" in f and f.endswith(".raw")]
@@ -1315,6 +1322,9 @@ def main():
                     help="批量: 采每段时按住摇杆跑 (段里相邻帧之间有真实位移, 运动矢量不是 0)")
     ap.add_argument("--segment-frames", type=int, default=1,
                     help="批量每段连拍几帧, 只收最后一帧 (2: 第一帧给本档攒时域历史, 第二帧就不读游戏原生的上一帧)")
+    ap.add_argument("--segment-pairs", action="store_true",
+                    help="批量 --segment-frames 2 及以上: 每段收的那一帧的前一帧也拉回, 发布时标成它的前一帧 (运动矢量成对); "
+                         "每段多一帧的读回")
     ap.add_argument("--ui", action="store_true",
                     help="beauty 批量和连拍加 ui 通道: 层把 tonemap 之后画 HUD 的送显 pass 按档重画, 读回 u (成品铺本档 tonemap); "
                          "--tone-check 诊断段的原生档画成送显尺寸, 和同一帧送显比字节")
@@ -1386,6 +1396,8 @@ def main():
         ap.error("--ui 要 --beauty (full), 不和探针一起用")
     if a.segment_frames < 1 or (a.segment_frames > 1 and (a.batch == 1 or a.burst or not a.beauty)):
         ap.error("--segment-frames 只用于原神 beauty 批量 (--batch K)")
+    if a.segment_pairs and a.segment_frames < 2:
+        ap.error("--segment-pairs 要 --segment-frames 2 及以上")
     if a.ui and a.burst and "ui" not in a.burst_read.split(","):
         a.burst_read += ",ui"
     if a.ui_layer and a.burst and "uimatte" not in a.burst_read.split(","):

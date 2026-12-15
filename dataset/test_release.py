@@ -109,6 +109,46 @@ class ReleaseTests(unittest.TestCase):
             frames, qc, *_ = capture(root, "com.miHoYo.Yuanshen", None, True)
         self.assertEqual([(d["frame"], d["keep"]) for d in qc], [(41, True)])
 
+    def test_genshin_segment_previous_frame_goes_with_its_frame(self):
+        root = self.work / "123456abcdef"
+        replay = root / "gi_replay_sample" / "replay"
+        replay.mkdir(parents=True)
+        save(replay.parent / "report.json", {"pkg": "com.miHoYo.Yuanshen", "heights": "16", "props": {}, "batch": {
+            "scene": "s", "frames": [{"label": f"b{i}", "frame": f"00000000{n + 1}", "segment": [f"00000000{n}", f"00000000{n + 1}"]}
+                                     for i, n in enumerate((40, 50, 60))]}})
+        left = bytes([200, 200, 200, 255] * 16 + [20, 20, 20, 255] * 16) * 16
+        views = {40: left, 50: left[::-1], 60: left}   # segment b2 looks the same as b0
+        for i, (first, tone) in enumerate(views.items()):
+            for number, name in ((first, f"b{i}_prev_replay.json"), (first + 1, f"b{i}_replay.json")):
+                names = []
+                for key in ("t_a0", "l_a0", "g_a3", "g_a1"):
+                    raw = f"f{number:010d}_replay_{key}_32x16.raw"
+                    (replay / raw).write_bytes(tone if key == "t_a0" else bytes(32 * 16 * 4))
+                    names.append(raw)
+                save(replay / name, {"frame": number, "files": names, "fence_ok": True})
+        template, exclude = self.work / "template.json", self.work / "exclude.json"
+        save(template, {"labels": {"game_id": "com.miHoYo.Yuanshen"}, "dataset": {"name": "d", "version": "v"}})
+        save(exclude, {"123456abcdef:51": "known bad"})
+        out = self.work / "publish/dataset-manifest.json"
+        # the first frame of a segment reads the game's own previous frame: as a previous frame that is expected, not a reject
+        history = lambda replay: [(32, 16, "light")] if replay["frame"] % 10 == 0 else []
+        with patch("release_manifest.beauty.qc_frame", side_effect=lambda *args: (True, {"reasons": []}, {})), \
+                patch("release_manifest.beauty.native_history", side_effect=history):
+            make_manifest(SimpleNamespace(template=template, job=[str(root)], scene=None, include_rejected=False,
+                                          workers=1, out=out, render_description=None, dedupe=16, exclude=exclude))
+        doc = read(out)
+        self.assertEqual([(f["frame"], f.get("previous_of"), f.get("previous")) for f in doc["frames"]], [(40, 41, None), (41, None, 40)])
+        self.assertEqual(doc["frames"][0]["qc"]["native_history"], [[32, 16, "light"]])
+        self.assertEqual(doc["previous_frames"]["frames"], 1)
+        reasons = {d["frame"]: d["reasons"] for d in read(out.parent / "release-qc.json")["frames"]}
+        self.assertEqual(reasons[50], ["previous_of 51 not kept"])
+        self.assertEqual(reasons[60], ["previous_of 61 not kept"])
+        self.assertTrue(reasons[61][0].startswith("near_duplicate of 123456abcdef f41"), reasons[61])
+        # a previous frame that is not right before its frame is a broken pull, not a pair
+        save(replay / "b0_prev_replay.json", {**read(replay / "b0_prev_replay.json"), "frame": 39})
+        with self.assertRaisesRegex(ValueError, "not right before b0"):
+            capture(root, "com.miHoYo.Yuanshen", None, True)
+
     def test_genshin_dedupe_keeps_the_earliest_of_near_identical_views(self):
         root = self.work / "123456abcdef"
         replay = root / "gi_replay_sample" / "replay"
