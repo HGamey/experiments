@@ -132,12 +132,11 @@ def check_raw(path, width, height, depth=False):
     else:
         if not any(words) or min(words) == max(words):
             raise ValueError(f"{path.name}: constant HDR color")
-        nonfinite = sum(
-            1 for v in words
-            if (v & 0x7C0) == 0x7C0 or (v & 0x3E0000) == 0x3E0000 or (v & 0xF8000000) == 0xF8000000
-        )
-        if nonfinite:
-            raise ValueError(f"{path.name}: {nonfinite} nonfinite B10G11R11 HDR pixels")
+        if any(
+            (v & 0x7C0) == 0x7C0 or (v & 0x3E0000) == 0x3E0000 or (v & 0xF8000000) == 0xF8000000
+            for v in words
+        ):
+            raise ValueError(f"{path.name}: nonfinite B10G11R11 HDR pixel")
 
 
 def preview_grid(path, width, height, depth=False):
@@ -373,7 +372,6 @@ def capture(args, out):
             stop_move = threading.Event()
             motion_ready = threading.Event()
             burst_triggered = threading.Event()
-            first_action_entering = threading.Event()
             move_err = []
             action_windows = []
             mw = mh = 0
@@ -389,7 +387,6 @@ def capture(args, out):
                     k = 0
                     while not stop_move.is_set():
                         act_start = time.monotonic()
-                        first_action_entering.set()
                         if args.burst_motion == "pan":
                             a, b = (px0, px1) if k % 2 == 0 else (px1, px0)
                             shell(f"input swipe {a} {py} {b} {py} 950", timeout=10)
@@ -416,28 +413,25 @@ def capture(args, out):
                     move_err.append(str(exc))
                 finally:
                     motion_ready.set()
-                    first_action_entering.set()
 
             mover = None
             if args.burst_motion != "static":
                 mw, mh = landscape_size(serial)
                 mover = threading.Thread(target=motion_worker, daemon=True)
                 mover.start()
-            trigger_t = None
-            summary_t = None
+            setprop_done_t = None
+            confirmed_active_t = None
             try:
                 if mover is not None:
                     if not motion_ready.wait(timeout=15):
                         raise RuntimeError(f"burst motion '{args.burst_motion}' failed to initialize")
-                    burst_triggered.set()
-                    if not first_action_entering.wait(timeout=15):
-                        raise RuntimeError(f"burst motion '{args.burst_motion}' timed out before starting first action")
-                    if move_err:
-                        raise RuntimeError(f"burst motion failed: {move_err[0]}")
                 # Preserve device burst outputs from the moment the trigger can start writing them.
                 preserve_device_files = True
-                trigger_t = time.monotonic()
                 shell("setprop debug.knobs.framedump_go burst")
+                # Only release motion AFTER setprop has returned, so every input starts causally after device trigger.
+                setprop_done_t = time.monotonic()
+                if mover is not None:
+                    burst_triggered.set()
                 step(f"triggered continuous burst ({args.burst} frames, motion={args.burst_motion})")
                 b_deadline = time.monotonic() + max(120, 4 * args.burst)
                 while time.monotonic() < b_deadline:
@@ -445,12 +439,15 @@ def capture(args, out):
                         raise RuntimeError(f"burst motion failed: {move_err[0]}")
                     if root(f"test -e {shlex.quote(bdir)}/refused.json && echo yes || true") == "yes":
                         raise RuntimeError("burst refused: " + root(f"cat {shlex.quote(bdir)}/refused.json"))
+                    probe_sent_t = time.monotonic()
                     if root(f"test -e {shlex.quote(bdir)}/summary.json && echo yes || true") == "yes":
-                        summary_t = time.monotonic()
                         break
+                    # Because test -e was sent at probe_sent_t and observed no summary.json on device,
+                    # any input that returned by probe_sent_t is causally guaranteed to have executed before summary write.
+                    confirmed_active_t = probe_sent_t
                     if shell("pidof " + PACKAGE + " || true") != pid:
                         raise RuntimeError("game exited during burst")
-                    time.sleep(0.5)
+                    time.sleep(0.2)
                 else:
                     raise RuntimeError("burst timed out waiting for summary.json")
             finally:
@@ -462,17 +459,20 @@ def capture(args, out):
                 raise RuntimeError("burst motion thread did not finish before teardown")
             if move_err:
                 raise RuntimeError(f"burst motion failed: {move_err[0]}")
-            overlap_actions = [
+            confirmed_actions = [
                 (a0, a1) for (a0, a1) in action_windows
-                if trigger_t is not None and summary_t is not None and a0 <= summary_t and a1 >= trigger_t
+                if setprop_done_t is not None
+                and confirmed_active_t is not None
+                and a0 >= setprop_done_t
+                and a1 <= confirmed_active_t
             ]
-            if args.burst_motion != "static" and len(overlap_actions) < 1:
+            if args.burst_motion != "static" and len(confirmed_actions) < 1:
                 raise RuntimeError(
-                    f"burst motion '{args.burst_motion}' had 0 actions overlapping capture window "
+                    f"burst motion '{args.burst_motion}' had 0 actions confirmed within capture window "
                     f"(total_actions={len(action_windows)})"
                 )
             report["burst_motion"] = args.burst_motion
-            report["burst_motion_actions"] = len(overlap_actions)
+            report["burst_motion_actions"] = len(confirmed_actions)
 
             summary = json.loads(root(f"cat {shlex.quote(bdir)}/summary.json"))
             report["capture_summary"] = summary
@@ -582,7 +582,7 @@ def capture(args, out):
                     "cross_tier_normalized_rmse": alignment,
                     "best_grid_offset_xy": offsets,
                 })
-                if (idx + 1) % 10 == 0 or idx + 1 == len(rows):
+                if idx == 0 or (idx + 1) % 5 == 0 or idx + 1 == len(rows):
                     dt_pull = max(0.001, time.monotonic() - pull_t0)
                     step(
                         f"verified burst {idx + 1}/{len(rows)} "

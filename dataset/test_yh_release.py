@@ -280,8 +280,11 @@ class YhReleasePipelineTests(unittest.TestCase):
         fail_motion=False,
         wm_size_delay=0.0,
         input_duration=0.0,
+        input_start_delay=0.0,
         trigger_delay=0.0,
         summary_delay=0.0,
+        summary_after_setprop=0.0,
+        poll_sleep=0.0,
         fail_read_summary=False,
         disconnect_from_summary=False,
         bad_writer_bytes=0,
@@ -392,9 +395,19 @@ class YhReleasePipelineTests(unittest.TestCase):
                                 if trigger_delay > 0:
                                     real_sleep(trigger_delay)
                                 state["trigger_t"] = _time.monotonic()
-                                if summary_delay > 0:
-                                    real_sleep(summary_delay)
-                                populate_burst(map_dev(state["base"]) / "burst")
+                                target_bdir = map_dev(state["base"]) / "burst"
+                                if summary_after_setprop > 0:
+                                    import threading as _threading
+                                    def _delayed_write(d=target_bdir, delay=summary_after_setprop):
+                                        real_sleep(delay)
+                                        populate_burst(d)
+                                        state["device_summary_t"] = _time.monotonic()
+                                    _threading.Thread(target=_delayed_write, daemon=True).start()
+                                else:
+                                    if summary_delay > 0:
+                                        real_sleep(summary_delay)
+                                    populate_burst(target_bdir)
+                                    state["device_summary_t"] = _time.monotonic()
                     return ""
                 if cmd == "wm size":
                     if wm_size_delay > 0:
@@ -405,6 +418,8 @@ class YhReleasePipelineTests(unittest.TestCase):
                 if cmd.startswith("input "):
                     if fail_motion:
                         raise subprocess.CalledProcessError(1, ["adb", "shell", cmd])
+                    if input_start_delay > 0:
+                        real_sleep(input_start_delay)
                     t_in0 = _time.monotonic()
                     if input_duration > 0:
                         real_sleep(input_duration)
@@ -502,12 +517,16 @@ class YhReleasePipelineTests(unittest.TestCase):
             n=6,
             session_seconds=120,
         )
+        def fake_sleep(sec):
+            if poll_sleep > 0 and sec == 0.2:
+                real_sleep(poll_sleep)
+
         with (
             mock.patch.object(yh_replay, "adb", side_effect=fake_adb),
             mock.patch.object(yh_replay, "pull_files", side_effect=fake_pull),
             mock.patch.object(yh_replay.subprocess, "Popen", side_effect=lambda cmd, **kw: FakeProc(cmd[cmd.index("--out") + 1])),
             mock.patch.object(yh_replay.replay.ab, "pf_json", return_value=(0, {"phase": "ready"})),
-            mock.patch.object(yh_replay.time, "sleep", return_value=None),
+            mock.patch.object(yh_replay.time, "sleep", side_effect=fake_sleep),
         ):
             rc = yh_replay.capture(args, out)
         dev_bdir = (map_dev(state["base"]) / "burst") if state["base"] else None
@@ -642,38 +661,66 @@ class YhReleasePipelineTests(unittest.TestCase):
             self.assertNotEqual(rc, 0)
             self.assertTrue(dev_bdir.exists())
 
-        # 8. Requested motion (pan): delayed wm size + realistic 150ms swipe overlapping 50ms capture window
-        # must record an overlapping action (input_start <= summary_t and input_end >= trigger_t) and publish cleanly;
-        # an action that finished BEFORE trigger with no overlap during capture window must fail;
-        # failing input must fail capture.
+        # 8. Requested motion causal window verification:
+        # 8a. Positive: delayed wm size, action executes AFTER setprop returns and finishes BEFORE device writes summary.json
+        #     (confirmed by a subsequent 'test -e summary.json' probe returning empty) -> capture & manifest pass.
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             rc, out, _, state = self._run_fake_burst_capture(
-                root, burst=2, motion="pan", wm_size_delay=0.2, input_duration=0.15, summary_delay=0.05
+                root,
+                burst=2,
+                motion="pan",
+                wm_size_delay=0.2,
+                input_duration=0.02,
+                summary_after_setprop=0.16,
+                poll_sleep=0.03,
             )
             self.assertEqual(rc, 0)
             self.assertGreaterEqual(state["input_calls"], 1)
             self.assertTrue(
-                any(a0 <= state["summary_t"] and a1 >= state["trigger_t"] for a0, a1 in state["input_windows"]),
-                f"expected input window to overlap [{state['trigger_t']}, {state['summary_t']}], got {state['input_windows']}",
+                any(a0 >= state["trigger_t"] and a1 <= state["device_summary_t"] for a0, a1 in state["input_windows"]),
+                f"expected input inside [{state['trigger_t']}, {state['device_summary_t']}], got {state['input_windows']}",
             )
             rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
             self.assertGreaterEqual(rep["burst_motion_actions"], 1)
+            tpl = self._template(root)
+            subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(out.parent), "--out", str(root / "pub" / "m.json"),
+            ], check=True)
 
+        # 8b. Negative (trigger/summary completed before any post-setprop action can be confirmed active):
+        #     combat with non-zero input_duration=0.02, trigger_delay=0.10, summary_delay=0.04 -> must fail.
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            # First action finishes immediately before trigger_delay elapses; burst completes during 250ms inter-action wait.
-            rc, out, _, state = self._run_fake_burst_capture(
-                root, burst=2, motion="pan", input_duration=0.0, trigger_delay=0.05, summary_delay=0.02
+            rc, out, _, _ = self._run_fake_burst_capture(
+                root, burst=2, motion="combat", input_duration=0.02, trigger_delay=0.10, summary_delay=0.04
             )
             self.assertNotEqual(rc, 0)
-            self.assertGreaterEqual(state["input_calls"], 1)
-            self.assertTrue(all(a1 < state["trigger_t"] or a0 > state["summary_t"] for a0, a1 in state["input_windows"]))
             rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
-            self.assertIn("0 actions overlapping capture window", rep["error"])
+            self.assertIn("0 actions confirmed within capture window", rep["error"])
 
+        # 8c. Negative (device finishes summary at +0.06s while host poll waits 0.25s; input runs [+0.10s, +0.12s]
+        #     AFTER device wrote summary.json but BEFORE host poll noticed it) -> must fail.
         with tempfile.TemporaryDirectory() as td:
-            rc, _, _, _ = self._run_fake_burst_capture(Path(td), burst=2, motion="pan", fail_motion=True)
+            root = Path(td)
+            rc, out, _, state = self._run_fake_burst_capture(
+                root,
+                burst=2,
+                motion="combat",
+                input_start_delay=0.10,
+                input_duration=0.02,
+                summary_after_setprop=0.06,
+                poll_sleep=0.25,
+            )
+            self.assertNotEqual(rc, 0)
+            self.assertTrue(all(a0 > state["device_summary_t"] for a0, _ in state["input_windows"]))
+            rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
+            self.assertIn("0 actions confirmed within capture window", rep["error"])
+
+        # 8d. Failing requested motion (pan) must fail capture.
+        with tempfile.TemporaryDirectory() as td:
+            rc, _, _, _ = self._run_fake_burst_capture(Path(td), burst=2, motion="pan", fail_motion=True, summary_after_setprop=0.15, poll_sleep=0.03)
             self.assertNotEqual(rc, 0)
 
 
