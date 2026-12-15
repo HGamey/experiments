@@ -190,6 +190,10 @@ class _FakeDeviceFS:
         raise AssertionError(f"unsupported fake root op: {step!r}")
 
     def run_root(self, inner):
+        mark_suf = "; echo __hgamey_done__$?"
+        has_mark = inner.endswith(mark_suf)
+        if has_mark:
+            inner = inner[:-len(mark_suf)].strip()
         # Support `cd <dir> && stat -c '%s %n' ...` and `cd <dir> && sha256sum ...`
         if inner.startswith("cd ") and " && " in inner:
             cd_part, rest = inner.split(" && ", 1)
@@ -233,6 +237,8 @@ class _FakeDeviceFS:
             raise
         finally:
             self._in_strict_root = False
+        if has_mark:
+            return f"{out}\n__hgamey_done__0"
         return out
 
     def fake_adb(self, serial, *args, binary=False, timeout=90):
@@ -251,9 +257,9 @@ class _FakeDeviceFS:
                         self.props[k] = v
                         if k == "debug.knobs.framedump_dir":
                             self.base = v
-                        elif k == "debug.knobs.framedump_go" and v != "0" and self.base:
-                            if v == "burst":
-                                self._populate_burst(f"{self.base}/burst")
+                        elif k == "debug.knobs.framedump_go" and v not in ("", "0") and self.base:
+                            if v == "burst" or v.endswith("_burst"):
+                                self._populate_burst(f"{self.base}/{v}")
                                 self.burst_populated = True
                             else:
                                 self._populate_segment(f"{self.base}/{v}")
@@ -476,10 +482,15 @@ class YhFastPullTests(unittest.TestCase):
         fs_bad = _FakeDeviceFS(self.work / "dev_kp_bad", include_present_raw=True, fail_strict_ls_partial=True)
         rc_bad, rep_bad, _ = _run_capture_with_fs(self.work / "run_kp_bad", fs_bad, args_bad)
         self.assertEqual(rc_bad, 1)
-        self.assertIn("seg_1 ls failed", rep_bad.get("error", ""))
+        self.assertIn("ls", rep_bad.get("error", ""))
+        self.assertIn("I/O error", rep_bad.get("error", ""))
         preserved = rep_bad.get("preserved_device_dir")
         self.assertTrue(preserved)
-        present_dev = f"{preserved}/seg_1/f0000000040.raw"
+        preserved_segs = rep_bad.get("preserved_device_segments") or []
+        self.assertEqual(len(preserved_segs), 1)
+        seg_dir = preserved_segs[0]["device_dir"]
+        self.assertTrue(seg_dir.startswith(f"{preserved}/"))
+        present_dev = f"{seg_dir}/f0000000040.raw"
         self.assertIn(present_dev, fs_bad.raw_digests)
         p = fs_bad.map_path(present_dev)
         self.assertTrue(p.is_file(), "present raw was lost when strict ls failed with partial stdout")

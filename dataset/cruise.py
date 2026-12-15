@@ -41,8 +41,11 @@ def lock_fds():
     return tuple(int(fd) for fd in os.environ.get("PF_LOCK_FDS", "").split(",") if fd)
 
 
-def adb(serial, *args, timeout=60, binary=False):
+def adb(serial, *args, timeout=60, binary=False, check=True, ok=(0,)):
     r = subprocess.run(["adb", "-s", serial, *args], capture_output=True, timeout=timeout, pass_fds=lock_fds())
+    if check and r.returncode not in ok:
+        err = r.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(f"adb 失败 ({r.returncode}): {' '.join(map(str, args))}\n{err}")
     return r.stdout if binary else r.stdout.decode("utf-8", "replace").replace("\r", "")
 
 
@@ -197,7 +200,7 @@ def main():
             continue
         w, h = size
         if steps % 5 == 1:   # 前台核对: 不是原神就停 (不自己点任何东西去找回)
-            fg = adb(a.serial, "shell", "dumpsys window | grep -m1 mCurrentFocus")
+            fg = adb(a.serial, "shell", "dumpsys window | grep -m1 mCurrentFocus", ok=(0, 1))
             if PKG not in fg:
                 not_fg += 1
                 if not_fg >= 3:

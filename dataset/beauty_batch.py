@@ -166,6 +166,27 @@ def sheet(tiers, path):
     s.save(path)
 
 
+_CHAN_ROLE_MAP = {
+    ("t", 0): "tonemapped",
+    ("g", 3): "depth",
+    ("l", 0): "lit_hdr",
+    ("g", 0): "normal",
+    ("g", 1): "albedo",
+    ("g", 2): "material",
+}
+
+
+def _parse_replay_raw_name(path):
+    m = re.search(r"f(\d+)_replay_([glt])_a(\d+)_(\d+)x(\d+)\.raw$", os.path.basename(path))
+    if not m:
+        return None
+    fr, role, att, w, h = m.group(1), m.group(2), int(m.group(3)), int(m.group(4)), int(m.group(5))
+    chan = _CHAN_ROLE_MAP.get((role, att))
+    if not chan:
+        return None
+    return fr, chan, (w, h)
+
+
 def group_frames(replay_dir):
     """返回 {frame -> {chan -> {(w,h) -> path}}}; chan in tonemapped/depth/lit_hdr/albedo。"""
     return group_files(sorted(glob.glob(os.path.join(replay_dir, "f*_replay_*_a*_*x*.raw"))))
@@ -175,15 +196,11 @@ def group_files(paths):
     """读回文件 → {frame -> {chan -> {(w,h) -> path}}}。"""
     frames = {}
     for f in paths:
-        m = re.search(r"f(\d+)_replay_([glt])_a(\d+)_(\d+)x(\d+)\.raw$", os.path.basename(f))
-        if not m:
+        parsed = _parse_replay_raw_name(f)
+        if not parsed:
             continue
-        fr, role, att, w, h = m.group(1), m.group(2), int(m.group(3)), int(m.group(4)), int(m.group(5))
-        chan = {("t", 0): "tonemapped", ("g", 3): "depth", ("l", 0): "lit_hdr",
-                ("g", 0): "normal", ("g", 1): "albedo", ("g", 2): "material"}.get((role, att))
-        if not chan:
-            continue
-        frames.setdefault(fr, {}).setdefault(chan, {})[(w, h)] = f
+        fr, chan, wh = parsed
+        frames.setdefault(fr, {}).setdefault(chan, {})[wh] = f
     return frames
 
 
@@ -414,28 +431,202 @@ def manifest_flags(replay_dir):
     return flags
 
 
+def _load_verified_run_inputs(run_dir, report=None):
+    """Load frame paths, replay flags, relative paths, and verified (bytes, sha256) strictly from capture_manifest.json."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import capture_run
+
+    verified = capture_run.load_verified_run(run_dir, report=report)
+    if verified is None:
+        raise capture_run.CaptureRunError(
+            f"{run_dir}: managed capture directory is missing required "
+            f"{capture_run.OWNERSHIP_FILE} or {capture_run.MANIFEST_FILE}"
+        )
+    frames = {}
+    flags = {}
+    rel_by_path = {}
+    verified_meta = {}
+    previous_frames = set()
+    for vf in verified["frames"]:
+        fr_key = f"{int(vf['frame']):010d}"
+        with open(vf["replay_path"], encoding="utf-8") as rf:
+            manifest = json.load(rf)
+        if int(manifest["frame"]) != int(vf["frame"]):
+            raise ValueError(f"{vf['replay_path']}: frame {manifest['frame']} differs from capture_manifest {vf['frame']}")
+        if vf.get("previous_of") is not None:
+            previous_frames.add(fr_key)
+        flags[fr_key] = {
+            "unreplayed": unreplayed_draws(manifest),
+            "native_history": native_history(manifest),
+            "tone_check": bool((manifest.get("passes") or {}).get("tone_check")),
+        }
+        for rrel in vf["raw_rels"]:
+            finfo = verified["files"][rrel]
+            fpath = str(finfo["path"])
+            parsed = _parse_replay_raw_name(fpath)
+            if not parsed:
+                continue
+            parsed_fr, chan, wh = parsed
+            if int(parsed_fr) != int(vf["frame"]):
+                raise ValueError(f"{rrel}: filename frame {parsed_fr} differs from capture_manifest {vf['frame']}")
+            frames.setdefault(fr_key, {}).setdefault(chan, {})[wh] = fpath
+            rel_by_path[fpath] = rrel
+            verified_meta[fpath] = (int(finfo["bytes"]), str(finfo["sha256"]))
+    return frames, flags, rel_by_path, verified_meta, previous_frames
+
+
+def _read_optional_report(directory, capture_run):
+    report_path = os.path.join(directory, "report.json")
+    if not (os.path.exists(report_path) or os.path.islink(report_path)):
+        return None
+    try:
+        with open(report_path, encoding="utf-8") as rf:
+            doc = json.load(rf)
+    except (OSError, ValueError) as exc:
+        raise capture_run.CaptureRunError(
+            f"{report_path}: unreadable or malformed report.json; refusing legacy fallback ({exc})"
+        ) from exc
+    return doc if isinstance(doc, dict) else None
+
+
+def _has_managed_run_markers(directory, report_doc, capture_run):
+    for marker in (capture_run.OWNERSHIP_FILE, capture_run.MANIFEST_FILE, capture_run.LOCK_FILE):
+        p = os.path.join(directory, marker)
+        if os.path.exists(p) or os.path.islink(p):
+            return True
+    if glob.glob(os.path.join(directory, "report.resume_*.failed.json")):
+        return True
+    if isinstance(report_doc, dict) and (
+        report_doc.get("capture_manifest") or report_doc.get("capture_run") or report_doc.get("run_id")
+    ):
+        return True
+    return False
+
+
+def _resolve_manifest_run_dir(replay_dir, run_dir):
+    """Return (run_dir, report_doc) when replay_dir belongs to a managed CaptureRun, or (None, None) ONLY for legacy dirs."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import capture_run
+
+    if run_dir is not None:
+        resolved = os.path.realpath(str(run_dir))
+        return resolved, _read_optional_report(resolved, capture_run)
+
+    real_replay = os.path.realpath(str(replay_dir))
+    abs_replay = os.path.abspath(str(replay_dir))
+    candidates = []
+    for base in (real_replay, abs_replay):
+        parent = os.path.dirname(base)
+        grandparent = os.path.dirname(parent)
+        for cand in (base, parent, grandparent):
+            if cand and cand not in candidates:
+                candidates.append(cand)
+    for cand in candidates:
+        rep = _read_optional_report(cand, capture_run)
+        if _has_managed_run_markers(cand, rep, capture_run):
+            return cand, rep
+    return None, None
+
+
+def _infer_run_job_prefix(effective_run_dir, replay_dir, explicit_jobsub, job=None):
+    """Return the job-relative prefix for effective_run_dir (preserving nested paths like 'round2/take')."""
+    real_run = os.path.realpath(effective_run_dir)
+    if explicit_jobsub:
+        js = explicit_jobsub.rstrip("/")
+        real_replay = os.path.realpath(str(replay_dir))
+        sub_suffix = "/" + os.path.basename(real_replay) if real_replay != real_run else "/replay"
+        if js.endswith(sub_suffix):
+            return js[:-len(sub_suffix)]
+        if js.endswith("/replay"):
+            return js[:-len("/replay")]
+        return js
+    pf_job_out = os.environ.get("PF_JOB_OUT")
+    if pf_job_out:
+        real_job_out = os.path.realpath(pf_job_out)
+        try:
+            rel = os.path.relpath(real_run, real_job_out).replace(os.sep, "/")
+        except ValueError:
+            rel = None
+        if rel and rel != "." and rel != ".." and not rel.startswith("../"):
+            return rel
+    hg_jobs_dir = os.environ.get("HG_JOBS_DIR")
+    real_hg_jobs = os.path.realpath(hg_jobs_dir) if hg_jobs_dir else None
+    hex_candidates = []
+    cur = os.path.dirname(real_run)
+    while cur and cur != os.path.dirname(cur):
+        base = os.path.basename(cur)
+        parent_dir = os.path.dirname(cur)
+        parent_base = os.path.basename(parent_dir)
+        if base == "out" and re.fullmatch(r"[0-9a-f]{12}", parent_base):
+            hex_candidates.append((parent_base, cur))
+            if real_hg_jobs and os.path.realpath(os.path.dirname(parent_dir)) == real_hg_jobs:
+                cur = os.path.dirname(parent_dir)
+                continue
+        elif re.fullmatch(r"[0-9a-f]{12}", base):
+            hex_candidates.append((base, cur))
+        cur = parent_dir
+    if len(hex_candidates) == 1:
+        return os.path.relpath(real_run, hex_candidates[0][1]).replace(os.sep, "/")
+    if len(hex_candidates) > 1:
+        matched = [c for c in hex_candidates if job and c[0] == job]
+        if len(matched) == 1:
+            return os.path.relpath(real_run, matched[0][1]).replace(os.sep, "/")
+        found = [f"{cid} ({croot})" for cid, croot in hex_candidates]
+        raise ValueError(
+            f"ambiguous job root for {effective_run_dir}: multiple candidate roots found ({found}); "
+            "pass --job <job_id> or --jobsub"
+        )
+    return os.path.basename(real_run)
+
+
 def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, version,
-                    supersedes=None, expect_tiers=4, mindiff=1.5, make_sheets=True, jobsub=None):
-    os.makedirs(out_dir, exist_ok=True)
+                    supersedes=None, expect_tiers=4, mindiff=1.5, make_sheets=True, jobsub=None, run_dir=None):
+    effective_run_dir, report_doc = _resolve_manifest_run_dir(replay_dir, run_dir)
     staged = committed_frames(replay_dir)
-    if staged is None:   # 平铺的采集: 目录里的读回和清单
-        root, digests = replay_dir, None
-        frames, flags = group_frames(replay_dir), manifest_flags(replay_dir)
-        # --segment-pairs 拉回的前一帧不是单独的样本 (成对只在 release_manifest 发版时收): 这里不质检、不登记、不参与去重
-        previous = set()
-        for path in glob.glob(os.path.join(replay_dir, "*_prev_replay.json")):
-            with open(path) as f:
-                previous.add(f"{json.loads(f.readline())['frame']:010d}")
-    else:   # gi_replay 分段暂存的批量: 只用已提交段收的那一帧的清单和它列的读回, 和发布同一份核对 (前一帧不质检、不登记)
+    if staged is None and effective_run_dir is not None:
+        run_replay_dir = os.path.join(effective_run_dir, "replay")
+        if os.path.isdir(run_replay_dir) or ((report_doc or {}).get("batch") or {}).get("staged"):
+            staged = committed_frames(run_replay_dir)
+    rel_by_path = None
+    verified_meta = None
+    root, digests = replay_dir, None
+    # --segment-pairs 拉回的前一帧不是单独的样本 (成对只在 release_manifest 发版时收): 这里不质检、不登记、不参与去重
+    previous = set()
+    if effective_run_dir is not None:
+        frames, flags, rel_by_path, verified_meta, previous = _load_verified_run_inputs(effective_run_dir, report=report_doc)
+        if staged is not None:
+            root, items = staged
+            mains = [item for item in items if not item["previous"]]
+            staged_ids = {f"{item['manifest']['frame']:010d}" for item in mains}
+            frames = {fr: ch for fr, ch in frames.items() if fr in staged_ids}
+            flags = {fr: fl for fr, fl in flags.items() if fr in staged_ids}
+            digests = {path: sha for item in items for path, sha in item["sha256"].items()}
+    elif staged is not None:   # gi_replay 分段暂存的批量: 只用已提交段收的那一帧的清单和它列的读回, 和发布同一份核对 (前一帧不质检、不登记)
         root, items = staged
         mains = [item for item in items if not item["previous"]]
         frames = group_files(path for item in mains for name in item["manifest"]["files"]
                              if os.path.isfile(path := os.path.join(os.path.dirname(item["path"]), name)))
         flags = {f"{item['manifest']['frame']:010d}": manifest_flag(item["manifest"]) for item in mains}
         previous, digests = set(), {path: sha for item in items for path, sha in item["sha256"].items()}
+    else:   # 平铺的采集: 目录里的读回和清单
+        frames = group_frames(replay_dir)
+        flags = manifest_flags(replay_dir)
+        for path in glob.glob(os.path.join(replay_dir, "*_prev_replay.json")):
+            with open(path, encoding="utf-8") as f:
+                previous.add(f"{json.loads(f.readline())['frame']:010d}")
     if not frames:
         raise ValueError(f"{replay_dir}: 没有读回的帧")
+    explicit_jobsub = jobsub
     jobsub = jobsub or "/".join(os.path.abspath(root).rstrip("/").split("/")[-2:])   # gi_replay_<时间>/replay
+    if effective_run_dir is not None:
+        run_job_prefix = _infer_run_job_prefix(effective_run_dir, replay_dir, explicit_jobsub, job=job)
+    else:
+        run_job_prefix = "/".join(jobsub.rstrip("/").split("/")[:-1])
+    os.makedirs(out_dir, exist_ok=True)
     fr_order = sorted((fr for fr in frames if fr not in previous), key=lambda s: int(s))
     kept, per_frame, prev_small = [], [], None
     sharp_evidence = []
@@ -488,6 +679,7 @@ def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, ve
     # dataset-manifest: 每保留帧每通道每档 sha256
     ds_frames = []
     size_bytes = 0
+    used_subdirs = set()
     for fr in kept:
         ftiers = {}
         for t in tiers:
@@ -496,12 +688,39 @@ def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, ve
             for chan in frames[fr]:
                 p = frames[fr][chan].get((w, h))
                 if p:
-                    sz, sha = os.path.getsize(p), sha256_of(p) if digests is None else digests[p]
+                    if verified_meta is not None and p in verified_meta:
+                        sz, digest = verified_meta[p]
+                    elif digests is not None and p in digests:
+                        sz, digest = os.path.getsize(p), digests[p]
+                    else:
+                        sz, digest = os.path.getsize(p), sha256_of(p)
                     size_bytes += sz
-                    cell[chan] = {"path": f"{jobsub}/{os.path.relpath(p, root)}", "size": [w, h],
-                                  "format": CHAN_FMT.get(chan), "bytes": sz, "sha256": sha}
+                    if rel_by_path is not None and p in rel_by_path:
+                        rel_in_run = rel_by_path[p]
+                        used_subdirs.add(os.path.dirname(rel_in_run))
+                        rel_path = f"{run_job_prefix}/{rel_in_run}"
+                    elif staged is not None:
+                        rel_path = f"{jobsub}/{os.path.relpath(p, root)}"
+                    else:
+                        rel_path = f"{jobsub}/{os.path.basename(p)}"
+                    cell[chan] = {"path": rel_path, "size": [w, h],
+                                  "format": CHAN_FMT.get(chan), "bytes": sz, "sha256": digest}
             ftiers[t] = cell
         ds_frames.append({"frame": f"f{fr}", "align_dx_dy": [0.0, 0.0], "tiers": ftiers})
+
+    if rel_by_path is not None:
+        if used_subdirs and all(d == "replay" or d.startswith("replay/") for d in used_subdirs):
+            loc_sub = f"{run_job_prefix}/replay"
+        elif len(used_subdirs) == 1:
+            only_sub = next(iter(used_subdirs))
+            loc_sub = f"{run_job_prefix}/{only_sub}" if only_sub else run_job_prefix
+        elif used_subdirs:
+            common = os.path.commonpath(list(used_subdirs))
+            loc_sub = f"{run_job_prefix}/{common}" if common and common != "." else run_job_prefix
+        else:
+            loc_sub = run_job_prefix
+    else:
+        loc_sub = jobsub
 
     ds = {
         "schema": "hgamey/dataset-manifest@1",
@@ -516,7 +735,7 @@ def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, ve
                              "depth=D24 低 24 位, albedo=RGBA8_SRGB"},
         "channels": {c: CHAN_FMT.get(c) for c in chans_present},
         "tiers": {t: [int(t.split("x")[0]), int(t.split("x")[1])] for t in tiers},
-        "source_job": f"job:{job}:{jobsub}/",
+        "source_job": f"job:{job}:{loc_sub}/",
         "scene": scene,
         "frames": ds_frames,
     }
@@ -538,7 +757,10 @@ def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, ve
            "qc_mode": "full" if HAVE_NP else "structural_only(sha256+tiers+bytes; decode-QC deferred to local)"}
     summary = {"replay_dir": replay_dir, "job": job, "aggregate": agg, "per_frame": per_frame,
                "dropped": [{"frame": i["frame"], "reasons": i["reasons"]} for i in per_frame if not i.get("keep")]}
-    json.dump(summary, open(os.path.join(out_dir, "qc_summary.json"), "w"), ensure_ascii=False, indent=1)
+    if effective_run_dir is not None:
+        summary["run_dir"] = effective_run_dir
+    with open(os.path.join(out_dir, "qc_summary.json"), "w", encoding="utf-8") as _sf:
+        json.dump(summary, _sf, ensure_ascii=False, indent=1)
 
     # result-manifest (phonefarm/result@1)
     has_tone = "tonemapped" in chans_present
@@ -569,9 +791,9 @@ def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, ve
         "source_outcome": f"灰层 beauty 链批量: 一会话多段, 每段重放同一帧 G-buffer→延迟光照" + ("→tonemap" if has_tone else "") +
                           f" 到 4 档原生尺寸, 跨 pass 重绑上游输出, 读回 {chan_list}, 严格对齐。段间导航 → {len(kept)} 帧跨机位覆盖。登记证明机制 + 规模, 不代表训练效果。",
         "sources": [{"name": "job-report", "kind": "job_output", "job_id": job,
-                     "path": f"{'/'.join(jobsub.split('/')[:-1])}/report.json"},
+                     "path": f"{run_job_prefix}/report.json"},
                     {"name": "qc-summary", "kind": "job_output", "job_id": job,
-                     "path": f"{'/'.join(jobsub.split('/')[:-1])}/batch_qc/qc_summary.json"}],
+                     "path": f"{run_job_prefix}/batch_qc/qc_summary.json"}],
         "metrics": metrics,
         "claims": [f"一次采集会话内产出 {len(kept)} 帧, 每帧在 540/720/1080/1440 产出真·原生 tonemapped 成片" +
                    ("、lit-HDR 场景色" if "lit_hdr" in chans_present else "") + "、深度" +
@@ -588,13 +810,15 @@ def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, ve
                     "capture_method": "灰层 framedump_replay_beauty 批量：一会话多段 (每段一个 framedump_go), 每段捕获 "
                                       "G-buffer/光照/tonemap 三 pass 命令流重放到自建异尺寸 FB, 跨 pass 克隆描述符集重绑上游输出; 段间导航变机位",
                     "frames": len(kept), "scenes": 1, "splits": None, "size_bytes": size_bytes,
-                    "location": f"job:{job}:{jobsub}/"},
+                    "location": f"job:{job}:{loc_sub}/"},
     }
     if supersedes:   # 清单字段 (results register 读): 一个旧 result_id 或一组 (最多 16)
         res["supersedes"] = supersedes if isinstance(supersedes, list) else [supersedes]
     pre = os.path.join(out_dir, result_id)
-    json.dump(ds, open(f"{pre}-dataset.json", "w"), ensure_ascii=False, indent=1)
-    json.dump(res, open(f"{pre}-result.json", "w"), ensure_ascii=False, indent=1)
+    with open(f"{pre}-dataset.json", "w", encoding="utf-8") as _df:
+        json.dump(ds, _df, ensure_ascii=False, indent=1)
+    with open(f"{pre}-result.json", "w", encoding="utf-8") as _rf:
+        json.dump(res, _rf, ensure_ascii=False, indent=1)
     print(f"[beauty_batch] kept={len(kept)}/{len(fr_order)} tiers={tiers} chans={chans_present} "
           f"size={size_bytes/1e6:.0f}MB dropped={len(fr_order)-len(kept)}", file=sys.stderr)
     return summary, res, ds

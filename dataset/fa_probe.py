@@ -54,10 +54,10 @@ def main():
         print(msg, flush=True)
         json.dump(rec, open(os.path.join(out, "report.json"), "w"), ensure_ascii=False, indent=1)
 
-    m = re.search(r"versionName=(\S+)", dev.shell(f"dumpsys package {a.pkg} | grep versionName"))
+    m = re.search(r"versionName=(\S+)", dev.shell(f"dumpsys package {a.pkg} | grep versionName", ok=(0, 1)))
     rec["game_version"] = m.group(1) if m else None
     rec["before"] = {"wm_size": dev.shell("wm size").strip(), "debug.vulkan.layers": dev.prop("debug.vulkan.layers"),
-                     "knobs": dev.shell("getprop | grep '^\\[debug.knobs' | grep -v ': \\[\\]'").strip(),
+                     "knobs": dev.shell("getprop | grep '^\\[debug.knobs' | grep -v ': \\[\\]'", ok=(0, 1)).strip(),
                      "wakefulness": (re.search(r"mWakefulness=(\w+)", dev.shell("dumpsys power")) or [None, None])[1]}
     if rec["before"]["debug.vulkan.layers"] or rec["before"]["knobs"] or "Override" in rec["before"]["wm_size"]:
         step(f"手机上已有层/knobs/wm size 覆盖, 不动: {rec['before']}")
@@ -98,7 +98,7 @@ def main():
         for _ in range(90):
             time.sleep(1)
             for c in cands:
-                if dev.su(f"ls {c} 2>/dev/null").strip():
+                if dev.su(f"ls {c} 2>/dev/null", check=False).strip():
                     b = subprocess.run(["adb", "-s", a.serial, "exec-out", f"su -c {shlex.quote('cat ' + c)}"], capture_output=True,
                                        timeout=300, pass_fds=lock_fds()).stdout
                     open(os.path.join(out, "knobs_frameaudit.json"), "wb").write(b)
@@ -133,7 +133,7 @@ def main():
         layer_ok, info = ab.layer_absent(dev, a.pkg)
         rec["restore"] = {"focus": gi_enter.focus(a.serial)[-160:], "wm_size": dev.shell("wm size").strip(), "layer_removed": layer_ok, "layer_info": info,
                           "knobs_left": re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M),
-                          "game_running": bool(dev.shell(f"pidof {a.pkg}").strip())}
+                          "game_running": bool(dev.shell(f"pidof {a.pkg}", ok=(0, 1)).strip())}
         rec["restore"]["ok"] = bool(layer_ok and not rec["restore"]["knobs_left"] and "Override" not in rec["restore"]["wm_size"]
                                     and not rec["restore"]["game_running"])
         step("收尾完成")

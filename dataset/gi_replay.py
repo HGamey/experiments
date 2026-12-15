@@ -49,6 +49,20 @@ sys.path[:0] = [HERE, os.path.join(os.path.dirname(HERE), "selfsr")]
 import selfsr_ab as ab  # noqa: E402
 import gi_enter  # noqa: E402
 from capture_checks import GAME_OUTPUT, RAW, beauty_channels, burst_times, frame_channels, frame_problem, read_channels, repeated_frames, times_differ  # noqa: E402
+from capture_run import (  # noqa: E402
+    CaptureRun,
+    CaptureRunError,
+    confirm_process_stopped,
+    device_sha256_files,
+    has_device_capture_files,
+    list_device_dir,
+    parse_burst_read_channels,
+    probe_device_segment_files,
+    verify_burst_clock,
+    verify_frame_tiers_and_channels,
+    verify_pulled_files,
+    verify_segment_metadata,
+)
 from cruise import BUTTON_POINTS, CAM_X, CAM_Y, RED_POINTS, REVIVE_TAP, STICK, lock_fds  # noqa: E402
 from framedump_probe import game_layer  # noqa: E402
 from fd_att_probe import MOVER_CMD_TIMEOUT_S, MOVER_UP_TIMEOUT_S, Mover, pull_bytes  # noqa: E402
@@ -64,6 +78,48 @@ class _BatchDone(Exception):
     """批量采集完成, 带退出码跳到收尾 (不是错误)。"""
     def __init__(self, result):
         self.result = result
+
+
+def _dev_shell(dev, cmd, *, check=True, ok=(0,), timeout=None):
+    if isinstance(dev, ab.Dev):
+        kw = {"check": check, "ok": ok}
+        if timeout is not None:
+            kw["timeout"] = timeout
+        return dev.shell(cmd, **kw)
+    return dev.shell(cmd) if timeout is None else dev.shell(cmd, timeout=timeout)
+
+
+_RM_OK_TOKEN = "__GI_RM_OK__"
+
+
+def _remove_verified_device_dir(dev, seg_dir, verified_names):
+    """Remove ONLY the exact SHA-256 verified filenames inside `seg_dir`, then remove `seg_dir`
+    via `rmdir` (NEVER `rm -rf`) so any unverified file — even one silently omitted by both `ls`
+    and `tar` — prevents directory removal and stays preserved on device."""
+    names = sorted(dict.fromkeys(verified_names))
+    if not names:
+        raise RuntimeError(f"refusing to delete {seg_dir}: empty verified file list")
+    for name in names:
+        if not isinstance(name, str) or not name or "/" in name or name in (".", ".."):
+            raise RuntimeError(f"refusing to delete unsafe filename {name!r} in {seg_dir}")
+    quoted_dir = shlex.quote(seg_dir)
+    for idx in range(0, len(names), 120):
+        chunk = " ".join(shlex.quote(n) for n in names[idx:idx + 120])
+        out = _dev_su(dev, f"cd {quoted_dir} && rm -f -- {chunk} && echo {_RM_OK_TOKEN}", timeout=120) or ""
+        if _RM_OK_TOKEN not in out.splitlines():
+            raise RuntimeError(f"failed to remove verified files in {seg_dir}: {out[-200:]!r}")
+    out = _dev_su(dev, f"rmdir {quoted_dir} && echo {_RM_OK_TOKEN}", timeout=60) or ""
+    if _RM_OK_TOKEN not in out.splitlines():
+        raise RuntimeError(f"rmdir {seg_dir} failed (unverified file(s) remain on device): {out[-200:]!r}")
+
+
+def _dev_su(dev, cmd, *, check=True, ok=(0,), timeout=None):
+    if isinstance(dev, ab.Dev):
+        kw = {"check": check, "ok": ok}
+        if timeout is not None:
+            kw["timeout"] = timeout
+        return dev.su(cmd, **kw)
+    return dev.su(cmd) if timeout is None else dev.su(cmd, timeout=timeout)
 
 
 def lenient_in_world(serial):
@@ -333,7 +389,128 @@ def navigate_between(serial, size, i):
     time.sleep(0.6)
 
 
-def run_sessions(a, dev, out, base, step, rec):
+def _verify_staged_replay_files(stage, rep_doc, label, *, expected_sha256=None):
+    """Verify every file listed in replay.json is present locally (file count, size, SHA-256) inside stage."""
+    diagnostic = bool((rep_doc.get("passes") or {}).get("tone_check"))
+    listed = rep_doc.get("files")
+    if not isinstance(listed, list) or not all(isinstance(n, str) for n in listed):
+        raise CaptureRunError(f"{label}: replay.json has invalid files list")
+    if not diagnostic and not listed:
+        raise CaptureRunError(f"{label}: replay.json listed no raw files")
+    if not listed:
+        return []
+    if len(set(listed)) != len(listed):
+        raise CaptureRunError(f"{label}: replay.json lists duplicate files")
+    expected_sizes = {}
+    for name in listed:
+        m = re.search(r"_(\d+)x(\d+)\.raw$", name)
+        if m:
+            expected_sizes[name] = int(m.group(1)) * int(m.group(2)) * 4
+    verify_pulled_files(stage, listed, expected_sizes=expected_sizes, expected_sha256=expected_sha256)
+    return list(listed)
+
+
+def _commit_staged_files(stage, dest):
+    """Move all files from an isolated staging directory into dest, refusing to overwrite any existing file.
+
+    If moving any file fails partway, all files already moved in this call are unlinked so retries are not blocked.
+    """
+    names = sorted(os.listdir(stage))
+    for name in names:
+        dst = os.path.join(dest, name)
+        if os.path.exists(dst) or os.path.islink(dst):
+            raise CaptureRunError(f"refusing to overwrite existing file {dst}")
+    committed = []
+    try:
+        for name in names:
+            dst = os.path.join(dest, name)
+            os.replace(os.path.join(stage, name), dst)
+            committed.append(dst)
+    except BaseException:
+        for dst in reversed(committed):
+            try:
+                os.unlink(dst)
+            except OSError:
+                pass
+        raise
+    return committed
+
+
+def _commit_segment_dir(stage, sdir_out, run, label):
+    """Commit staged files into sdir_out; on resume, if an untracked file (e.g. preserved after salvage EIO)
+    collides in sdir_out, allocate an isolated segment directory instead of overwriting or failing."""
+    names = sorted(os.listdir(stage))
+    colliding = [
+        n for n in names
+        if os.path.exists(os.path.join(sdir_out, n)) or os.path.islink(os.path.join(sdir_out, n))
+    ]
+    if not colliding:
+        return sdir_out, _commit_staged_files(stage, sdir_out)
+    if run is not None and run.resumed_count > 0:
+        sdir_rel = os.path.relpath(os.path.realpath(sdir_out), str(run.run_dir)).replace(os.sep, "/")
+        if not sdir_rel.startswith("..") and not any(f"{sdir_rel}/{n}" in run.files for n in colliding):
+            alt_base = f"replay_r{run.resumed_count}_{label}"
+            alt_name = alt_base
+            idx = 2
+            while (
+                os.path.exists(os.path.join(str(run.run_dir), alt_name))
+                or os.path.islink(os.path.join(str(run.run_dir), alt_name))
+            ):
+                alt_name = f"{alt_base}_{idx}"
+                idx += 1
+            alt_dir = str(run.reserve_segment_dir(alt_name))
+            return alt_dir, _commit_staged_files(stage, alt_dir)
+    return sdir_out, _commit_staged_files(stage, sdir_out)
+
+
+def _renameat2_exchange(path_a, path_b):
+    """Atomically exchange two existing same-filesystem paths via Linux renameat2(RENAME_EXCHANGE)."""
+    import ctypes
+    import errno
+    import platform
+
+    AT_FDCWD = -100
+    RENAME_EXCHANGE = 2
+    libc = ctypes.CDLL(None, use_errno=True)
+    enc_a = os.fsencode(path_a)
+    enc_b = os.fsencode(path_b)
+    fn = getattr(libc, "renameat2", None)
+    if fn is not None:
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        rc = fn(AT_FDCWD, enc_a, AT_FDCWD, enc_b, RENAME_EXCHANGE)
+    else:
+        sys_nr = {"x86_64": 316, "aarch64": 276}.get(platform.machine())
+        if sys_nr is None:
+            raise OSError(errno.ENOSYS, "renameat2 unavailable on this platform")
+        syscall = libc.syscall
+        syscall.argtypes = [ctypes.c_long, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        syscall.restype = ctypes.c_long
+        rc = syscall(sys_nr, AT_FDCWD, enc_a, AT_FDCWD, enc_b, RENAME_EXCHANGE)
+    if rc != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), path_a, None, path_b)
+
+
+def _atomic_publish_dir(stage_dir, target_dir):
+    """Atomically publish stage_dir at target_dir in a single syscall so target_dir is never absent.
+
+    Returns the path holding the superseded old target_dir for post-swap cleanup, or None if target_dir was new.
+    """
+    import errno
+
+    if os.path.exists(target_dir) or os.path.islink(target_dir):
+        try:
+            _renameat2_exchange(stage_dir, target_dir)
+            return stage_dir
+        except OSError as exc:
+            if exc.errno != errno.ENOENT:
+                raise
+    os.rename(stage_dir, target_dir)
+    return None
+
+
+def run_sessions(a, dev, out, base, step, rec, *, run=None):
     """单帧/会话 × N (已验证路径): 每次 force-stop 游戏 → 冷启动进世界 → 采前导航(变机位) → 开一段抓 1 帧 →
     拉回 → force-stop(丢弃该段状态, 规避多段 stall)。所有帧落 out/replay/。防发热靠单帧 + 会话间冷启动留白。"""
     from framedump_probe import temps
@@ -344,70 +521,224 @@ def run_sessions(a, dev, out, base, step, rec):
         ses["temps_before"] = temps(dev, "before")
     except Exception as e:
         ses["temps_before"] = f"err: {e}"
-    sdir_out = os.path.join(out, "replay")
-    os.makedirs(sdir_out, exist_ok=True)
+    if run is not None and not os.path.isdir(os.path.join(out, "replay")):
+        sdir_out = str(run.reserve_segment_dir("replay"))
+    else:
+        sdir_out = os.path.join(out, "replay")
+        os.makedirs(sdir_out, exist_ok=True)
     captured = []
+    prior_offset = len(run.frames) if run is not None else 0
+    if os.path.isdir(sdir_out):
+        existing_s = [
+            int(m.group(1))
+            for fn in os.listdir(sdir_out)
+            if (m := re.match(r"^s(\d+)_", fn))
+        ]
+        if existing_s:
+            prior_offset = max(prior_offset, max(existing_s) + 1)
+    if run is not None and run.resumed_count > 0 and os.path.isfile(os.path.join(out, "report.json")):
+        try:
+            with open(os.path.join(out, "report.json"), encoding="utf-8") as _pf:
+                prev_ses = json.load(_pf).get("sessions") or {}
+            if isinstance(prev_ses.get("frames"), list):
+                ses["frames"] = list(prev_ses["frames"])
+        except (OSError, ValueError):
+            pass
     for i in range(a.sessions):
         dev.shell(f"am force-stop {a.pkg}")
         dev.shell("setprop debug.knobs.framedump_go ''")
         time.sleep(1)
         ok, secs, taps = gi_enter.enter_world(serial, a.pkg, cold=True, timeout=a.enter_timeout, log=step,
-                                              fail_png=os.path.join(out, f"enter_fail_{i}.png"))
+                                              fail_png=os.path.join(out, f"enter_fail_{prior_offset + i}.png"))
         if not ok:
             okl, hp, ap = lenient_in_world(serial)
             if not okl:
-                step(f"s{i}: 没进世界 (hp={hp} arrow={ap}), 跳过")
-                ses["frames"].append({"i": i, "frame": None, "reason": f"enter_fail hp={hp} arrow={ap}"})
+                step(f"s{prior_offset + i}: 没进世界 (hp={hp} arrow={ap}), 跳过")
+                ses["frames"].append({"i": prior_offset + i, "frame": None, "reason": f"enter_fail hp={hp} arrow={ap}"})
                 continue
-            step(f"s{i}: enter 漏判, 宽松兜底在世界 (hp={hp} arrow={ap})")
+            step(f"s{prior_offset + i}: enter 漏判, 宽松兜底在世界 (hp={hp} arrow={ap})")
         time.sleep(a.settle)
         # 先抓 (进世界+稳定后的稳态, 与已验证单帧路径一致), 再导航到下一会话的机位。
-        label = f"s{i}"
-        seg = f"{base}/{label}"
+        label = f"s{prior_offset + i}"
+        dev_label = run.device_segment_label(label) if run is not None else label
+        seg = f"{base}/{dev_label}"
         mover = Mover(a.serial, "static", LAND)   # 采集时轻点空白保持 60fps (单帧路径同款)
         mover.__enter__()
         time.sleep(2)                              # 先让游戏稳定在 60fps 再开段 (与单帧路径一致)
-        dev.shell(f"setprop debug.knobs.framedump_go {label}")
+        if run is not None:
+            run.mark_device_segment_pending(label, seg, local_dir=sdir_out)
+        try:
+            dev.shell(f"setprop debug.knobs.framedump_go {dev_label}")
+        except BaseException as exc:
+            mover.__exit__()
+            if run is not None:
+                run.fail_device_segment(label, f"trigger failed: {type(exc).__name__}: {exc}")
+            raise
         frame, rf = None, []
         deadline = time.time() + 80
         while time.time() < deadline:
-            rf = [x.strip() for x in dev.su(f"ls {seg} 2>/dev/null").split() if "_replay_" in x]
+            polled = _dev_su(dev, f"ls {seg} 2>/dev/null", check=False).split()
+            rf = [x.strip() for x in polled if "_replay_" in x]
             if rf:
                 m = re.search(r"f(\d+)_replay_", rf[0])
                 frame = m.group(1) if m else "?"
-                if len(rf) >= 12:
+                if len(rf) >= 12 and "replay.json" in polled and "summary.json" in polled:
                     break
             time.sleep(1)
         mover.__exit__()
         if frame is None:
-            step(f"s{i}: 未命中/未读回")
-            ses["frames"].append({"i": i, "frame": None, "reason": "no_capture"})
             dev.shell(f"am force-stop {a.pkg}")
+            probe_ok, seg_ls = probe_device_segment_files(lambda c: _dev_su(dev, c, timeout=60), seg)
+            if run is not None:
+                if probe_ok and not has_device_capture_files(seg_ls):
+                    run.defer_unwritten_device_segment(label, "missed session segment; awaiting post-stop confirmation")
+                else:
+                    reason = (
+                        "cannot confirm device segment is empty (ls probe failed)"
+                        if not probe_ok
+                        else f"incomplete device segment (no replay frame; ls={seg_ls[:12]})"
+                    )
+                    run.fail_device_segment(label, reason)
+            step(f"{label}: 未命中/未读回")
+            ses["frames"].append({"i": prior_offset + i, "frame": None, "reason": "no_capture", "seg_ls": seg_ls[:12]})
             continue
         time.sleep(2)
-        rf = [x.strip() for x in dev.su(f"ls {seg} 2>/dev/null").split() if "_replay_" in x]
-        p = subprocess.Popen(["adb", "-s", serial, "exec-out",
-                              f"su -c {shlex.quote(f'cd {seg} && tar -cf - $(ls -d f*_replay_*.raw replay.json 2>/dev/null)')}"],
-                             stdout=subprocess.PIPE, pass_fds=lock_fds())
-        t = subprocess.run(["tar", "-C", sdir_out, "-xf", "-"], stdin=p.stdout, timeout=1800)
-        p.wait(timeout=120)
-        rj = os.path.join(sdir_out, "replay.json")
-        if t.returncode == 0 and os.path.exists(rj):
-            os.replace(rj, os.path.join(sdir_out, f"{label}_replay.json"))
+        try:
+            confirmed_ls = list_device_dir(lambda c: _dev_su(dev, c, timeout=60), seg)
+        except CaptureRunError as exc:
+            if run is not None:
+                run.fail_device_segment(label, str(exc))
+            raise
+        confirmed_set = set(confirmed_ls)
+        required_meta = ("replay.json", "summary.json", "index.csv")
+        missing_meta = [m for m in required_meta if m not in confirmed_set]
+        if missing_meta:
+            err_msg = f"{label}: confirmed device listing missing required metadata {missing_meta} (ls={confirmed_ls[:12]})"
+            if run is not None:
+                run.fail_device_segment(label, err_msg)
+            raise CaptureRunError(err_msg)
+        rf = [x.strip() for x in confirmed_ls if "_replay_" in x]
+        if run is not None and frame.isdigit() and run.has_frame(int(frame)):
+            run.fail_device_segment(label, f"duplicate frame {frame}")
+            raise CaptureRunError(f"duplicate frame {frame} in capture run {run.run_id}")
+        rec["_preserve_device_files"] = True
+        ses["preserved_device_dir"] = seg
+        file_digests = {}
+        tar_members = [*required_meta, *sorted(rf)]
+        tar_cmd = f"cd {shlex.quote(seg)} && tar -cf - " + " ".join(shlex.quote(n) for n in tar_members)
+        with tempfile.TemporaryDirectory(prefix=f".stage_{label}_", dir=sdir_out) as stage:
+            p = subprocess.Popen(["adb", "-s", serial, "exec-out", f"su -c {shlex.quote(tar_cmd)}"],
+                                 stdout=subprocess.PIPE, pass_fds=lock_fds())
+            try:
+                t = subprocess.run(["tar", "-C", stage, "-xf", "-"], stdin=p.stdout, timeout=1800)
+                p_rc = p.wait(timeout=120)
+            except Exception as exc:
+                if run is not None:
+                    run.fail_device_segment(label, str(exc))
+                raise
+            finally:
+                if p.stdout is not None:
+                    p.stdout.close()
+                if p.poll() is None:
+                    p.kill()
+            rj = os.path.join(stage, "replay.json")
+            missing_staged_meta = [m for m in required_meta if not os.path.isfile(os.path.join(stage, m))]
+            if p_rc != 0 or t.returncode != 0 or missing_staged_meta:
+                err_msg = (
+                    f"{label}: session pull failed "
+                    f"(device_rc={p_rc}, tar_rc={t.returncode}, missing_meta={missing_staged_meta})"
+                )
+                if run is not None:
+                    run.fail_device_segment(label, err_msg)
+                raise RuntimeError(err_msg)
+            try:
+                meta_files = list(required_meta)
+                meta_sha = device_sha256_files(lambda c: dev.su(c, timeout=600), seg, meta_files)
+                verify_pulled_files(stage, meta_files, expected_sha256=meta_sha)
+                with open(rj, encoding="utf-8") as _rf:
+                    rep_doc = json.load(_rf)
+                rep_frame = int(rep_doc["frame"])
+                if frame.isdigit() and rep_frame != int(frame):
+                    raise CaptureRunError(f"{label}: replay.json frame {rep_frame} != expected {int(frame)}")
+                if run is not None and run.has_frame(rep_frame):
+                    raise CaptureRunError(f"duplicate frame {rep_frame} in capture run {run.run_id}")
+                listed_hint = rep_doc.get("files") if isinstance(rep_doc.get("files"), list) else []
+                missing_in_dir = [n for n in listed_hint if n not in confirmed_set]
+                if missing_in_dir:
+                    raise CaptureRunError(
+                        f"{label}: replay.json references files missing from device directory listing: {missing_in_dir[:8]}"
+                    )
+                dev_sha = (
+                    device_sha256_files(lambda c: dev.su(c, timeout=600), seg, listed_hint)
+                    if listed_hint
+                    else None
+                )
+                listed_raws = _verify_staged_replay_files(stage, rep_doc, label, expected_sha256=dev_sha)
+                verify_segment_metadata(
+                    stage,
+                    label,
+                    rep_frame,
+                    dev_label=dev_label,
+                    require_last_frame=False,
+                    require_summary_fields=True,
+                    require_index=True,
+                    dir_names=confirmed_ls,
+                    expected_files=listed_raws,
+                )
+            except Exception as exc:
+                if run is not None:
+                    run.fail_device_segment(label, str(exc))
+                raise
+            kept_rj_stage = os.path.join(stage, f"{label}_replay.json")
+            os.replace(rj, kept_rj_stage)
+            kept_sum_stage = os.path.join(stage, "summary.json")
+            if os.path.isfile(kept_sum_stage):
+                os.replace(kept_sum_stage, os.path.join(stage, f"{label}_summary.json"))
+            kept_idx_stage = os.path.join(stage, "index.csv")
+            if os.path.isfile(kept_idx_stage):
+                os.replace(kept_idx_stage, os.path.join(stage, f"{label}_index.csv"))
+            seg_out_dir, committed_paths = _commit_segment_dir(stage, sdir_out, run, label)
+            kept_rj = os.path.join(seg_out_dir, f"{label}_replay.json")
+            kept_sum = os.path.join(seg_out_dir, f"{label}_summary.json")
+            if run is not None:
+                for cp in committed_paths:
+                    run.track_attempt_file(cp)
+                file_digests = run.record_frame(
+                    rep_frame,
+                    segment=label,
+                    replay_path=kept_rj,
+                    raw_paths=[os.path.join(seg_out_dir, name) for name in listed_raws],
+                    summary_path=kept_sum if os.path.isfile(kept_sum) else None,
+                    diagnostic=bool((rep_doc.get("passes") or {}).get("tone_check")),
+                )
+                run.write_manifest(status="in_progress")
         captured.append((label, frame))
-        ses["frames"].append({"i": i, "frame": frame, "nfiles": len(rf), "enter_s": secs, "taps": taps})
-        step(f"s{i}: 帧 {frame}, {len(rf)} 读回文件 (enter {secs}s)")
+        ses["frames"].append({
+            "i": prior_offset + i, "label": label, "device_segment": dev_label,
+            "frame": frame, "nfiles": len(rf), "enter_s": secs, "taps": taps,
+            **({"files": file_digests} if file_digests else {}),
+        })
+        step(f"{label}: 帧 {frame}, {len(rf)} 读回文件 (enter {secs}s)")
         # 抓完后导航移到新机位 (下一会话冷启动在此位置 → 跨帧覆盖); 失败无所谓, 下会话重进
         if a.pre_nav > 0 and i < a.sessions - 1:
             try:
                 for k in range(a.pre_nav):
                     navigate_between(serial, LAND, a.nav_seed * 13 + i * 3 + k)
             except Exception as e:
-                step(f"s{i} 采后导航异常: {e}")
+                step(f"{label} 采后导航异常: {e}")
         dev.shell(f"am force-stop {a.pkg}")
-        dev.su(f"rm -rf {seg}")   # 已拉, 删掉省设备空间
-    pulled = [f for f in os.listdir(sdir_out) if "_replay_" in f and f.endswith(".raw")]
-    bytes_total = sum(os.path.getsize(os.path.join(sdir_out, f)) for f in pulled)
+        if run is not None:
+            run.complete_device_segment(label, lambda s=seg: dev.su(f"rm -rf {shlex.quote(s)}"))
+        else:
+            dev.su(f"rm -rf {seg}")   # 已拉并核验登记, 删掉省设备空间
+        rec["_preserve_device_files"] = False
+        ses.pop("preserved_device_dir", None)
+    if run is not None:
+        pulled = [rel for rel, info in run.files.items() if info.get("kind") == "raw"]
+        bytes_total = sum(run.files[rel]["bytes"] for rel in pulled)
+    else:
+        pulled = [f for f in os.listdir(sdir_out) if "_replay_" in f and f.endswith(".raw")]
+        bytes_total = sum(os.path.getsize(os.path.join(sdir_out, f)) for f in pulled)
     ses.update({"captured": len(captured), "pulled_raw": len(pulled), "bytes": bytes_total, "replay_dir": sdir_out})
     try:
         ses["temps_after"] = temps(dev, "after")
@@ -483,9 +814,10 @@ def check_pair_segment(serial, seg, frame, previous, directory, label, tries=3, 
             if m and os.path.getsize(os.path.join(directory, name)) != int(m.groups()[-2]) * int(m.groups()[-1]) * 4:
                 return False
         return True
-    def listed(path):   # 清单 files 里列的读回
-        with open(path) as f:
-            return set(json.loads(f.readline())["files"])
+    def read_record(path):
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+        return doc["frame"], set(doc["files"])
     evidence = lambda names: {n: {"bytes": os.path.getsize(os.path.join(directory, n)), "sha256": s}
                               for n, s in file_sums(directory, names).items()}
     result = {"error": None, "broken": False, "verified": False}
@@ -497,10 +829,18 @@ def check_pair_segment(serial, seg, frame, previous, directory, label, tries=3, 
                  **({f"f{frame}.raw": f"f{frame}.raw"} if present else {})}
         device = device_sums(serial, seg, frame, manifest, [n for n in local if n != manifest])
         raws = {n: s for n, s in device.items() if "_replay_" in n and n.endswith(".raw")}
-        ok = (set(raws) == listed(main_json) and file_sums(directory, raws) == raws and set(device) == set(raws) | set(local)
-              and all(file_sums(directory, [mine]).get(mine) == device[name] for name, mine in local.items())
-              and sized(raws))
-    except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        main_frame_num, main_listed = read_record(main_json)
+        ok = (
+            not isinstance(main_frame_num, bool)
+            and isinstance(main_frame_num, int)
+            and main_frame_num == int(frame)
+            and set(raws) == main_listed
+            and file_sums(directory, raws) == raws
+            and set(device) == set(raws) | set(local)
+            and all(file_sums(directory, [mine]).get(mine) == device[name] for name, mine in local.items())
+            and sized(raws)
+        )
+    except (RuntimeError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         ok, raws = False, {}
         result["error"] = f"收的那一帧没法和设备上的核对: {exc}"
     if not ok:
@@ -521,7 +861,7 @@ def check_pair_segment(serial, seg, frame, previous, directory, label, tries=3, 
         return {**result, "error": f"前一帧没法和设备上的核对: {exc}"}
     prev_raws = {n: s for n, s in prev.items() if n.endswith(".raw")}
     if prev_json not in prev or strip(prev_raws, previous) != strip(raws, frame):
-        return {**result, "error": "设备上的前一帧不全 (没有清单或读回和这一帧的对不上)"}
+        return {**result, "error": f"设备上的前一帧 {int(previous)} 不全 (没有清单或读回和这一帧的对不上)"}
     for _ in range(tries):
         clear()
         try:
@@ -535,12 +875,25 @@ def check_pair_segment(serial, seg, frame, previous, directory, label, tries=3, 
         clear()
         return {**result, "verified": True, "error": f"前帧 {int(previous)} 缺失：传输失败 {tries} 次，已丢弃（最后一次：{error}）"}
     try:
-        with open(os.path.join(directory, prev_json)) as f:
-            prev_claimed = int(json.loads(f.readline())["frame"])
-        prev_listed = listed(os.path.join(directory, prev_json))
-    except (OSError, ValueError, KeyError, TypeError):
-        prev_claimed = prev_listed = None
-    if prev_listed != set(prev_raws) or prev_claimed != int(previous) or not sized(prev_raws):
+        prev_frame_num, prev_listed = read_record(os.path.join(directory, prev_json))
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        clear()
+        return {**result, "error": f"前一帧清单解析失败 (设备上的就是这样): {exc}"}
+    if (
+        isinstance(prev_frame_num, bool)
+        or not isinstance(prev_frame_num, int)
+        or prev_frame_num != int(previous)
+        or prev_frame_num != int(frame) - 1
+    ):
+        clear()
+        return {
+            **result,
+            "error": (
+                f"前一帧清单帧号不对 ({prev_frame_num!r} != 预期前帧 {int(previous)}，"
+                f"主帧 {int(frame)} - 1) (设备上的就是这样)"
+            ),
+        }
+    if prev_listed != set(prev_raws) or not sized(prev_raws):
         clear()
         return {**result, "error": "前一帧的清单和读回对不上、清单里的帧号不对, 或者长度不对 (设备上的就是这样)"}
     result["previous_files"] = evidence(prev_raws)
@@ -577,21 +930,21 @@ def pair_cleanup(dev, base, bat, step):
     step(f"收尾: 本轮目录 {base}, 没核对过的段会挪到 {kept}")
     try:
         for label in bat.get("missed", []):
-            dev.su(f"rmdir {shlex.quote(f'{base}/{label}')} 2>/dev/null")
-        if dev.su(f"{{ [ ! -e {base} ] || rmdir {base}; }} 2>/dev/null && echo clean").strip().endswith("clean"):
+            _dev_su(dev, f"rmdir {shlex.quote(f'{base}/{label}')} 2>/dev/null", check=False)
+        if _dev_su(dev, f"{{ [ ! -e {base} ] || rmdir {base}; }} 2>/dev/null && echo clean", check=False).strip().endswith("clean"):
             del bat["kept_on_device"]
             return
-        bat["kept_on_device"]["segments"] = dev.su(f"ls {base} 2>/dev/null").split()
-        moved = dev.su(f"mkdir -p {KEEP_ROOT} && mv {base} {shlex.quote(kept)} && echo moved").strip().endswith("moved")
+        bat["kept_on_device"]["segments"] = _dev_su(dev, f"ls {base} 2>/dev/null", check=False).split()
+        moved = _dev_su(dev, f"mkdir -p {KEEP_ROOT} && mv {base} {shlex.quote(kept)} && echo moved", check=False).strip().endswith("moved")
         reason = None if moved else "挪目录没有回执"
-    except (subprocess.SubprocessError, OSError) as exc:
+    except (subprocess.SubprocessError, OSError, RuntimeError) as exc:
         reason = f"{type(exc).__name__}: {exc}"
     where = kept
     if reason:
         try:
             where = {"kept": kept, "base": base}.get(
-                dev.su(f"if [ -e {kept} ]; then echo kept; elif [ -e {base} ]; then echo base; fi").strip())
-        except (subprocess.SubprocessError, OSError):
+                _dev_su(dev, f"if [ -e {kept} ]; then echo kept; elif [ -e {base} ]; then echo base; fi", check=False).strip())
+        except (subprocess.SubprocessError, OSError, RuntimeError):
             where = None
     entry = bat["kept_on_device"]
     if where:
@@ -622,7 +975,7 @@ def finish_device(a, dev, out, base, rec, step, fan_path):
             dev.shell("; ".join(f"setprop {shlex.quote(k)} ''" for k in active_knobs))
         if a.fan and rec["before"].get("fan") in ("0", "1"):
             dev.su(f"echo {rec['before']['fan']} > {fan_path}")
-    except (subprocess.SubprocessError, OSError) as exc:
+    except (subprocess.SubprocessError, OSError, RuntimeError) as exc:
         rec["cleanup_error"] = f"{type(exc).__name__}: {exc}"
         step(f"收尾时设备没响应, 没做完: {rec['cleanup_error']}")
 
@@ -637,7 +990,12 @@ class Answered:
         self.dev = dev
 
     def _ask(self, run, cmd, ok):
-        head, sep, code = run(f"{cmd}; echo {self.MARK}$?").rstrip().rpartition(self.MARK)
+        wrapped = f"{cmd}; echo {self.MARK}$?"
+        try:
+            out = run(wrapped)
+        except (RuntimeError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(f"设备没回话: {cmd} ({exc})") from exc
+        head, sep, code = out.rstrip().rpartition(self.MARK)
         if not sep or not code.isdigit():
             raise RuntimeError(f"设备没回话: {cmd}")
         if int(code) not in ok:
@@ -661,9 +1019,9 @@ def restore_check(a, dev, base, rec, fan_path, cancelled):
         rec["human_play"].setdefault("end_reason", "cancelled" if cancelled.is_set() else "error")
     try:
         if not a.human_play:
-            dev.shell("input keyevent KEYCODE_HOME")
+            _dev_shell(dev, "input keyevent KEYCODE_HOME", check=False)
         if rec["before"]["wakefulness"] != "Awake":
-            dev.shell("cmd power sleep" if a.human_play else "input keyevent KEYCODE_SLEEP")
+            _dev_shell(dev, "cmd power sleep" if a.human_play else "input keyevent KEYCODE_SLEEP", check=False)
         if not a.human_play or rec["before"]["wakefulness"] != "Awake":
             time.sleep(2)
         chk = Answered(dev)   # 和 ab.layer_absent 查的一样, 但不经 grep -c (没找到时退出码 1, 和 ls 失败分不开)
@@ -731,54 +1089,124 @@ def beauty_frame_means(channels, heights):
     return means
 
 
-def capture_play_segment(a, dev, out, base, label, deadline, cancelled, seen):
+def capture_play_segment(a, dev, out, base, label, deadline, cancelled, seen, *, run=None):
     from beauty_batch import group_frames, native_history
-    seg = f"{base}/{label}"
-    dev.shell(f"setprop debug.knobs.framedump_go {label}")
-    names = set()
-    while not cancelled.is_set() and time.monotonic() < deadline:
-        names = set(dev.su(f"ls {seg} 2>/dev/null").split())
-        if "refused.json" in names:
-            raise ValueError(f"层拒绝采集：{pull_bytes(a.serial, seg + '/refused.json').decode().strip()}")
-        if {"summary.json", "replay.json"} <= names:
-            break
-        cancelled.wait(0.25)
-    if cancelled.is_set():
-        raise InterruptedError("作业取消")
-    if not {"replay.json", "summary.json"} <= names:
-        raise ValueError(f"采集窗口结束，缺少 {sorted({'replay.json', 'summary.json'} - names)}")
-
+    dev_label = run.device_segment_label(label) if run is not None else label
+    seg = f"{base}/{dev_label}"
+    dest = os.path.join(out, label)
+    if run is not None:
+        run.mark_device_segment_pending(label, seg, local_dir=dest)
     try:
+        dev.shell(f"setprop debug.knobs.framedump_go {dev_label}")
+        names = set()
+        ls_confirmed = False
+        while not cancelled.is_set() and time.monotonic() < deadline:
+            names = set(_dev_su(dev, f"ls {seg} 2>/dev/null", check=False).split())
+            if "refused.json" in names:
+                reason = pull_bytes(a.serial, seg + "/refused.json").decode().strip()
+                probe_ok, probed = probe_device_segment_files(lambda c: _dev_su(dev, c, timeout=60), seg)
+                if run is not None:
+                    if probe_ok and not has_device_capture_files(probed) and not has_device_capture_files(names):
+                        run.defer_unwritten_device_segment(label, f"refused: {reason}")
+                    else:
+                        run.fail_device_segment(label, f"refused with unconfirmed/present capture files: {reason}")
+                raise ValueError(f"层拒绝采集：{reason}")
+            if {"summary.json", "replay.json"} <= names:
+                confirmed = set(list_device_dir(lambda c: _dev_su(dev, c, timeout=60), seg))
+                if {"summary.json", "replay.json"} <= confirmed:
+                    names = confirmed
+                    ls_confirmed = True
+                    break
+            cancelled.wait(0.25)
+        if cancelled.is_set():
+            raise InterruptedError("作业取消")
+        if not ls_confirmed or not {"replay.json", "summary.json"} <= names:
+            if run is not None:
+                probe_ok, probed = probe_device_segment_files(lambda c: _dev_su(dev, c, timeout=60), seg)
+                if probe_ok and not has_device_capture_files(probed) and not has_device_capture_files(names):
+                    run.defer_unwritten_device_segment(label, "timed out empty; awaiting post-stop confirmation")
+                else:
+                    run.fail_device_segment(
+                        label,
+                        "cannot confirm device segment is empty (ls probe failed)"
+                        if not probe_ok
+                        else f"incomplete device segment (ls={sorted(set(probed) | set(names))[:12]})",
+                    )
+            raise ValueError(f"采集窗口结束，缺少 {sorted({'replay.json', 'summary.json'} - names)}")
+        if "index.csv" not in names:
+            raise CaptureRunError(f"{label}: confirmed device listing missing index.csv (ls={sorted(names)[:12]})")
+
         manifest = json.loads(pull_bytes(a.serial, seg + "/replay.json"))
         number = manifest["frame"]
         if type(number) is not int or number < 0 or manifest.get("fence_ok") is not True:
             raise ValueError("重画清单的帧号或 GPU 栅栏无效")
         if number in seen:
             raise ValueError(f"帧号 {number} 重复")
+        missing_in_dir = [n for n in (manifest.get("files") or []) if n not in names]
+        if missing_in_dir:
+            raise CaptureRunError(
+                f"{label}: replay.json references files missing from device directory listing: {missing_in_dir[:8]}"
+            )
         frame = f"{number:010d}"
         with tempfile.TemporaryDirectory(dir=out) as staging:
             pull_replay_segment(a.serial, seg, frame, staging, timeout=120)
-            with open(os.path.join(staging, "summary.json")) as f:
-                summary = json.load(f)
-            if (summary["label"] != label or summary["err"] or
-                    not summary["first_frame"] <= number <= summary["last_frame"]):
-                raise ValueError("段摘要的标签、错误字段或帧号范围异常")
+            meta_files = ["replay.json", "summary.json", "index.csv"]
+            meta_sha = device_sha256_files(lambda c: dev.su(c, timeout=600), seg, meta_files)
+            verify_pulled_files(staging, meta_files, expected_sha256=meta_sha)
+            with open(os.path.join(staging, "replay.json"), encoding="utf-8") as f:
+                staged_manifest = json.load(f)
+            if staged_manifest.get("frame") != number or staged_manifest.get("files") != manifest.get("files"):
+                raise CaptureRunError(f"{label}: staged replay.json differs from device manifest")
             raw = sorted(name for name in os.listdir(staging) if name.endswith(".raw"))
             heights = sorted(map(int, a.heights.split(",")))
             if sorted(manifest["files"]) != raw or len(raw) != 4 * len(heights):
                 raise ValueError(f"重画清单或文件数异常（拉回 {len(raw)} 个）")
+            summary, _ = verify_segment_metadata(
+                staging,
+                label,
+                number,
+                dev_label=dev_label,
+                require_last_frame=False,
+                require_summary_fields=True,
+                require_index=True,
+                dir_names=names,
+                expected_files=raw,
+            )
+            dev_sha = device_sha256_files(lambda c: dev.su(c, timeout=600), seg, raw)
+            _verify_staged_replay_files(staging, manifest, label, expected_sha256=dev_sha)
             means = beauty_frame_means(group_frames(staging).get(frame, {}), heights)
             byte_count = sum(os.path.getsize(os.path.join(staging, name)) for name in raw)
-            os.rename(staging, os.path.join(out, label))
-        seen.add(number)
-        return {"frame": number, "files": len(raw), "bytes": byte_count, "rgb_mean": means,
-                "native_history": native_history(manifest)}
-    finally:
-        # The segment has finalized. Keep phone storage bounded during long play sessions.
-        dev.su(f"rm -rf {seg}")
+            if run is not None and run.has_frame(number):
+                raise CaptureRunError(f"duplicate frame {number} in capture run {run.run_id}")
+            os.rename(staging, dest)
+        file_digests = None
+        if run is not None:
+            file_digests = run.record_frame(
+                number,
+                segment=label,
+                replay_path=os.path.join(dest, "replay.json"),
+                raw_paths=[os.path.join(dest, name) for name in raw],
+                summary_path=os.path.join(dest, "summary.json"),
+            )
+            run.write_manifest(status="in_progress")
+            run.complete_device_segment(label, lambda s=seg: dev.su(f"rm -rf {shlex.quote(s)}"))
+        else:
+            dev.su(f"rm -rf {shlex.quote(seg)}")
+    except BaseException as exc:
+        if (
+            run is not None
+            and label in run._preserved_device_segments
+            and "reason" not in run._preserved_device_segments[label]
+        ):
+            run.fail_device_segment(label, str(exc))
+        raise
+    seen.add(number)
+    return {"frame": number, "device_segment": dev_label, "files": file_digests if file_digests is not None else len(raw),
+            "nfiles": len(raw), "bytes": byte_count, "rgb_mean": means,
+            "native_history": native_history(manifest)}
 
 
-def run_burst(a, dev, out, base, step, rec):
+def run_burst(a, dev, out, base, step, rec, *, run=None):
     """原神连拍: 一段连续 a.burst 帧, 每帧都按档重画 (beauty 链 + 运动矢量 pass), 读回 a.burst_read 里的通道。
     角色站着不动, 采集期间镜头慢慢水平来回转 (单指慢拖, 不用变速器); --burst-roam 时改成人物一路跑着穿过场景 (burst_roam)。
     整段在手机上写完; 灰层会话结束、游戏关掉之后再
@@ -814,9 +1242,10 @@ def run_burst(a, dev, out, base, step, rec):
             time.sleep(a.burst_pre_run)
         time.sleep(1.0)
         bur["pre_run"] = {"s": a.burst_pre_run, "angle": a.burst_pre_angle}
-    pid = dev.shell(f"pidof {a.pkg}").strip()
-    label = "burst"
+    pid = _dev_shell(dev, f"pidof {a.pkg}", ok=(0, 1)).strip()
+    label = run.device_segment_label("burst") if run is not None else "burst"
     seg = f"{base}/{label}"
+    bur["device_segment"] = label
     bur["data_free_before"] = burst_sample(dev, seg, pid)["data_free"]
     w_, h_ = LAND
     cx, cy = int(sum(CAM_X) / 2 * w_), int(sum(CAM_Y) / 2 * h_)
@@ -855,6 +1284,9 @@ def run_burst(a, dev, out, base, step, rec):
             bur.setdefault("input_error", f"连拍输入线程停止超时 ({pan_join_s:g}s)")
         step(f"连拍输入启动失败，未开拍: {bur['input_error']}")
         return 1
+    rec["_preserve_device_files"] = True
+    if run is not None:
+        run.mark_device_segment_pending("burst", seg, local_dir=os.path.join(out, "burst"))
     dev.shell(f"setprop debug.knobs.framedump_go {label}")
     started = time.monotonic()
     names, samples = [], []
@@ -884,6 +1316,15 @@ def run_burst(a, dev, out, base, step, rec):
     if bur.get("stopped_dead"):
         step("连拍中人物死了 (复苏页), 截图 stopped_burst.png, 层已提前收尾")
     if "refused.json" in names:
+        if run is not None:
+            probe_ok, probed = probe_device_segment_files(lambda c: _dev_su(dev, c, timeout=60), seg)
+            if probe_ok and not has_device_capture_files(probed) and not has_device_capture_files(names):
+                rec["_preserve_device_files"] = False
+                run.defer_unwritten_device_segment("burst", "burst refused; awaiting post-stop confirmation")
+            else:
+                run.fail_device_segment("burst", "burst refused with unconfirmed/present capture files")
+        elif not has_device_capture_files(names):
+            rec["_preserve_device_files"] = False
         bur["refused"] = pull_bytes(a.serial, f"{seg}/refused.json").decode("utf-8", "replace")
         step(f"层拒绝连拍: {bur['refused']}")
         return 1
@@ -895,7 +1336,7 @@ def run_burst(a, dev, out, base, step, rec):
     if "summary.json" not in names:
         step(f"连拍 {bur['seconds']} 秒内没收尾")
         return 1
-    bur["pid_changed"] = dev.shell(f"pidof {a.pkg}").strip() != pid
+    bur["pid_changed"] = _dev_shell(dev, f"pidof {a.pkg}", ok=(0, 1)).strip() != pid
     bur["data_free_after"] = burst_sample(dev, seg, pid)["data_free"]
     bur["seg"] = seg
     step(f"连拍采完: {bur['summary'].get('captured')}/{a.burst} 帧, {bur['seconds']} 秒, "
@@ -1124,7 +1565,7 @@ def burst_climb(a, dev, bur, stop, label, out):
         record_error(f"burst_climb 异常: {type(exc).__name__}: {exc}")
 
 
-def burst_pull(a, dev, out, bur, step):
+def burst_pull(a, dev, out, bur, step, *, run=None):
     """灰层会话结束、游戏关掉之后, 把手机上的连拍段打包拉回 out/burst, 和手机上的原件逐个核对 (文件一个不多一个不少、sha256
     相同, 长度随 sha256 一起), 再做逐帧验收 (burst_finish: 字节数、档位和通道、帧号连续、送显时间) 和发布用的索引时钟核对
     (capture_checks: 索引连续, 每帧送显时间和索引一致), 拉回的这些帧都过了就删手机上的 (TEAM.md 合并规则第 3 条)。
@@ -1132,10 +1573,25 @@ def burst_pull(a, dev, out, bur, step):
     哪一步不成就抛异常、不删 (finish_rc 是 1, 采集算失败); 手机上的原件收尾时挪到 KEEP_ROOT, 报告记位置。"""
     bur["finish_rc"] = 1
     local = os.path.join(out, "burst")
-    os.makedirs(local)
+    if os.path.exists(local) or os.path.islink(local):
+        raise CaptureRunError(f"burst segment directory already exists: {local}")
     started = time.monotonic()
+    if run is not None:
+        bur["device_files"] = list_device_dir(lambda c: _dev_su(dev, c, timeout=120), bur["seg"])
     written = bur["summary"].get("replay_bytes_written") or 0
-    pull_tar(a.serial, bur["seg"], ".", local, max(3600, written / 5e6))
+    with tempfile.TemporaryDirectory(prefix=".stage_burst_", dir=out) as stage:
+        pull_tar(a.serial, bur["seg"], ".", stage, max(3600, written / 5e6))
+        if run is not None:
+            run.assert_owned()
+        if os.path.exists(local) or os.path.islink(local):
+            raise CaptureRunError(f"burst segment directory already exists: {local}")
+        os.rename(stage, local)
+    if run is not None:
+        # CaptureRun 托管路径: 外层在收尾中调用 burst_finish(..., run=run, dev=dev) 逐文件核对 sha256 与时钟后再删段
+        bur["pull_s"] = round(time.monotonic() - started, 1)
+        bur["pull_bytes"] = sum(os.path.getsize(os.path.join(local, f)) for f in os.listdir(local))
+        step(f"连拍拉回: {bur['pull_bytes'] / 1e9:.2f} GB, {bur['pull_s']} 秒")
+        return
     device = segment_sums(a.serial, bur["seg"], timeout=max(600, written / 5e7))
     pulled = {os.path.relpath(os.path.join(d, n), local) for d, _, names in os.walk(local) for n in names}
     if pulled != set(device) or file_sums(local, device) != device:
@@ -1179,42 +1635,134 @@ def native_checks(local, manifest, files):
     return out
 
 
-def burst_finish(a, out, bur, step):
-    """拉回的连拍段: 逐帧核对字节数, 写连拍清单 burst_manifest.json: 每帧的文件 (sha256)、present 时间、
+def burst_finish(a, out, bur, step, *, run=None, dev=None):
+    """拉回的连拍段: 逐帧核对文件数、字节数与设备 sha256, 写连拍清单 burst_manifest.json: 每帧的文件 (sha256)、present 时间、
     native_history (光照读到上一帧原生历史的帧照收、标出来)。"""
     from beauty_batch import native_history, unreplayed_draws
     local = os.path.join(out, "burst")
     summary = bur["summary"]
     started = time.monotonic()
     frames, problems = [], []
-    heights = sorted(int(h) for h in str(a.heights).split(","))   # 每帧要有的档位和通道 (层按 --burst-read 读回)
-    channels = read_channels(a.burst_read)
+    recorded_specs = []
+    manifest_docs = []
+    all_raw_names = []
+    meta_names = []
+    heights = sorted(int(h) for h in str(a.heights).split(",") if h.strip())   # 每帧要有的档位和通道 (层按 --burst-read 读回)
+    channels = None
+    try:
+        channels = read_channels(a.burst_read)
+    except ValueError as exc:
+        problems.append(str(exc))
     for path in sorted(glob.glob(os.path.join(local, "f*.replay.json"))):
+        meta_names.append(os.path.basename(path))
         with open(path) as f:
             manifest = json.loads(f.readline())
+        manifest_docs.append((path, manifest))
+        for name in manifest.get("files", []):
+            if isinstance(name, str) and name and os.path.basename(name) == name and name not in (".", ".."):
+                all_raw_names.append(name)
+    for req_meta in ("summary.json", "index.csv"):
+        meta_names.append(req_meta)
+    pulled_files = sorted(
+        os.path.relpath(os.path.join(d, n), local)
+        for d, _, names in os.walk(local)
+        for n in names
+        if n != "burst_manifest.json"
+    )
+    dev_files = None
+    if bur.get("device_files") is not None:
+        dev_files = set(bur["device_files"])
+        pulled_set = set(pulled_files)
+        if pulled_set != dev_files:
+            missing_f = sorted(dev_files - pulled_set)
+            extra_f = sorted(pulled_set - dev_files)
+            problems.append(
+                f"拉回文件集与设备目录不一致: 少 {missing_f[:5]} 多 {extra_f[:5]}"
+            )
+        for req_meta in ("summary.json", "index.csv"):
+            if req_meta not in dev_files:
+                problems.append(f"设备目录列表缺失 {req_meta}")
+        dev_replay_jsons = sorted(n for n in dev_files if re.fullmatch(r"f\d+\.replay\.json", n))
+        local_replay_jsons = sorted(os.path.basename(p) for p, _ in manifest_docs)
+        if dev_replay_jsons != local_replay_jsons:
+            problems.append(
+                f"设备目录清单与拉回清单不一致: device={len(dev_replay_jsons)} local={len(local_replay_jsons)}"
+            )
+        missing_in_dev_ls = [n for n in all_raw_names if n not in dev_files]
+        if missing_in_dev_ls:
+            problems.append(f"设备目录列表缺失读回文件: {missing_in_dev_ls[:8]}")
+    dev_sha = None
+    extra_device_names = sorted(dev_files - set(meta_names) - set(all_raw_names)) if dev_files is not None else []
+    if dev is not None and bur.get("seg") and (all_raw_names or meta_names or extra_device_names):
+        try:
+            all_verify_names = list(dict.fromkeys(meta_names + all_raw_names + extra_device_names))
+            dev_sha = device_sha256_files(
+                lambda c: dev.su(c, timeout=1800),
+                bur["seg"],
+                all_verify_names,
+            )
+            bur["pull_verified_files"] = len(dev_sha)
+            for fname in dict.fromkeys(meta_names + extra_device_names):
+                fp = os.path.join(local, fname)
+                if os.path.islink(fp) or not os.path.isfile(fp):
+                    problems.append(f"{fname} 缺失或为符号链接")
+                elif dev_sha.get(fname) != ab_sha256(fp):
+                    problems.append(f"{fname} sha256 不一致 (device={dev_sha.get(fname)}, local={ab_sha256(fp)})")
+        except Exception as exc:
+            problems.append(f"device sha256sum failed: {exc}")
+    for path, manifest in manifest_docs:
         entry = {"frame": manifest["frame"], "present_ns": manifest.get("present_ns"), "interval_ns": manifest.get("interval_ns"),
                  "fence_ok": manifest.get("fence_ok"), "err": manifest.get("err"), "files": {},
                  "native_history": native_history(manifest), "unreplayed": unreplayed_draws(manifest)}
-        for name in manifest.get("files", []):
+        raw_listed = manifest.get("files")
+        if not isinstance(raw_listed, list):
+            problems.append(f"f{entry['frame']}: manifest files 不是列表")
+            raw_listed = []
+        else:
+            seen_listed = set()
+            for name in raw_listed:
+                if isinstance(name, str) and name in seen_listed:
+                    problems.append(f"f{entry['frame']}: 清单重复列出 {name}")
+                elif isinstance(name, str):
+                    seen_listed.add(name)
+        for name in raw_listed:
+            if not isinstance(name, str) or not name or os.path.basename(name) != name or name in (".", ".."):
+                problems.append(f"{name!r} 文件名非法")
+                continue
             m = re.search(r"_(\d+)x(\d+)\.raw$", name)
             p = os.path.join(local, name)
-            size = os.path.getsize(p) if os.path.exists(p) else -1
+            size = os.path.getsize(p) if (not os.path.islink(p) and os.path.isfile(p)) else -1
             if not m or size != int(m.group(1)) * int(m.group(2)) * 4:
                 problems.append(f"{name} 字节数 {size}")
                 continue
-            entry["files"][name] = {"bytes": size, "sha256": ab_sha256(p)}
+            digest = ab_sha256(p)
+            if dev_sha is not None and dev_sha.get(name) != digest:
+                problems.append(f"{name} sha256 不一致 (device={dev_sha.get(name)}, local={digest})")
+                continue
+            entry["files"][name] = {"bytes": size, "sha256": digest}
         entry.update(native_checks(local, manifest, entry["files"]))
-        missing = frame_channels(manifest.get("files", []), manifest["frame"], heights, channels)
-        if missing:
-            problems.append(f"f{entry['frame']}: {missing}")
+        if channels is not None:
+            missing = frame_channels(raw_listed, manifest["frame"], heights, channels)
+            if missing:
+                problems.append(f"f{entry['frame']}: {missing}")
         if not entry["fence_ok"] or entry["err"] or entry["unreplayed"]:
             problems.append(f"f{entry['frame']}: fence_ok={entry['fence_ok']} err={entry['err']} unreplayed={entry['unreplayed']}")
         frames.append(entry)
+        recorded_specs.append((path, manifest, entry))
     numbers = [e["frame"] for e in frames]
     if numbers != list(range(summary.get("first_frame", 0), summary.get("last_frame", -1) + 1)):
         problems.append(f"帧号不连续: {numbers[:3]}…{numbers[-3:]}")
     if any(not e["present_ns"] for e in frames):
         problems.append("有帧没有送显时间")
+    index_csv = os.path.join(local, "index.csv")
+    try:
+        _, clock_times = verify_burst_clock(index_csv, numbers, len(frames))
+        for entry in frames:
+            fnum = int(entry["frame"])
+            if (entry.get("present_ns"), entry.get("interval_ns")) != clock_times.get(fnum):
+                problems.append(f"f{fnum}: present/interval differs from index.csv")
+    except (CaptureRunError, OSError, ValueError) as exc:
+        problems.append(f"clock: {exc}")
     # 帧间隔: 连拍里每帧等读回槽位, 写盘跟不上时间隔变长 (第一帧的间隔是连拍开始前那一帧到它)
     gaps = sorted(e["interval_ns"] / 1e6 for e in frames[1:] if e["interval_ns"])
     if gaps:
@@ -1229,19 +1777,44 @@ def burst_finish(a, out, bur, step):
         if checked:
             bur[key] = f"{sum(checked)}/{len(checked)}"
             step(f"原生档 {key}: {bur[key]} 帧")
-    with open(os.path.join(local, "burst_manifest.json"), "w") as f:
+    burst_manifest_path = os.path.join(local, "burst_manifest.json")
+    with open(burst_manifest_path, "w") as f:
         json.dump({"schema": "hgamey/gi-burst@1", "heights": a.heights, "read": a.burst_read, "frames": frames,
                    "summary": summary}, f, ensure_ascii=False, indent=1)
+    if run is not None:
+        index_csv = os.path.join(local, "index.csv")
+        if os.path.isfile(index_csv):
+            run.set_clock(index_csv)
+        run.record_file(burst_manifest_path, kind="burst_manifest")
+        summary_json = os.path.join(local, "summary.json")
+        if os.path.isfile(summary_json):
+            run.record_file(summary_json, kind="summary")
+        for path, manifest, entry in recorded_specs:
+            run.record_frame(
+                int(manifest["frame"]),
+                segment="burst",
+                replay_path=path,
+                raw_paths=[os.path.join(local, n) for n in sorted(entry["files"])],
+                diagnostic=bool((manifest.get("passes") or {}).get("tone_check")),
+            )
+        run.write_manifest(status="in_progress")
     step(f"连拍: {len(frames)}/{a.burst} 帧 (帧 {numbers[0] if numbers else '-'}–{numbers[-1] if numbers else '-'}), "
          f"err={summary.get('err')!r}, 带时域历史 {bur['native_history_frames']} 帧, 问题 {len(problems)} 条")
-    return 0 if len(frames) == a.burst and not problems and not summary.get("err") and not bur["pid_changed"] and not bur.get("input_error") else 1
+    rc = 0 if len(frames) == a.burst and not problems and not summary.get("err") and not bur["pid_changed"] and not bur.get("input_error") else 1
+    if dev_sha is not None and not problems:
+        bur["verified_device_files"] = sorted(dev_sha)
+    else:
+        bur.pop("verified_device_files", None)
+    bur["finish_rc"] = rc
+    return rc
 
 
 def burst_sample(dev, seg, pid):
     """连拍进行中的一次采样: 段里已写好的读回文件数、/data 剩余字节、电池温度、游戏进程的常驻内存和 GPU 内存 (kgsl)。"""
-    out = dev.su(f"echo files $(ls {seg} 2>/dev/null | grep -c _replay_); ls {seg} 2>/dev/null | grep -E '^(summary|refused)[.]json$'; "
-                 f"echo df $(df -k /data | tail -1); echo battery $(cat /sys/class/power_supply/battery/temp); "
-                 f"grep VmRSS /proc/{pid}/status; for f in /sys/class/kgsl/kgsl/proc/{pid}/gpumem*; do echo kgsl $f $(cat $f); done")
+    out = _dev_su(dev, f"echo files $(ls {seg} 2>/dev/null | grep -c _replay_); ls {seg} 2>/dev/null | grep -E '^(summary|refused)[.]json$'; "
+                  f"echo df $(df -k /data | tail -1); echo battery $(cat /sys/class/power_supply/battery/temp); "
+                  f"grep VmRSS /proc/{pid}/status; for f in /sys/class/kgsl/kgsl/proc/{pid}/gpumem*; do echo kgsl $f $(cat $f); done",
+                  check=False)
     sample = {"files": None, "data_free": None, "done": []}
     for line in out.splitlines():
         cols = line.split()
@@ -1268,15 +1841,24 @@ def ab_sha256(path):
     return h.hexdigest()
 
 
-def run_human_play(a, dev, out, base, step, rec, cancelled):
-    directory = os.path.join(out, "replay")
-    os.makedirs(directory)
+def run_human_play(a, dev, out, base, step, rec, cancelled, *, run=None):
+    if run is not None and not os.path.isdir(os.path.join(out, "replay")):
+        directory = str(run.reserve_segment_dir("replay"))
+    else:
+        directory = os.path.join(out, "replay")
+        os.makedirs(directory, exist_ok=True)
     start = time.monotonic()
     until = start + a.play_seconds
     play = rec["human_play"]
     play.update(handoff_at=time.time(), frames=[], captured=0)
     step("已进世界，现在可以操作。计时开始，结束或取消时会关闭游戏。")
     seen = set()
+    existing_play = [
+        int(m.group(1))
+        for fn in os.listdir(directory)
+        if (m := re.fullmatch(r"play(\d+)", fn))
+    ] if os.path.isdir(directory) else []
+    slot_offset = max(len(run.frames) if run is not None else 0, max(existing_play, default=0))
     slot = 1
     while not cancelled.is_set():
         due = start + slot * a.interval
@@ -1290,7 +1872,7 @@ def run_human_play(a, dev, out, base, step, rec, cancelled):
         if latest > slot:
             step(f"上次采集占用 {latest - slot} 个采集时点，跳过这些时点")
         slot = latest
-        label = f"play{slot:04d}"
+        label = f"play{slot_offset + slot:04d}"
         item = {"label": label, "scheduled_s": round(slot * a.interval, 3), "checked_at": time.time(),
                 "battery_c": None}
         play["frames"].append(item)
@@ -1300,12 +1882,12 @@ def run_human_play(a, dev, out, base, step, rec, cancelled):
                 item.update(status="paused", reason="电池温度不可读")
             elif item["battery_c"] > a.max_battery_c:
                 item.update(status="paused", reason="电池温度超过阈值")
-            elif dev.shell(f"pidof {a.pkg}").strip() != rec["session_pid"]:
+            elif _dev_shell(dev, f"pidof {a.pkg}", ok=(0, 1)).strip() != rec["session_pid"]:
                 item.update(status="invalid", reason="游戏进程发生变化")
             elif not cancelled.is_set() and time.monotonic() < until:
                 item["triggered_at"] = time.time()
                 item.update(capture_play_segment(a, dev, directory, base, label,
-                            min(until, start + (slot + 1) * a.interval), cancelled, seen))
+                            min(until, start + (slot + 1) * a.interval), cancelled, seen, run=run))
                 item["status"] = "complete"
                 play["captured"] += 1
             else:
@@ -1313,8 +1895,9 @@ def run_human_play(a, dev, out, base, step, rec, cancelled):
         except (ValueError, TypeError, KeyError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
             item.update(status="cancelled" if cancelled.is_set() else "invalid", reason=str(exc))
         item["finished_at"] = time.time()
+        nfiles_disp = item.get("nfiles", item.get("files"))
         step(f"{label} 电池 {item['battery_c']} °C，{item['status']}，"
-             + (f"帧 {item['frame']}，{item['files']} 文件" if "frame" in item else item["reason"]))
+             + (f"帧 {item['frame']}，{nfiles_disp} 文件" if "frame" in item else item["reason"]))
         slot += 1
     play["ended_at"] = time.time()
     play["end_reason"] = "cancelled" if cancelled.is_set() else "duration"
@@ -1367,16 +1950,22 @@ def segment_identity(directory, label, frame, multi):
     """拉回的清单、摘要、索引核对收的那一帧是谁, 返回索引里这一段各帧的帧号 (10 位字符串)。清单里的帧号要等于收的帧;
     索引里要有它; 多帧段 (--segment-frames N) 收的是段末帧: 也要等于摘要的 last_frame 和索引末行。单帧段 (缺省 --n 个
     present 里重画命中的那一帧) 不要求是段末帧。对不上抛 ValueError。"""
-    with open(os.path.join(directory, f"{label}_replay.json")) as f:
+    with open(os.path.join(directory, f"{label}_replay.json"), encoding="utf-8") as f:
         claimed = int(json.loads(f.readline())["frame"])
-    with open(os.path.join(directory, f"{label}_summary.json")) as f:
-        last = int(json.load(f)["last_frame"])
-    with open(os.path.join(directory, f"{label}_index.csv")) as f:
+    with open(os.path.join(directory, f"{label}_summary.json"), encoding="utf-8") as f:
+        summ_doc = json.load(f)
+    if not isinstance(summ_doc, dict):
+        raise ValueError("summary.json 不是对象")
+    if summ_doc.get("err"):
+        raise ValueError(f"summary.json 报错: {summ_doc['err']!r}")
+    with open(os.path.join(directory, f"{label}_index.csv"), encoding="utf-8") as f:
         frames = [int(row["frame"]) for row in csv.DictReader(f)]
     if claimed != int(frame) or int(frame) not in frames:
         raise ValueError(f"收的帧 {int(frame)}: 清单里写的是 {claimed}, 索引里{'有' if int(frame) in frames else '没有'}它")
-    if multi and not (frames[-1] == last == int(frame)):
-        raise ValueError(f"收的帧 {int(frame)} 不是这一段的末帧 (摘要 {last}, 索引末行 {frames[-1]})")
+    if multi:
+        last = int(summ_doc["last_frame"])
+        if not (frames[-1] == last == int(frame)):
+            raise ValueError(f"收的帧 {int(frame)} 不是这一段的末帧 (摘要 {last}, 索引末行 {frames[-1]})")
     return [f"{n:010d}" for n in frames]
 
 
@@ -1385,7 +1974,8 @@ def apply_knobs(a, props, rec):
     --burst-read), 写进报告 (heights、props): 采集验收、节点 QC 和发布都按这一份。"""
     for item in a.knob:
         name, value = item.split("=", 1)
-        props[f"debug.knobs.{name}"] = value
+        bare = name[len("debug.knobs."):] if name.startswith("debug.knobs.") else name
+        props[f"debug.knobs.{bare}"] = value
     a.heights = props["debug.knobs.framedump_replay_heights"]
     if a.burst:
         a.burst_read = props["debug.knobs.framedump_beauty_read"]
@@ -1400,16 +1990,24 @@ def save_report(out, rec):
     os.replace(path + ".tmp", path)
 
 
-def take_failed(record, bat, stage, out, label, error, step):
+def take_failed(record, bat, stage, out, label, error, step, *, run=None):
     """这一段没收成: 暂存目录整个挪到 <out>/broken/<段> (QC 和发布都不读), 报告记 broken; 设备上的原件不删。"""
     if error:
         record.update(previous=None, previous_error=error)
         step(f"{label}: {error}")
     aside = os.path.join(out, "broken", label)
+    if os.path.exists(aside) or os.path.islink(aside):
+        idx = 2
+        while os.path.exists(f"{aside}_{idx}") or os.path.islink(f"{aside}_{idx}"):
+            idx += 1
+        aside = f"{aside}_{idx}"
     os.makedirs(os.path.dirname(aside), exist_ok=True)
     os.rename(stage, aside)
     record.update(broken=True, set_aside=aside)
-    bat.setdefault("broken_frames", []).append(label)
+    if label not in bat.setdefault("broken_frames", []):
+        bat["broken_frames"].append(label)
+    if run is not None:
+        run.fail_device_segment(label, error or record.get("previous_error") or "segment failed")
 
 
 def accept_segment(stage, label, check, heights, channels):
@@ -1430,10 +2028,10 @@ def accept_segment(stage, label, check, heights, channels):
     return check
 
 
-def stage_segment(a, seg, label, frame, manifest, record, out, present, bat, step, accept=None):
+def stage_segment(a, seg, label, frame, manifest, record, out, present, bat, step, accept=None, *, run=None, dev=None, seg_names=None):
     """批量的一段: 拉到这一段自己的暂存目录 <out>/staging/<段>, 核对收的那一帧是谁 (segment_identity), 再和设备上的原件
-    逐个核对 sha256 (check_pair_segment; --segment-pairs 时连前一帧), accept=(档位, 通道) 时再核能不能交付 (accept_segment,
-    和发布同一条)。列目录、拉取、解包、身份、核对任何一步不成, 这一段
+    逐个核对 sha256 (check_pair_segment / device_sha256_files; --segment-pairs 时连前一帧), accept=(档位, 通道) 时再核能不能交付
+    (accept_segment, 和发布同一条)。列目录、拉取、解包、身份、核对任何一步不成, 这一段
     就算没收成 (broken: 采集返回失败, 发布不收), 暂存的整个挪到 <out>/broken/<段> (QC 和发布都不读那里), 设备上的原件留着
     (收尾挪到 KEEP_ROOT, 报告记位置)。返回核对结果; 没 broken 的留在暂存目录, 等全批核过帧号再提交 (commit_segment)。"""
     stage = os.path.join(out, "staging", label)
@@ -1444,13 +2042,65 @@ def stage_segment(a, seg, label, frame, manifest, record, out, present, bat, ste
         for name, kept in ((manifest, "replay.json"), ("summary.json", "summary.json"), ("index.csv", "index.csv")):
             os.rename(os.path.join(stage, name), os.path.join(stage, f"{label}_{kept}"))
         multi = manifest != "replay.json"
+        if run is not None and dev is not None and not a.segment_pairs:
+            meta_local_map = {manifest: f"{label}_replay.json", "summary.json": f"{label}_summary.json", "index.csv": f"{label}_index.csv"}
+            meta_sha = device_sha256_files(lambda c: dev.su(c, timeout=600), seg, list(meta_local_map.keys()))
+            for dev_name, loc_name in meta_local_map.items():
+                lp = os.path.join(stage, loc_name)
+                if os.path.islink(lp) or not os.path.isfile(lp) or ab_sha256(lp) != meta_sha.get(dev_name):
+                    raise CaptureRunError(f"{label}: {loc_name} sha256 mismatch with device {dev_name}")
         frames = segment_identity(stage, label, frame, multi)
         if multi:   # 多帧段里有哪些帧以索引为准, 不以列目录为准
             record["segment"] = frames
+            if run is not None and a.segment_pairs and seg_names is not None:
+                idx_set = {int(x) for x in frames}
+                dir_fnums = sorted({
+                    int(m.group(1)) for n in seg_names
+                    if (m := re.fullmatch(r"f(\d+)(?:\.replay\.json|_replay_.*\.raw)", n))
+                })
+                stray = [fn for fn in dir_fnums if fn not in idx_set]
+                if stray:
+                    raise CaptureRunError(
+                        f"{label}: device directory contains frame(s) {stray} absent from index.csv {sorted(idx_set)}"
+                    )
         if a.segment_pairs:   # 发布按这里核对: 这一段该有哪一帧前一帧, 它是不是段首 (段首读游戏原生的上一帧)
             previous = segment_previous(record)
             record.update(previous=previous, previous_is_segment_first=previous is not None and previous == record["segment"][0])
-        check = check_pair_segment(a.serial, seg, frame, previous, stage, label, manifest=manifest, present=present)
+        if run is not None and dev is not None and not a.segment_pairs:
+            with open(os.path.join(stage, f"{label}_replay.json"), encoding="utf-8") as _rf:
+                rep_doc = json.load(_rf)
+            listed_hint = rep_doc.get("files")
+            if not isinstance(listed_hint, list):
+                raise CaptureRunError(f"{label}: replay.json files is not a list")
+            if seg_names is not None:
+                missing_in_dir = [n for n in listed_hint if n not in set(seg_names)]
+                if missing_in_dir:
+                    raise CaptureRunError(
+                        f"{label}: replay.json references files missing from device directory listing: {missing_in_dir[:8]}"
+                    )
+            want_raws = list(dict.fromkeys([*listed_hint, *([f"f{frame}.raw"] if present else [])]))
+            dev_sha = device_sha256_files(lambda c: dev.su(c, timeout=600), seg, want_raws) if want_raws else {}
+            if present:
+                lp = os.path.join(stage, f"f{frame}.raw")
+                if os.path.islink(lp) or not os.path.isfile(lp) or ab_sha256(lp) != dev_sha.get(f"f{frame}.raw"):
+                    raise CaptureRunError(f"{label}: f{frame}.raw sha256 mismatch with device")
+            listed_raws = _verify_staged_replay_files(stage, rep_doc, label, expected_sha256=dev_sha)
+            evidence_files = {
+                n: {"bytes": os.path.getsize(os.path.join(stage, n)), "sha256": dev_sha[n]}
+                for n in listed_raws
+            }
+            check = {"error": None, "broken": False, "verified": True, "files": evidence_files}
+        else:
+            check = check_pair_segment(a.serial, seg, frame, previous, stage, label, manifest=manifest, present=present)
+            if seg_names is not None and not check["broken"]:
+                missing_in_dir = [n for n in (check.get("files") or ()) if n not in set(seg_names)]
+                if missing_in_dir:
+                    check = {
+                        **check,
+                        "broken": True,
+                        "verified": False,
+                        "error": f"{label}: replay.json references files missing from device directory listing: {missing_in_dir[:8]}",
+                    }
         if accept and not check["broken"]:
             check = accept_segment(stage, label, check, *accept)
     except (RuntimeError, OSError, ValueError, KeyError, csv.Error, subprocess.SubprocessError) as exc:
@@ -1462,22 +2112,67 @@ def stage_segment(a, seg, label, frame, manifest, record, out, present, bat, ste
         record.update(previous=None, previous_error=check["error"])
         step(f"{label}: {check['error']}")
     if check["broken"]:
-        take_failed(record, bat, stage, out, label, None, step)
+        take_failed(record, bat, stage, out, label, None, step, run=run)
     return check
 
 
-def commit_segment(dev, seg, label, record, check, directory, out, bat, step):
+def commit_segment(dev, seg, label, record, check, directory, out, bat, step, *, run=None, delete_on_commit=True):
     """核对过的一段提交: 暂存目录整个改名成 <directory>/<段> (一次改名, 不会挪到一半; 每段自己一个目录, 文件名不和别的段
     共用, 谁也盖不到谁)。报告记 committed 并落盘之后才删设备上的这一段 (TEAM.md 合并规则第 3 条; 中途断掉也能照报告发布)。"""
     stage = os.path.join(out, "staging", label)
+    dest = os.path.join(directory, label)
     try:
-        os.rename(stage, os.path.join(directory, label))
+        os.rename(stage, dest)
     except OSError as exc:
-        return take_failed(record, bat, stage, out, label, f"收的那一帧没提交成: {exc}", step)
+        return take_failed(record, bat, stage, out, label, f"收的那一帧没提交成: {exc}", step, run=run)
+    if run is not None:
+        for fn in sorted(os.listdir(dest)):
+            run.track_attempt_file(os.path.join(dest, fn))
+        kept_rj = os.path.join(dest, f"{label}_replay.json")
+        kept_sum = os.path.join(dest, f"{label}_summary.json")
+        with open(kept_rj, encoding="utf-8") as _rf:
+            rep_doc = json.load(_rf)
+        rep_frame = int(rep_doc["frame"])
+        listed_raws = [n for n in rep_doc.get("files", []) if isinstance(n, str)]
+        file_digests = run.record_frame(
+            rep_frame,
+            segment=label,
+            replay_path=kept_rj,
+            raw_paths=[os.path.join(dest, name) for name in listed_raws],
+            summary_path=kept_sum if os.path.isfile(kept_sum) else None,
+            diagnostic=bool((rep_doc.get("passes") or {}).get("tone_check")),
+        )
+        record["files"] = file_digests
+        if record.get("previous") is not None and "previous_files" in check:
+            prev_rj = os.path.join(dest, f"{label}_prev_replay.json")
+            with open(prev_rj, encoding="utf-8") as _pf:
+                prev_doc = json.load(_pf)
+            prev_num = int(record["previous"])
+            if prev_doc.get("frame") != prev_num or prev_num != rep_frame - 1:
+                run.fail_device_segment(label, f"previous replay.json frame {prev_doc.get('frame')!r} != {prev_num}")
+                raise CaptureRunError(f"{label}: previous replay.json frame {prev_doc.get('frame')!r} != {prev_num}")
+            prev_digests = run.record_frame(
+                prev_num,
+                segment=label,
+                replay_path=prev_rj,
+                raw_paths=[os.path.join(dest, n) for n in sorted(check["previous_files"])],
+                previous_of=rep_frame,
+                segment_first=bool(record.get("previous_is_segment_first")),
+            )
+            record["previous_files"] = prev_digests
+        run.write_manifest(status="in_progress")
     record["committed"] = True   # 发布只收报告里记了 committed 的段
     step(f"{label}: 帧 {int(record['frame'])} 已核对并收下" + (f", 前一帧 {int(record['previous'])}" if record.get("previous") else ""))
     if check["verified"]:
-        dev.su(f"rm -rf {shlex.quote(seg)}")
+        if run is not None:
+            if delete_on_commit:
+                run.complete_device_segment(label, lambda s=seg: dev.su(f"rm -rf {shlex.quote(s)}"))
+            else:
+                run.complete_device_segment(label)
+        else:
+            dev.su(f"rm -rf {shlex.quote(seg)}")
+    elif run is not None:
+        run.fail_device_segment(label, check.get("error") or "unverified segment")
 
 
 def segment_previous(record):
@@ -1493,7 +2188,7 @@ def segment_frame(names):
     批量每段一帧时清单是 replay.json。--segment-frames N 时这一段是 N 帧的连拍, 清单是 f<帧>.replay.json, 只收最后一帧:
     层在一段之内拿本档上一帧的重画当时域历史, 第一帧没有, 读的是游戏原生的上一帧 (native_history)。"""
     raws = sorted(x for x in names if "_replay_" in x and x.endswith(".raw"))
-    frames = sorted({re.fullmatch(r"f(\d+)_replay_.*", x).group(1) for x in raws})
+    frames = sorted({m.group(1) for x in raws if (m := re.fullmatch(r"f(\d+)_replay_.*", x))}, key=int)
     if "summary.json" not in names or not frames:
         return None
     frame = frames[-1]
@@ -1526,7 +2221,7 @@ BATCH_COOL_S = 300   # 批量里电池超过 --max-battery-c 时原地等降温�
 BATCH_WAIT_WORLD_S = 180   # 12-11 办公室 Wi-Fi 差时重连后的加载页超过 90 秒 (35b4b5e931a7)
 
 
-def run_batch(a, dev, out, base, step, rec):
+def run_batch(a, dev, out, base, step, rec, *, run=None):
     """一次会话抓 a.batch 帧: 每帧一个 framedump_go 段 (灰层 start_session 每段 rp_arm 重置 beauty 捕获状态),
     段间导航变机位。只抓命中的第一帧/段 (防发热), 段间留白让上一段写完 + 降温。
     每段采之前看电池: 超过 --max-battery-c 就原地等降温 (最多 BATCH_COOL_S 秒), 还降不下来就停批。
@@ -1546,11 +2241,37 @@ def run_batch(a, dev, out, base, step, rec):
     except Exception as e:
         bat["temps_before"] = f"err: {e}"
     def game_pid():
-        return dev.shell(f"pidof {a.pkg}").strip()
+        return _dev_shell(dev, f"pidof {a.pkg}", ok=(0, 1)).strip()
 
     bat["pid_start"] = game_pid()
     bat["missed"] = []
     captured = []
+    prior_offset = len(run.frames) if run is not None else 0
+    for scan_sub in ("replay", "broken", "staging"):
+        scan_dir = os.path.join(out, scan_sub)
+        if os.path.isdir(scan_dir):
+            existing_b = [
+                int(m.group(1))
+                for fn in os.listdir(scan_dir)
+                if (m := re.match(r"^b(\d+)(?:_|$)", fn))
+            ]
+            if existing_b:
+                prior_offset = max(prior_offset, max(existing_b) + 1)
+    if run is not None and run.resumed_count > 0 and os.path.isfile(os.path.join(out, "report.json")):
+        try:
+            with open(os.path.join(out, "report.json"), encoding="utf-8") as _pf:
+                prev_bat = json.load(_pf).get("batch") or {}
+            if isinstance(prev_bat.get("frames"), list):
+                bat["frames"] = list(prev_bat["frames"])
+                prev_b = [
+                    int(m.group(1))
+                    for r in bat["frames"]
+                    if (m := re.fullmatch(r"b(\d+)", str(r.get("label", ""))))
+                ]
+                if prev_b:
+                    prior_offset = max(prior_offset, max(prev_b) + 1)
+        except (OSError, ValueError):
+            pass
     t_batch = time.monotonic()   # 进世界后批量开始的时刻; --seg-at 和每段的 t_s 都从这里算
     for i in range(a.batch):
         if i > 0:
@@ -1621,8 +2342,9 @@ def run_batch(a, dev, out, base, step, rec):
                  f"停止批量 (已采 {len(captured)})")
             bat["stopped"] = f"{why}@b{i} hp={hp} arrow={ap}"
             break
-        label = f"b{i}"
-        seg = f"{base}/{label}"
+        label = f"b{prior_offset + i}"
+        dev_label = run.device_segment_label(label) if run is not None else label
+        seg = f"{base}/{dev_label}"
         tone_check = i in a.tone_check_at if a.tone_check_at else i < a.tone_check
         if a.tone_check or a.tone_check_at:   # 层每段开始时读这个开关
             dev.shell(f"setprop debug.knobs.framedump_beauty_tone_check {int(tone_check)}")
@@ -1632,23 +2354,58 @@ def run_batch(a, dev, out, base, step, rec):
         with Mover(serial, "run", LAND, angle) if a.segment_run else contextlib.nullcontext() as running:
             if running:
                 time.sleep(1.0)
-            dev.shell(f"setprop debug.knobs.framedump_go {label}")
+            if run is not None:
+                run.mark_device_segment_pending(label, seg, local_dir=os.path.join(out, "replay", label))
+            dev.shell(f"setprop debug.knobs.framedump_go {dev_label}")
             triggered = time.monotonic()
-            names, listed = [], True
-            while time.monotonic() - triggered < max(60, a.batch_gap + 50):
-                names = list_segment(dev, seg)
-                listed, names = names is not None, names or []
-                if ("summary.json" in names and any(n.endswith("replay.json") for n in names)) or "refused.json" in names:
-                    break
-                time.sleep(0.25)
-        ready_s = round(time.monotonic() - triggered, 3)
-        picked = segment_frame(names)
-        if picked is None and not listed:   # 一直列不成目录: 不知道段里有什么, 不能当未命中; 这一段算失败, 原件留着
-            step(f"{label}: 列目录一直没成功, 这一段算失败, 设备上的留着")
-            bat["frames"].append({"label": label, "frame": None, "broken": True, "error": "列目录一直没成功",
-                                  "battery_c": battery, "t_s": round(time.monotonic() - t_batch, 1)})
-            bat.setdefault("broken_frames", []).append(label)
-            continue
+            names, listed, ls_err = [], True, None
+            if run is None:
+                while time.monotonic() - triggered < max(60, a.batch_gap + 50):
+                    names = list_segment(dev, seg)
+                    listed, names = names is not None, names or []
+                    if ("summary.json" in names and any(n.endswith("replay.json") for n in names)) or "refused.json" in names:
+                        break
+                    time.sleep(0.25)
+                ready_s = round(time.monotonic() - triggered, 3)
+                picked = segment_frame(names)
+                if picked is None and not listed:   # 一直列不成目录: 不知道段里有什么, 不能当未命中; 这一段算失败, 原件留着
+                    step(f"{label}: 列目录一直没成功, 这一段算失败, 设备上的留着")
+                    bat["frames"].append({"label": label, "frame": None, "broken": True, "error": "列目录一直没成功",
+                                          "battery_c": battery, "t_s": round(time.monotonic() - t_batch, 1)})
+                    bat.setdefault("broken_frames", []).append(label)
+                    continue
+            else:
+                ls_ok = False
+                confirm_fails = 0
+                while time.monotonic() - triggered < max(60, a.batch_gap + 50):
+                    polled_raw = _dev_su(dev, f"ls {seg} 2>/dev/null", check=False).split()
+                    if ("summary.json" in polled_raw and any(n.endswith("replay.json") for n in polled_raw)) or "refused.json" in polled_raw:
+                        try:
+                            confirmed = list_device_dir(lambda c: _dev_su(dev, c, timeout=60), seg)
+                        except Exception as exc:
+                            confirm_fails += 1
+                            ls_err = f"{type(exc).__name__}: {exc}"
+                            names = polled_raw
+                            if confirm_fails >= 3:
+                                break
+                            time.sleep(0.25)
+                            continue
+                        if ("summary.json" in confirmed and any(n.endswith("replay.json") for n in confirmed)) or "refused.json" in confirmed:
+                            names = confirmed
+                            ls_ok = True
+                            break
+                        names = confirmed
+                    time.sleep(0.25)
+                ready_s = round(time.monotonic() - triggered, 3)
+                picked = segment_frame(names) if ls_ok else None
+                if picked is None and ls_err is not None:
+                    reason = f"confirmed directory listing failed after completion marker ({ls_err}; poll_ls={names[:12]})"
+                    run.fail_device_segment(label, reason)
+                    step(f"{label}: 列目录一直没成功 ({ls_err}), 这一段算失败, 设备上的留着")
+                    bat["frames"].append({"label": label, "frame": None, "broken": True, "error": "列目录一直没成功",
+                                          "battery_c": battery, "t_s": round(time.monotonic() - t_batch, 1)})
+                    bat.setdefault("broken_frames", []).append(label)
+                    continue
         if picked is None:
             # 诊断: 拉本段同步写的小文件 (session.json=段已开, summary.json=已 finalize, refused.json=拒抓) —— 不信 marker
             diag = {}
@@ -1659,7 +2416,18 @@ def run_batch(a, dev, out, base, step, rec):
                         diag[fn] = json.loads(b.decode("utf-8", "replace"))
                     except Exception:
                         diag[fn] = b.decode("utf-8", "replace")[:300]
-            ls = dev.su(f"ls {seg} 2>/dev/null").split()
+            probe_ok, ls = probe_device_segment_files(lambda c: _dev_su(dev, c, timeout=60), seg)
+            if run is not None:
+                if ls_err is None and probe_ok and not has_device_capture_files(ls) and not has_device_capture_files(names):
+                    run.defer_unwritten_device_segment(label, "missed segment; awaiting post-stop confirmation")
+                else:
+                    if ls_err is not None:
+                        reason = f"confirmed directory listing failed after completion marker ({ls_err}; poll_ls={names[:12]})"
+                    elif not probe_ok:
+                        reason = f"cannot confirm device segment is empty (ls probe failed; poll_ls={names[:12]})"
+                    else:
+                        reason = f"incomplete device segment (missing summary/replay; ls={(ls or names)[:12]})"
+                    run.fail_device_segment(label, reason)
             step(f"b{i}: 未命中/未读回 ({seg}); 段文件={ls[:8]} diag_keys={list(diag)}, 接着采下一段")
             bat["frames"].append({"label": label, "frame": None, "nfiles": 0, "battery_c": battery, "t_s": round(time.monotonic() - t_batch, 1), "seg_ls": ls[:12],
                                   "diag": diag})
@@ -1667,12 +2435,12 @@ def run_batch(a, dev, out, base, step, rec):
             continue
         frame, manifest, rf, segment = picked
         pid = game_pid()
-        bat["frames"].append({"label": label, "frame": frame, "nfiles": len(rf), "battery_c": battery, "t_s": round(time.monotonic() - t_batch, 1),
+        bat["frames"].append({"label": label, "device_segment": dev_label, "frame": frame, "nfiles": len(rf), "battery_c": battery, "t_s": round(time.monotonic() - t_batch, 1),
                               "pid": pid, "ready_s": ready_s, **({"segment": segment} if len(segment) > 1 else {})})
         if not pid or pid != bat["pid_start"] or pid != rec["session_pid"]:
             step(f"{label}: 游戏进程发生变化")
             break
-        captured.append((label, frame, manifest))
+        captured.append((label, dev_label, frame, manifest, list(names)))
         step(f"{label}: 帧 {frame}, {len(rf)} 个读回文件, 段已收尾 ({ready_s}s)")
         if tone_check:
             same = tone_check_identical(dev, seg, rf)
@@ -1685,29 +2453,57 @@ def run_batch(a, dev, out, base, step, rec):
                 check = bat["frames"][-1]["ui_present"] = ui_present_check(dev, seg, rf, frame)
                 step(f"{label}: 原生档界面 {check['ui']} 和同帧送显{'逐字节相同' if check['identical'] else '不一致'}"
                      f" (差 {check.get('diff_bytes')} / {check.get('bytes')} 字节)")
-    sdir_out = os.path.join(out, "replay")
-    os.makedirs(sdir_out, exist_ok=True)
+    if run is not None and not os.path.isdir(os.path.join(out, "replay")):
+        sdir_out = str(run.reserve_segment_dir("replay"))
+    else:
+        sdir_out = os.path.join(out, "replay")
+        os.makedirs(sdir_out, exist_ok=True)
     staged, accept = [], None
     if a.beauty and a.beauty_stage == "full" and not a.probe:   # 交付的批量: 收下、删原件前按发布的规则核 (实际下发的档位和通道)
-        accept = ([int(h) for h in str(rec["heights"]).split(",")], beauty_channels(rec["props"]))
-    for label, frame, manifest in captured:
+        accept = ([int(h) for h in str(rec["heights"]).split(",")], beauty_channels(rec.get("props") or {}))
+    for label, dev_label, frame, manifest, seg_names in captured:
         checked = next((r for r in bat["frames"] if r["label"] == label and r.get("ui_present", {}).get("ui")), None)
         record = next(r for r in bat["frames"] if r["label"] == label)
-        check = stage_segment(a, f"{base}/{label}", label, frame, manifest, record, out, bool(checked), bat, step, accept)
+        check = stage_segment(
+            a, f"{base}/{dev_label}", label, frame, manifest, record, out, bool(checked), bat, step, accept,
+            run=run, dev=dev, seg_names=(seg_names if run is not None else None),
+        )
         if not check["broken"]:
-            staged.append((label, record, check))
+            staged.append((label, dev_label, record, check))
     # 全批各段 (不论收没收成) 的帧和前一帧, 帧号不能重复: 重复说明有段拿错了帧, 分不清哪份是真的。整批不收, 暂存的都挪到
     # broken/, 设备上的原件都留着 (收尾挪到 KEEP_ROOT)。发布按同一条规则查同一份报告
     repeated = repeated_frames(bat["frames"])
+    if run is not None:
+        for label, _dev_label, record, _check in staged:
+            for key in ("frame", "previous"):
+                if record.get(key) is not None and run.has_frame(int(record[key])):
+                    fkey = f"{int(record[key]):010d}"
+                    existing_labels = repeated.setdefault(fkey, [])
+                    if label not in existing_labels:
+                        existing_labels.append(label)
     if repeated:
         bat["repeated_frames"] = repeated
-        for label, record, check in staged:
-            take_failed(record, bat, os.path.join(out, "staging", label), out, label, f"这一批帧号重复 {repeated}, 整批不收", step)
+        for label, _dev_label, record, _check in staged:
+            take_failed(record, bat, os.path.join(out, "staging", label), out, label,
+                        f"这一批帧号重复 {repeated}, 整批不收", step, run=run)
         staged = []
-    for label, record, check in staged:
-        commit_segment(dev, f"{base}/{label}", label, record, check, sdir_out, out, bat, step)
-    pulled = glob.glob(os.path.join(sdir_out, "*", "*_replay_*.raw"))
-    bytes_total = sum(os.path.getsize(f) for f in pulled)
+    for label, dev_label, record, check in staged:
+        commit_segment(
+            dev, f"{base}/{dev_label}", label, record, check, sdir_out, out, bat, step,
+            run=run, delete_on_commit=bool(a.segment_pairs and (run is None or run.resumed_count == 0)),
+        )
+    stage_root = os.path.join(out, "staging")
+    if os.path.isdir(stage_root) and not os.listdir(stage_root):
+        try:
+            os.rmdir(stage_root)
+        except OSError:
+            pass
+    if run is not None:
+        pulled = [rel for rel, info in run.files.items() if info.get("kind") == "raw"]
+        bytes_total = sum(run.files[rel]["bytes"] for rel in pulled)
+    else:
+        pulled = glob.glob(os.path.join(sdir_out, "*", "*_replay_*.raw"))
+        bytes_total = sum(os.path.getsize(f) for f in pulled)
     bat.update({"captured": len(captured), "pulled_raw": len(pulled), "bytes": bytes_total, "replay_dir": sdir_out})
     for record in (r for r in bat["frames"] if "tone_check" in r and r.get("committed")):
         record["light_check"] = light_check(os.path.join(sdir_out, record["label"]), record["frame"])
@@ -1719,6 +2515,13 @@ def run_batch(a, dev, out, base, step, rec):
     step(f"批量: 采 {len(captured)} 帧, 拉 {len(pulled)} raw, {bytes_total / 1e6:.0f} MB, 未命中 {bat['missed']}")
     bat["pid_end"] = game_pid()
     if bat.get("broken_frames"):
+        broken_msgs = [
+            f"{r.get('label')}: {r.get('previous_error') or r.get('error') or 'broken'}"
+            for r in bat["frames"]
+            if r.get("broken")
+        ]
+        if broken_msgs:
+            rec.setdefault("error", "; ".join(broken_msgs[:5]))
         step(f"没收成的帧 (设备上的原件留着, 收尾挪走并记位置): {bat['broken_frames']}")
         return 1
     if a.beauty and a.beauty_stage == "full" and not a.probe:
@@ -1827,6 +2630,9 @@ def main():
     ap.add_argument("--play-seconds", type=int, default=1800, help="从交接开始计时的真人游玩秒数（默认 1800）")
     ap.add_argument("--interval", type=float, default=12, help="真人游玩采集间隔秒数（默认 12）")
     ap.add_argument("--max-battery-c", type=float, default=40, help="超过此电池温度暂停采集（默认 40 °C）")
+    ap.add_argument("--out", default=None, help="输出根目录（默认 PF_JOB_OUT 或 _runs）；自动建独占 gi_replay_<run_id> 目录")
+    ap.add_argument("--run-dir", default=None, help="显式指定本轮独占目录（已存在时拒写，除非传 --resume）")
+    ap.add_argument("--resume", default=None, help="显式续采已有归属标记的本轮运行 ID 或目录")
     a = ap.parse_args()
     if a.burst and (not a.beauty or a.batch != 1 or a.sessions or a.human_play or a.probe):
         ap.error("--burst 要 --beauty, 与批量、多会话、真人游玩和探针互斥")
@@ -1845,7 +2651,10 @@ def main():
         ap.error("--ui 要 --beauty (full), 不和探针一起用")
     if a.segment_frames < 1 or (a.segment_frames > 1 and (a.batch == 1 or a.burst or not a.beauty)):
         ap.error("--segment-frames 只用于原神 beauty 批量 (--batch K)")
-    for value in [a.burst_read] + [v.split("=", 1)[1] for v in a.knob if v.startswith("framedump_beauty_read=")]:
+    for value in [a.burst_read] + [
+        v.split("=", 1)[1] for v in a.knob
+        if v.startswith("framedump_beauty_read=") or v.startswith("debug.knobs.framedump_beauty_read=")
+    ]:
         try:
             read_channels(value)
         except ValueError as exc:
@@ -1870,17 +2679,150 @@ def main():
     if a.human_play:
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda *_: cancelled.set())
-    out = os.path.join(os.environ.get("PF_JOB_OUT") or os.path.join(ROOT, "_runs"), f"gi_replay_{time.strftime('%Y%m%d-%H%M%S')}")
-    os.makedirs(out)
-    dev = ab.Dev(a.serial)
-    rec = {"pkg": a.pkg, "sig": a.sig, "heights": a.heights, "probe": a.probe, "ui": a.ui,
-           "experiment_commit": os.environ.get("PF_EXPERIMENT_COMMIT"),
-           "so_sha256": __import__("hashlib").sha256(open(a.so, "rb").read()).hexdigest(), "steps": []}
+    with open(a.so, "rb") as _so_fh:
+        so_sha256 = __import__("hashlib").sha256(_so_fh.read()).hexdigest()
+    mode = "burst" if a.burst else ("human_play" if a.human_play else ("sessions" if a.sessions else ("batch" if a.batch > 1 else "single")))
 
+    def _build_props(base_dir):
+        p = {
+            "debug.knobs.framedump": "1",
+            "debug.knobs.framedump_dir": base_dir,
+            "debug.knobs.framedump_n": str(a.n),
+            "debug.knobs.framedump_replay_heights": a.heights,
+        }
+        if a.beauty:
+            p["debug.knobs.framedump_replay_beauty"] = "1"
+            p["debug.knobs.framedump_beauty_stage"] = a.beauty_stage
+        if a.burst:
+            p["debug.knobs.framedump_replay_burst"] = str(a.burst)
+            p["debug.knobs.framedump_beauty_read"] = a.burst_read
+        elif a.ui or a.segment_pairs:   # 成对要运动矢量: 明写 mv, 这一帧没抓到运动矢量 pass 层就算失败
+            p["debug.knobs.framedump_beauty_read"] = ("albedo,depth,light,tone,mv" + (",ui" if a.ui else "")
+                                                      + (",uimatte" if a.ui_layer else ""))
+        else:
+            p["debug.knobs.framedump_replay"] = a.sig
+        if a.segment_frames > 1:
+            p["debug.knobs.framedump_replay_burst"] = str(a.segment_frames)
+            if a.ui and (a.tone_check or a.tone_check_at):
+                p["debug.knobs.framedump_burst_present"] = "1"
+        if a.probe:
+            p["debug.knobs.framedump_replay_probe"] = "1"
+        if a.atts:
+            p["debug.knobs.framedump_replay_atts"] = a.atts
+        if a.att_rule:
+            p["debug.knobs.framedump_att"] = a.att_rule
+        reserved_knobs = {"framedump_dir", "framedump_go"}
+        for item in a.knob:
+            if "=" not in item:
+                raise CaptureRunError(f"invalid --knob {item!r}; expected NAME=VALUE")
+            name, value = item.split("=", 1)
+            norm = name.strip()
+            bare = norm[len("debug.knobs."):] if norm.startswith("debug.knobs.") else norm
+            if not norm or any(c.isspace() for c in norm):
+                raise CaptureRunError(f"invalid --knob name {name!r}")
+            if bare in reserved_knobs:
+                raise CaptureRunError(
+                    f"--knob {bare} is managed exclusively by gi_replay.py for run isolation and cannot be overridden"
+                )
+            p[f"debug.knobs.{bare}"] = value
+        return p
+
+    try:
+        effective_props = {k: v for k, v in _build_props("__RUN_BASE__").items() if k != "debug.knobs.framedump_dir"}
+    except CaptureRunError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    a.heights = effective_props.get("debug.knobs.framedump_replay_heights", a.heights)
+    if a.burst:
+        a.burst_read = effective_props.get("debug.knobs.framedump_beauty_read", a.burst_read)
+        try:
+            parse_burst_read_channels(a.burst_read)
+        except ValueError as exc:
+            ap.error(str(exc))
+        eff_burst_raw = effective_props.get("debug.knobs.framedump_replay_burst")
+        if eff_burst_raw is not None:
+            try:
+                eff_burst_n = int(eff_burst_raw)
+            except ValueError:
+                ap.error(f"invalid framedump_replay_burst value: {eff_burst_raw!r}")
+            if eff_burst_n <= 0:
+                ap.error(f"invalid framedump_replay_burst value: {eff_burst_raw!r}")
+            a.burst = eff_burst_n
+    capture_meta = {
+        "scene": a.scene,
+        "heights": a.heights,
+        "sig": a.sig,
+        "atts": a.atts,
+        "att_rule": a.att_rule,
+        "effective_props": effective_props,
+        "so_sha256": so_sha256,
+        "beauty": bool(a.beauty),
+        "ui": bool(a.ui),
+        "ui_layer": bool(a.ui_layer),
+        "segment_frames": int(a.segment_frames),
+        "segment_pairs": bool(a.segment_pairs),
+        "probe": bool(a.probe),
+        "mode": mode,
+    }
+    if a.burst:
+        capture_meta["burst_read"] = a.burst_read
+    if a.beauty:
+        capture_meta["beauty_stage"] = a.beauty_stage
+    try:
+        run = CaptureRun.open(
+            out_root=a.out or os.environ.get("PF_JOB_OUT") or os.path.join(ROOT, "_runs"),
+            prefix="gi_replay",
+            script="gi_replay.py",
+            package=a.pkg,
+            run_dir=a.run_dir,
+            resume=a.resume,
+            device_parent=f"/data/data/{a.pkg}/files",
+            device_prefix="i3d",
+            allow_empty_dir=False,
+            metadata=capture_meta,
+            allow_resume=(mode in ("batch", "sessions", "human_play")),
+        )
+    except CaptureRunError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    out = str(run.run_dir)
+    dev = ab.Dev(a.serial)
+    rec = {"run_id": run.run_id, "pkg": a.pkg, "sig": a.sig, "heights": a.heights, "atts": a.atts, "probe": a.probe, "ui": a.ui,
+           "ui_layer": a.ui_layer, "scene": a.scene,
+           "experiment_commit": os.environ.get("PF_EXPERIMENT_COMMIT"),
+           "so_sha256": so_sha256, "steps": []}
+    run_finalized = False
+
+    def _finish_run(ok, post_commit=None):
+        nonlocal run_finalized
+        if run_finalized:
+            return
+        run_finalized = True
+        try:
+            if run.has_deferred_unwritten_segments:
+                run.reconcile_deferred_unwritten_segments(lambda _c: "", writer_stopped=False)
+            run.finalize(ok=ok)
+            run.write_report(rec)
+            if ok and post_commit is not None:
+                try:
+                    post_commit()
+                finally:
+                    run.write_report(rec)
+        finally:
+            run.close()
+
+    try:
+        return _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run)
+    finally:
+        if not run_finalized:
+            _finish_run(ok=False)
+
+
+def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
     def step(msg):
         rec["steps"].append({"t": round(time.time(), 1), "msg": msg})
         print(msg, flush=True)
-        save_report(out, rec)
+        run.write_report(rec)
 
     if a.human_play:
         rec["human_play"] = {"duration_s": a.play_seconds, "interval_s": a.interval,
@@ -1888,56 +2830,45 @@ def main():
         step(f"真人游玩 {a.play_seconds} 秒，每 {a.interval:g} 秒采一次，电池超过 {a.max_battery_c:g} °C 暂停。"
              "结束或取消时会关闭游戏并恢复设备。请等到日志显示「现在可以操作」再开始玩。")
 
-    m = re.search(r"versionName=(\S+)", dev.shell(f"dumpsys package {a.pkg} | grep versionName"))
+    m = re.search(r"versionName=(\S+)", _dev_shell(dev, f"dumpsys package {a.pkg} | grep versionName", ok=(0, 1)))
     rec["game_version"] = m.group(1) if m else None
     rec["before"] = {"wm_size": dev.shell("wm size").strip(), "debug.vulkan.layers": dev.prop("debug.vulkan.layers"),
-                     "knobs": dev.shell("getprop | grep '^\\[debug.knobs' | grep -v ': \\[\\]'").strip(),
+                     "knobs": _dev_shell(dev, "getprop | grep '^\\[debug.knobs' | grep -v ': \\[\\]'", ok=(0, 1)).strip(),
                      "wakefulness": (re.search(r"mWakefulness=(\w+)", dev.shell("dumpsys power")) or [None, None])[1]}
     if rec["before"]["debug.vulkan.layers"] or rec["before"]["knobs"] or "Override" in rec["before"]["wm_size"]:
         step(f"手机上已有层/knobs/wm size 覆盖, 不动: {rec['before']}")
+        _finish_run(ok=False)
         return 1
     fan_path = "/sys/kernel/fan/fan_enable"
     if a.fan:
-        rec["before"]["fan"] = dev.su(f"cat {fan_path} 2>/dev/null").strip()
+        rec["before"]["fan"] = _dev_su(dev, f"cat {fan_path} 2>/dev/null", check=False).strip()
         if a.human_play and rec["before"]["fan"] not in ("0", "1"):
             step("无法读取风扇原状态，结束真人作业")
+            _finish_run(ok=False)
             return 1
-    base = dump_base(a)
+    base = run.device_base
     if a.batch > 1 or a.burst:
         note_dump_dirs(rec, base, step)
-    proc, sdir = None, os.path.join(out, "session")
+    session_dir_name = "session" if run.resumed_count == 0 else f"session_r{run.resumed_count}"
+    proc, sdir = None, os.path.join(out, session_dir_name)
     if cancelled.is_set():
+        _finish_run(ok=False)
         return 130
     result = 1
+    created_base = False
     try:
+        props = _build_props(base)
+        if props.get("debug.knobs.framedump_dir") != base:
+            raise CaptureRunError(
+                f"framedump_dir ({props.get('debug.knobs.framedump_dir')!r}) does not match run device_base ({base!r})"
+            )
+        if _dev_su(dev, f"test ! -e {shlex.quote(base)} && echo absent", ok=(0, 1)).strip() != "absent":
+            raise RuntimeError(f"设备端采集目录已存在，拒绝复用: {base}")
+        created_base = True
         dev.shell("input keyevent KEYCODE_WAKEUP; am kill-all")
         dev.shell(f"am force-stop {a.pkg}")
-        props = {"debug.knobs.framedump": "1", "debug.knobs.framedump_n": str(a.n),
-                 "debug.knobs.framedump_replay_heights": a.heights}
-        if a.beauty:
-            props["debug.knobs.framedump_replay_beauty"] = "1"
-            props["debug.knobs.framedump_beauty_stage"] = a.beauty_stage
-        if a.burst:
-            props["debug.knobs.framedump_replay_burst"] = str(a.burst)
-            props["debug.knobs.framedump_beauty_read"] = a.burst_read
-        elif a.ui or a.segment_pairs:   # 成对要运动矢量: 明写 mv, 这一帧没抓到运动矢量 pass 层就算失败
-            props["debug.knobs.framedump_beauty_read"] = ("albedo,depth,light,tone,mv" + (",ui" if a.ui else "")
-                                                          + (",uimatte" if a.ui_layer else ""))
-        else:
-            props["debug.knobs.framedump_replay"] = a.sig
-        if a.segment_frames > 1:   # 层的连拍在每段里按 N 帧走; 诊断段要和送显比界面时每帧读回送显
-            props["debug.knobs.framedump_replay_burst"] = str(a.segment_frames)
-            if a.ui and (a.tone_check or a.tone_check_at):
-                props["debug.knobs.framedump_burst_present"] = "1"
-        if a.probe:
-            props["debug.knobs.framedump_replay_probe"] = "1"
-        if a.atts:
-            props["debug.knobs.framedump_replay_atts"] = a.atts
-        if a.att_rule:
-            props["debug.knobs.framedump_att"] = a.att_rule
-        apply_knobs(a, props, rec)
-        if a.batch > 1 or a.burst:
-            props["debug.knobs.framedump_dir"] = base
+        rec["props"] = props
+        rec["heights"] = a.heights
         dev.shell("; ".join(f"setprop {k} {shlex.quote(v)}" for k, v in props.items()))
         # 多会话 (--sessions) 每次冷启动进世界 ~2-3 分钟, 灰层会话上限要够长; 否则默认 1800s
         sess_max = max(1800, a.sessions * 240 + 600) if a.sessions > 0 else 1800
@@ -1960,12 +2891,12 @@ def main():
             raise RuntimeError(f"session not ready (phase={phase}, exit={proc.poll()})")
         if a.fan:
             dev.su(f"echo 1 > {fan_path}")
-            step(f"风扇: {rec['before'].get('fan')} -> {dev.su(f'cat {fan_path} 2>/dev/null').strip()}")
+            step(f"风扇: {rec['before'].get('fan')} -> {_dev_su(dev, f'cat {fan_path} 2>/dev/null', check=False).strip()}")
         if a.sessions > 0:   # 单帧/会话 × N: 自己做每次冷启动+进世界
-            result = run_sessions(a, dev, out, base, step, rec)
+            result = run_sessions(a, dev, out, base, step, rec, run=run)
             raise _BatchDone(result)
         if a.batch > 1 or a.human_play:
-            rec["session_pid"] = dev.shell(f"pidof {a.pkg}").strip()
+            rec["session_pid"] = _dev_shell(dev, f"pidof {a.pkg}", ok=(0, 1)).strip()
         ok, secs, taps = gi_enter.enter_world(a.serial, a.pkg, cold=False, timeout=a.enter_timeout, log=step,
                                               relaunch=0 if a.batch > 1 or a.human_play else 2, cancelled=cancelled,
                                               fail_png=os.path.join(out, "enter_fail.png"),
@@ -1977,7 +2908,7 @@ def main():
         if a.human_play:
             if not ok or not rec["session_pid"]:
                 raise RuntimeError("未确认游戏已进世界，结束真人作业")
-            result = run_human_play(a, dev, out, base, step, rec, cancelled)
+            result = run_human_play(a, dev, out, base, step, rec, cancelled, run=run)
             raise _BatchDone(result)
         if not ok:
             # enter_world 的 in_world 在「血条残血成细红条 + 白天小地图箭头被冲淡」时会漏判 (真机实测 arrow_px≈56 < 阈值 133)。
@@ -2004,10 +2935,10 @@ def main():
             time.sleep(2)
         gi_enter.save_png(a.serial, os.path.join(out, "shot.png"))
         if a.batch > 1:
-            result = run_batch(a, dev, out, base, step, rec)
+            result = run_batch(a, dev, out, base, step, rec, run=run)
             raise _BatchDone(result)
         if a.burst:
-            result = run_burst(a, dev, out, base, step, rec)
+            result = run_burst(a, dev, out, base, step, rec, run=run)
             raise _BatchDone(result)
         # 采前导航 (单帧/会话跨会话场景覆盖): 本会话新鲜进世界后移到不同机位再抓; 位置跨会话持久 → 累积覆盖
         if a.pre_nav > 0 and not a.probe:
@@ -2021,18 +2952,20 @@ def main():
             rec["pre_nav"] = {"steps": a.pre_nav, "seed": a.nav_seed, "in_world": okl, "hp": hp, "arrow": ap}
             step(f"采前导航 {a.pre_nav} 步完成 (hp={hp} arrow={ap}, 检测不到也继续抓)")
         label = "replay_probe" if a.probe else "replay"
-        seg = f"{base}/{label}"
+        dev_label = run.device_segment_label(label)
+        seg = f"{base}/{dev_label}"
+        run.mark_device_segment_pending(label, seg, local_dir=os.path.join(out, label))
         mover = Mover(a.serial, a.move) if a.move != "none" else None
         if mover:
             mover.__enter__()
             time.sleep(2)
-        dev.shell(f"setprop debug.knobs.framedump_go {label}")
+        dev.shell(f"setprop debug.knobs.framedump_go {dev_label}")
         # beauty probe 等 beauty.json; 单 pass replay 等 replay.json; 其余探针等 summary.json。summary 出现=段已结束(兜底)。
         want = "beauty.json" if (a.beauty and a.probe) else ("replay.json" if not a.probe else "summary.json")
         beauty_inject = a.beauty and not a.probe
         done, names = False, ""
         for _ in range(a.n // 20 + 180):
-            names = dev.su(f"ls {seg} 2>/dev/null")
+            names = _dev_su(dev, f"ls {seg} 2>/dev/null", check=False)
             # beauty 注入: 读回文件 (f*_replay_*_a*) 一旦出现即算完成 (layer 的 replay.json 写入有时滞后)
             if beauty_inject and "_replay_" in names:
                 done = True
@@ -2047,11 +2980,12 @@ def main():
         time.sleep(2)
         if mover:
             mover.__exit__()
-        names = dev.su(f"ls {seg} 2>/dev/null")
-        allf = [x.strip() for x in names.split() if x.strip()]
+        probe_ok, allf = probe_device_segment_files(lambda c: _dev_su(dev, c, timeout=120), seg)
+        if not probe_ok:
+            run.fail_device_segment(label, "cannot confirm device segment contents (ls probe failed)")
+            raise RuntimeError(f"{label}: failed to list device segment {seg}")
         rec["seg_files"] = len(allf)
-        sdir_out = os.path.join(out, label)
-        os.makedirs(sdir_out, exist_ok=True)
+        sdir_out = str(run.reserve_segment_dir(label))
         # 选择要拉的文件: 所有 json/csv + 所有 replay 输出; 参考帧(present/noui/depth)只取 replay 命中帧 + 兜底一帧, 避免整段几百个 raw
         rep_frame = None
         rj = [x for x in allf if x == "replay.json"]
@@ -2074,13 +3008,27 @@ def main():
         for x in allf:
             if re.match(r"f\d+(_noui|_depth)?\.raw$", x) and x[:11] in ref_frames:
                 want.append(x)
+        want_unique = list(dict.fromkeys(want))
         pulled = []
-        for f in dict.fromkeys(want):
+        for f in want_unique:
             b = pull_bytes(a.serial, f"{seg}/{f}", timeout=600)
             if b:
                 open(os.path.join(sdir_out, os.path.basename(f)), "wb").write(b)
                 pulled.append((f, len(b)))
         rec["pulled"] = pulled
+        want_sha = None
+        if want_unique:
+            try:
+                want_sha = device_sha256_files(lambda c: dev.su(c, timeout=600), seg, want_unique)
+                want_sizes = {}
+                for name in want_unique:
+                    m_sz = re.search(r"_(\d+)x(\d+)\.raw$", name)
+                    if m_sz:
+                        want_sizes[name] = int(m_sz.group(1)) * int(m_sz.group(2)) * 4
+                verify_pulled_files(sdir_out, want_unique, expected_sizes=want_sizes, expected_sha256=want_sha)
+            except Exception as exc:
+                run.fail_device_segment(label, str(exc))
+                raise
         for jf in ("session.json", "summary.json", "replay.json", "beauty.json"):
             p = os.path.join(sdir_out, jf)
             if os.path.exists(p):
@@ -2088,6 +3036,98 @@ def main():
                     rec[jf.replace(".json", "")] = json.load(open(p))
                 except Exception as e:
                     rec[jf] = f"parse_error: {e}"
+        if not a.probe and isinstance(rec.get("replay"), dict) and "frame" in rec["replay"]:
+            try:
+                rep_doc = rec["replay"]
+                listed_hint = rep_doc.get("files") if isinstance(rep_doc.get("files"), list) else []
+                missing_in_dir = [n for n in listed_hint if n not in set(allf)]
+                if missing_in_dir:
+                    raise CaptureRunError(
+                        f"{label}: replay.json references files missing from device directory listing: {missing_in_dir[:8]}"
+                    )
+                missing_req_meta = [m for m in ("summary.json", "index.csv") if m not in allf]
+                if missing_req_meta:
+                    raise CaptureRunError(
+                        f"{label}: confirmed device listing missing required metadata {missing_req_meta} (ls={allf[:12]})"
+                    )
+                if listed_hint and (want_sha is None or not set(listed_hint) <= set(want_sha)):
+                    dev_sha = device_sha256_files(lambda c: dev.su(c, timeout=600), seg, listed_hint)
+                else:
+                    dev_sha = want_sha
+                listed_raws = _verify_staged_replay_files(sdir_out, rep_doc, label, expected_sha256=dev_sha)
+                sum_p = os.path.join(sdir_out, "summary.json")
+                verify_segment_metadata(
+                    sdir_out,
+                    label,
+                    int(rep_doc["frame"]),
+                    dev_label=dev_label,
+                    require_last_frame=False,
+                    require_summary_fields=True,
+                    require_index=True,
+                    dir_names=allf,
+                    expected_files=listed_raws,
+                )
+                file_digests = run.record_frame(
+                    int(rep_doc["frame"]),
+                    segment=label,
+                    replay_path=os.path.join(sdir_out, "replay.json"),
+                    raw_paths=[os.path.join(sdir_out, name) for name in listed_raws],
+                    summary_path=sum_p if os.path.isfile(sum_p) else None,
+                    diagnostic=bool((rep_doc.get("passes") or {}).get("tone_check")),
+                )
+                for extra_name in want_unique:
+                    if extra_name not in ("replay.json", "summary.json") and extra_name not in listed_raws:
+                        ep = os.path.join(sdir_out, extra_name)
+                        if os.path.isfile(ep):
+                            run.record_file(ep, kind="metadata" if extra_name.endswith((".json", ".csv")) else "artifact")
+                run.write_manifest(status="in_progress")
+                run.complete_device_segment(label)
+                rec["frames"] = [{
+                    "segment": label,
+                    "device_segment": dev_label,
+                    "frame": int(rep_doc["frame"]),
+                    "replay": rep_doc,
+                    "files": file_digests,
+                }]
+            except Exception as exc:
+                run.fail_device_segment(label, str(exc))
+                raise
+        elif a.probe:
+            req_probe = "beauty.json" if a.beauty else "summary.json"
+            sum_obj = rec.get("summary")
+            beauty_obj = rec.get("beauty")
+            probe_meta_ok = (
+                req_probe in allf
+                and "summary.json" in allf
+                and isinstance(sum_obj, dict)
+                and not sum_obj.get("err")
+                and (not a.beauty or (isinstance(beauty_obj, dict) and bool(beauty_obj.get("beauty_probe"))))
+                and (not (sum_obj.get("captured") or 0) or "index.csv" in allf)
+            )
+            if done and want_unique and has_device_capture_files(want_unique) and probe_meta_ok:
+                for pname in want_unique:
+                    run.record_file(os.path.join(sdir_out, pname), kind="probe")
+                run.write_manifest(status="in_progress")
+                run.complete_device_segment(label, allow_unrecorded=True)
+            elif not has_device_capture_files(allf):
+                for pname in want_unique:
+                    run.record_file(os.path.join(sdir_out, pname), kind="probe")
+                if want_unique:
+                    run.write_manifest(status="in_progress")
+                run.defer_unwritten_device_segment(
+                    label,
+                    "probe incomplete (no probe outputs yet); awaiting post-stop confirmation",
+                )
+            else:
+                run.fail_device_segment(
+                    label,
+                    f"incomplete/unverified probe device files remain (done={done}; req={req_probe}; ls={allf[:12]})",
+                )
+        else:
+            if not done and not has_device_capture_files(allf):
+                run.defer_unwritten_device_segment(label, "single-frame empty; awaiting post-stop confirmation")
+            else:
+                run.fail_device_segment(label, f"incomplete device segment (done={done}; ls={allf[:12]})")
         # 从灰层 marker 读 replay 段 (recorded_cmds/done) —— 红魔 logcat 是空的, 不能靠它
         marker = ""
         for mf in sorted(__import__("glob").glob(os.path.join(sdir, "**", "output-*.raw"), recursive=True)):
@@ -2124,25 +3164,169 @@ def main():
         step(rec["error"])
         result = 1
     finally:
-        if proc and proc.poll() is None:
-            if a.human_play and cancelled.is_set():
-                # The gray session handles SIGINT by restoring its own device state.
-                proc.send_signal(signal.SIGINT)
-            else:
-                ab.session_action(PF, sdir, "stop")
+        cleanup_errors = []
+
+        def run_cleanup(name, fn, default=None):
+            try:
+                return fn()
+            except Exception as exc:
+                cleanup_errors.append(f"{name}: {type(exc).__name__}: {exc}")
+                return default
+
+        session_stopped = (proc is None)
         if proc:
             try:
-                proc.wait(timeout=300)
-            except subprocess.TimeoutExpired:
-                proc.terminate()
-                proc.wait(timeout=60)
-        finish_device(a, dev, out, base, rec, step, fan_path)
-    restore_check(a, dev, base, rec, fan_path, cancelled)
+                if proc.poll() is None:
+                    if a.human_play and cancelled.is_set():
+                        # The gray session handles SIGINT by restoring its own device state.
+                        proc.send_signal(signal.SIGINT)
+                    else:
+                        ab.session_action(PF, sdir, "stop")
+                try:
+                    wait_rc = proc.wait(timeout=300)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    wait_rc = proc.wait(timeout=60)
+                session_stopped = (wait_rc is not None)
+            except Exception as exc:
+                cleanup_errors.append(f"stop_session: {type(exc).__name__}: {exc}")
+                step(f"会话停止异常: {exc}")
+                session_stopped = False
+        if run.has_deferred_unwritten_segments:
+            writer_stopped = session_stopped and confirm_process_stopped(dev.shell, a.pkg, force_stop=True)
+            if not writer_stopped:
+                run_cleanup("force_stop_fallback", lambda: dev.shell(f"am force-stop {a.pkg}"))
+        else:
+            run_cleanup("force_stop", lambda: dev.shell(f"am force-stop {a.pkg}"))
+            writer_stopped = session_stopped and not cleanup_errors
+        run.reconcile_deferred_unwritten_segments(
+            lambda c: _dev_su(dev, c, timeout=60),
+            writer_stopped=writer_stopped,
+        )
+        burst_finished = None
+        burst_verified_clean = False
+        if rec.get("burst", {}).get("seg"):   # 连拍段在会话结束、游戏关掉之后才拉回并本地核验，核验通过才删设备原件
+            try:
+                burst_pull(a, dev, out, rec["burst"], step, run=run)
+            except Exception as e:
+                rec["burst"]["pull_error"] = f"{type(e).__name__}: {e}"
+                run.fail_device_segment("burst", rec["burst"]["pull_error"])
+                step(f"连拍拉回失败: {rec['burst']['pull_error']}")
+            else:
+                try:
+                    burst_finished = burst_finish(a, out, rec["burst"], step, run=run, dev=dev)
+                except Exception as e:
+                    burst_finished = 1
+                    rec["burst"]["verify_error"] = f"{type(e).__name__}: {e}"
+                    step(f"连拍本地校验异常: {rec['burst']['verify_error']}")
+                if (
+                    not rec["burst"].get("problems")
+                    and not rec["burst"].get("verify_error")
+                    and rec["burst"].get("captured", 0) > 0
+                    and rec["burst"].get("verified_device_files")
+                ):
+                    burst_verified_clean = True
+                    try:
+                        run.complete_device_segment(
+                            "burst",
+                            lambda: _remove_verified_device_dir(
+                                dev, rec["burst"]["seg"], rec["burst"]["verified_device_files"]
+                            ),
+                        )
+                    except Exception as exc:
+                        burst_verified_clean = False
+                        err_msg = f"remove_burst_seg: {exc}"
+                        cleanup_errors.append(err_msg)
+                        rec["burst"]["verify_error"] = err_msg
+                        run.fail_device_segment("burst", err_msg)
+                        step(f"连拍删段失败，已保留设备原件: {err_msg}")
+                    else:
+                        if not run.should_preserve_device_base:
+                            rec["_preserve_device_files"] = False
+                elif "verify_error" not in rec["burst"]:
+                    rec["burst"]["verify_error"] = "burst validation failed; device originals preserved"
+                    run.fail_device_segment("burst", rec["burst"]["verify_error"])
+                    step(rec["burst"]["verify_error"])
+                else:
+                    run.fail_device_segment("burst", rec["burst"]["verify_error"])
+        preserve_device = bool(rec.pop("_preserve_device_files", False)) or run.should_preserve_device_base
+        chk_cleanup = Answered(dev)
+        props_out = run_cleanup("getprop_cleanup", lambda: chk_cleanup.shell("getprop"), default="") or ""
+        active_knobs = re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", props_out, re.M)
+        if active_knobs:
+            run_cleanup("clear_knobs", lambda: dev.shell("; ".join(f"setprop {shlex.quote(k)} ''" for k in active_knobs)))
+        if a.fan and rec["before"].get("fan") in ("0", "1"):
+            run_cleanup("restore_fan", lambda: dev.su(f"echo {rec['before']['fan']} > {fan_path}"))
+    if not a.human_play:
+        run_cleanup("keyevent_home", lambda: dev.shell("input keyevent KEYCODE_HOME"))
+    if rec["before"]["wakefulness"] != "Awake":
+        run_cleanup("restore_sleep", lambda: dev.shell("cmd power sleep" if a.human_play else "input keyevent KEYCODE_SLEEP"))
+    if not a.human_play or rec["before"]["wakefulness"] != "Awake":
+        time.sleep(2)
+    chk = Answered(dev)
+
+    def _check_layer_absent():
+        libs = chk.su(f"ls -d /data/app/*/{a.pkg}-*/lib/arm64").split()
+        if not libs:
+            raise RuntimeError(f"未找到应用库目录: {a.pkg}")
+        has_so = any("libVkLayer_refknobs" in n for d in libs for n in chk.su(f"ls {shlex.quote(d)}").split())
+        dv = chk.prop("debug.vulkan.layers")
+        return (not has_so and dv == ""), {"so_present": has_so, "debug.vulkan.layers": dv}
+
+    layer_res = run_cleanup("layer_absent", _check_layer_absent, default=(False, {}))
+    layer_ok, info = layer_res if isinstance(layer_res, tuple) and len(layer_res) == 2 else (False, {})
+    focus_out = run_cleanup("focus", lambda: gi_enter.focus(a.serial), default="") or ""
+    wm_out = (run_cleanup("wm_size", lambda: chk.shell("wm size"), default="") or "").strip()
+    gp_after = run_cleanup("getprop_after", lambda: chk.shell("getprop"), default="") or ""
+    pid_after = (run_cleanup("pidof_after", lambda: chk.shell(f"pidof {a.pkg}", ok=(0, 1)), default="") or "").strip()
+    rec["restore"] = {"focus": focus_out[-160:], "wm_size": wm_out,
+                      "layer_removed": layer_ok, "layer_info": info,
+                      "knobs_left": re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", gp_after, re.M),
+                      "output_dir_left": "",
+                      "game_running": bool(pid_after)}
+    if a.fan:
+        rec["restore"]["fan"] = (run_cleanup("fan_after", lambda: chk.su(f"cat {fan_path} 2>/dev/null"), default="") or "").strip()
+    pre_base_ok = bool(not cleanup_errors and layer_ok and not rec["restore"]["knobs_left"]
+                       and "Override" not in rec["restore"]["wm_size"] and not rec["restore"]["game_running"])
+    if a.human_play:
+        play = rec["human_play"]
+        play.setdefault("end_reason", "cancelled" if cancelled.is_set() else "error")
+        power_after = run_cleanup("dumpsys_power_after", lambda: chk.shell("dumpsys power"), default="") or ""
+        after = re.search(r"mWakefulness=(\w+)", power_after)
+        rec["restore"]["wakefulness"] = after.group(1) if after else None
+        pre_base_ok &= (bool(after) and (after.group(1) == "Awake") == (rec["before"]["wakefulness"] == "Awake")
+                        and (not a.fan or rec["restore"]["fan"] == rec["before"]["fan"]))
+    if created_base:
+        if not preserve_device and (not pre_base_ok or result != 0) and run.has_new_attempt_frames:
+            preserve_device = True
+            run.preserve_device_base_fallback("device restore verification failed; preserving device base")
+        if preserve_device:
+            rec["preserved_device_dir"] = base
+            if isinstance(rec.get("burst"), dict) and rec["burst"].get("seg"):
+                rec["burst"]["preserved_device_dir"] = rec["burst"]["seg"]
+        else:
+            if a.burst:
+                def _remove_burst_base():
+                    qbase = shlex.quote(base)
+                    out_rm = _dev_su(dev, f"( [ ! -e {qbase} ] || rmdir {qbase} ) && echo {_RM_OK_TOKEN}", timeout=60) or ""
+                    if _RM_OK_TOKEN not in out_rm.splitlines():
+                        raise RuntimeError(f"rmdir {base} failed: {out_rm[-200:]!r}")
+
+                run_cleanup("remove_base", _remove_burst_base)
+            else:
+                run_cleanup("remove_base", lambda: dev.su(f"rm -rf {shlex.quote(base)}"))
+    dir_left = (run_cleanup("ls_base_after", lambda: chk.su(f"if [ -e {shlex.quote(base)} ]; then echo {shlex.quote(base)}; fi"), default="") or "").strip()
+    rec["restore"]["output_dir_left"] = dir_left
+    base_ok = preserve_device or (not dir_left)
+    rec["restore"]["ok"] = bool(pre_base_ok and not cleanup_errors and base_ok)
+    if cleanup_errors:
+        rec["cleanup_errors"] = cleanup_errors
+        rec["restore"]["error"] = "; ".join(cleanup_errors)
     step("收尾完成")
     print(json.dumps(rec["restore"], ensure_ascii=False))
     burst_dir = os.path.join(out, "burst")
     if a.burst and rec.get("burst", {}).get("seg"):   # 设备已还原, 只读本地文件
-        finished = 1 if rec["burst"].get("pull_error") else rec["burst"].get("finish_rc", 1)   # 拉回时 (删手机上的之前) 已经验收过
+        finished = 1 if rec["burst"].get("pull_error") else (burst_finished if burst_finished is not None else rec["burst"].get("finish_rc", 1))
         result = result or finished
     if a.burst and a.burst_check and os.path.isfile(os.path.join(burst_dir, "burst_manifest.json")):
         started = time.monotonic()
@@ -2153,38 +3337,73 @@ def main():
         rec["burst_check"] = {"stride": a.burst_check, "seconds": round(time.monotonic() - started, 1), "exit": done.returncode,
                               "summary": done.stdout.splitlines()[0] if done.stdout else done.stderr[-400:]}
         step(f"连拍检验 (每 {a.burst_check} 对查一对, {rec['burst_check']['seconds']} 秒): {rec['burst_check']['summary']}")
-    # 批量/多会话/单帧: 设备已还原后, 在节点上逐帧 QC + 生成登记清单 (仅本地文件, 不碰设备)
-    _rdir = rec.get("sessions", {}).get("replay_dir") or rec.get("batch", {}).get("replay_dir")
-    if not _rdir:
-        _single = os.path.join(out, "replay")   # 单帧路径 label="replay"
-        if os.path.isdir(_single):
-            _rdir = _single
-    if a.qc and _rdir and glob.glob(os.path.join(_rdir, "**", "*_replay_*"), recursive=True):   # 批量每段在 replay/<段>/ 里
+    if run.should_preserve_device_base and result == 0:
+        result = 1
+    burst_early_verified = bool(
+        burst_verified_clean
+        and not rec.get("burst", {}).get("pid_changed")
+        and not rec.get("burst", {}).get("input_error")
+        and rec.get("burst", {}).get("summary", {}).get("err") in (None, "", "stopped_by_request")
+    )
+    run_ok = bool((result == 0 or burst_early_verified) and bool(rec["restore"]["ok"]) and not run.should_preserve_device_base)
+
+    def _post_commit_qc():
+        # 批量/多会话/单帧: 仅在本次采集/续采已最终提交后, 按 capture_manifest.json 逐帧 QC 并原子替换 batch_qc
+        if not a.qc or not run.frames:
+            return
+        if not any(info.get("kind") == "raw" for info in run.files.values()):
+            return
+        _rdir = rec.get("sessions", {}).get("replay_dir") or rec.get("batch", {}).get("replay_dir") or os.path.join(out, "replay")
+        qc_stage = None
         try:
-            import beauty_batch, glob as _glob, shutil as _shutil
+            import beauty_batch, shutil as _shutil
             rdir = _rdir
             jobid = os.environ.get("PF_JOB_ID") or "SELF"
-            jobsub = "/".join(rdir.rstrip("/").split("/")[-2:])
+            real_out = os.path.realpath(out)
+            run_rel = None
+            for cand_root in (os.environ.get("PF_JOB_OUT"), a.out):
+                if not cand_root:
+                    continue
+                real_root = os.path.realpath(cand_root)
+                try:
+                    rel = os.path.relpath(real_out, real_root).replace(os.sep, "/")
+                except ValueError:
+                    rel = None
+                if rel and rel != "." and rel != ".." and not rel.startswith("../"):
+                    run_rel = rel
+                    break
+            if run_rel is None:
+                run_rel = beauty_batch._infer_run_job_prefix(real_out, rdir, None, job=jobid)
+            jobsub = f"{run_rel}/replay"
             # 写到 $PF_JOB_OUT/batch_qc (已知顶层路径, 便于 `pf-node out <job> batch_qc` 只下这一小块)
-            qc_out = os.path.join(os.environ.get("PF_JOB_OUT") or out, "batch_qc")
+            qc_out = os.path.join(out, "batch_qc")
+            qc_stage = tempfile.mkdtemp(prefix=".batch_qc_stage_", dir=out)
             summary, _res_m, _ds_m = beauty_batch.qc_and_manifest(
-                rdir, qc_out, jobid, a.scene, a.result_id, a.dataset_name, a.version,
-                supersedes=(a.supersedes or None), expect_tiers=a.expect_tiers, mindiff=a.mindiff, jobsub=jobsub)
-            # 把最小档 tonemapped 拷进 batch_qc (跨帧覆盖去重用, 聚合时只下 batch_qc)
-            if rec.get("batch", {}).get("staged"):   # 分段批量只拿已提交段报告里记的读回 (上面的 QC 已按报告核过)
-                smallest = sorted(os.path.join(rdir, r["label"], n) for r in rec["batch"]["frames"] if r.get("committed")
-                                  for n in r["files"] if re.fullmatch(r"f\d+_replay_t_a0_\d+x540\.raw", n))
-            else:
-                smallest = sorted(_glob.glob(os.path.join(rdir, "f*_replay_t_a0_*x540.raw")))
-            for sm in smallest[:1]:
-                _shutil.copy(sm, qc_out)
+                rdir, qc_stage, jobid, a.scene, a.result_id, a.dataset_name, a.version,
+                supersedes=(a.supersedes or None), expect_tiers=a.expect_tiers, mindiff=a.mindiff,
+                jobsub=jobsub, run_dir=out,
+            )
+            # 把最小档 tonemapped 拷进 batch_qc (仅从本轮已核验清单取文件, 跨帧覆盖去重用)
+            for rel in sorted(run.files):
+                if run.files[rel].get("kind") == "raw" and re.fullmatch(r"f\d+_replay_t_a0_\d+x540\.raw", os.path.basename(rel)):
+                    _shutil.copy(os.path.join(out, rel), qc_stage)
+                    break
+            qc_stage = _atomic_publish_dir(qc_stage, qc_out)
+            if qc_stage and os.path.exists(qc_stage):
+                _shutil.rmtree(qc_stage, ignore_errors=True)
+                qc_stage = None
             rec["batch_qc"] = summary["aggregate"]
             step(f"批量 QC: 保留 {summary['aggregate']['frames_kept']}/{summary['aggregate']['frames_total']} 帧, "
                  f"档 {summary['aggregate']['tiers']}, 通道 {summary['aggregate']['channels']}")
         except Exception as e:
             rec["batch_qc_error"] = f"{type(e).__name__}: {e}"
             step(rec["batch_qc_error"])
-    save_report(out, rec)
+        finally:
+            if qc_stage and os.path.exists(qc_stage):
+                import shutil as _shutil_cleanup
+                _shutil_cleanup.rmtree(qc_stage, ignore_errors=True)
+
+    _finish_run(ok=run_ok, post_commit=_post_commit_qc if (run_ok and a.qc) else None)
     if not rec["restore"]["ok"]:
         return 2
     return result

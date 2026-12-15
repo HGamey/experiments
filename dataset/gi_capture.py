@@ -53,28 +53,61 @@ import fd_convert  # noqa: E402
 from cruise import lock_fds  # noqa: E402
 from fd_att_probe import Mover  # noqa: E402
 import gi_nav  # noqa: E402
+from capture_run import (  # noqa: E402
+    device_sha256_files,
+    format_repull_command,
+    list_device_dir,
+    verify_pulled_files,
+)
 from framedump_probe import temps  # noqa: E402
 
 
 def pull_tar(serial, remote_dir, local_dir):
     os.makedirs(local_dir, exist_ok=True)
-    p = subprocess.Popen(["adb", "-s", serial, "exec-out", f"su -c {shlex.quote(f'tar -C {remote_dir} -cf - .')}"],
-                         stdout=subprocess.PIPE, pass_fds=lock_fds())
-    t = subprocess.run(["tar", "-C", local_dir, "-xf", "-"], stdin=p.stdout, timeout=7200)
-    p.wait(timeout=120)
-    return t.returncode == 0 and p.returncode == 0
+    p = subprocess.Popen(
+        ["adb", "-s", serial, "exec-out", f"su -c {shlex.quote(f'tar -C {shlex.quote(remote_dir)} -cf - .')}"],
+        stdout=subprocess.PIPE, pass_fds=lock_fds(),
+    )
+    try:
+        t = subprocess.run(["tar", "-C", local_dir, "-xf", "-"], stdin=p.stdout, timeout=7200)
+        p_rc = p.wait(timeout=120)
+    finally:
+        if p.stdout is not None:
+            p.stdout.close()
+        if p.poll() is None:
+            p.kill()
+            p.wait(timeout=10)
+    return t.returncode == 0 and p_rc == 0
 
 
-def pull_some(serial, remote_dir, local_dir, names):
-    """只拉列出的文件 (相对段目录)。"""
+def pull_some(serial, remote_dir, local_dir, names, *, required=None):
+    """只拉列出的文件 (相对段目录)；发送端与接收端均须退出 0，且所需文件完整落盘。"""
     os.makedirs(local_dir, exist_ok=True)
-    lst = " ".join(shlex.quote(n) for n in names)   # 不存在的 (如没有 refused.json) 先滤掉, 否则 tar 返回非零
-    p = subprocess.Popen(["adb", "-s", serial, "exec-out",
-                          f"su -c {shlex.quote(f'cd {remote_dir} && tar -cf - $(ls -d {lst} 2>/dev/null)')}"],
-                         stdout=subprocess.PIPE, pass_fds=lock_fds())
-    t = subprocess.run(["tar", "-C", local_dir, "-xf", "-"], stdin=p.stdout, timeout=1800)
-    p.wait(timeout=120)
-    return t.returncode == 0
+    clean = [n for n in names if n and n not in (".", "..") and "/" not in n and "\\" not in n]
+    if not clean:
+        return not required
+    lst = " ".join(shlex.quote(n) for n in clean)
+    p = subprocess.Popen(
+        ["adb", "-s", serial, "exec-out",
+         f"su -c {shlex.quote(f'cd {shlex.quote(remote_dir)} && tar -cf - {lst}')}"],
+        stdout=subprocess.PIPE, pass_fds=lock_fds(),
+    )
+    try:
+        t = subprocess.run(["tar", "-C", local_dir, "-xf", "-"], stdin=p.stdout, timeout=1800)
+        p_rc = p.wait(timeout=120)
+    finally:
+        if p.stdout is not None:
+            p.stdout.close()
+        if p.poll() is None:
+            p.kill()
+            p.wait(timeout=10)
+    if t.returncode != 0 or p_rc != 0:
+        return False
+    check_names = clean if required is None else list(required)
+    return all(
+        os.path.isfile(os.path.join(local_dir, n)) and not os.path.islink(os.path.join(local_dir, n))
+        for n in check_names
+    )
 
 
 def seq_stats(index_csv):
@@ -122,7 +155,7 @@ def trigger(dev, base, lab, frames):
     dev.shell(f"setprop debug.knobs.framedump_go {lab}")
     done = False
     for _ in range(frames // 20 + 180):
-        names = dev.su(f"ls {seg}/summary.json {seg}/refused.json 2>/dev/null")
+        names = dev.su(f"ls {seg}/summary.json {seg}/refused.json 2>/dev/null", check=False)
         if "summary.json" in names or "refused.json" in names:
             done = "summary.json" in names
             break
@@ -130,22 +163,131 @@ def trigger(dev, base, lab, frames):
     return {"finished": done, "capture_wall_s": round(time.time() - t0, 2)}
 
 
+def _parse_capture_index(index_csv_path):
+    """Parse verified index.csv -> (all_raw_names, raw_frame_keys, raws_by_frame_key, frame_nums)."""
+    import csv
+
+    meta_cols = {"seq", "frame", "t_ns", "dt_ns", "gap_before", "file", "write_us"}
+    all_raws = []
+    seen_raws = set()
+    raw_frame_keys = []
+    raws_by_frame = {}
+    frame_nums = []
+    with open(index_csv_path, encoding="utf-8", newline="") as cf:
+        reader = csv.DictReader(cf)
+        if not reader.fieldnames or "frame" not in reader.fieldnames or "file" not in reader.fieldnames:
+            raise RuntimeError("index.csv missing required 'frame' or 'file' column")
+        att_cols = [c for c in reader.fieldnames if c not in meta_cols]
+        for row in reader:
+            raw_f = (row.get("frame") or "").strip()
+            if not raw_f:
+                continue
+            fnum = int(raw_f)
+            fkey = str(fnum).zfill(10)
+            frame_nums.append(fnum)
+            row_files = []
+            main_file = (row.get("file") or "").strip()
+            if main_file.endswith(".raw"):
+                row_files.append(main_file)
+                raw_frame_keys.append(fkey)
+            for col in att_cols:
+                val = (row.get(col) or "").strip()
+                if val.endswith(".raw"):
+                    row_files.append(val)
+            for name in row_files:
+                if os.path.basename(name) != name or name in (".", ".."):
+                    raise RuntimeError(f"index.csv contains unsafe raw filename: {name!r}")
+                if name not in seen_raws:
+                    seen_raws.add(name)
+                    all_raws.append(name)
+                raws_by_frame.setdefault(fkey, []).append(name)
+    return all_raws, raw_frame_keys, raws_by_frame, frame_nums
+
+
 def finish(a, dev, seg, sdir, sg, step, tag):
-    """一段: 读回 (all: 整段 tar; meta: 只要元数据和首中尾三帧) → 转换 + 逐帧检查 + 运动量 → 删手机上的段。结果写进 sg。"""
+    """一段: 读回 (all: 整段 tar; meta: 只要元数据和首中尾三帧) → 核对索引与逐文件 sha256 → 删手机上的段 → 转换与检查。
+    传输失败或核验不通过时不删设备原件，记录 preserved_device_dir 与 repull_command 并抛异常。"""
     t0 = time.time()
-    if a.pull == "all":
-        ok = pull_tar(a.serial, seg, sdir)
-    else:
-        ok = pull_some(a.serial, seg, sdir, ["session.json", "summary.json", "index.csv", "refused.json"])
-        import csv
-        got = [r["frame"].zfill(10) for r in csv.DictReader(open(os.path.join(sdir, "index.csv"))) if r["file"].endswith(".raw")]
-        pick = sorted({got[0], got[len(got) // 2], got[-1]}) if got else []
-        names = dev.su(f"ls {seg}").split()
-        ok = pull_some(a.serial, seg, sdir, [n for n in names if any(n.startswith(f"f{fr}") for fr in pick)]) and ok
-    sg["pull_s"] = round(time.time() - t0, 1)
-    sg["pull_bytes"] = sum(os.path.getsize(os.path.join(sdir, f)) for f in os.listdir(sdir) if f.endswith(".raw"))
-    sg["pull_ok"] = ok
-    dev.su(f"rm -rf {seg}")
+    repull_dir = f"{sdir}_repull"
+    required_meta = ("session.json", "summary.json", "index.csv")
+    try:
+        dev_files = list_device_dir(lambda c: dev.su(c, timeout=120), seg)
+        dev_set = set(dev_files)
+        missing_meta_dir = [m for m in required_meta if m not in dev_set]
+        if missing_meta_dir:
+            raise RuntimeError(f"{tag}: device listing missing required metadata {missing_meta_dir}")
+        if a.pull == "all":
+            ok = pull_tar(a.serial, seg, sdir)
+            if not ok:
+                raise RuntimeError(f"{tag}: device archive transfer failed; device segment preserved")
+            meta_sha = device_sha256_files(lambda c: dev.su(c, timeout=600), seg, list(required_meta))
+            verify_pulled_files(sdir, list(required_meta), expected_sha256=meta_sha)
+            indexed_raws, raw_frame_keys, _raws_by_frame, frame_nums = _parse_capture_index(
+                os.path.join(sdir, "index.csv")
+            )
+            with open(os.path.join(sdir, "summary.json"), encoding="utf-8") as sf:
+                summ_chk = json.load(sf)
+            if not isinstance(summ_chk, dict):
+                raise RuntimeError(f"{tag}: summary.json must be a JSON object")
+            if summ_chk.get("err"):
+                raise RuntimeError(f"{tag}: summary.json reports error {summ_chk['err']!r}")
+            cap_n = summ_chk.get("captured")
+            if isinstance(cap_n, int) and not isinstance(cap_n, bool) and cap_n > 0 and len(raw_frame_keys) != cap_n:
+                raise RuntimeError(
+                    f"{tag}: summary.json captured={cap_n} != index.csv raw frames={len(raw_frame_keys)}"
+                )
+            if summ_chk.get("first_frame") is not None and frame_nums and frame_nums[0] != summ_chk["first_frame"]:
+                raise RuntimeError(
+                    f"{tag}: summary.json first_frame={summ_chk['first_frame']} != index.csv first={frame_nums[0]}"
+                )
+            if summ_chk.get("last_frame") is not None and frame_nums and frame_nums[-1] != summ_chk["last_frame"]:
+                raise RuntimeError(
+                    f"{tag}: summary.json last_frame={summ_chk['last_frame']} != index.csv last={frame_nums[-1]}"
+                )
+            missing_in_dir = [n for n in indexed_raws if n not in dev_set]
+            if missing_in_dir:
+                raise RuntimeError(
+                    f"{tag}: index.csv references files missing from device directory listing: {missing_in_dir[:8]}"
+                )
+            expected_files = list(dict.fromkeys([*dev_files, *indexed_raws]))
+        else:
+            meta_pull = [n for n in (*required_meta, "refused.json") if n in dev_set]
+            ok = pull_some(a.serial, seg, sdir, meta_pull)
+            if not ok:
+                raise RuntimeError(f"{tag}: metadata transfer failed; device segment preserved")
+            meta_sha = device_sha256_files(lambda c: dev.su(c, timeout=600), seg, meta_pull)
+            verify_pulled_files(sdir, meta_pull, expected_sha256=meta_sha)
+            _all_raws, raw_frame_keys, raws_by_frame, _frame_nums = _parse_capture_index(
+                os.path.join(sdir, "index.csv")
+            )
+            pick = sorted({raw_frame_keys[0], raw_frame_keys[len(raw_frame_keys) // 2], raw_frame_keys[-1]}) if raw_frame_keys else []
+            required_pick = list(dict.fromkeys(n for fr in pick for n in raws_by_frame.get(fr, [])))
+            missing_pick = [n for n in required_pick if n not in dev_set]
+            if missing_pick:
+                raise RuntimeError(
+                    f"{tag}: picked index.csv files missing from device directory listing: {missing_pick[:8]}"
+                )
+            pick_files = list(dict.fromkeys(
+                required_pick + [n for n in dev_files if any(n.startswith(f"f{fr}") for fr in pick)]
+            ))
+            if pick_files:
+                ok = pull_some(a.serial, seg, sdir, pick_files) and ok
+            if not ok:
+                raise RuntimeError(f"{tag}: sample frame transfer failed; device segment preserved")
+            expected_files = list(dict.fromkeys(meta_pull + pick_files))
+        sg["pull_s"] = round(time.time() - t0, 1)
+        sg["pull_bytes"] = sum(
+            os.path.getsize(os.path.join(sdir, f)) for f in os.listdir(sdir) if f.endswith(".raw")
+        ) if os.path.isdir(sdir) else 0
+        dev_sha = device_sha256_files(lambda c: dev.su(c, timeout=600), seg, expected_files)
+        verify_pulled_files(sdir, expected_files, expected_sha256=dev_sha)
+    except Exception:
+        sg["pull_ok"] = False
+        sg["preserved_device_dir"] = seg
+        sg["repull_command"] = format_repull_command(seg, local_dir=repull_dir)
+        raise
+    sg["pull_ok"] = True
+    dev.su(f"rm -rf {shlex.quote(seg)}")
     summ = json.load(open(os.path.join(sdir, "summary.json")))
     sess = json.load(open(os.path.join(sdir, "session.json")))
     sg["present"] = {"w": sess["w"], "h": sess["h"], "vk_format": sess["vk_format"]}
@@ -203,7 +345,8 @@ def main():
     ap.add_argument("--keep-raw", action="store_true")
     ap.add_argument("--pull", default="all", choices=("all", "meta"))
     a = ap.parse_args()
-    out = os.path.join(os.environ.get("PF_JOB_OUT") or os.path.join(ROOT, "_runs"), f"gi_{a.scene}_{time.strftime('%Y%m%d-%H%M%S')}")
+    run_tag = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.urandom(4).hex()}"
+    out = os.path.join(os.environ.get("PF_JOB_OUT") or os.path.join(ROOT, "_runs"), f"gi_{a.scene}_{run_tag}")
     os.makedirs(out)
     dev = ab.Dev(a.serial)
     rec = {"scene": a.scene, "pkg": a.pkg, "att": a.att, "frames": a.frames, "motion": a.motion, "tiers": [], "steps": [],
@@ -214,21 +357,39 @@ def main():
         print(msg, flush=True)
         json.dump(rec, open(os.path.join(out, "report.json"), "w"), ensure_ascii=False, indent=1)
 
-    m = re.search(r"versionName=(\S+)", dev.shell(f"dumpsys package {a.pkg} | grep versionName"))
+    m = re.search(r"versionName=(\S+)", dev.shell(f"dumpsys package {a.pkg} | grep versionName", ok=(0, 1)))
     rec["game_version"] = m.group(1) if m else None
     rec["device"] = {"model": dev.prop("ro.product.model"), "brand": dev.prop("ro.product.brand"), "android": dev.prop("ro.build.version.release")}
     rec["before"] = {"wm_size": dev.shell("wm size").strip(), "debug.vulkan.layers": dev.prop("debug.vulkan.layers"),
-                     "knobs": dev.shell("getprop | grep '^\\[debug.knobs' | grep -v ': \\[\\]'").strip(),
+                     "knobs": dev.shell("getprop | grep '^\\[debug.knobs' | grep -v ': \\[\\]'", ok=(0, 1)).strip(),
                      "wakefulness": (re.search(r"mWakefulness=(\w+)", dev.shell("dumpsys power")) or [None, None])[1]}
     if rec["before"]["debug.vulkan.layers"] or rec["before"]["knobs"] or "Override" in rec["before"]["wm_size"]:
         step(f"手机上已有层/knobs/wm size 覆盖, 不动: {rec['before']}")
         return 1
-    base = f"/data/data/{a.pkg}/files/i3dump"
+    base = f"/data/data/{a.pkg}/files/i3dump_{run_tag}"
+    if dev.su(f"test ! -e {shlex.quote(base)} && echo absent").strip() != "absent":
+        step(f"设备端采集目录已存在，拒绝复用: {base}")
+        return 1
+    rec["device_base"] = base
     FAN = "/sys/kernel/fan/fan_enable"
     if a.fan:   # 红魔散热风扇: 采集期间打开, 收尾恢复原值 (降温, 减少 1080p 后几段的写盘丢帧)
-        rec["before"]["fan"] = dev.su(f"cat {FAN} 2>/dev/null").strip()
+        rec["before"]["fan"] = dev.su(f"cat {FAN} 2>/dev/null", check=False).strip()
         dev.su(f"echo 1 > {FAN}")
-        step(f"风扇: {rec['before']['fan']} -> {dev.su(f'cat {FAN} 2>/dev/null').strip()}")
+        step(f"风扇: {rec['before']['fan']} -> {dev.su(f'cat {FAN} 2>/dev/null', check=False).strip()}")
+    any_preserved = False
+    cleanup_errors = []
+
+    def _write_report():
+        with open(os.path.join(out, "report.json"), "w", encoding="utf-8") as _rf:
+            json.dump(rec, _rf, ensure_ascii=False, indent=1)
+
+    def run_cleanup(name, fn, default=None):
+        try:
+            return fn()
+        except Exception as exc:
+            cleanup_errors.append(f"{name}: {type(exc).__name__}: {exc}")
+            return default
+
     try:
         seen = {}
         for n, tier in enumerate(a.tiers.split(",")):
@@ -241,6 +402,7 @@ def main():
             proc, sdir = None, os.path.join(tdir, "session")
             label = f"{a.scene}_{tier}_{int(time.time())}"
             seg = f"{base}/{label}"
+            tier_preserved = False
             try:
                 dev.shell("input keyevent KEYCODE_WAKEUP; am kill-all")
                 dev.shell(f"am force-stop {a.pkg}")
@@ -253,7 +415,8 @@ def main():
                 t["wm_size"] = dev.shell("wm size").strip()
                 size = logical_landscape(dev)
                 t["input_size"] = list(size)
-                props = {"debug.knobs.framedump": "1", "debug.knobs.framedump_n": str(a.frames), "debug.knobs.framedump_att": a.att,
+                props = {"debug.knobs.framedump": "1", "debug.knobs.framedump_dir": base,
+                         "debug.knobs.framedump_n": str(a.frames), "debug.knobs.framedump_att": a.att,
                          "debug.knobs.framedump_slots": str(a.slots)}
                 dev.shell("; ".join(f"setprop {k} {shlex.quote(v)}" for k, v in props.items()))
                 proc = subprocess.Popen([PF, "gray-layer", "session", "--mode", "probe", "--package", a.pkg, "--serial", a.serial,
@@ -292,12 +455,20 @@ def main():
                     try:
                         with nav:
                             for lab in labels:
-                                sg = {"label": lab, "gap": nav.gap(a.gap_s)}
+                                sg = {"label": lab, "gap": nav.gap(a.gap_s), "finished": False}
                                 nav.segment_start(a.frames / 60 + 0.5 if a.circle else None, a.seg_watch)   # 段内冲刺; --circle 绕大圈跑
-                                sg.update(trigger(dev, base, lab, a.frames))
-                                nav.segment_end()
-                                sg["seg_watch"] = getattr(nav, "seg_log", [])
                                 t["segments"].append(sg)
+                                try:
+                                    sg.update(trigger(dev, base, lab, a.frames))
+                                except BaseException as exc:
+                                    sg["error"] = f"{type(exc).__name__}: {exc}"
+                                    seg_path = f"{base}/{lab}"
+                                    sg.setdefault("preserved_device_dir", seg_path)
+                                    sg.setdefault("repull_command", format_repull_command(seg_path, local_dir=os.path.join(tdir, f"repull_{lab}")))
+                                    raise
+                                finally:
+                                    nav.segment_end()
+                                    sg["seg_watch"] = getattr(nav, "seg_log", [])
                                 step(f"{tier} {lab}: 采完={sg['finished']}, 目标方向 {nav.target:.0f}")
                         a.heading = nav.pref            # 下一档接着这个方向跑
                     finally:
@@ -307,7 +478,16 @@ def main():
                     with Mover(a.serial, a.motion, size, a.angle):
                         time.sleep(2.0)
                         for lab in labels:
-                            t["segments"].append({"label": lab, **trigger(dev, base, lab, a.frames)})
+                            sg = {"label": lab, "finished": False}
+                            t["segments"].append(sg)
+                            try:
+                                sg.update(trigger(dev, base, lab, a.frames))
+                            except BaseException as exc:
+                                sg["error"] = f"{type(exc).__name__}: {exc}"
+                                seg_path = f"{base}/{lab}"
+                                sg.setdefault("preserved_device_dir", seg_path)
+                                sg.setdefault("repull_command", format_repull_command(seg_path, local_dir=os.path.join(tdir, f"repull_{lab}")))
+                                raise
                 t["temps_after"] = temps(dev, "after")
                 t["data_free_after"] = data_free(dev)
                 gi_enter.save_png(a.serial, os.path.join(tdir, "shot_after.png"))
@@ -317,51 +497,99 @@ def main():
                 dev.shell(f"am force-stop {a.pkg}")
                 for k, sg in enumerate(t["segments"]):
                     sd = tdir if len(labels) == 1 else os.path.join(tdir, f"s{k + 1}")
+                    seg_path = f"{base}/{sg['label']}"
                     try:
-                        finish(a, dev, f"{base}/{sg['label']}", sd, sg, step, tier if len(labels) == 1 else f"{tier}/s{k + 1}")
+                        finish(a, dev, seg_path, sd, sg, step, tier if len(labels) == 1 else f"{tier}/s{k + 1}")
                     except Exception as e:
                         sg["error"] = f"{type(e).__name__}: {e}"
+                        sg.setdefault("preserved_device_dir", seg_path)
+                        sg.setdefault("repull_command", format_repull_command(seg_path, local_dir=f"{sd}_repull"))
+                        tier_preserved = True
                         step(f"{tier}/s{k + 1}: {sg['error']}")
                 if len(labels) == 1:   # 单段: 和以前一样把段的结果放在档这一层
                     t.update({k2: v for k2, v in t["segments"][0].items() if k2 not in ("label", "finished")})
             except Exception as e:
                 t["error"] = f"{type(e).__name__}: {e}"
+                if t.get("segments"):
+                    tier_preserved = True
                 step(f"{tier}: {t['error']}")
             finally:
+                # 先汇总并落盘所有未核验/可能已写出的设备段及重拉命令，再碰设备收尾，避免后续断线/超时导致报告缺重拉位置
+                unpulled = [sg for sg in t.get("segments", []) if not sg.get("pull_ok")]
+                if tier_preserved or unpulled:
+                    any_preserved = True
+                    preserved_list = []
+                    for sg in unpulled:
+                        seg_path = sg.get("preserved_device_dir") or f"{base}/{sg['label']}"
+                        repull_cmd = sg.get("repull_command") or format_repull_command(seg_path, local_dir=os.path.join(tdir, f"repull_{sg['label']}"))
+                        preserved_list.append({"segment": sg["label"], "device_dir": seg_path, "repull_command": repull_cmd, "error": sg.get("error")})
+                    t["preserved_device_dir"] = base
+                    t["preserved_device_segments"] = preserved_list
+                    if preserved_list:
+                        t["repull_command"] = preserved_list[0]["repull_command"]
+                    rec["preserved_device_dir"] = base
+                    rec.setdefault("preserved_device_segments", []).extend(preserved_list)
+                    if preserved_list and "repull_command" not in rec:
+                        rec["repull_command"] = preserved_list[0]["repull_command"]
+                    _write_report()
                 if proc and proc.poll() is None:
-                    ab.session_action(PF, sdir, "stop")
+                    run_cleanup("stop_session", lambda: ab.session_action(PF, sdir, "stop"))
                 if proc:
-                    try:
-                        proc.wait(timeout=300)
-                    except subprocess.TimeoutExpired:
-                        proc.terminate()
-                        proc.wait(timeout=60)
-                dev.shell(f"am force-stop {a.pkg}")
-                dev.su(f"rm -rf {base}")
-                for k2 in re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M):
-                    dev.shell(f"setprop {k2} ''")
+                    def _wait_proc():
+                        try:
+                            proc.wait(timeout=300)
+                        except subprocess.TimeoutExpired:
+                            proc.terminate()
+                            proc.wait(timeout=60)
+                    run_cleanup("wait_session", _wait_proc)
+                run_cleanup("force_stop", lambda: dev.shell(f"am force-stop {a.pkg}"))
+                if not (tier_preserved or unpulled) and not any_preserved:
+                    run_cleanup("remove_base", lambda: dev.su(f"rm -rf {shlex.quote(base)}"))
+                props_cleanup = run_cleanup("getprop_cleanup", lambda: dev.shell("getprop"), default="") or ""
+                for k2 in re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", props_cleanup, re.M):
+                    run_cleanup(f"clear_knob:{k2}", lambda k=k2: dev.shell(f"setprop {k} ''"))
     finally:
-        dev.shell("wm size reset")
-        dev.shell("input keyevent KEYCODE_HOME")
+        run_cleanup("wm_size_reset", lambda: dev.shell("wm size reset"))
+        run_cleanup("keyevent_home", lambda: dev.shell("input keyevent KEYCODE_HOME"))
         if a.fan and rec["before"].get("fan") in ("0", "1"):
-            dev.su(f"echo {rec['before']['fan']} > {FAN}")
+            run_cleanup("restore_fan", lambda: dev.su(f"echo {rec['before']['fan']} > {FAN}"))
         if rec["before"]["wakefulness"] != "Awake":
-            dev.shell("input keyevent KEYCODE_SLEEP")
+            run_cleanup("restore_sleep", lambda: dev.shell("input keyevent KEYCODE_SLEEP"))
     time.sleep(2)
-    layer_ok, info = ab.layer_absent(dev, a.pkg)
-    rec["restore"] = {"focus": gi_enter.focus(a.serial)[-160:], "wm_size": dev.shell("wm size").strip(), "layer_removed": layer_ok,
-                      "layer_info": info, "knobs_left": re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M),
-                      "output_dir_left": dev.su(f"ls {base} 2>/dev/null").strip(), "game_running": bool(dev.shell(f"pidof {a.pkg}").strip())}
+    layer_res = run_cleanup("layer_absent", lambda: ab.layer_absent(dev, a.pkg), default=(False, {}))
+    layer_ok, info = layer_res if isinstance(layer_res, tuple) and len(layer_res) == 2 else (False, {})
+    focus_out = run_cleanup("focus", lambda: gi_enter.focus(a.serial), default="") or ""
+    wm_out = (run_cleanup("wm_size", lambda: dev.shell("wm size"), default="") or "").strip()
+    gp_after = run_cleanup("getprop_after", lambda: dev.shell("getprop"), default="") or ""
+    dir_left = (run_cleanup("ls_base_after", lambda: dev.su(f"ls {base} 2>/dev/null", check=False), default="") or "").strip()
+    pid_after = (run_cleanup("pidof_after", lambda: dev.shell(f"pidof {a.pkg}", ok=(0, 1)), default="") or "").strip()
+    rec["restore"] = {"focus": focus_out[-160:], "wm_size": wm_out, "layer_removed": layer_ok,
+                      "layer_info": info, "knobs_left": re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", gp_after, re.M),
+                      "output_dir_left": dir_left, "game_running": bool(pid_after)}
     if a.fan:
-        rec["restore"]["fan"] = dev.su(f"cat {FAN} 2>/dev/null").strip()
-    rec["restore"]["ok"] = bool(layer_ok and not rec["restore"]["knobs_left"] and not rec["restore"]["output_dir_left"]
+        rec["restore"]["fan"] = (run_cleanup("fan_after", lambda: dev.su(f"cat {FAN} 2>/dev/null", check=False), default="") or "").strip()
+    base_ok = any_preserved or not rec["restore"]["output_dir_left"]
+    rec["restore"]["ok"] = bool(not cleanup_errors and layer_ok and not rec["restore"]["knobs_left"] and base_ok
                                 and "Override" not in rec["restore"]["wm_size"] and not rec["restore"]["game_running"])
+    if cleanup_errors:
+        rec["cleanup_errors"] = cleanup_errors
+        rec["restore"]["error"] = "; ".join(cleanup_errors)
     step("收尾完成")
     print(json.dumps([{k: t.get(k) for k in ("tier", "present", "segment_finished", "per_100_frames_s", "error")} for t in rec["tiers"]], ensure_ascii=False))
     print(json.dumps(rec["restore"], ensure_ascii=False))
     if not rec["restore"]["ok"]:
         return 2
-    return 0 if all(t.get("segment_finished") for t in rec["tiers"]) else 1
+    all_ok = (
+        not any_preserved
+        and bool(rec["tiers"])
+        and all(
+            t.get("segment_finished")
+            and not t.get("error")
+            and all(sg.get("pull_ok") and not sg.get("error") for sg in t.get("segments", []))
+            for t in rec["tiers"]
+        )
+    )
+    return 0 if all_ok else 1
 
 
 if __name__ == "__main__":

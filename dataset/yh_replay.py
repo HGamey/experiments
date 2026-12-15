@@ -21,6 +21,17 @@ import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+from capture_run import (
+    CaptureRun,
+    CaptureRunError,
+    confirm_process_stopped,
+    device_sha256_files,
+    has_device_capture_files,
+    list_device_dir,
+    probe_device_segment_files,
+    verify_pulled_files,
+    verify_segment_metadata,
+)
 import gi_replay as replay
 
 PACKAGE = "com.hottagames.yh.laohu"
@@ -188,7 +199,7 @@ def _device_source_digests(serial, directory, clean):
 def pull_files(serial, directory, local, names, fast=False):
     clean = _validate_pull_names(names)
     if not clean:
-        return
+        return {}
     if not directory:
         raise ValueError("empty device directory")
     import tempfile
@@ -248,6 +259,7 @@ def pull_files(serial, directory, local, names, fast=False):
                     )
             for name in clean:
                 os.replace(tmp_path / name, local_dir / name)
+        return dict(dev_shas)
     except BaseException as exc:
         primary_err = exc
         raise
@@ -475,9 +487,45 @@ def parse_raw_dims(name):
     return w, h
 
 
+def _capture_metadata(args):
+    heights = (792,) if args.compare_source else args.heights
+    so_path = (getattr(args, "so", None) or "").strip() or (os.environ.get("PF_GRAY_LAYER_SO") or "").strip() or None
+    so_sha256 = sha256_file(Path(so_path)) if so_path and Path(so_path).is_file() else None
+    ue5_chain = bool(getattr(args, "ue5_chain", False))
+    chain_mv = (getattr(args, "chain_mv", "") or (DEFAULT_CHAIN_MV if ue5_chain else "")).strip()
+    chain_taa = (getattr(args, "chain_taa", "") or (DEFAULT_CHAIN_TAA if ue5_chain else "")).strip()
+    chain_tone = (getattr(args, "chain_tone", "") or (DEFAULT_CHAIN_TONE if ue5_chain else "")).strip()
+    extra_knobs = _parse_extra_knobs(getattr(args, "knob", []) or [])
+    return {
+        "scene": args.scene,
+        "heights": list(heights),
+        "atts": args.atts,
+        "sig": args.sig,
+        "so_sha256": so_sha256,
+        "mode": "burst" if args.burst else ("probe" if args.probe else "segment"),
+        "compare_source": bool(args.compare_source),
+        "chain": {"mv": chain_mv, "taa": chain_taa, "tone": chain_tone},
+        "extra_knobs": dict(sorted(extra_knobs.items())),
+    }
+
+
 def capture(args, out):
-    if any(out.iterdir()):
-        raise FileExistsError(f"output directory is not empty (refusing to overwrite prior capture): {out}")
+    if isinstance(out, CaptureRun):
+        run = out
+    else:
+        run = CaptureRun.open(
+            run_dir=Path(out),
+            resume=getattr(args, "resume", None),
+            prefix="yh_replay",
+            script="yh_replay.py",
+            package=PACKAGE,
+            device_parent=f"/data/data/{PACKAGE}/files",
+            device_prefix="yh_replay",
+            allow_empty_dir=True,
+            metadata=_capture_metadata(args),
+            allow_resume=not bool(args.burst),
+        )
+    out = run.run_dir
     serial = args.serial
 
     def shell(cmd, timeout=90):
@@ -513,10 +561,10 @@ def capture(args, out):
     if chain_mv:
         att_roles["v0"] = "motion_vectors"
 
-    label = "yh_replay_" + str(time.time_ns())
-    base = f"/data/data/{PACKAGE}/files/{label}"
+    base = run.device_base
     heights = (792,) if args.compare_source else args.heights
-    ctrl = str(out / "control")
+    ctrl_name = "control" if run.resumed_count == 0 else f"control_r{run.resumed_count}"
+    ctrl = str(out / ctrl_name)
     props = {
         "framedump": "1",
         "framedump_dir": base,
@@ -543,8 +591,17 @@ def capture(args, out):
     def apply(values):
         shell(" && ".join(f"setprop {k} {shlex.quote(v)}" for k, v in values.items()))
 
+    prior_frames = []
+    prior_steps = []
+    if run.resumed_count > 0 and (out / "report.json").is_file():
+        prior_report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+        if prior_report.get("run_id") == run.run_id:
+            prior_frames = list(prior_report.get("frames") or [])
+            prior_steps = list(prior_report.get("steps") or [])
+    prior_frame_count = len(prior_frames)
     channel_formats = {ch: YH_CHANNEL_FORMATS[ch] for ch in att_roles.values() if ch in YH_CHANNEL_FORMATS}
     report = {
+        "run_id": run.run_id,
         "package": PACKAGE,
         "sig": args.sig,
         "pass_signature": args.sig,
@@ -558,9 +615,11 @@ def capture(args, out):
         "height_tiers": list(heights),
         "atts": args.atts,
         "scene": args.scene,
-        "frames": [],
-        "steps": [],
+        "frames": prior_frames,
+        "steps": prior_steps,
     }
+    if run.metadata and run.metadata.get("so_sha256") is not None:
+        report["so_sha256"] = run.metadata["so_sha256"]
     if chain_mv or chain_taa or chain_tone:
         report["chain"] = {"mv": chain_mv, "taa": chain_taa, "tone": chain_tone}
     if extra_knobs:
@@ -669,9 +728,10 @@ def capture(args, out):
             step(f"pre-walk completed ({args.pre_walk} steps)")
 
         if args.burst:
-            bdir = base + "/burst"
-            local = out / "burst"
-            local.mkdir(exist_ok=False)
+            dev_label = run.device_segment_label("burst")
+            bdir = run.device_segment_dir("burst")
+            local = run.reserve_segment_dir("burst")
+            report["device_segment"] = dev_label
             stop_move = threading.Event()
             motion_ready = threading.Event()
             burst_triggered = threading.Event()
@@ -730,7 +790,8 @@ def capture(args, out):
                         raise RuntimeError(f"burst motion '{args.burst_motion}' failed to initialize")
                 # Preserve device burst outputs from the moment the trigger can start writing them.
                 preserve_device_files = True
-                shell("setprop debug.knobs.framedump_go burst")
+                run.mark_device_segment_pending("burst", bdir, local_dir=local)
+                shell("setprop debug.knobs.framedump_go " + dev_label)
                 # Only release motion AFTER setprop has returned, so every input starts causally after device trigger.
                 setprop_done_t = time.monotonic()
                 if mover is not None:
@@ -790,9 +851,21 @@ def capture(args, out):
             stop_rendering()
             step("stopped game before pulling burst raw files")
 
-            all_names = root(f"ls {shlex.quote(bdir)}").split()
+            all_names = list_device_dir(lambda c: root(c, timeout=60), bdir)
+            all_names_set = set(all_names)
             meta_names = [n for n in all_names if n.endswith((".json", ".csv"))]
-            pull_files(serial, bdir, local, meta_names)
+            if "summary.json" not in meta_names or "index.csv" not in meta_names:
+                raise CaptureRunError(f"burst directory listing missing summary.json/index.csv: {all_names[:12]}")
+            pulled_meta = pull_files(serial, bdir, local, meta_names)
+            meta_sha = (
+                pulled_meta
+                if isinstance(pulled_meta, dict) and set(meta_names).issubset(pulled_meta)
+                else device_sha256_files(lambda c: root(c, timeout=300), bdir, meta_names)
+            )
+            verify_pulled_files(local, meta_names, expected_sha256=meta_sha)
+            run.set_clock(local / "index.csv")
+            if (local / "summary.json").is_file():
+                run.record_file(local / "summary.json", kind="summary")
             with (local / "index.csv").open(encoding="utf-8") as f:
                 reader = csv.DictReader(f)
                 if not reader.fieldnames or "gap_before" not in reader.fieldnames:
@@ -817,7 +890,10 @@ def capture(args, out):
                     raise RuntimeError(f"burst discontinuity (gap_before={gb_raw!r}) at frame {fnum}")
                 if idx and (dt <= 0 or dt != ts - times[idx - 1]):
                     raise RuntimeError(f"burst interval mismatch at frame {fnum}: dt={dt}")
-                mpath = local / f"f{fnum:010d}.replay.json"
+                mname = f"f{fnum:010d}.replay.json"
+                if mname not in all_names_set:
+                    raise CaptureRunError(f"burst directory listing missing replay manifest {mname}")
+                mpath = local / mname
                 manifest = json.loads(mpath.read_text(encoding="utf-8"))
                 if (
                     not manifest.get("fence_ok")
@@ -848,8 +924,19 @@ def capture(args, out):
                     missing = sorted(want_pairs - seen_pairs)
                     raise RuntimeError(f"frame {fnum}: missing expected attachments {missing}")
 
-                pull_files(serial, bdir, local, raw_files)
-                file_digests = {}
+                missing_in_dir = [n for n in raw_files if n not in all_names_set]
+                if missing_in_dir:
+                    raise CaptureRunError(
+                        f"frame {fnum}: replay manifest lists raw files missing from device directory listing: {missing_in_dir[:8]}"
+                    )
+                pulled_raw = pull_files(serial, bdir, local, raw_files)
+                expected_sizes = {name: parsed_meta[name][1] * parsed_meta[name][2] * 4 for name in raw_files}
+                raw_sha = (
+                    pulled_raw
+                    if isinstance(pulled_raw, dict) and set(raw_files).issubset(pulled_raw)
+                    else device_sha256_files(lambda c: root(c, timeout=300), bdir, raw_files)
+                )
+                verify_pulled_files(local, raw_files, expected_sizes=expected_sizes, expected_sha256=raw_sha)
                 grids = {}
                 mv_dyn = {}
                 for name in raw_files:
@@ -865,8 +952,14 @@ def capture(args, out):
                         grids[(rh, GRID_CH_NAMES[ch])] = g
                     elif ch == "motion_vectors":
                         mv_dyn[str(rh)] = round(mv_dynamic_frac(p, rw, rh), 6)
-                    file_digests[name] = {"bytes": sz, "sha256": sha256_file(p)}
                     raw_bytes += sz
+                file_digests = run.record_frame(
+                    fnum,
+                    segment="burst",
+                    replay_path=mpath,
+                    raw_paths=[local / name for name in raw_files],
+                )
+                run.write_manifest(status="in_progress")
                 alignment, offsets, adjacent = {}, {}, {}
                 for (rh, ch), g in grids.items():
                     if rh != min_h and (min_h, ch) in grids:
@@ -906,9 +999,15 @@ def capture(args, out):
                 raise RuntimeError(
                     f"burst writer totals differ from verified raw files: summary={summary}, verified={raw_bytes}"
                 )
-            root(f"rm -rf {shlex.quote(bdir)}")
+            run.complete_device_segment("burst", lambda: root(f"rm -rf {shlex.quote(bdir)}"))
             preserve_device_files = False
         else:
+            existing_seg_nums = [
+                int(m.group(1))
+                for p in out.iterdir()
+                if (m := re.fullmatch(r"seg_(\d+)", p.name))
+            ]
+            seg_base_idx = max(prior_frame_count, max(existing_seg_nums, default=0))
             for i in range(args.frames):
                 if i > 0:
                     if args.walk:
@@ -934,24 +1033,27 @@ def capture(args, out):
                 if shell("pidof " + PACKAGE) != pid:
                     raise RuntimeError("game exited before capture segment")
 
-                segment = f"seg_{i + 1}"
-                seg_dir = base + "/" + segment
-                preserve_device_files = True
-                shell("setprop debug.knobs.framedump_go " + segment)
-                step(f"triggered {segment}")
+                segment = f"seg_{seg_base_idx + i + 1}"
+                dev_label = run.device_segment_label(segment)
+                seg_dir = run.device_segment_dir(segment)
+                run.mark_device_segment_pending(segment, seg_dir, local_dir=out / segment)
+                shell("setprop debug.knobs.framedump_go " + dev_label)
+                step(f"triggered {segment} ({dev_label})")
 
                 seg_deadline = time.monotonic() + 90
                 files = []
                 while time.monotonic() < seg_deadline:
                     files = root(f"ls {shlex.quote(seg_dir)} 2>/dev/null || true").split()
                     if "refused.json" in files:
+                        probe_ok, probed = probe_device_segment_files(lambda c: root(c, timeout=60), seg_dir)
+                        if probe_ok and not has_device_capture_files(probed) and not has_device_capture_files(files):
+                            run.defer_unwritten_device_segment(segment, "refused; awaiting post-stop confirmation")
                         raise RuntimeError(f"{segment} refused: " + root(f"cat {shlex.quote(seg_dir)}/refused.json"))
                     if "summary.json" in files:
-                        if args.probe or "replay.json" in files:
-                            break
-                        # Wait briefly in case replay.json is finishing flush right after summary.json
-                        time.sleep(2)
-                        files = root(f"ls {shlex.quote(seg_dir)} 2>/dev/null || true").split()
+                        if not args.probe and "replay.json" not in files:
+                            # Wait briefly in case replay.json is finishing flush right after summary.json
+                            time.sleep(2)
+                        files = list_device_dir(lambda c: root(c, timeout=60), seg_dir)
                         break
                     if shell("pidof " + PACKAGE) != pid:
                         raise RuntimeError(f"game exited during {segment}")
@@ -959,11 +1061,7 @@ def capture(args, out):
                 else:
                     raise RuntimeError(f"{segment} timed out; files={files}")
 
-                # Enumerate the completed segment directory strictly (no `|| true`) before building want_pull
-                # so partial stdout + non-zero `ls` exit can never cause unpulled files to be deleted.
-                files = _adb_root_cmd(serial, f"ls {shlex.quote(seg_dir)}", timeout=60, label=f"{segment} ls").split()
-                local = out / segment
-                local.mkdir(exist_ok=True)
+                local = run.reserve_segment_dir(segment)
                 if args.probe or args.keep_presents:
                     want_pull = files
                 else:
@@ -971,11 +1069,29 @@ def capture(args, out):
                         f for f in files
                         if not (f.startswith("f") and f.endswith(".raw") and "_replay_" not in f)
                     ]
-                pull_files(serial, seg_dir, local, want_pull)
+                pulled_seg = pull_files(serial, seg_dir, local, want_pull)
                 summary = json.loads((local / "summary.json").read_text()) if (local / "summary.json").exists() else {}
-                entry = {"segment": segment, "files": sorted(want_pull), "summary": summary}
+                entry = {
+                    "segment": segment,
+                    "device_segment": dev_label,
+                    "files": sorted(want_pull),
+                    "summary": summary,
+                }
 
-                if not args.probe:
+                if args.probe:
+                    if want_pull:
+                        probe_sha = (
+                            pulled_seg
+                            if isinstance(pulled_seg, dict) and set(want_pull).issubset(pulled_seg)
+                            else device_sha256_files(lambda c: root(c, timeout=300), seg_dir, want_pull)
+                        )
+                        verify_pulled_files(local, want_pull, expected_sha256=probe_sha)
+                    for name in sorted(want_pull):
+                        p = local / name
+                        if p.is_file():
+                            run.record_file(p, kind="probe")
+                    run.write_manifest(status="in_progress")
+                else:
                     if not (local / "replay.json").exists():
                         raise RuntimeError(f"{segment}: missing replay.json; summary={summary}")
                     manifest = json.loads((local / "replay.json").read_text())
@@ -987,6 +1103,31 @@ def capture(args, out):
                     if not raw_files:
                         raise RuntimeError(f"{segment}: replay.json listed no raw files: {manifest}")
 
+                    expected_sizes = {name: parse_raw_dims(name)[0] * parse_raw_dims(name)[1] * 4 for name in raw_files}
+                    verify_names = list(dict.fromkeys(
+                        raw_files + ["replay.json", "summary.json"] + (["index.csv"] if "index.csv" in want_pull else [])
+                    ))
+                    missing_from_pull = [n for n in verify_names if n not in want_pull]
+                    if missing_from_pull:
+                        raise CaptureRunError(
+                            f"{segment}: replay.json references files missing from device directory listing: {missing_from_pull[:8]}"
+                        )
+                    seg_sha = (
+                        {n: pulled_seg[n] for n in verify_names}
+                        if isinstance(pulled_seg, dict) and set(verify_names).issubset(pulled_seg)
+                        else device_sha256_files(lambda c: root(c, timeout=300), seg_dir, verify_names)
+                    )
+                    verify_pulled_files(local, verify_names, expected_sizes=expected_sizes, expected_sha256=seg_sha)
+                    verify_segment_metadata(
+                        local,
+                        segment,
+                        entry["frame"],
+                        dev_label=dev_label,
+                        require_last_frame=False,
+                        require_index=(local / "index.csv").is_file(),
+                        dir_names=files,
+                        expected_files=raw_files,
+                    )
                     fnum = int(manifest["frame"])
                     want_keys = set(att_roles.keys())
                     want_pairs = {(k, h) for k in want_keys for h in heights}
@@ -998,7 +1139,6 @@ def capture(args, out):
                     grids = {}
                     mv_dyn = {}
                     checks = {}
-                    file_digests = {}
                     for name in raw_files:
                         rfnum, is_src, rkey, rw, rh = parse_raw_meta(name)
                         if rw <= 0 or rh <= 0 or rfnum != fnum or rkey not in want_keys:
@@ -1020,10 +1160,6 @@ def capture(args, out):
                             rep_files[(rkey, rh)] = (name, rw, rh)
                         p = local / name
                         check_raw(p, rw, rh, channel=ch)
-                        sha = sha256_file(p)
-                        sz = p.stat().st_size
-                        checks[name] = {"w": rw, "h": rh, "bytes": sz, "sha256": sha}
-                        file_digests[name] = {"bytes": sz, "sha256": sha}
                         if not is_src:
                             if ch in GRID_CH_NAMES:
                                 g = preview_grid(p, rw, rh, channel=ch)
@@ -1035,6 +1171,18 @@ def capture(args, out):
                     if seen_pairs != want_pairs:
                         missing = sorted(want_pairs - seen_pairs)
                         raise RuntimeError(f"{segment}: missing expected attachments {missing}")
+                    summary_path = (local / "summary.json") if (local / "summary.json").is_file() else None
+                    file_digests = run.record_frame(
+                        entry["frame"],
+                        segment=segment,
+                        replay_path=local / "replay.json",
+                        raw_paths=[local / name for name in raw_files],
+                        summary_path=summary_path,
+                    )
+                    run.write_manifest(status="in_progress")
+                    for name in raw_files:
+                        rw, rh = parse_raw_dims(name)
+                        checks[name] = {"w": rw, "h": rh, **file_digests[name]}
                     entry["checks"] = checks
                     entry["files"] = file_digests
                     if mv_dyn:
@@ -1087,21 +1235,34 @@ def capture(args, out):
 
                 report["frames"].append(entry)
                 step(f"{segment} done (files={len(files)})")
-                root(f"rm -rf {shlex.quote(seg_dir)}")
-                preserve_device_files = False
+                run.complete_device_segment(
+                    segment,
+                    lambda s=seg_dir: root(f"rm -rf {shlex.quote(s)}"),
+                    allow_unrecorded=bool(args.probe),
+                )
     except Exception as exc:
         extra_cleanup = getattr(exc, "stage_cleanup_errors", None)
         if extra_cleanup:
             stage_cleanup_errors.extend(extra_cleanup)
         report["error"] = str(exc)
+        run.fail_pending_device_segments(str(exc))
         step(f"ERROR: {exc}")
     finally:
         recovery_errors = []
+        writer_stopped = False
         try:
             try:
                 stop_rendering()
             except Exception as exc:
                 recovery_errors.append(f"stop_rendering: {exc}")
+            else:
+                writer_stopped = (proc is None) or (proc.poll() is not None)
+                if writer_stopped and run.has_deferred_unwritten_segments:
+                    writer_stopped = confirm_process_stopped(
+                        lambda c: shell(c, timeout=30),
+                        PACKAGE,
+                        force_stop=False,
+                    )
             try:
                 control = Path(ctrl) / "session-control.json"
                 report["recovery"] = json.loads(control.read_text())["recovery"] if control.exists() else None
@@ -1109,9 +1270,14 @@ def capture(args, out):
                 recovery_errors.append(f"read_recovery: {exc}")
                 report["recovery"] = None
         finally:
-            if created and preserve_device_files:
+            run.reconcile_deferred_unwritten_segments(
+                lambda c: root(c, timeout=60),
+                writer_stopped=writer_stopped,
+            )
+            preserve_base = preserve_device_files or run.should_preserve_device_base
+            if created and preserve_base:
                 report["preserved_device_dir"] = base
-            elif created and not preserve_device_files:
+            elif created and not preserve_base:
                 try:
                     root("rm -rf " + shlex.quote(base))
                 except Exception as exc:
@@ -1124,7 +1290,7 @@ def capture(args, out):
                 report["stage_cleanup_errors"] = stage_cleanup_errors
                 recovery_errors.append(f"stage_cleanup: {len(stage_cleanup_errors)} dir(s) uncleaned")
             try:
-                base_ok = True if preserve_device_files else (root("test ! -e " + shlex.quote(base) + " && echo absent") == "absent")
+                base_ok = True if preserve_base else (root("test ! -e " + shlex.quote(base) + " && echo absent") == "absent")
                 report["restored"] = (
                     not recovery_errors
                     and all(shell("getprop " + k) == v for k, v in originals.items())
@@ -1138,10 +1304,13 @@ def capture(args, out):
             if recovery_errors:
                 report["recovery_error"] = "; ".join(recovery_errors)
                 report["restored"] = False
-            (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2))
+            expected_n = args.burst if args.burst else (prior_frame_count + args.frames)
+            ok = bool(report.get("restored") and not report.get("error") and not preserve_base and len(report["frames"]) == expected_n)
+            run.finalize(ok=ok)
+            report = run.write_report(report)
+            run.close()
     print(json.dumps({k: v for k, v in report.items() if k not in ("recovery", "steps")}, ensure_ascii=False), flush=True)
-    expected_n = args.burst if args.burst else args.frames
-    return 0 if report.get("restored") and not report.get("error") and len(report["frames"]) == expected_n else 1
+    return 0 if ok else 1
 
 
 def main():
@@ -1172,6 +1341,9 @@ def main():
     ap.add_argument("--walk", action="store_true", help="Short joystick move between segments")
     ap.add_argument("--n", type=int, default=16, help="Framedump segment present budget")
     ap.add_argument("--session-seconds", type=int, default=360, help="Managed gray-layer session timeout")
+    ap.add_argument("--out", default=None, help="Parent output directory (default: $PF_JOB_OUT)")
+    ap.add_argument("--run-dir", default=None, help="Explicit exclusive run directory (refuses if already exists unless --resume)")
+    ap.add_argument("--resume", default=None, help="Resume an existing capture run (run_id or run directory)")
     args = ap.parse_args()
 
     try:
@@ -1214,8 +1386,24 @@ def main():
             [replay.PF, "lease", "--serial", args.serial, "--", sys.executable, "-I", str(Path(__file__).resolve()), *sys.argv[1:]],
         )
 
-    out = Path(os.environ["PF_JOB_OUT"]) / "yh_replay"
-    out.mkdir(parents=True, exist_ok=False)
+    out_root = args.out or os.environ.get("PF_JOB_OUT")
+    try:
+        run = CaptureRun.open(
+            out_root=out_root,
+            prefix="yh_replay",
+            script="yh_replay.py",
+            package=PACKAGE,
+            run_dir=args.run_dir,
+            resume=args.resume,
+            device_parent=f"/data/data/{PACKAGE}/files",
+            device_prefix="yh_replay",
+            allow_empty_dir=False,
+            metadata=_capture_metadata(args),
+            allow_resume=not bool(args.burst),
+        )
+    except CaptureRunError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
     def stop(_signum, _frame):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -1224,7 +1412,7 @@ def main():
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    return capture(args, out)
+    return capture(args, run)
 
 
 if __name__ == "__main__":

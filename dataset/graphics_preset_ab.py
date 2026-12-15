@@ -295,7 +295,7 @@ def _capture_one_arm(a, dev, out, arm_name, switch_to_max, fca, gi_enter, ab, lo
         got = False
         for _ in range(90):
             time.sleep(1)
-            if dev.su(f"ls {shlex.quote(remote_json)} 2>/dev/null").strip():
+            if dev.su(f"ls {shlex.quote(remote_json)} 2>/dev/null", check=False).strip():
                 got = True
                 break
         if not got:
@@ -362,7 +362,7 @@ def run_capture(a):
         print(msg, flush=True)
         save_report()
 
-    m = re.search(r"versionName=(\S+)", dev.shell(f"dumpsys package {shlex.quote(a.pkg)} | grep versionName"))
+    m = re.search(r"versionName=(\S+)", dev.shell(f"dumpsys package {shlex.quote(a.pkg)} | grep versionName", ok=(0, 1)))
     rec["game_version"] = m.group(1) if m else None
     rec["device_model"] = dev.prop("ro.product.model")
     prefs_before_bytes = _read_prefs_bytes(a.serial, a.pkg, lock_fds)
@@ -373,7 +373,7 @@ def run_capture(a):
     rec["before"] = {
         "wm_size": dev.shell("wm size").strip(),
         "debug.vulkan.layers": dev.prop("debug.vulkan.layers"),
-        "knobs": dev.shell("getprop | grep '^\\[debug.knobs' | grep -v ': \\[\\]'").strip(),
+        "knobs": dev.shell("getprop | grep '^\\[debug.knobs' | grep -v ': \\[\\]'", ok=(0, 1)).strip(),
         "wakefulness": (re.search(r"mWakefulness=(\w+)", dev.shell("dumpsys power")) or [None, None])[1],
         "prefs_sha256": prefs_before_sha,
         "graphics_prefs": fca.parse_graphics_prefs(prefs_before_bytes.decode("utf-8", "replace")),
@@ -426,7 +426,7 @@ def run_capture(a):
             "layer_removed": layer_ok,
             "layer_info": info,
             "knobs_left": re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M),
-            "game_running": bool(dev.shell(f"pidof {shlex.quote(a.pkg)}").strip()),
+            "game_running": bool(dev.shell(f"pidof {shlex.quote(a.pkg)}", ok=(0, 1)).strip()),
         }
         rec["restore"]["ok"] = bool(
             prefs_ok and rec["restore"]["prefs_equal"] and layer_ok

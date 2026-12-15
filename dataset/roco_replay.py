@@ -23,6 +23,14 @@ import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+from capture_run import (
+    CaptureRun,
+    CaptureRunError,
+    device_sha256_files,
+    list_device_dir,
+    sha256_file as _capture_sha256,
+    verify_pulled_files,
+)
 import gi_replay as replay
 
 PACKAGE = "com.tencent.nrc"
@@ -601,12 +609,38 @@ def validate_segment(segment, local, heights, compare_source, acquired_files=Non
     return entry
 
 
+def _capture_metadata(args):
+    heights = (720,) if args.compare_source else args.heights
+    # Match phonefarm::graylayer::gles_layer_so_path_with precedence:
+    # explicit --so > job-pinned PF_GRAY_LAYER_SO > host-level PF_GLES_LAYER_SO.
+    so_path = (
+        (getattr(args, "so", None) or "").strip()
+        or (os.environ.get("PF_GRAY_LAYER_SO") or "").strip()
+        or (os.environ.get("PF_GLES_LAYER_SO") or "").strip()
+        or None
+    )
+    so_sha256 = _capture_sha256(Path(so_path))[1] if so_path and Path(so_path).is_file() else None
+    burst = int(getattr(args, "burst", 0) or 0)
+    burst_motion = (getattr(args, "burst_motion", "pan") or "pan") if burst > 0 else None
+    return {
+        "scene": args.scene,
+        "heights": list(heights),
+        "sig": DEFAULT_SIG,
+        "so_sha256": so_sha256,
+        "compare_source": bool(args.compare_source),
+        "burst": burst,
+        "burst_motion": burst_motion,
+    }
+
+
 def capture(args, out):
-    out = Path(out)
     burst = int(getattr(args, "burst", 0) or 0)
     burst_motion = getattr(args, "burst_motion", "pan") or "pan"
     pre_walk = int(getattr(args, "pre_walk", 0) or 0)
     if burst == 1 and burst_motion != "static":
+        if isinstance(out, CaptureRun):
+            out.finalize(ok=False)
+            out.close()
         print(
             json.dumps(
                 {
@@ -619,6 +653,9 @@ def capture(args, out):
         )
         return 1
     if burst > 0 and getattr(args, "compare_source", False):
+        if isinstance(out, CaptureRun):
+            out.finalize(ok=False)
+            out.close()
         print(
             json.dumps(
                 {"error": "--burst cannot be combined with --compare-source", "restored": True},
@@ -627,18 +664,45 @@ def capture(args, out):
             flush=True,
         )
         return 1
-    if out.exists() and any(out.iterdir()):
+    if burst > 0 and (getattr(args, "resume", None) or (isinstance(out, CaptureRun) and out.resumed_count > 0)):
+        if isinstance(out, CaptureRun):
+            out.close()
         print(
             json.dumps(
-                {"error": f"output directory already exists and is non-empty: {out}", "restored": True},
+                {"error": "--burst cannot be combined with --resume", "restored": True},
                 ensure_ascii=False,
             ),
             flush=True,
         )
         return 1
+    if isinstance(out, CaptureRun):
+        run = out
+    else:
+        try:
+            run = CaptureRun.open(
+                run_dir=Path(out),
+                resume=getattr(args, "resume", None),
+                prefix="roco_replay",
+                script="roco_replay.py",
+                package=PACKAGE,
+                device_parent=f"/data/data/{PACKAGE}/files" if burst > 0 else f"/storage/emulated/0/Android/data/{PACKAGE}/files",
+                device_prefix="rb" if burst > 0 else "roco_replay",
+                allow_empty_dir=True,
+                metadata=_capture_metadata(args),
+            )
+        except CaptureRunError as exc:
+            print(
+                json.dumps({"error": str(exc), "restored": True}, ensure_ascii=False),
+                flush=True,
+            )
+            return 1
+    out = run.run_dir
     use_session = (not args.direct_mount) and phonefarm_supports_gles_api()
-    ctrl_path = out.parent / f"{out.name}_control"
+    ctrl_name = f"{out.name}_control" if run.resumed_count == 0 else f"{out.name}_control_r{run.resumed_count}"
+    ctrl_path = out.parent / ctrl_name
     if use_session and ctrl_path.exists() and any(ctrl_path.iterdir()):
+        run.finalize(ok=False)
+        run.close()
         print(
             json.dumps(
                 {"error": f"control directory already exists and is non-empty: {ctrl_path}", "restored": True},
@@ -647,7 +711,6 @@ def capture(args, out):
             flush=True,
         )
         return 1
-    out.mkdir(parents=True, exist_ok=True)
 
     serial = args.serial
 
@@ -657,11 +720,7 @@ def capture(args, out):
     def root(cmd, timeout=90):
         return shell("su -c " + shlex.quote(cmd), timeout=timeout)
 
-    if burst > 0:
-        base = f"/data/data/{PACKAGE}/files/rb_{os.getpid()}_{time.time_ns() % 1000000000}"
-    else:
-        label = "roco_replay_" + str(time.time_ns())
-        base = f"/storage/emulated/0/Android/data/{PACKAGE}/files/{label}"
+    base = run.device_base
     heights = (720,) if args.compare_source else args.heights
     ctrl = str(ctrl_path)
 
@@ -686,6 +745,7 @@ def capture(args, out):
         shell(" && ".join(f"setprop {k} {shlex.quote(v)}" for k, v in values.items()))
 
     report = {
+        "run_id": run.run_id,
         "package": PACKAGE,
         "sig": DEFAULT_SIG,
         "pass_signature": DEFAULT_SIG,
@@ -700,8 +760,18 @@ def capture(args, out):
         "frames": [],
         "steps": [],
     }
+    if run.metadata and run.metadata.get("so_sha256") is not None:
+        report["so_sha256"] = run.metadata["so_sha256"]
     if burst > 0:
         report["burst"] = burst
+    if run.resumed_count > 0 and (out / "report.json").is_file():
+        try:
+            prev_report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+            if isinstance(prev_report.get("frames"), list):
+                report["frames"] = list(prev_report["frames"])
+        except (OSError, ValueError):
+            pass
+    prior_frames = len(report["frames"])
 
     def step(msg):
         report["steps"].append({"t": round(time.time(), 1), "msg": msg})
@@ -854,7 +924,7 @@ def capture(args, out):
                 raise RuntimeError("could not resolve legacyNativeLibraryDir for " + PACKAGE)
             ndir = legacy_dirs[0] + "/arm64"
             cand_installed = ndir + "/" + GLES_SO_NAME
-            cand_staging = f"/data/local/tmp/roco-gles-{os.getpid()}"
+            cand_staging = f"/data/local/tmp/roco-gles-{run.device_tag}-{os.getpid()}"
             if root("test ! -e " + shlex.quote(cand_installed) + " && echo absent") != "absent":
                 raise RuntimeError(f"target already has {cand_installed}; refusing overwrite")
             if root("test ! -e " + shlex.quote(cand_staging) + " && echo absent") != "absent":
@@ -961,8 +1031,7 @@ def capture(args, out):
 
         if burst > 0:
             bdir = base + "/burst"
-            local = out / "burst"
-            local.mkdir(parents=True, exist_ok=False)
+            local = run.reserve_segment_dir("burst")
             stop_move = threading.Event()
             motion_ready = threading.Event()
             burst_triggered = threading.Event()
@@ -1019,6 +1088,7 @@ def capture(args, out):
                 if mover is not None:
                     if not motion_ready.wait(timeout=15):
                         raise RuntimeError(f"burst motion '{burst_motion}' failed to initialize")
+                run.mark_device_segment_pending("burst", bdir, local_dir=local)
                 preserve_device_files = True
                 trigger_out = shell("setprop debug.knobs.gles_replay_go burst && date +%s%N")
                 trigger_wall_ns = _parse_single_wall_ns(trigger_out, label="burst trigger wall clock")
@@ -1053,6 +1123,7 @@ def capture(args, out):
                 stop_rendering()
                 step("stopped game after burst refusal")
                 pull_files_staged(serial, bdir, local, ["refused.json"])
+                run.record_file(local / "refused.json", kind="refused")
                 reason_txt = (local / "refused.json").read_text(encoding="utf-8").strip()
                 try:
                     refusal_entries = _list_device_dir_strict(serial, bdir)
@@ -1060,8 +1131,11 @@ def capture(args, out):
                     refusal_entries = None
                 if refusal_entries == ["refused.json"]:
                     try:
-                        _rm_device_files_chunked(serial, bdir, ["refused.json"], label="rm refused.json")
-                        _adb_root_cmd(serial, f"rmdir {shlex.quote(bdir)}", timeout=60, label="rmdir refused burst dir")
+                        def _remove_sole_refusal():
+                            _rm_device_files_chunked(serial, bdir, ["refused.json"], label="rm refused.json")
+                            _adb_root_cmd(serial, f"rmdir {shlex.quote(bdir)}", timeout=60, label="rmdir refused burst dir")
+
+                        run.complete_device_segment("burst", _remove_sole_refusal, allow_unrecorded=True)
                         preserve_device_files = False
                     except Exception:
                         preserve_device_files = True
@@ -1211,6 +1285,9 @@ def capture(args, out):
                     f"burst device directory mismatch (unexpected={unexpected_dev[:5]}, missing={missing_dev[:5]})"
                 )
 
+            run.record_file(local / "summary.json", kind="summary")
+            run.set_clock(local / "index.csv")
+
             previous = {}
             raw_bytes = 0
             min_h = min(heights)
@@ -1241,11 +1318,17 @@ def capture(args, out):
                     elif (rh, ch) in previous:
                         adjacent[ch] = round(statistics.mean(abs(a - b) for a, b in zip(g, previous[(rh, ch)])), 4)
                 previous = grids
+                recorded_digests = run.record_frame(
+                    fnum,
+                    segment="burst",
+                    replay_path=local / f"f{fnum:010d}.replay.json",
+                    raw_paths=[local / name for name in sorted(raw_files)],
+                )
                 report["frames"].append({
                     "frame": fnum,
                     "present_ns": ts,
                     "interval_ns": dt,
-                    "files": file_digests,
+                    "files": recorded_digests,
                     "adjacent_mae": adjacent,
                     "cross_tier_normalized_rmse": alignment,
                     "best_grid_offset_xy": offsets,
@@ -1264,13 +1347,24 @@ def capture(args, out):
                 raise RuntimeError(
                     f"burst writer totals differ from verified raw files: summary={summary}, verified={raw_bytes}"
                 )
+            run.write_manifest(status="in_progress")
 
             # Remove ONLY the exact verified files and remove bdir via rmdir (never rm -rf),
             # so any unverified file—even one silently omitted by ls—prevents deletion and is preserved.
-            _rm_device_files_chunked(serial, bdir, sorted(expected_all_names), label="rm verified burst files")
-            _adb_root_cmd(serial, f"rmdir {shlex.quote(bdir)}", timeout=60, label="rmdir burst dir")
+            def _remove_verified_burst():
+                _rm_device_files_chunked(serial, bdir, sorted(expected_all_names), label="rm verified burst files")
+                _adb_root_cmd(serial, f"rmdir {shlex.quote(bdir)}", timeout=60, label="rmdir burst dir")
+
+            run.complete_device_segment("burst", _remove_verified_burst)
             preserve_device_files = False
         else:
+            existing_seg_nums = [
+                int(m.group(1))
+                for p in out.iterdir()
+                if (m := re.fullmatch(r"seg_(\d+)", p.name))
+            ]
+            seg_base_idx = max(prior_frames, max(existing_seg_nums, default=0))
+
             for i in range(args.frames):
                 if i > 0:
                     if args.walk:
@@ -1295,15 +1389,13 @@ def capture(args, out):
                 if shell("pidof " + PACKAGE) != pid:
                     raise RuntimeError("game exited before capture segment")
 
-                segment = f"seg_{i + 1}"
-                local = out / segment
-                if local.exists():
-                    raise RuntimeError(f"{segment}: segment output directory already exists: {local}")
-                local.mkdir(parents=True, exist_ok=False)
+                segment = f"seg_{seg_base_idx + i + 1}"
+                dev_label = run.device_segment_label(segment)
+                local = run.reserve_segment_dir(segment)
                 acquired_files = set()
                 if use_session:
-                    req_path = ctrl_path / f"action_{segment}.json"
-                    request_id = f"replay-{segment}"
+                    req_path = ctrl_path / f"action_{dev_label}.json"
+                    request_id = f"replay-{dev_label}"
                     ctrl_meta = session_info.get("controller") or {}
                     req_doc = {
                         "schema": "phonefarm/gray-control-action@1",
@@ -1313,17 +1405,17 @@ def capture(args, out):
                         "control_epoch": int(ctrl_meta.get("epoch", 1)),
                         "action": "replay",
                         "params": {
-                            "label": segment,
+                            "label": dev_label,
                             "heights": list(heights),
                             "timeout_seconds": 60,
                         },
                     }
                     req_path.write_text(json.dumps(req_doc))
-                    step(f"triggered {segment} via managed session-action")
+                    step(f"triggered {segment} ({dev_label}) via managed session-action")
                     act_code, act_res = run_managed_action(ctrl, req_path, request_id, proc=proc, timeout=180.0)
                     if act_code != 0 or act_res.get("status") != "completed":
                         raise RuntimeError(f"{segment}: managed replay action failed: code={act_code} res={act_res}")
-                    art_dir = ctrl_path / "gray-control" / "artifacts" / f"replay-{segment}"
+                    art_dir = ctrl_path / "gray-control" / "artifacts" / f"replay-{dev_label}"
                     if not art_dir.is_dir():
                         raise RuntimeError(f"{segment}: managed replay artifact directory missing: {art_dir}")
                     for item in sorted(art_dir.iterdir()):
@@ -1335,15 +1427,17 @@ def capture(args, out):
                                 shutil.copy2(item, dst)
                             acquired_files.add(item.name)
                 else:
-                    seg_dir = base + "/" + segment
-                    shell("setprop debug.knobs.gles_replay_go " + segment)
-                    step(f"triggered {segment}")
+                    seg_dir = run.device_segment_dir(segment)
+                    run.mark_device_segment_pending(segment, seg_dir, local_dir=local)
+                    shell("setprop debug.knobs.gles_replay_go " + dev_label)
+                    step(f"triggered {segment} ({dev_label})")
 
                     seg_deadline = time.monotonic() + 60
                     files = []
                     while time.monotonic() < seg_deadline:
                         files = root(f"ls {shlex.quote(seg_dir)} 2>/dev/null || true").split()
                         if "replay.json" in files and "replay_summary.json" in files:
+                            files = list_device_dir(lambda c: root(c, timeout=60), seg_dir)
                             break
                         if shell("pidof " + PACKAGE) != pid:
                             raise RuntimeError(f"game exited during {segment}")
@@ -1352,9 +1446,29 @@ def capture(args, out):
                         raise RuntimeError(f"{segment} timed out; files={files}")
 
                     acquired_files = pull_files(serial, seg_dir, local, files)
-                    root(f"rm -rf {shlex.quote(seg_dir)}")
 
                 entry = validate_segment(segment, local, heights, args.compare_source, acquired_files=acquired_files)
+                raw_names = sorted(entry["files"])
+                expected_sizes = {n: entry["checks"][n]["w"] * entry["checks"][n]["h"] * 4 for n in raw_names}
+                if not use_session:
+                    verify_names = list(dict.fromkeys(
+                        raw_names + [n for n in ("replay.json", "replay_summary.json") if n in files]
+                    ))
+                    seg_sha = device_sha256_files(lambda c: root(c, timeout=300), seg_dir, verify_names)
+                    verify_pulled_files(local, verify_names, expected_sizes=expected_sizes, expected_sha256=seg_sha)
+                else:
+                    verify_pulled_files(local, raw_names, expected_sizes=expected_sizes)
+                entry["device_segment"] = dev_label
+                entry["files"] = run.record_frame(
+                    entry["frame"],
+                    segment=segment,
+                    replay_path=local / "replay.json",
+                    raw_paths=[local / name for name in raw_names],
+                    summary_path=local / "replay_summary.json",
+                )
+                run.write_manifest(status="in_progress")
+                if not use_session:
+                    run.complete_device_segment(segment, lambda s=seg_dir: root(f"rm -rf {shlex.quote(s)}"))
                 report["frames"].append(entry)
                 step(f"{segment} done (frame={entry['frame']} files={len(entry['checks'])})")
     except Exception as exc:
@@ -1362,6 +1476,7 @@ def capture(args, out):
         if extra_cleanup:
             stage_cleanup_errors.extend(extra_cleanup)
         report["error"] = str(exc)
+        run.fail_pending_device_segments(str(exc))
         step(f"ERROR: {exc}")
     finally:
         cleanup_errors = []
@@ -1393,7 +1508,8 @@ def capture(args, out):
             if owned_staging:
                 run_cleanup("remove_staging", lambda: root("rm -rf " + shlex.quote(owned_staging)))
 
-        if owned_base and preserve_device_files:
+        preserve_base = preserve_device_files or run.should_preserve_device_base
+        if owned_base and preserve_base:
             report["preserved_device_dir"] = base
         elif owned_base:
             if burst > 0:
@@ -1416,7 +1532,7 @@ def capture(args, out):
         def verify_restored():
             if cleanup_errors:
                 return False
-            base_ok = True if (not owned_base or preserve_device_files) else (
+            base_ok = True if (not owned_base or preserve_base) else (
                 root("test ! -e " + shlex.quote(base) + " && echo absent") == "absent"
             )
             if proc:
@@ -1441,11 +1557,14 @@ def capture(args, out):
         if cleanup_errors:
             report["cleanup_errors"] = cleanup_errors
         report["restored"] = bool(verified) and not cleanup_errors
-        (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2))
+        frames_ok = (len(report["frames"]) == burst) if burst > 0 else (len(report["frames"]) >= prior_frames + args.frames)
+        ok = bool(report.get("restored") and not report.get("error") and not preserve_base and frames_ok)
+        run.finalize(ok=ok)
+        report = run.write_report(report)
+        run.close()
 
-    print(json.dumps({k: v for k, v in report.items() if k not in ("recovery", "steps")}, ensure_ascii=False), flush=True)
-    expected_n = burst if burst > 0 else args.frames
-    return 0 if report.get("restored") and not report.get("error") and len(report["frames"]) == expected_n else 1
+    print(json.dumps({k: v for k, v in report.items() if k not in ("recovery", "steps", "run_files")}, ensure_ascii=False), flush=True)
+    return 0 if ok else 1
 
 
 def main():
@@ -1467,7 +1586,9 @@ def main():
     ap.add_argument("--interval", type=float, default=4.0, help="Seconds between segments")
     ap.add_argument("--walk", action="store_true", help="Gentle movement/pan between segments in novice area")
     ap.add_argument("--session-seconds", type=int, default=360, help="Managed gray-layer session timeout")
-    ap.add_argument("--out", default=None, help="Output root directory (defaults to PF_JOB_OUT)")
+    ap.add_argument("--out", default=None, help="Output root directory (defaults to PF_JOB_OUT); creates exclusive roco_replay_<run_id>")
+    ap.add_argument("--run-dir", default=None, help="Explicit exclusive run directory (refused if it already exists unless --resume is set)")
+    ap.add_argument("--resume", default=None, help="Explicitly resume an existing owned run by run_id or directory path")
     args = ap.parse_args()
 
     try:
@@ -1484,6 +1605,8 @@ def main():
         ap.error("invalid --burst count")
     if args.burst and args.compare_source:
         ap.error("--burst cannot be combined with --compare-source")
+    if args.burst and args.resume:
+        ap.error("--burst cannot be combined with --resume")
     if args.burst == 1 and args.burst_motion != "static":
         ap.error("--burst 1 requires --burst-motion static (motion burst needs --burst >= 2)")
     if args.pre_walk < 0 or args.pre_walk > 100:
@@ -1496,13 +1619,24 @@ def main():
         )
 
     out_root = args.out or os.environ.get("PF_JOB_OUT")
-    if not out_root:
-        ap.error("--out or PF_JOB_OUT is required")
-    out = Path(out_root) / "roco_replay"
+    if not out_root and not args.run_dir and not args.resume:
+        ap.error("--out, --run-dir, --resume, or PF_JOB_OUT is required")
+    is_burst = int(getattr(args, "burst", 0) or 0) > 0
     try:
-        out.mkdir(parents=True, exist_ok=False)
-    except FileExistsError:
-        print(f"ERROR: output directory already exists: {out}", file=sys.stderr)
+        run = CaptureRun.open(
+            out_root=out_root,
+            prefix="roco_replay",
+            script="roco_replay.py",
+            package=PACKAGE,
+            run_dir=args.run_dir,
+            resume=args.resume,
+            device_parent=f"/data/data/{PACKAGE}/files" if is_burst else f"/storage/emulated/0/Android/data/{PACKAGE}/files",
+            device_prefix="rb" if is_burst else "roco_replay",
+            allow_empty_dir=False,
+            metadata=_capture_metadata(args),
+        )
+    except CaptureRunError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
     def stop(_signum, _frame):
@@ -1512,7 +1646,7 @@ def main():
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    return capture(args, out)
+    return capture(args, run)
 
 
 if __name__ == "__main__":

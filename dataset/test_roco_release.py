@@ -488,13 +488,15 @@ class RocoReleasePipelineTests(unittest.TestCase):
                 rc = roco_replay.capture(_base_args(None, direct_mount=False), out)
 
             self.assertEqual(rc, 0)
-            self.assertEqual(status_polls.get("replay-seg_1"), 2)
+            rep = json.loads((out / "report.json").read_text())
+            dev_seg = rep["frames"][0]["device_segment"]
+            self.assertTrue(dev_seg.endswith("_seg_1"), dev_seg)
+            self.assertEqual(status_polls.get(f"replay-{dev_seg}"), 2)
             self.assertEqual(len(captured_cmds), 1)
             self.assertIn("--api", captured_cmds[0])
             self.assertIn("gles", captured_cmds[0])
             self.assertIn("replay", captured_cmds[0])
             self.assertIn("gles_replay_heights=20,40", captured_cmds[0])
-            rep = json.loads((out / "report.json").read_text())
             self.assertTrue(rep["restored"])
             self.assertEqual(len(rep["frames"]), 1)
             self.assertEqual(rep["frames"][0]["frame"], 950)
@@ -502,7 +504,7 @@ class RocoReleasePipelineTests(unittest.TestCase):
             # Control dir lives outside roco_replay; every receipt path & hash stays readable,
             # while roco_replay itself has exactly one replay.json for release.py.
             ctrl_root = job_dir / "roco_replay_control"
-            art_dir = ctrl_root / "gray-control" / "artifacts" / "replay-seg_1"
+            art_dir = ctrl_root / "gray-control" / "artifacts" / f"replay-{dev_seg}"
             rm = json.loads((art_dir / "replay-manifest.json").read_text())
             self.assertTrue((art_dir / "marker.json").is_file())
             self.assertTrue((ctrl_root / rm["summary_path"]).is_file())
@@ -721,13 +723,14 @@ class RocoReleasePipelineTests(unittest.TestCase):
             self.assertEqual((out / "report.json").read_bytes(), orig_report_bytes)
             self.assertEqual((out / "title.png").read_bytes(), orig_title)
 
-            # main() also refuses reusing an existing --out directory exclusively
-            with mock.patch.object(roco_replay.replay, "lock_fds", return_value=[3]), \
-                 mock.patch.object(sys, "argv", ["roco_replay.py", "TESTSER", "--direct-mount", "--so", str(fake_so), "--scene", "错误新场景", "--out", str(job_dir)]):
-                rc_main = roco_replay.main()
-            self.assertEqual(rc_main, 1)
-            self.assertEqual((out / "report.json").read_bytes(), orig_report_bytes)
-            self.assertEqual((out / "title.png").read_bytes(), orig_title)
+            # main() also refuses reusing an existing run directory directly (--run-dir or --out pointing at it)
+            for flag in ("--run-dir", "--out"):
+                with mock.patch.object(roco_replay.replay, "lock_fds", return_value=[3]), \
+                     mock.patch.object(sys, "argv", ["roco_replay.py", "TESTSER", "--direct-mount", "--so", str(fake_so), "--scene", "错误新场景", flag, str(out)]):
+                    rc_main = roco_replay.main()
+                self.assertEqual(rc_main, 1)
+                self.assertEqual((out / "report.json").read_bytes(), orig_report_bytes)
+                self.assertEqual((out / "title.png").read_bytes(), orig_title)
 
             # release.py manifest still publishes the original capture with original scene
             tpl = root / "template_retry.json"
@@ -1474,6 +1477,58 @@ class RocoReleasePipelineTests(unittest.TestCase):
             self.assertTrue(rep_s["restored"])
             self.assertEqual(len(rep_s["frames"]), 1)
             self.assertFalse(base_s.exists())
+
+    def test_burst_capture_run_manifest_tamper_and_resume_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rc, rep, job_dir, base_dev, _, _ = self._run_simulated_burst_fs(
+                root, "a1b2c3d4e5f6", frames=(1000, 1001), burst_motion="static"
+            )
+            self.assertEqual(rc, 0)
+            self.assertFalse(base_dev.exists())
+            run_dir = job_dir / "roco_replay"
+            self.assertTrue((run_dir / "capture_run.json").is_file())
+            manifest_doc = json.loads((run_dir / "capture_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest_doc["status"], "completed")
+            self.assertEqual(manifest_doc["clock"], "burst/index.csv")
+            self.assertIn("burst/summary.json", manifest_doc["files"])
+            self.assertEqual([f["frame"] for f in manifest_doc["frames"]], [1000, 1001])
+
+            # Attempting --burst --resume on an existing completed burst MUST fail before touching the run!
+            orig_report = (run_dir / "report.json").read_text(encoding="utf-8")
+            orig_manifest = (run_dir / "capture_manifest.json").read_text(encoding="utf-8")
+            cli_res = subprocess.run(
+                [sys.executable, str(HERE / "roco_replay.py"), "TESTSER", "--burst", "2", "--burst-motion", "static", "--resume", str(run_dir)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(cli_res.returncode, 2)
+            self.assertIn("--resume", cli_res.stderr)
+
+            resume_args = _base_args(None, direct_mount=False, burst=2, burst_motion="static")
+            resume_args.resume = str(run_dir)
+            self.assertEqual(roco_replay.capture(resume_args, run_dir), 1)
+            self.assertEqual((run_dir / "report.json").read_text(encoding="utf-8"), orig_report)
+            self.assertEqual((run_dir / "capture_manifest.json").read_text(encoding="utf-8"), orig_manifest)
+
+            # Tampering one raw byte MUST cause release.py manifest to fail closed on SHA-256 verification!
+            raw_path = next((run_dir / "burst").glob("f0000001000_replay_t_a0_*.raw"))
+            raw_bytes = bytearray(raw_path.read_bytes())
+            raw_bytes[0] ^= 0xFF
+            raw_path.write_bytes(bytes(raw_bytes))
+            tpl = root / "tpl_tamper.json"
+            tpl.write_text(json.dumps({
+                "result_id": "roco-tamper-v1",
+                "title": "篡改拒发测试",
+                "labels": {"game_id": "com.tencent.nrc"},
+                "dataset": {"name": "篡改拒发测试", "version": "20261215", "purpose": "测试"},
+                "limitations": ["测试"],
+            }), encoding="utf-8")
+            tamper_res = subprocess.run(
+                [sys.executable, str(HERE / "release.py"), "manifest", "--template", str(tpl), "--job", str(job_dir), "--out", str(root / "tamper.json")],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(tamper_res.returncode, 0)
+            self.assertIn("mismatch", (tamper_res.stderr + tamper_res.stdout).lower())
 
 
 if __name__ == "__main__":

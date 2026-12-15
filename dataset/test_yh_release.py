@@ -330,6 +330,7 @@ class YhReleasePipelineTests(unittest.TestCase):
         out.mkdir(parents=True, exist_ok=True)
         state = {
             "base": None,
+            "burst_label": None,
             "props": dict(initial_props or {}),
             "set_history": [],
             "stopped": False,
@@ -341,7 +342,7 @@ class YhReleasePipelineTests(unittest.TestCase):
             "pulled_while_running": False,
         }
 
-        def populate_burst(bdir):
+        def populate_burst(bdir, label="burst"):
             bdir.mkdir(parents=True, exist_ok=True)
             t0, dt = 1_000_000_000, 200_000_000
             if omit_gap_before_col:
@@ -406,7 +407,7 @@ class YhReleasePipelineTests(unittest.TestCase):
                     csv_lines.append(f"{idx},{fnum},{ts},{dt},{gb},f{fnum:010d}.replay.json,0")
             (bdir / "index.csv").write_text("\n".join(csv_lines) + "\n", encoding="utf-8")
             summary = {
-                "label": "burst",
+                "label": label,
                 "first_frame": first_frame,
                 "last_frame": first_frame + burst - 1,
                 "replay_frames_written": burst,
@@ -442,22 +443,23 @@ class YhReleasePipelineTests(unittest.TestCase):
                             state["set_history"].append((k, v))
                             if k == "debug.knobs.framedump_dir" and v:
                                 state["base"] = v
-                            if k == "debug.knobs.framedump_go" and v == "burst":
+                            if k == "debug.knobs.framedump_go" and v and v.endswith("_burst"):
+                                state["burst_label"] = v
                                 if trigger_delay > 0:
                                     real_sleep(trigger_delay)
                                 state["trigger_t"] = _time.monotonic()
-                                target_bdir = map_dev(state["base"]) / "burst"
+                                target_bdir = map_dev(state["base"]) / v
                                 if summary_after_setprop > 0:
                                     import threading as _threading
-                                    def _delayed_write(d=target_bdir, delay=summary_after_setprop):
+                                    def _delayed_write(d=target_bdir, lbl=v, delay=summary_after_setprop):
                                         real_sleep(delay)
-                                        populate_burst(d)
+                                        populate_burst(d, label=lbl)
                                         state["device_summary_t"] = _time.monotonic()
                                     _threading.Thread(target=_delayed_write, daemon=True).start()
                                 else:
                                     if summary_delay > 0:
                                         real_sleep(summary_delay)
-                                    populate_burst(target_bdir)
+                                    populate_burst(target_bdir, label=v)
                                     state["device_summary_t"] = _time.monotonic()
                     return ""
                 if cmd == "wm size":
@@ -504,9 +506,23 @@ class YhReleasePipelineTests(unittest.TestCase):
                         p = map_dev(target)
                         return p.read_text(encoding="utf-8") if p.exists() else ""
                     if inner.startswith("ls "):
-                        target = shlex.split(inner)[1]
+                        mark_suf = "; echo __hgamey_done__$?"
+                        has_mark = inner.endswith(mark_suf)
+                        ls_cmd = inner[:-len(mark_suf)] if has_mark else inner
+                        target = shlex.split(ls_cmd)[1]
                         p = map_dev(target)
-                        return "\n".join(sorted(x.name for x in p.iterdir())) if p.is_dir() else ""
+                        out_ls = "\n".join(sorted(x.name for x in p.iterdir())) if p.is_dir() else ""
+                        if has_mark:
+                            return f"{out_ls}\n__hgamey_done__{0 if p.is_dir() else 1}"
+                        return out_ls
+                    if "&& sha256sum " in inner:
+                        head, tail = inner.split("&& sha256sum ", 1)
+                        dev_dir = map_dev(shlex.split(head)[1])
+                        lines = []
+                        for name in shlex.split(tail):
+                            fp = dev_dir / name
+                            lines.append(f"{hashlib.sha256(fp.read_bytes()).hexdigest()}  {name}")
+                        return "\n".join(lines)
                     if inner.startswith("rm -rf "):
                         for target in shlex.split(inner)[2:]:
                             shutil.rmtree(map_dev(target), ignore_errors=True)
@@ -585,7 +601,7 @@ class YhReleasePipelineTests(unittest.TestCase):
             mock.patch.object(yh_replay.time, "sleep", side_effect=fake_sleep),
         ):
             rc = yh_replay.capture(args, out)
-        dev_bdir = (map_dev(state["base"]) / "burst") if state["base"] else None
+        dev_bdir = (map_dev(state["base"]) / (state["burst_label"] or "burst")) if state["base"] else None
         return rc, out, dev_bdir, state
 
     def test_capture_burst_end_to_end_and_failure_guards(self):
@@ -607,8 +623,9 @@ class YhReleasePipelineTests(unittest.TestCase):
             self.assertEqual([f["frame"] for f in doc1["frames"]], [500, 501])
             self.assertEqual(len(doc1["segments"]), 1)
             rep1_before = (out / "report.json").read_text(encoding="utf-8")
-            # Reusing the populated output directory must raise FileExistsError before overwriting report.json
-            with self.assertRaises(FileExistsError):
+            # Reusing the populated output directory must raise CaptureRunError before overwriting report.json
+            import yh_replay as _yh_replay
+            with self.assertRaises(_yh_replay.CaptureRunError):
                 self._run_fake_burst_capture(root, out_dir=out, first_frame=600, burst=1, motion="static")
             self.assertEqual((out / "report.json").read_text(encoding="utf-8"), rep1_before)
             # Capturing into a fresh second job directory must succeed and publish only frame 600
@@ -996,12 +1013,23 @@ class YhReleasePipelineTests(unittest.TestCase):
             rep_path = out / "report.json"
             rep = json.loads(rep_path.read_text(encoding="utf-8"))
             # Flip all raw files vertically so their actual byte layout is bottom-first (bright on bottom rows -> top after decode)
+            cm_path = out / "capture_manifest.json"
+            cm = json.loads(cm_path.read_text(encoding="utf-8")) if cm_path.exists() else None
+            cm_files = cm.get("files") if isinstance(cm, dict) and isinstance(cm.get("files"), dict) else {}
             for name, info in rep["frames"][0]["files"].items():
                 p = out / "burst" / name
                 _, _, _, rw, rh = __import__("yh_replay").parse_raw_meta(name)
                 flipped = np.frombuffer(p.read_bytes(), dtype="<u4").reshape(rh, rw)[::-1].tobytes()
                 p.write_bytes(flipped)
-                info["sha256"] = hashlib.sha256(flipped).hexdigest()
+                new_sha = hashlib.sha256(flipped).hexdigest()
+                info["sha256"] = new_sha
+                rel = f"burst/{name}"
+                if isinstance(rep.get("run_files"), dict) and rel in rep["run_files"]:
+                    rep["run_files"][rel]["sha256"] = new_sha
+                if rel in cm_files:
+                    cm_files[rel]["sha256"] = new_sha
+            if cm is not None:
+                cm_path.write_text(json.dumps(cm), encoding="utf-8")
             rep["row_order"] = "bottom_first"
             rep_path.write_text(json.dumps(rep), encoding="utf-8")
             tpl = self._template(root)
@@ -1063,7 +1091,7 @@ class YhReleasePipelineTests(unittest.TestCase):
                             (sdir / sname).write_bytes(data)
                             rfiles.append(sname)
                 (sdir / "replay.json").write_text(json.dumps({"frame": fnum, "fence_ok": True, "files": rfiles}), encoding="utf-8")
-                (sdir / "summary.json").write_text(json.dumps({"label": "seg_1", "captured": 1}), encoding="utf-8")
+                (sdir / "summary.json").write_text(json.dumps({"label": sdir.name, "captured": 1}), encoding="utf-8")
 
             def fake_adb(_serial, *cmd_args, binary=False, timeout=90):
                 if cmd_args[:2] == ("exec-out", "screencap -p"):
@@ -1095,17 +1123,31 @@ class YhReleasePipelineTests(unittest.TestCase):
                             raise subprocess.CalledProcessError(1, ["adb", *cmd_args])
                         return ""
                     if inner.startswith("ls "):
-                        p = map_dev(shlex.split(inner)[1])
+                        mark_suf = "; echo __hgamey_done__$?"
+                        has_mark = inner.endswith(mark_suf)
+                        ls_cmd = inner[:-len(mark_suf)] if has_mark else inner
+                        p = map_dev(shlex.split(ls_cmd)[1])
                         if not p.exists():
+                            if has_mark:
+                                return "\n__hgamey_done__1"
                             if "|| true" in inner:
                                 return ""
                             raise subprocess.CalledProcessError(1, ["adb", *cmd_args])
-                        return "\n".join(sorted(x.name for x in p.iterdir()))
+                        out_ls = "\n".join(sorted(x.name for x in p.iterdir()))
+                        return f"{out_ls}\n__hgamey_done__0" if has_mark else out_ls
+                    if "&& sha256sum " in inner:
+                        head, tail = inner.split("&& sha256sum ", 1)
+                        dev_dir = map_dev(shlex.split(head)[1])
+                        return "\n".join(
+                            f"{hashlib.sha256((dev_dir / name).read_bytes()).hexdigest()}  {name}"
+                            for name in shlex.split(tail)
+                        )
                     if inner.startswith("rm -rf "):
                         shutil.rmtree(map_dev(shlex.split(inner)[2]), ignore_errors=True)
                         return ""
                     if inner.startswith("cat "):
-                        return ""
+                        p = map_dev(shlex.split(inner)[1])
+                        return p.read_text(encoding="utf-8") if p.exists() else ""
                 return ""
 
             def fake_pull(_serial, dev_dir, local, names, fast=False):
@@ -1192,7 +1234,11 @@ class YhReleasePipelineTests(unittest.TestCase):
                     "--template", str(tpl), "--job", str(out.parent), "--out", str(root / "pub" / "m.json"),
                 ], capture_output=True, text=True)
                 self.assertNotEqual(done.returncode, 0)
-                self.assertIn("refusing to publish failed capture", done.stderr)
+                self.assertTrue(
+                    "refusing to publish failed capture" in done.stderr
+                    or "is not completed (status='failed')" in done.stderr,
+                    done.stderr,
+                )
 
     def test_yh_cli_chain_and_knob_validation(self):
         script = str(HERE / "yh_replay.py")
