@@ -391,7 +391,10 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
         csv_path, times = burst_times(base, reported, report["burst"])
         clock = f"job:{job}:{csv_path.relative_to(root).as_posix()}"
         first = next(iter(times.values()))[0]
-    records = sorted(((read(p), p) for p in base.rglob("*replay.json")), key=lambda item: item[0]["frame"])
+    # gi_replay 没收成的段 (报告里标 broken) 本地拉回的挪在 broken/ 下: 不读; 它们的帧号也不要求有清单
+    records = sorted(((read(p), p) for p in base.rglob("*replay.json") if "broken" not in p.relative_to(base).parts[:-1]),
+                     key=lambda item: item[0]["frame"])
+    reported = {n: e for n, e in reported.items() if not (e.get("broken") and e.get("set_aside"))}
     # gi_replay --segment-frames 拉回的段里前面的帧 (攒历史用): 清单 b<i>_w<k>_replay.json, 质检标 segment warm-up 不收。
     # 按拉回的文件认, 不按 report 的 segment: 12-08 第 4 局那一版只拉了每段最后一帧
     for replay, path in records:

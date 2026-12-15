@@ -201,6 +201,25 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "capture digest mismatch"):
             self.capture_quietly(root)
 
+    def test_genshin_segments_set_aside_at_capture_do_not_block_the_good_ones(self):
+        # gi_replay moved what it pulled of a failed segment to broken/<segment> and marked it broken with set_aside: the
+        # release reads neither the files there (even a half-written record) nor that frame number, and publishes the rest
+        for leftover in ("whole", "corrupt"):
+            root, replay = self.segment_pairs()
+            report = read(replay.parent / "report.json")
+            report["batch"]["frames"][0].update(broken=True, previous=None, previous_error="收的那一帧没收成: 设备归档失败",
+                                                set_aside=str(replay.parent / "broken" / "b0"))
+            save(replay.parent / "report.json", report)
+            aside = replay.parent / "broken" / "b0"
+            __import__("shutil").rmtree(aside, ignore_errors=True)   # the sample capture is rebuilt in the same place
+            aside.mkdir(parents=True)
+            for path in [*replay.glob("f000000004*"), replay / "b0_replay.json", replay / "b0_prev_replay.json"]:
+                path.rename(aside / path.name)
+            if leftover == "corrupt":
+                (aside / "b0_replay.json").write_text('{"frame": 41, "fil')
+            frames, *_ = self.capture_quietly(root)
+            self.assertEqual([f["frame"] for f in frames], [50, 51, 60, 61], leftover)
+
     def capture_quietly(self, root):
         with patch("release_manifest.beauty.qc_frame", side_effect=lambda *args: (True, {"reasons": []}, {})), \
                 patch("release_manifest.beauty.native_history", return_value=[]):

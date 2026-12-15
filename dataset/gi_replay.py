@@ -33,6 +33,7 @@ import sys
 import tempfile
 import threading
 import time
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.environ.get("PF_ROOT") or os.path.dirname(os.path.dirname(HERE))
@@ -423,9 +424,10 @@ def pull_replay_segment(serial, seg, frame, directory, timeout=1800, present=Fal
 KEEP_ROOT = "/data/local/tmp/i3dump-kept"   # 没核对过的段挪到这里: 不在 i3dump 里, 以后的采集收尾不会删
 
 
-def device_sums(serial, seg, frame, manifest=None):
-    """设备上这一段里一帧的读回和清单: {文件名: sha256}。sha256sum 没全部成功 (退出码不是 0) 时抛 RuntimeError。"""
-    cmd = f"cd {shlex.quote(seg)} && sha256sum f{frame}_replay_*.raw {manifest or f'f{frame}.replay.json'}"
+def device_sums(serial, seg, frame, manifest=None, extra=()):
+    """设备上这一段里一帧的读回和清单 (再加 extra 里的文件): {文件名: sha256}。sha256sum 没全部成功 (退出码不是 0) 时
+    抛 RuntimeError。"""
+    cmd = f"cd {shlex.quote(seg)} && sha256sum f{frame}_replay_*.raw {manifest or f'f{frame}.replay.json'} {' '.join(extra)}"
     done = subprocess.run(["adb", "-s", serial, "exec-out", f"su -c {shlex.quote(cmd)}"], capture_output=True, text=True,
                           timeout=600, pass_fds=lock_fds())
     if done.returncode:
@@ -465,7 +467,7 @@ def file_sums(directory, names):
     return sums
 
 
-def check_pair_segment(serial, seg, frame, previous, directory, label, tries=3, manifest=None):
+def check_pair_segment(serial, seg, frame, previous, directory, label, tries=3, manifest=None, present=False):
     """--segment-pairs 每段拉回之后, 和设备上的原件逐个核对 sha256: 收的那一帧 (已拉回, 清单已改名 <段>_replay.json) 的读回
     就是它清单 files 里的那些、每个 宽×高×4 字节、清单本身也一样; 前一帧 (这里拉, 最多 tries 次) 同样核对。返回 dict:
     error 这一段不成对的原因; broken 收的那一帧没核对上 (采集算失败); verified 这一段可以从设备上删
@@ -481,10 +483,13 @@ def check_pair_segment(serial, seg, frame, previous, directory, label, tries=3, 
     main_json = os.path.join(directory, f"{label}_replay.json")
     try:
         manifest = manifest or f"f{frame}.replay.json"   # 单帧段的清单是 replay.json
-        device = device_sums(serial, seg, frame, manifest)
-        raws = {n: s for n, s in device.items() if n.endswith(".raw")}
-        ok = (set(raws) == listed(main_json) and file_sums(directory, raws) == raws
-              and file_sums(directory, [f"{label}_replay.json"]).get(f"{label}_replay.json") == device.get(manifest)
+        # 拉回的整套: 读回、清单、摘要、索引, 有送显对照时还有送显原图; 本地改了名的按改后的名字比
+        local = {manifest: f"{label}_replay.json", "summary.json": f"{label}_summary.json", "index.csv": f"{label}_index.csv",
+                 **({f"f{frame}.raw": f"f{frame}.raw"} if present else {})}
+        device = device_sums(serial, seg, frame, manifest, [n for n in local if n != manifest])
+        raws = {n: s for n, s in device.items() if "_replay_" in n and n.endswith(".raw")}
+        ok = (set(raws) == listed(main_json) and file_sums(directory, raws) == raws and set(device) == set(raws) | set(local)
+              and all(file_sums(directory, [mine]).get(mine) == device[name] for name, mine in local.items())
               and all(os.path.getsize(os.path.join(directory, n)) == expected(n) for n in raws))
     except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         ok, raws = False, {}
@@ -520,10 +525,12 @@ def check_pair_segment(serial, seg, frame, previous, directory, label, tries=3, 
     else:
         clear()
         return {**result, "verified": True, "error": f"前帧 {int(previous)} 缺失：传输失败 {tries} 次，已丢弃（最后一次：{error}）"}
-    if listed(os.path.join(directory, prev_json)) != set(prev_raws) or not all(
+    with open(os.path.join(directory, prev_json)) as f:
+        prev_claimed = int(json.loads(f.readline())["frame"])
+    if listed(os.path.join(directory, prev_json)) != set(prev_raws) or prev_claimed != int(previous) or not all(
             os.path.getsize(os.path.join(directory, n)) == expected(n) for n in prev_raws):
         clear()
-        return {**result, "error": "前一帧的清单和读回对不上, 或者长度不对 (设备上的就是这样)"}
+        return {**result, "error": "前一帧的清单和读回对不上、清单里的帧号不对, 或者长度不对 (设备上的就是这样)"}
     result["previous_files"] = evidence(prev_raws)
     os.rename(os.path.join(directory, prev_json), os.path.join(directory, f"{label}_prev_replay.json"))
     return {**result, "verified": True}
@@ -1107,8 +1114,9 @@ def burst_climb(a, dev, bur, stop, label, out):
 
 def burst_pull(a, dev, out, bur, step):
     """灰层会话结束、游戏关掉之后, 把手机上的连拍段打包拉回 out/burst, 和手机上的原件逐个核对 (文件一个不多一个不少、sha256
-    相同, 长度随 sha256 一起) 之后才删手机上的 (TEAM.md 合并规则第 3 条)。拉取或核对不成就抛异常、不删, 也不记 pull_s
-    (burst_finish 不跑, 采集算失败); 手机上的原件收尾时挪到 KEEP_ROOT, 报告记位置。"""
+    相同, 长度随 sha256 一起), 再做逐帧验收 (burst_finish: 字节数、帧号连续、送显时间) 和发布用的索引时钟核对 (burst_times),
+    都过了才删手机上的 (TEAM.md 合并规则第 3 条)。哪一步不成就抛异常、不删 (finish_rc 不是 0, 采集算失败); 手机上的原件收尾时
+    挪到 KEEP_ROOT, 报告记位置。"""
     local = os.path.join(out, "burst")
     os.makedirs(local)
     started = time.monotonic()
@@ -1122,6 +1130,17 @@ def burst_pull(a, dev, out, bur, step):
     bur["pull_s"] = round(time.monotonic() - started, 1)
     bur["pull_bytes"] = sum(os.path.getsize(os.path.join(local, n)) for n in device)
     bur["pull_verified_files"] = len(device)
+    bur["finish_rc"] = burst_finish(a, out, bur, step)
+    try:
+        from release_manifest import burst_times
+        with open(os.path.join(local, "burst_manifest.json")) as f:
+            numbers = [e["frame"] for e in json.load(f)["frames"]]
+        burst_times(Path(out), dict.fromkeys(numbers), len(numbers))
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        bur["problems"] = [*bur.get("problems", []), f"索引时钟: {exc}"][:20]
+        bur["finish_rc"] = 1
+    if bur["finish_rc"]:
+        raise RuntimeError(f"连拍验收没过, 手机上的原件留着: {bur.get('problems', [])[:3]}")
     dev.su(f"rm -rf {bur['seg']}")
     step(f"连拍拉回: {bur['pull_bytes'] / 1e9:.2f} GB, {len(device)} 个文件和手机上的核对过, {bur['pull_s']} 秒")
 
@@ -1315,22 +1334,29 @@ def ui_present_check(dev, seg, raws, frame):
 
 
 def list_segment(dev, seg):
-    """一段目录里的文件名。列目录没有完整成功 (退出码不是 0, adb 只交回一部分也算) 时 None: 不能拿来选帧。"""
+    """一段目录里的文件名 (目录还没建是 [])。列目录没有完整成功 (退出码不是 0, adb 只交回一部分也算) 时 None: 不能拿来选帧,
+    也不能当成这一段没东西。"""
     try:
-        return Answered(dev).su(f"ls {seg}").split()
+        return Answered(dev).su(f"if [ -d {seg} ]; then ls {seg}; fi").split()
     except (RuntimeError, subprocess.SubprocessError, OSError):
         return None
 
 
-def segment_last_frame(directory, label):
-    """拉回的摘要 (last_frame) 和索引 (末行 frame) 里这一段的末帧: 收的那一帧以它为准。两边对不上时抛 ValueError。"""
+def segment_identity(directory, label, frame, multi):
+    """拉回的清单、摘要、索引核对收的那一帧是谁, 返回索引里这一段各帧的帧号 (10 位字符串)。清单里的帧号要等于收的帧;
+    索引里要有它; 多帧段 (--segment-frames N) 收的是段末帧: 也要等于摘要的 last_frame 和索引末行。单帧段 (缺省 --n 个
+    present 里重画命中的那一帧) 不要求是段末帧。对不上抛 ValueError。"""
+    with open(os.path.join(directory, f"{label}_replay.json")) as f:
+        claimed = int(json.loads(f.readline())["frame"])
     with open(os.path.join(directory, f"{label}_summary.json")) as f:
         last = int(json.load(f)["last_frame"])
     with open(os.path.join(directory, f"{label}_index.csv")) as f:
-        rows = list(csv.DictReader(f))
-    if not rows or int(rows[-1]["frame"]) != last:
-        raise ValueError(f"摘要的末帧 {last} 和索引末行 {rows[-1]['frame'] if rows else '(空)'} 对不上")
-    return last
+        frames = [int(row["frame"]) for row in csv.DictReader(f)]
+    if claimed != int(frame) or int(frame) not in frames:
+        raise ValueError(f"收的帧 {int(frame)}: 清单里写的是 {claimed}, 索引里{'有' if int(frame) in frames else '没有'}它")
+    if multi and not (frames[-1] == last == int(frame)):
+        raise ValueError(f"收的帧 {int(frame)} 不是这一段的末帧 (摘要 {last}, 索引末行 {frames[-1]})")
+    return [f"{n:010d}" for n in frames]
 
 
 def set_aside(directory, label, frame, manifest, out):
@@ -1349,19 +1375,23 @@ def take_segment(a, dev, seg, label, frame, manifest, record, directory, out, pr
     --segment-pairs 时连前一帧)。核对过才删设备上这一段 (TEAM.md 合并规则第 3 条)。列目录、拉取、解包、帧号、核对任何一步不成,
     这一段就算没收成 (broken: 采集返回失败, 发布不收), 设备上的原件留着 (收尾挪到 KEEP_ROOT, 报告记位置), 本地拉回的挪到
     <out>/broken/<段>。"""
-    previous = segment_previous(record) if a.segment_pairs else None
-    if a.segment_pairs:   # 发布按这里核对: 这一段该有哪一帧前一帧, 它是不是段首 (段首读游戏原生的上一帧)
-        record.update(previous=previous, previous_is_segment_first=previous is not None and previous == record["segment"][0])
+    previous = None
     try:
         pull_replay_segment(a.serial, seg, frame, directory, present=present, manifest=manifest)
         for name, kept in ((manifest, "replay.json"), ("summary.json", "summary.json"), ("index.csv", "index.csv")):
             os.rename(os.path.join(directory, name), os.path.join(directory, f"{label}_{kept}"))
-        last = segment_last_frame(directory, label)
-        if last != int(frame):
-            raise ValueError(f"列出来收的是帧 {int(frame)}, 摘要和索引里这一段的末帧是 {last}")
-        check = check_pair_segment(a.serial, seg, frame, previous, directory, label, manifest=manifest)
+        multi = manifest != "replay.json"
+        frames = segment_identity(directory, label, frame, multi)
+        if multi:   # 多帧段里有哪些帧以索引为准, 不以列目录为准
+            record["segment"] = frames
+        if a.segment_pairs:   # 发布按这里核对: 这一段该有哪一帧前一帧, 它是不是段首 (段首读游戏原生的上一帧)
+            previous = segment_previous(record)
+            record.update(previous=previous, previous_is_segment_first=previous is not None and previous == record["segment"][0])
+        check = check_pair_segment(a.serial, seg, frame, previous, directory, label, manifest=manifest, present=present)
     except (RuntimeError, OSError, ValueError, KeyError, csv.Error, subprocess.SubprocessError) as exc:
         check = {"error": f"收的那一帧没收成: {exc}", "broken": True, "verified": False}
+        if a.segment_pairs:
+            record.update(previous=None, previous_is_segment_first=False)
     record.update({k: check[k] for k in ("files", "previous_files") if k in check})
     if check["error"]:
         record.update(previous=None, previous_error=check["error"])
@@ -1527,14 +1557,21 @@ def run_batch(a, dev, out, base, step, rec):
                 time.sleep(1.0)
             dev.shell(f"setprop debug.knobs.framedump_go {label}")
             triggered = time.monotonic()
-            names = []
+            names, listed = [], True
             while time.monotonic() - triggered < max(60, a.batch_gap + 50):
-                names = list_segment(dev, seg) or []
+                names = list_segment(dev, seg)
+                listed, names = names is not None, names or []
                 if ("summary.json" in names and any(n.endswith("replay.json") for n in names)) or "refused.json" in names:
                     break
                 time.sleep(0.25)
         ready_s = round(time.monotonic() - triggered, 3)
         picked = segment_frame(names)
+        if picked is None and not listed:   # 一直列不成目录: 不知道段里有什么, 不能当未命中; 这一段算失败, 原件留着
+            step(f"{label}: 列目录一直没成功, 这一段算失败, 设备上的留着")
+            bat["frames"].append({"label": label, "frame": None, "broken": True, "error": "列目录一直没成功",
+                                  "battery_c": battery, "t_s": round(time.monotonic() - t_batch, 1)})
+            bat.setdefault("broken_frames", []).append(label)
+            continue
         if picked is None:
             # 诊断: 拉本段同步写的小文件 (session.json=段已开, summary.json=已 finalize, refused.json=拒抓) —— 不信 marker
             diag = {}
@@ -2012,7 +2049,7 @@ def main():
     print(json.dumps(rec["restore"], ensure_ascii=False))
     burst_dir = os.path.join(out, "burst")
     if a.burst and rec.get("burst", {}).get("seg"):   # 设备已还原, 只读本地文件
-        finished = burst_finish(a, out, rec["burst"], step) if rec["burst"].get("pull_s") is not None else 1
+        finished = rec["burst"].get("finish_rc", 1)   # 拉回时 (删手机上的之前) 已经验收过
         result = result or finished
     if a.burst and a.burst_check and os.path.isfile(os.path.join(burst_dir, "burst_manifest.json")):
         started = time.monotonic()
