@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Unit tests for dataset/camera_pose_qc.py and release_manifest camera pose propagation."""
+import hashlib
 import json
 import math
 import tempfile
@@ -100,22 +101,27 @@ class TestCameraPoseQc(unittest.TestCase):
                           "camera_proj": P.ravel().tolist(), "camera_vp": (P @ _make_view([n * 0.1, 0, 0], 15.0)).ravel().tolist()}
 
         def lay(directory, label, first):
+            """One --segment-pairs segment as gi_replay commits it; returns its report entry with the captured digests."""
             directory.mkdir(parents=True, exist_ok=True)
-            for n, name in ((first, f"{label}_prev_replay.json"), (first + 1, f"{label}_replay.json")):
-                (directory / name).write_text(json.dumps(meta(n)) + "\n")
-                for tag in ("g_a3", "v_a0"):
-                    (directory / f"f{n:010d}_replay_{tag}_8x4.raw").write_bytes(bytes(8 * 4 * 4))
+            record = {"label": label, "frame": f"{first + 1:010d}", "previous": f"{first:010d}"}
+            for n, name, key in ((first, f"{label}_prev_replay.json", "previous_files"), (first + 1, f"{label}_replay.json", "files")):
+                raws = [f"f{n:010d}_replay_{tag}_8x4.raw" for tag in ("g_a3", "v_a0")]
+                (directory / name).write_text(json.dumps({**meta(n), "files": raws}) + "\n")
+                for raw in raws:
+                    (directory / raw).write_bytes(bytes([n]) * 8 * 4 * 4)
+                record[key] = {r: {"bytes": 8 * 4 * 4, "sha256": hashlib.sha256(bytes([n]) * 8 * 4 * 4).hexdigest()} for r in raws}
+            return record
         with tempfile.TemporaryDirectory() as work, \
                 patch.object(qc, "decode_depth", return_value=None), \
                 patch.object(qc, "decode_mv_and_dyn_mask", return_value=(None, None)), \
                 patch.object(qc, "evaluate_pair", side_effect=lambda *a, **k: {"ok": True, "err_med_px": 0.0, "mv_mag_med_px": 1.0}):
             segmented, flat = Path(work, "seg", "replay"), Path(work, "flat", "replay")
-            for label, first in (("b0", 40), ("b1", 50), ("b2", 60)):
-                lay(segmented / label, label, first)
+            records = [lay(segmented / label, label, first) for label, first in (("b0", 40), ("b1", 50), ("b2", 60))]
             for label, first in (("b0", 40), ("b1", 50)):
                 lay(flat, label, first)
-            Path(work, "seg", "report.json").write_text(json.dumps({"batch": {"staged": True, "frames": [
-                {"label": "b0", "committed": True}, {"label": "b1", "committed": True}, {"label": "b2"}]}}))
+            Path(work, "seg", "report.json").write_text(json.dumps({
+                "heights": "4", "props": {"debug.knobs.framedump_beauty_read": "depth,mv"},
+                "batch": {"staged": True, "frames": [{**r, "committed": r["label"] != "b2"} for r in records]}}))
             pairs = lambda res: [(p["frame_prev"], p["frame_curr"]) for p in res["pairs"]]
             seg, fl = qc.run_raw_dir(segmented, None, None), qc.run_raw_dir(flat, None, None)
             self.assertEqual((pairs(seg), seg["n_frames"]), ([(40, 41), (50, 51)], 4))

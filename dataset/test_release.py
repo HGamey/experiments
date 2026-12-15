@@ -344,37 +344,54 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual([f["frame"] for f in summary["per_frame"]], [f"f{f['frame']:010d}" for f in frames if "previous_of" not in f])
         self.assertEqual([f["frame"] for f in summary["per_frame"]], ["f0000000041", "f0000000061"])
         self.assertFalse([m for f in dataset["frames"] for t in f["tiers"].values() for m in t.values() if "/b1/" in m["path"]])
-        # one frame in two committed segments' directories: the node QC stops instead of picking one; with no committed
-        # segment it has no frame and stops too, instead of a manifest of nothing
+        # one frame in two committed segments: the node QC stops instead of picking one, as the release does; with no
+        # committed segment it has no frame and stops too, instead of a manifest of nothing
         shutil.copytree(replay / "b0", replay / "b3")
         for path in (replay / "b3").glob("b0_*"):
             path.rename(path.with_name(path.name.replace("b0_", "b3_")))
         save(replay.parent / "report.json", {**report, "batch": {**report["batch"], "frames": [
             *report["batch"]["frames"], {**report["batch"]["frames"][0], "label": "b3"}]}})
-        with self.assertRaisesRegex(ValueError, "两份"):
+        with self.assertRaisesRegex(ValueError, "frames taken by more than one segment"):
             beauty_batch.qc_and_manifest(str(replay), str(self.work / "qc"), "123456abcdef", "s", "rid", "ds", "v",
                                          expect_tiers=1, make_sheets=False)
         shutil.rmtree(replay / "b3")
         qc = lambda where: beauty_batch.qc_and_manifest(str(where), str(self.work / "qc"), "123456abcdef", "s", "rid", "ds", "v",
                                                          expect_tiers=1, make_sheets=False)
-        # one segment's directory given on its own: read only if the run's report says it is committed
+        # one segment's directory given on its own (or through a link): read only if the run's report says it is
+        # committed, and registered where it is in the job
         save(replay.parent / "report.json", report)
+        (self.work / "latest-b1").symlink_to(replay / "b1")
+        (self.work / "latest-b0").symlink_to(replay / "b0")
         with patch("beauty_batch.qc_frame", side_effect=lambda fr, *_: (True, {"frame": f"f{fr}", "reasons": []}, {})):
-            self.assertEqual([f["frame"] for f in qc(replay / "b0")[0]["per_frame"]], ["f0000000041"])
-            with self.assertRaisesRegex(ValueError, "没有读回的帧"):
-                qc(replay / "b1")
-            # a committed segment's record gone, or a registered file not what the capture checked against the phone:
-            # no manifest, as the release refuses the same job
-            (replay / "b0" / "b0_replay.json").rename(self.work / "b0_replay.json")
-            with self.assertRaisesRegex(ValueError, "b0_replay.json: 已提交段的清单不在"):
-                qc(replay)
-            (self.work / "b0_replay.json").rename(replay / "b0" / "b0_replay.json")
+            for where in (replay / "b0", self.work / "latest-b0"):
+                summary, _, dataset = qc(where)
+                self.assertEqual([f["frame"] for f in summary["per_frame"]], ["f0000000041"])
+                for member in (m for f in dataset["frames"] for t in f["tiers"].values() for m in t.values()):
+                    self.assertTrue((replay.parent.parent / member["path"]).is_file(), member["path"])
+            for where in (replay / "b1", self.work / "latest-b1"):
+                with self.assertRaisesRegex(ValueError, "没有读回的帧"):
+                    qc(where)
+            # what the release refuses in a committed segment, the node QC refuses too, with the same check: its record
+            # gone, its frame number not the reported one, a channel left out of it, a readback not what was captured
+            record = replay / "b0" / "b0_replay.json"
+            kept = record.read_text()
             raw = replay / "b0" / "f0000000041_replay_t_a0_32x16.raw"
-            raw.write_bytes(bytes([raw.read_bytes()[0] ^ 1]) + raw.read_bytes()[1:])
-            with self.assertRaisesRegex(ValueError, "f0000000041_replay_t_a0_32x16.raw: 和采集时核对过的不符"):
-                qc(replay)
-            with self.assertRaisesRegex(ValueError, "raw size or capture digest mismatch"):
-                self.capture_quietly(replay.parent.parent)
+            flipped = bytes([raw.read_bytes()[0] ^ 1]) + raw.read_bytes()[1:]
+            for why, change, undo in (
+                    ("b0_replay.json: committed segment record missing", lambda: record.unlink(), lambda: record.write_text(kept)),
+                    ("b0_replay.json: frame 410 is not the reported 41", lambda: save(record, {**read(record), "frame": 410}),
+                     lambda: record.write_text(kept)),
+                    ("b0_replay.json: expected heights", lambda: save(record, {**read(record), "files": [
+                        n for n in read(record)["files"] if "_t_" not in n]}), lambda: record.write_text(kept)),
+                    ("f0000000041_replay_t_a0_32x16.raw: raw size or capture digest mismatch",
+                     lambda: raw.write_bytes(flipped), lambda: raw.write_bytes(bytes([flipped[0] ^ 1]) + flipped[1:]))):
+                change()
+                with self.assertRaisesRegex(ValueError, why):
+                    qc(replay)
+                with self.assertRaisesRegex(ValueError, why):
+                    self.capture_quietly(replay.parent.parent)
+                undo()
+            qc(replay)
         for f in report["batch"]["frames"]:
             f.pop("committed", None)
         save(replay.parent / "report.json", report)

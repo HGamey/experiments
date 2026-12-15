@@ -1,6 +1,7 @@
 """采集和发布共用的核对 (只用标准库: 采集节点可能没有 NumPy)。gi_replay 删手机上的原件之前用它们验收, release_manifest
 发布时用同样的规则, 两边不会一个放行一个拒收。"""
 import csv
+import hashlib
 import json
 import os
 import re
@@ -9,6 +10,8 @@ RAW = re.compile(r"f(\d+)_replay_(?:(g|l|t|u|v|h)_)?a(\d+)_(\d+)x(\d+)\.raw")
 GAME_TONE = re.compile(r"f\d+_replay_T_a0_\d+x\d+\.raw")   # tone-check: 游戏自己的成品, 在游戏渲染尺寸
 ROLES = {"t0": "tonemapped", "l0": "lit_hdr", "g3": "depth", "g1": "albedo", "g0": "normal", "g2": "material",
          "u0": "ui", "h0": "ui_layer", "v0": "motion_vectors", "1": "lit_hdr", "0": "depth"}
+BEAUTY_CHANNELS = ("tonemapped", "lit_hdr", "depth", "albedo")
+CHANNELS = (*BEAUTY_CHANNELS, "normal", "material", "ui", "ui_layer", "motion_vectors")
 # gi_replay 连拍的 --burst-read 通道名
 BURST_READ = {"tone": "tonemapped", "light": "lit_hdr", "depth": "depth", "albedo": "albedo",
               "normal": "normal", "material": "material", "mv": "motion_vectors", "ui": "ui", "uimatte": "ui_layer"}
@@ -22,6 +25,20 @@ def read_channels(value):
     if unknown:
         raise ValueError(f"读回通道串 {value!r} 里有空项或不认识的通道 {unknown}")
     return {BURST_READ[n] for n in names}
+
+
+def beauty_channels(props):
+    """原神批量/连拍层按 framedump_beauty_read 读回的通道 (连拍是 --burst-read, 批量带 --ui 时六个全读); 没设就是默认四个。"""
+    read = props.get("debug.knobs.framedump_beauty_read")
+    return tuple(c for c in CHANNELS if c in read_channels(read)) if read else BEAUTY_CHANNELS
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def burst_times(base, captured, count):
@@ -88,24 +105,66 @@ def repeated_frames(records):
     return {frame: labels for frame, labels in sorted(where.items()) if len(labels) > 1}
 
 
-def committed_segments(replay_dir):
-    """gi_replay 分段暂存的批量 (报告里 batch.staged) 里要读的段: [(段目录, 报告里这一段的记录)], 只有报告记了 committed
-    的, 和发布读同一份报告、同一份列表 (改名进 replay/ 之后、报告落盘之前断掉的段不算)。replay_dir 可以是批量的 replay/
-    (报告在上一级, 各段) 或其中一段 replay/<段>/ (报告在上两级, 只这一段; 没提交就是空)。别的 (平铺的采集) 返回 None。"""
-    path = os.path.abspath(replay_dir)
+def committed_frames(replay_dir):
+    """gi_replay 分段暂存的批量 (报告 batch.staged) 里收下的重画清单。发布、节点 QC 和别的读回目录的工具都从这里取, 规则只有
+    这一份。按实际路径 (解开符号链接) 找所属那一轮的报告: replay_dir 是 <轮>/replay (各段) 或 <轮>/replay/<段> (只这一段,
+    没提交就是空)。全批帧号不能重复; 每个已提交段读 <轮>/replay/<段>/<段>_replay.json, 有前一帧时 <段>_prev_replay.json,
+    帧号要等于报告记的, 列的读回要是报告的档位和通道, 每个读回的字节数和 sha256 要等于报告里采集时和设备核对过的
+    (tone-check 诊断段不进数据集, 采集途中就能删它的 raw, 不核读回)。不对抛 ValueError。
+    返回 (<轮>/replay, [{"path": 清单, "manifest": 清单内容, "previous": 是不是前一帧, "sha256": {读回路径: 摘要}}]);
+    平铺的采集 (上一级、上两级都没有分段的报告) 返回 None。"""
+    path = os.path.realpath(replay_dir)
     for run, label in ((os.path.dirname(path), None), (os.path.dirname(os.path.dirname(path)), os.path.basename(path))):
-        report = os.path.join(run, "report.json")
-        if os.path.isfile(report):
-            with open(report) as f:
-                batch = json.load(f).get("batch") or {}
-            if not batch.get("staged"):
-                return None
-            root = path if label is None else os.path.dirname(path)
-            return [(os.path.join(root, f["label"]), f) for f in batch["frames"] if f.get("committed") and label in (None, f["label"])]
-    return None
+        if os.path.isfile(os.path.join(run, "report.json")):
+            break
+    else:
+        return None
+    with open(os.path.join(run, "report.json")) as f:
+        report = json.load(f)
+    batch = report.get("batch") or {}
+    if not batch.get("staged"):
+        return None
+    repeated = repeated_frames(batch["frames"])
+    if repeated:
+        raise ValueError(f"{run}/report.json: frames taken by more than one segment {repeated}")
+    heights = [int(h) for h in str(report["heights"]).split(",")]
+    channels = beauty_channels(report.get("props") or {})
+    root, items = os.path.join(run, "replay"), []
+    for record in batch["frames"]:
+        if not record.get("committed") or label not in (None, record["label"]):
+            continue
+        directory = os.path.join(root, record["label"])
+        wanted = [(f"{record['label']}_replay.json", record["frame"], record.get("files"), False)]
+        if record.get("previous") is not None:
+            wanted.append((f"{record['label']}_prev_replay.json", record["previous"], record.get("previous_files"), True))
+        for name, number, evidence, previous in wanted:
+            manifest_path = os.path.join(directory, name)
+            if not os.path.isfile(manifest_path):
+                raise ValueError(f"{manifest_path}: committed segment record missing")
+            with open(manifest_path) as f:
+                manifest = json.load(f)
+            if manifest["frame"] != int(number):
+                raise ValueError(f"{manifest_path}: frame {manifest['frame']} is not the reported {int(number)}")
+            sums = {}
+            if not (manifest.get("passes") or {}).get("tone_check"):
+                why = frame_channels(manifest["files"], manifest["frame"], heights, channels)
+                if why:
+                    raise ValueError(f"{manifest_path}: {why}")
+                for raw in manifest["files"]:
+                    match = RAW.fullmatch(raw)
+                    if not match:
+                        continue
+                    raw_path = os.path.join(directory, raw)
+                    size = os.path.getsize(raw_path) if os.path.isfile(raw_path) else None
+                    sums[raw_path] = sha256_file(raw_path) if size is not None else None
+                    if size != int(match.group(4)) * int(match.group(5)) * 4 or (
+                            evidence is not None and evidence.get(raw) != {"bytes": size, "sha256": sums[raw_path]}):
+                        raise ValueError(f"{raw_path}: raw size or capture digest mismatch")
+            items.append({"path": manifest_path, "manifest": manifest, "previous": previous, "sha256": sums})
+    return root, items
 
 
 def replay_dirs(replay_dir):
-    """一次采集要读的读回目录: 分段暂存的批量是已提交的段目录 (committed_segments), 平铺的采集是 replay_dir 本身。"""
-    segments = committed_segments(replay_dir)
-    return [replay_dir] if segments is None else [directory for directory, _ in segments]
+    """一次采集要读的读回目录: 分段暂存的批量是已提交的段目录 (committed_frames 核过的), 平铺的采集是 replay_dir 本身。"""
+    staged = committed_frames(replay_dir)
+    return [replay_dir] if staged is None else sorted({os.path.dirname(item["path"]) for item in staged[1]})

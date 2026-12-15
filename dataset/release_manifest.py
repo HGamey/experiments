@@ -11,15 +11,14 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import beauty_batch as beauty
-from capture_checks import BURST_READ, GAME_TONE, RAW, ROLES, burst_times, frame_channels, read_channels, repeated_frames, times_differ  # noqa: F401
+from capture_checks import (BEAUTY_CHANNELS, BURST_READ, CHANNELS, GAME_TONE, RAW, ROLES, beauty_channels, burst_times,  # noqa: F401
+                            committed_frames, frame_channels, read_channels, repeated_frames, times_differ)
 import read_frame
 import translucent_qc
 import ui_matte
 
 YH_PACKAGE = "com.hottagames.yh.laohu"
 YH_DEFAULT_ATT_ROLES = {"0": "lit_hdr", "4": "depth"}
-BEAUTY_CHANNELS = ("tonemapped", "lit_hdr", "depth", "albedo")
-CHANNELS = (*BEAUTY_CHANNELS, "normal", "material", "ui", "ui_layer", "motion_vectors")
 CHANNEL_ENCODINGS = {
     "normal": "G-buffer g_a0 (R8G8B8A8_UNORM): RGB=world unit normal (N*0.5+0.5, decode N=RGB/255*2-1), A=smoothness (0..255)",
     "material": "G-buffer g_a2 (R8G8B8A8_SRGB): RGB=specular F0 (terrain const 56~0.04 linear) / foliage tint / character lit toon color, A=discrete shading model ID (0=PBR terrain, 2=foliage, 4=character toon, 5=character outline)",
@@ -310,10 +309,7 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
         if not beauty.HAVE_NP:
             raise ValueError("beauty QC requires NumPy and Pillow")
         heights = [int(h) for h in str(report["heights"]).split(",")]
-        # 层按 framedump_beauty_read 读回的通道: 连拍是 --burst-read, 批量带 --ui 时是六个全读; 没设就是默认四个
-        layer_read = report["props"].get("debug.knobs.framedump_beauty_read")
-        channels = (tuple(c for c in CHANNELS if c in read_channels(layer_read)) if layer_read
-                    else BEAUTY_CHANNELS)
+        channels = beauty_channels(report["props"])   # 层按 framedump_beauty_read 读回的通道
     burst = is_beauty and isinstance(report.get("burst"), dict)   # 原神连拍: 每帧的文件和 sha 在 burst_manifest.json
     if not is_beauty:
         if package == YH_PACKAGE and report.get("burst"):
@@ -375,19 +371,10 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
         csv_path, times = burst_times(base, reported, report["burst"])
         clock = f"job:{job}:{csv_path.relative_to(root).as_posix()}"
         first = next(iter(times.values()))[0]
-    if staged:   # 按报告里已提交的段, 直接读 replay/<段>/<段>_replay.json 和它的前帧清单; 别的目录、别的段的同帧清单不参与
-        committed = [f for f in captured if f.get("committed")]
-        wanted = [(base / "replay" / f["label"] / f"{f['label']}_replay.json", int(f["frame"])) for f in committed]
-        wanted += [(base / "replay" / f["label"] / f"{f['label']}_prev_replay.json", int(f["previous"]))
-                   for f in committed if f.get("previous") is not None]
-        records = []
-        for path, number in wanted:
-            if not path.is_file():
-                raise ValueError(f"{path}: committed segment record missing")
-            records.append((read(path), path))
-            if records[-1][0]["frame"] != number:
-                raise ValueError(f"{path}: frame {records[-1][0]['frame']} is not the reported {number}")
-        records.sort(key=lambda item: item[0]["frame"])
+    if staged:   # 已提交段的清单和读回由 committed_frames 按报告核过 (节点 QC 用同一个); 别的目录、别的段的同帧清单不参与
+        replay, items = committed_frames(base / "replay")
+        records = sorted(((item["manifest"], base / "replay" / Path(item["path"]).relative_to(replay)) for item in items),
+                         key=lambda item: item[0]["frame"])
     else:
         records = sorted(((read(p), p) for p in base.rglob("*replay.json") if "broken" not in p.relative_to(base).parts[:-1]),
                          key=lambda item: item[0]["frame"])
