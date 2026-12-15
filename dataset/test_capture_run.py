@@ -3818,6 +3818,169 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             self.assertIn("late device files", rep_sp["preserved_device_segments"][0]["reason"])
             self.assertIn("adb -s <SERIAL> exec-out", rep_sp["repull_command"])
 
+    def test_gi_resume_disconnect_teardown_timeout_rolls_back_writes_failed_report_and_allows_retry(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            job_dir = root / "ff11ee22dd33"
+            job_dir.mkdir()
+            fake_so = root / "libVkLayer_refknobs.so"
+            fake_so.write_bytes(b"\x7fELF" + b"\x00" * 64)
+            chans = ("t_a0", "l_a0", "g_a3", "g_a1")
+
+            # Step 1: Run 1 completes cleanly with frames 40, 41
+            rc1, run_dir, _, _ = self._run_gi_capture_via_main(
+                job_dir, fake_so, heights=[16],
+                frames_spec=[(40, [16], chans), (41, [16], chans)],
+                ui=False, extra_args=("--scene", "断线回滚恢复"),
+            )
+            self.assertEqual(rc1, 0)
+            rep1_before = (run_dir / "report.json").read_bytes()
+            man1_before = (run_dir / capture_run.MANIFEST_FILE).read_bytes()
+            run_id = json.loads(rep1_before)["run_id"]
+
+            # Step 2: Resume requesting 60, 61: 60 pulls & commits (b2_index.csv + 4x60.raw),
+            #         61 times out empty (deferred b3), then BOTH confirm_process_stopped AND fallback
+            #         am force-stop (and subsequent teardown shell calls) raise TimeoutExpired!
+            props_d, bases_d, rm_d, payloads_d = {}, [], [], {}
+            idx_d = [0]
+            disconnected = [False]
+
+            class FakeDisconnectResumeDev:
+                def __init__(self, _s):
+                    pass
+                def prop(self, name):
+                    return props_d.get(name, "")
+                def shell(self, cmd):
+                    if disconnected[0]:
+                        raise subprocess.TimeoutExpired(["adb", "shell", cmd], 30)
+                    if "dumpsys package" in cmd:
+                        return "versionName=5.0"
+                    if cmd == "wm size":
+                        return "Physical size: 1216x2688"
+                    if "getprop |" in cmd:
+                        return ""
+                    if cmd == "getprop":
+                        return "\n".join(f"[{k}]: [{v}]" for k, v in props_d.items() if v)
+                    if "dumpsys power" in cmd:
+                        return "mWakefulness=Awake"
+                    if capture_run._PROC_STOPPED_TOKEN in cmd:
+                        disconnected[0] = True
+                        raise subprocess.TimeoutExpired(["adb", "shell", cmd], 30)
+                    if cmd.startswith("pidof "):
+                        return "7777" if props_d.get("debug.knobs.framedump") == "1" else ""
+                    if "setprop " in cmd:
+                        for part in cmd.split(";"):
+                            toks = part.strip().split(None, 2)
+                            if len(toks) >= 2 and toks[0] == "setprop":
+                                k, v = toks[1], (toks[2].strip("'\"") if len(toks) >= 3 else "")
+                                props_d[k] = v
+                                if k == "debug.knobs.framedump_dir" and v:
+                                    bases_d.append(v)
+                                if k == "debug.knobs.framedump_go" and v:
+                                    seg_path = f"{props_d['debug.knobs.framedump_dir']}/{v}"
+                                    cur = idx_d[0]
+                                    idx_d[0] += 1
+                                    if cur == 0:
+                                        fmap = {}
+                                        raw_names = []
+                                        for ch in chans:
+                                            rn = f"f0000000060_replay_{ch}_32x16.raw"
+                                            fmap[rn] = _make_gi_raw(32, 16, 60)
+                                            raw_names.append(rn)
+                                        fmap["replay.json"] = json.dumps({
+                                            "frame": 60, "fence_ok": True, "files": raw_names,
+                                            "passes": {"gbuf": True, "light": True, "tone": True},
+                                        }).encode("utf-8")
+                                        fmap["summary.json"] = json.dumps({"label": v, "err": "", "first_frame": 60, "last_frame": 60}).encode("utf-8")
+                                        fmap["index.csv"] = b"frame,t_ns,dt_ns,gap_before\n60,1000,16,0\n"
+                                        payloads_d[seg_path] = fmap
+                                    # cur == 1 (b3 = frame 61): absent at poll time -> deferred unwritten
+                    return ""
+                def su(self, cmd, timeout=30):
+                    if disconnected[0]:
+                        raise subprocess.TimeoutExpired(["adb", "shell", cmd], 30)
+                    if capture_run._SEG_OK_TOKEN in cmd:
+                        return _fake_probe_seg(cmd, lambda d: list(payloads_d[d]) if d in payloads_d else None)
+                    if "&& sha256sum " in cmd:
+                        return _fake_sha256sum(cmd, lambda d, n: payloads_d[d][n])
+                    if "test ! -e " in cmd and "echo absent" in cmd:
+                        return "absent"
+                    if cmd.startswith("rm -rf "):
+                        rm_d.append(cmd)
+                        return ""
+                    if cmd.startswith("ls -d "):
+                        return bases_d[-1] if (bases_d and not rm_d) else ""
+                    if cmd.startswith("ls "):
+                        target = cmd.split()[1].strip("'\"")
+                        return "\n".join(sorted(payloads_d.get(target, {})))
+                    return ""
+
+            class FakeProcD:
+                def poll(self):
+                    return None
+                def wait(self, timeout=None):
+                    props_d.clear()
+                    return 0
+
+            t_d = [0.0]
+            def mono_d():
+                t_d[0] += 40.0
+                return t_d[0]
+
+            with mock.patch.object(sys, "argv", [
+                "gi_replay.py", "TESTSER", "--so", str(fake_so), "--beauty",
+                "--heights", "16", "--batch", "2", "--batch-gap", "0", "--settle", "0",
+                "--move", "none", "--resume", run_id, "--scene", "断线回滚恢复", "--out", str(job_dir),
+            ]), \
+                 mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
+                 mock.patch.object(gi_replay.ab, "Dev", FakeDisconnectResumeDev), \
+                 mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                 mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
+                 mock.patch.object(gi_replay.ab, "layer_absent", side_effect=subprocess.TimeoutExpired(["adb"], 30)), \
+                 mock.patch.object(gi_replay.ab, "batt_temp_c", return_value=30.0), \
+                 mock.patch.object(gi_replay.subprocess, "Popen", return_value=FakeProcD()), \
+                 mock.patch.object(gi_replay.gi_enter, "enter_world", return_value=(True, 1.0, 0)), \
+                 mock.patch.object(gi_replay.gi_enter, "save_png", return_value=None), \
+                 mock.patch.object(gi_replay.gi_enter, "focus", side_effect=subprocess.TimeoutExpired(["adb"], 30)), \
+                 mock.patch.object(gi_replay, "lenient_in_world", return_value=(True, 4, 80.0)), \
+                 mock.patch.object(gi_replay, "navigate_between", return_value=None), \
+                 mock.patch.object(gi_replay, "pull_bytes", return_value=b""), \
+                 mock.patch.object(gi_replay, "pull_replay_segment", side_effect=lambda _s, seg, _fr, d, **_kw: [
+                     (Path(d) / n).write_bytes(b) for n, b in payloads_d[seg].items()
+                 ]), \
+                 mock.patch.object(gi_replay.time, "monotonic", side_effect=mono_d), \
+                 mock.patch.object(gi_replay.time, "sleep", return_value=None):
+                rc_disconn = gi_replay.main()
+
+            self.assertNotEqual(rc_disconn, 0)
+            self.assertEqual(rm_d, [])
+            # Prior completed manifest & report MUST remain byte-identical and verifiable
+            self.assertEqual((run_dir / "report.json").read_bytes(), rep1_before)
+            self.assertEqual((run_dir / capture_run.MANIFEST_FILE).read_bytes(), man1_before)
+            # Partial frame 60 raw files and b2_index.csv MUST be rolled back!
+            self.assertFalse((run_dir / "replay" / "b2_index.csv").exists())
+            self.assertEqual(list((run_dir / "replay").glob("f0000000060_*")), [])
+            verified_mid = capture_run.load_verified_run(run_dir)
+            self.assertEqual([f["frame"] for f in verified_mid["frames"]], [40, 41])
+            # Failed resume sidecar report MUST exist with b3 preserved & repull_command
+            failed_rep_path = run_dir / "report.resume_r1.failed.json"
+            self.assertTrue(failed_rep_path.is_file())
+            failed_rep = json.loads(failed_rep_path.read_text(encoding="utf-8"))
+            self.assertEqual(failed_rep["preserved_device_dir"], bases_d[0])
+            self.assertEqual([s["segment"] for s in failed_rep["preserved_device_segments"]], ["b3"])
+            self.assertIn("writer stop could not be confirmed", failed_rep["preserved_device_segments"][0]["reason"])
+            self.assertIn("adb -s <SERIAL> exec-out", failed_rep["repull_command"])
+
+            # Step 3: Device recovers -> retrying the exact same --resume (60, 61) MUST succeed cleanly!
+            rc_retry, _, _, _ = self._run_gi_capture_via_main(
+                job_dir, fake_so, heights=[16],
+                frames_spec=[(60, [16], chans), (61, [16], chans)],
+                ui=False, extra_args=("--resume", run_id, "--scene", "断线回滚恢复"),
+            )
+            self.assertEqual(rc_retry, 0)
+            verified_final = capture_run.load_verified_run(run_dir)
+            self.assertEqual([f["frame"] for f in verified_final["frames"]], [40, 41, 60, 61])
+
 
 if __name__ == "__main__":
     unittest.main()

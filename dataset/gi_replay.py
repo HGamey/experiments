@@ -1860,7 +1860,27 @@ def main():
            "ui_layer": a.ui_layer, "scene": a.scene,
            "experiment_commit": os.environ.get("PF_EXPERIMENT_COMMIT"),
            "so_sha256": so_sha256, "steps": []}
+    run_finalized = False
 
+    def _finish_run(ok):
+        nonlocal run_finalized
+        if run_finalized:
+            return
+        run_finalized = True
+        if run.has_deferred_unwritten_segments:
+            run.reconcile_deferred_unwritten_segments(lambda _c: "", writer_stopped=False)
+        run.finalize(ok=ok)
+        run.write_report(rec)
+        run.close()
+
+    try:
+        return _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run)
+    finally:
+        if not run_finalized:
+            _finish_run(ok=False)
+
+
+def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
     def step(msg):
         rec["steps"].append({"t": round(time.time(), 1), "msg": msg})
         print(msg, flush=True)
@@ -1879,24 +1899,20 @@ def main():
                      "wakefulness": (re.search(r"mWakefulness=(\w+)", dev.shell("dumpsys power")) or [None, None])[1]}
     if rec["before"]["debug.vulkan.layers"] or rec["before"]["knobs"] or "Override" in rec["before"]["wm_size"]:
         step(f"手机上已有层/knobs/wm size 覆盖, 不动: {rec['before']}")
-        run.finalize(ok=False)
-        run.close()
+        _finish_run(ok=False)
         return 1
     fan_path = "/sys/kernel/fan/fan_enable"
     if a.fan:
         rec["before"]["fan"] = dev.su(f"cat {fan_path} 2>/dev/null").strip()
         if a.human_play and rec["before"]["fan"] not in ("0", "1"):
             step("无法读取风扇原状态，结束真人作业")
-            run.finalize(ok=False)
-            run.close()
+            _finish_run(ok=False)
             return 1
     base = run.device_base
     session_dir_name = "session" if run.resumed_count == 0 else f"session_r{run.resumed_count}"
     proc, sdir = None, os.path.join(out, session_dir_name)
     if cancelled.is_set():
-        run.finalize(ok=False)
-        run.write_report(rec)
-        run.close()
+        _finish_run(ok=False)
         return 130
     result = 1
     created_base = False
@@ -2165,6 +2181,15 @@ def main():
         step(rec["error"])
         result = 1
     finally:
+        cleanup_errors = []
+
+        def run_cleanup(name, fn, default=None):
+            try:
+                return fn()
+            except Exception as exc:
+                cleanup_errors.append(f"{name}: {type(exc).__name__}: {exc}")
+                return default
+
         session_stopped = (proc is None)
         if proc:
             try:
@@ -2181,15 +2206,16 @@ def main():
                     wait_rc = proc.wait(timeout=60)
                 session_stopped = (wait_rc is not None)
             except Exception as exc:
+                cleanup_errors.append(f"stop_session: {type(exc).__name__}: {exc}")
                 step(f"会话停止异常: {exc}")
                 session_stopped = False
         if run.has_deferred_unwritten_segments:
             writer_stopped = session_stopped and confirm_process_stopped(dev.shell, a.pkg, force_stop=True)
             if not writer_stopped:
-                dev.shell(f"am force-stop {a.pkg}")
+                run_cleanup("force_stop_fallback", lambda: dev.shell(f"am force-stop {a.pkg}"))
         else:
-            dev.shell(f"am force-stop {a.pkg}")
-            writer_stopped = session_stopped
+            run_cleanup("force_stop", lambda: dev.shell(f"am force-stop {a.pkg}"))
+            writer_stopped = session_stopped and not cleanup_errors
         run.reconcile_deferred_unwritten_segments(
             lambda c: dev.su(c, timeout=60),
             writer_stopped=writer_stopped,
@@ -2210,8 +2236,12 @@ def main():
                     rec["burst"]["verify_error"] = f"{type(e).__name__}: {e}"
                     step(f"连拍本地校验异常: {rec['burst']['verify_error']}")
                 if burst_finished == 0:
-                    run.complete_device_segment("burst", lambda: dev.su(f"rm -rf {shlex.quote(rec['burst']['seg'])}"))
-                    rec["_preserve_device_files"] = False
+                    run_cleanup(
+                        "remove_burst_seg",
+                        lambda: run.complete_device_segment("burst", lambda: dev.su(f"rm -rf {shlex.quote(rec['burst']['seg'])}")),
+                    )
+                    if not run.should_preserve_device_base:
+                        rec["_preserve_device_files"] = False
                 elif "verify_error" not in rec["burst"]:
                     rec["burst"]["verify_error"] = "burst validation failed; device originals preserved"
                     run.fail_device_segment("burst", rec["burst"]["verify_error"])
@@ -2225,36 +2255,46 @@ def main():
                 if isinstance(rec.get("burst"), dict) and rec["burst"].get("seg"):
                     rec["burst"]["preserved_device_dir"] = rec["burst"]["seg"]
             else:
-                dev.su(f"rm -rf {shlex.quote(base)}")
-        active_knobs = re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M)
+                run_cleanup("remove_base", lambda: dev.su(f"rm -rf {shlex.quote(base)}"))
+        props_out = run_cleanup("getprop_cleanup", lambda: dev.shell("getprop"), default="") or ""
+        active_knobs = re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", props_out, re.M)
         if active_knobs:
-            dev.shell("; ".join(f"setprop {shlex.quote(k)} ''" for k in active_knobs))
+            run_cleanup("clear_knobs", lambda: dev.shell("; ".join(f"setprop {shlex.quote(k)} ''" for k in active_knobs)))
         if a.fan and rec["before"].get("fan") in ("0", "1"):
-            dev.su(f"echo {rec['before']['fan']} > {fan_path}")
+            run_cleanup("restore_fan", lambda: dev.su(f"echo {rec['before']['fan']} > {fan_path}"))
     if not a.human_play:
-        dev.shell("input keyevent KEYCODE_HOME")
+        run_cleanup("keyevent_home", lambda: dev.shell("input keyevent KEYCODE_HOME"))
     if rec["before"]["wakefulness"] != "Awake":
-        dev.shell("cmd power sleep" if a.human_play else "input keyevent KEYCODE_SLEEP")
+        run_cleanup("restore_sleep", lambda: dev.shell("cmd power sleep" if a.human_play else "input keyevent KEYCODE_SLEEP"))
     if not a.human_play or rec["before"]["wakefulness"] != "Awake":
         time.sleep(2)
-    layer_ok, info = ab.layer_absent(dev, a.pkg)
-    rec["restore"] = {"focus": gi_enter.focus(a.serial)[-160:], "wm_size": dev.shell("wm size").strip(),
+    layer_res = run_cleanup("layer_absent", lambda: ab.layer_absent(dev, a.pkg), default=(False, {}))
+    layer_ok, info = layer_res if isinstance(layer_res, tuple) and len(layer_res) == 2 else (False, {})
+    focus_out = run_cleanup("focus", lambda: gi_enter.focus(a.serial), default="") or ""
+    wm_out = (run_cleanup("wm_size", lambda: dev.shell("wm size"), default="") or "").strip()
+    gp_after = run_cleanup("getprop_after", lambda: dev.shell("getprop"), default="") or ""
+    dir_left = (run_cleanup("ls_base_after", lambda: dev.su(f"ls -d {base} 2>/dev/null"), default="") or "").strip()
+    pid_after = (run_cleanup("pidof_after", lambda: dev.shell(f"pidof {a.pkg}"), default="") or "").strip()
+    rec["restore"] = {"focus": focus_out[-160:], "wm_size": wm_out,
                       "layer_removed": layer_ok, "layer_info": info,
-                      "knobs_left": re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M),
-                      "output_dir_left": dev.su(f"ls -d {base} 2>/dev/null").strip(),
-                      "game_running": bool(dev.shell(f"pidof {a.pkg}").strip())}
+                      "knobs_left": re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", gp_after, re.M),
+                      "output_dir_left": dir_left,
+                      "game_running": bool(pid_after)}
     if a.fan:
-        rec["restore"]["fan"] = dev.su(f"cat {fan_path} 2>/dev/null").strip()
+        rec["restore"]["fan"] = (run_cleanup("fan_after", lambda: dev.su(f"cat {fan_path} 2>/dev/null"), default="") or "").strip()
     base_ok = preserve_device or (not rec["restore"]["output_dir_left"])
-    rec["restore"]["ok"] = bool(layer_ok and not rec["restore"]["knobs_left"] and base_ok
+    rec["restore"]["ok"] = bool(not cleanup_errors and layer_ok and not rec["restore"]["knobs_left"] and base_ok
                                 and "Override" not in rec["restore"]["wm_size"] and not rec["restore"]["game_running"])
     if a.human_play:
         play = rec["human_play"]
         play.setdefault("end_reason", "cancelled" if cancelled.is_set() else "error")
-        after = re.search(r"mWakefulness=(\w+)", dev.shell("dumpsys power"))
+        power_after = run_cleanup("dumpsys_power_after", lambda: dev.shell("dumpsys power"), default="") or ""
+        after = re.search(r"mWakefulness=(\w+)", power_after)
         rec["restore"]["wakefulness"] = after.group(1) if after else None
         rec["restore"]["ok"] &= (bool(after) and (after.group(1) == "Awake") == (rec["before"]["wakefulness"] == "Awake")
                                  and (not a.fan or rec["restore"]["fan"] == rec["before"]["fan"]))
+    if cleanup_errors:
+        rec["cleanup_errors"] = cleanup_errors
     step("收尾完成")
     print(json.dumps(rec["restore"], ensure_ascii=False))
     burst_dir = os.path.join(out, "burst")
@@ -2298,9 +2338,7 @@ def main():
             step(rec["batch_qc_error"])
     if run.should_preserve_device_base and result == 0:
         result = 1
-    run.finalize(ok=(result == 0 and bool(rec["restore"]["ok"])))
-    run.write_report(rec)
-    run.close()
+    _finish_run(ok=(result == 0 and bool(rec["restore"]["ok"])))
     if not rec["restore"]["ok"]:
         return 2
     return result

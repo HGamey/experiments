@@ -760,7 +760,7 @@ def capture(args, out):
         if cleanup_errors:
             report["cleanup_errors"] = cleanup_errors
         report["restored"] = bool(verified) and not cleanup_errors
-        ok = bool(report.get("restored") and not report.get("error") and len(report["frames"]) >= prior_frames + args.frames)
+        ok = bool(report.get("restored") and not report.get("error") and not preserve_base and len(report["frames"]) >= prior_frames + args.frames)
         run.finalize(ok=ok)
         report = run.write_report(report)
         run.close()

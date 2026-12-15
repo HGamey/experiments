@@ -889,7 +889,7 @@ def capture(args, out):
                 report["recovery_error"] = "; ".join(recovery_errors)
                 report["restored"] = False
             expected_n = args.burst if args.burst else (prior_frame_count + args.frames)
-            ok = bool(report.get("restored") and not report.get("error") and len(report["frames"]) == expected_n)
+            ok = bool(report.get("restored") and not report.get("error") and not preserve_base and len(report["frames"]) == expected_n)
             run.finalize(ok=ok)
             report = run.write_report(report)
             run.close()
