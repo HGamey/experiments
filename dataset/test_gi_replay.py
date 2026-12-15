@@ -514,6 +514,12 @@ class BurstClimbTests(unittest.TestCase):
         release_hang = threading.Event()
         self.addCleanup(release_hang.set)
         hang_started = threading.Event()
+        started_threads = []
+        orig_start = threading.Thread.start
+
+        def track_start(self_t):
+            started_threads.append(self_t)
+            return orig_start(self_t)
 
         def fake_run_hang(cmd, **kw):
             sh_cmd = cmd[-1]
@@ -539,10 +545,17 @@ class BurstClimbTests(unittest.TestCase):
                 patch.object(gi_replay, "burst_sample", side_effect=fake_sample_b), \
                 patch.object(gi_replay, "pull_bytes", return_value=json.dumps({"captured": 5, "err": ""}).encode()), \
                 patch.object(subprocess, "run", side_effect=fake_run_hang), \
+                patch.object(threading.Thread, "start", track_start), \
                 patch.object(threading.Thread, "join", fast_cap_join):
-            rc_b = gi_replay.run_burst(make_args(), FakeDev(), "/tmp", "/data/data/pkg/files/i3dump", lambda _m: None, rec_b)
+            try:
+                rc_b = gi_replay.run_burst(make_args(), FakeDev(), "/tmp", "/data/data/pkg/files/i3dump", lambda _m: None, rec_b)
+            finally:
+                # Unblock and drain background threads BEFORE leaving subprocess.run patch so real adb is never invoked
+                release_hang.set()
+                for t in started_threads:
+                    orig_join(t, timeout=2.0)
 
-        release_hang.set()
+        self.assertFalse(any(t.is_alive() for t in started_threads), started_threads)
         self.assertEqual(rc_b, 1)
         self.assertNotIn("seg", rec_b["burst"])
         self.assertIn("停止超时", rec_b["burst"].get("input_error", ""))
@@ -556,53 +569,56 @@ class BurstClimbTests(unittest.TestCase):
             def shell(self, cmd):
                 return "12345" if cmd.startswith("pidof ") else ""
 
-        for up_rc in (0, 1):
-            adb_cmds = []
+        for down_mode, expected_err in (("timeout", "TimeoutExpired"), ("signal", "退出码 -15")):
+            for up_rc in (0, 1):
+                adb_cmds = []
 
-            def fake_run(cmd, **kw):
-                sh_cmd = cmd[-1]
-                adb_cmds.append(sh_cmd)
-                if "input motionevent DOWN" in sh_cmd:
-                    raise subprocess.TimeoutExpired(cmd, 60.0)
-                if "input motionevent UP" in sh_cmd:
-                    return subprocess.CompletedProcess(cmd, up_rc)
-                return subprocess.CompletedProcess(cmd, 0)
+                def fake_run(cmd, **kw):
+                    sh_cmd = cmd[-1]
+                    adb_cmds.append(sh_cmd)
+                    if "input motionevent DOWN" in sh_cmd:
+                        if down_mode == "timeout":
+                            raise subprocess.TimeoutExpired(cmd, 60.0)
+                        return subprocess.CompletedProcess(cmd, -15)
+                    if "input motionevent UP" in sh_cmd:
+                        return subprocess.CompletedProcess(cmd, up_rc)
+                    return subprocess.CompletedProcess(cmd, 0)
 
-            a = types.SimpleNamespace(
-                serial="TESTSERIAL",
-                pkg="com.miHoYo.Yuanshen",
-                burst=5,
-                heights="540",
-                burst_read="tone,depth,mv",
-                burst_pan=0.20,
-                burst_pitch=0.18,
-                burst_pan_s=0.8,
-                burst_pan_lead=0.5,
-                nav_seed=0,
-                roam_far=False,
-                burst_at=0,
-                revive=False,
-                max_battery_c=40.0,
-                burst_pre_run=0,
-                burst_pre_angle=180,
-                burst_roam=False,
-                burst_combat=False,
-                burst_climb=True,
-                nav_run_prob=0.4,
-            )
-            rec = {}
-            with patch.object(gi_replay.ab, "batt_temp_c", return_value=32.0), \
-                    patch.object(gi_replay, "burst_sample", return_value={"files": 0, "data_free": 10_000_000_000, "done": []}), \
-                    patch.object(gi_replay, "pull_bytes", return_value=json.dumps({"captured": 0, "err": ""}).encode()), \
-                    patch.object(subprocess, "run", side_effect=fake_run):
-                rc = gi_replay.run_burst(a, FakeDev(), "/tmp", "/data/data/pkg/files/i3dump", lambda _m: None, rec)
+                a = types.SimpleNamespace(
+                    serial="TESTSERIAL",
+                    pkg="com.miHoYo.Yuanshen",
+                    burst=5,
+                    heights="540",
+                    burst_read="tone,depth,mv",
+                    burst_pan=0.20,
+                    burst_pitch=0.18,
+                    burst_pan_s=0.8,
+                    burst_pan_lead=0.5,
+                    nav_seed=0,
+                    roam_far=False,
+                    burst_at=0,
+                    revive=False,
+                    max_battery_c=40.0,
+                    burst_pre_run=0,
+                    burst_pre_angle=180,
+                    burst_roam=False,
+                    burst_combat=False,
+                    burst_climb=True,
+                    nav_run_prob=0.4,
+                )
+                rec = {}
+                with patch.object(gi_replay.ab, "batt_temp_c", return_value=32.0), \
+                        patch.object(gi_replay, "burst_sample", return_value={"files": 0, "data_free": 10_000_000_000, "done": []}), \
+                        patch.object(gi_replay, "pull_bytes", return_value=json.dumps({"captured": 0, "err": ""}).encode()), \
+                        patch.object(subprocess, "run", side_effect=fake_run):
+                    rc = gi_replay.run_burst(a, FakeDev(), "/tmp", "/data/data/pkg/files/i3dump", lambda _m: None, rec)
 
-            self.assertEqual(rc, 1, (up_rc, rec))
-            self.assertNotIn("seg", rec["burst"], (up_rc, rec))
-            self.assertIn("input motionevent DOWN", rec["burst"]["input_error"], (up_rc, rec))
-            self.assertIn("TimeoutExpired", rec["burst"]["input_error"], (up_rc, rec))
-            self.assertTrue(any(c.startswith("input motionevent DOWN ") for c in adb_cmds), (up_rc, adb_cmds))
-            self.assertTrue(any(c.startswith("input motionevent UP ") for c in adb_cmds), (up_rc, adb_cmds))
+                self.assertEqual(rc, 1, (down_mode, up_rc, rec))
+                self.assertNotIn("seg", rec["burst"], (down_mode, up_rc, rec))
+                self.assertIn("input motionevent DOWN", rec["burst"]["input_error"], (down_mode, up_rc, rec))
+                self.assertIn(expected_err, rec["burst"]["input_error"], (down_mode, up_rc, rec))
+                self.assertTrue(any(c.startswith("input motionevent DOWN ") for c in adb_cmds), (down_mode, up_rc, adb_cmds))
+                self.assertTrue(any(c.startswith("input motionevent UP ") for c in adb_cmds), (down_mode, up_rc, adb_cmds))
 
     def test_legacy_mover_recovers_from_transient_nonzero_exit(self):
         import subprocess
@@ -639,6 +655,20 @@ class BurstClimbTests(unittest.TestCase):
             self.assertGreaterEqual(len(matching), 2, (motion, cmds))
             if motion == "run":
                 self.assertTrue(any(c.startswith("input motionevent UP ") for c in cmds), cmds)
+
+        # Missing adb executable (OSError) stops legacy Mover after 1 attempt without spinning
+        for motion in ("run", "turn", "static"):
+            attempts = []
+
+            def fail_launch(cmd, **kw):
+                attempts.append(cmd[-1])
+                raise FileNotFoundError("adb")
+
+            with patch.object(subprocess, "run", side_effect=fail_launch):
+                with gi_replay.Mover("TESTSERIAL", motion) as mv:
+                    mv.t.join(timeout=1.0)
+                self.assertFalse(mv.t.is_alive(), motion)
+            self.assertEqual(len(attempts), 1, (motion, attempts))
 
     def test_burst_climb_cli_validation_and_help(self):
         import os

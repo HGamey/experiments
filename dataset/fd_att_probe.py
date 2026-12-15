@@ -85,10 +85,18 @@ class Mover:
             res = subprocess.run(["adb", "-s", self.serial, "shell", cmd], stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL, timeout=self.cmd_timeout if timeout_s is None else timeout_s,
                                  pass_fds=lock_fds())
-        except (subprocess.SubprocessError, OSError) as exc:
+        except OSError as exc:
             if strict:
                 self._fail(f"adb `{cmd}` 异常: {type(exc).__name__}: {exc}")
-            return "exc"
+            return "launch_err"
+        except subprocess.SubprocessError as exc:
+            if strict:
+                self._fail(f"adb `{cmd}` 异常: {type(exc).__name__}: {exc}")
+            return "timeout"
+        if res.returncode < 0:
+            if strict:
+                self._fail(f"adb `{cmd}` 退出码 {res.returncode}")
+            return "signal"
         if res.returncode != 0:
             if strict:
                 self._fail(f"adb `{cmd}` 退出码 {res.returncode}")
@@ -109,18 +117,22 @@ class Mover:
                 maybe_pressed = False
                 try:
                     down_status = self.sh(f"input motionevent DOWN {x0} {y0}")
+                    if down_status == "launch_err":
+                        return
                     if strict:
-                        # DOWN 成功或因超时/异常状态不确定时, 退出前都尝试发 UP 松手
-                        maybe_pressed = down_status != "nonzero"
+                        # DOWN 成功或因超时/被信号终止导致结果不确定时, 退出前都尝试发 UP 松手
+                        maybe_pressed = down_status in ("ok", "timeout", "signal")
                         if down_status != "ok":
                             return
                     else:
                         maybe_pressed = True
+                        if down_status == "timeout":
+                            return
                     k = 0
                     while not self.stop_ev.is_set():
                         ang = self.angle + (0.0, -0.52, 0.0, 0.52)[k % 4]   # 弧度, 0 = 正前
                         move_status = self.sh(f"input motionevent MOVE {x0 + int(r * math.sin(ang))} {y0 - int(r * math.cos(ang))}")
-                        if strict and move_status != "ok":
+                        if move_status in ("launch_err", "timeout") or (strict and move_status != "ok"):
                             return
                         k += 1
                         self.stop_ev.wait(3)
@@ -132,12 +144,12 @@ class Mover:
             while not self.stop_ev.is_set():
                 if self.motion == "turn":
                     st = self.sh(f"input swipe {cx} {cy} {cx + side * int(0.10 * W_)} {cy} 900")
-                    if strict and st != "ok":
+                    if st in ("launch_err", "timeout") or (strict and st != "ok"):
                         return
                     side = -side
                 else:   # static: 不点游戏 30 帧左右; 点空白处 (摇杆和按键之外) 保持 60 帧
                     st = self.sh(f"input tap {int(0.55 * W_)} {int(0.25 * H_)}")
-                    if strict and st != "ok":
+                    if st in ("launch_err", "timeout") or (strict and st != "ok"):
                         return
                     self.stop_ev.wait(2)
         except Exception as exc:
