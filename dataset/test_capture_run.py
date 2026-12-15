@@ -8184,6 +8184,33 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                             if p.exists():
                                 __import__("shutil").rmtree(p)
                             return ""
+                        if " && rm -f -- " in cmd:
+                            rm_list.append(cmd)
+                            before_rm, after_rm = cmd.split(" && rm -f -- ", 1)
+                            seg_t = shlex.split(before_rm)[1]
+                            fnames = shlex.split(after_rm.split(" && echo ", 1)[0])
+                            for fn in fnames:
+                                (dev_root / seg_t.lstrip("/") / fn).unlink(missing_ok=True)
+                            return gi_replay._RM_OK_TOKEN + "\n"
+                        if cmd.startswith("rmdir "):
+                            rm_list.append(cmd)
+                            t = shlex.split(cmd.split(" && echo ", 1)[0])[1]
+                            p = dev_root / t.lstrip("/")
+                            try:
+                                p.rmdir()
+                            except OSError as exc:
+                                return f"rmdir: {exc}\n"
+                            return gi_replay._RM_OK_TOKEN + "\n"
+                        if "|| rmdir " in cmd:
+                            rm_list.append(cmd)
+                            t = shlex.split(cmd.split("|| rmdir ", 1)[1].split(")", 1)[0])[0]
+                            p = dev_root / t.lstrip("/")
+                            if p.exists():
+                                try:
+                                    p.rmdir()
+                                except OSError as exc:
+                                    return f"rmdir: {exc}\n"
+                            return gi_replay._RM_OK_TOKEN + "\n"
                         return ""
 
                 class FakeBurstChTarProc:
@@ -8623,7 +8650,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
 
             def _run_burst_case(
                 job_id, *, burst_read, extra_args, duplicate_entry,
-                burst_count=1, summary_err="", extra_device_files=None, tar_omit=(),
+                burst_count=1, summary_err="", extra_device_files=None, tar_omit=(), ls_omit=(),
             ):
                 job_bu = root / job_id
                 job_bu.mkdir()
@@ -8702,7 +8729,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                             if inner.startswith("ls "):
                                 t = inner.split()[1].strip("'\"")
                                 sd = dev_root / t.lstrip("/")
-                                names = sorted(p.name for p in sd.iterdir()) if sd.is_dir() else []
+                                names = sorted(p.name for p in sd.iterdir() if p.name not in ls_omit) if sd.is_dir() else []
                                 return "\n".join(names) + f"\n{mark}0\n"
                             return f"\n{mark}0\n"
                         if "&& sha256sum " in cmd:
@@ -8722,6 +8749,33 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                             if p.exists():
                                 __import__("shutil").rmtree(p)
                             return ""
+                        if " && rm -f -- " in cmd:
+                            rm_list.append(cmd)
+                            before_rm, after_rm = cmd.split(" && rm -f -- ", 1)
+                            seg_t = shlex.split(before_rm)[1]
+                            fnames = shlex.split(after_rm.split(" && echo ", 1)[0])
+                            for fn in fnames:
+                                (dev_root / seg_t.lstrip("/") / fn).unlink(missing_ok=True)
+                            return gi_replay._RM_OK_TOKEN + "\n"
+                        if cmd.startswith("rmdir "):
+                            rm_list.append(cmd)
+                            t = shlex.split(cmd.split(" && echo ", 1)[0])[1]
+                            p = dev_root / t.lstrip("/")
+                            try:
+                                p.rmdir()
+                            except OSError as exc:
+                                return f"rmdir: {exc}\n"
+                            return gi_replay._RM_OK_TOKEN + "\n"
+                        if "|| rmdir " in cmd:
+                            rm_list.append(cmd)
+                            t = shlex.split(cmd.split("|| rmdir ", 1)[1].split(")", 1)[0])[0]
+                            p = dev_root / t.lstrip("/")
+                            if p.exists():
+                                try:
+                                    p.rmdir()
+                                except OSError as exc:
+                                    return f"rmdir: {exc}\n"
+                            return gi_replay._RM_OK_TOKEN + "\n"
                         return ""
 
                 class FakeBurstTar3:
@@ -8886,6 +8940,36 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                     "--out", str(root / f"pub_ok_{jid_ok}.json"),
                 ], capture_output=True, text=True)
                 self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+
+            # (5) BOTH `ls` (exit 0 + sentinel) AND `tar` (exit 0) silently omit `f0000000040.raw`:
+            #     Because managed burst deletes ONLY verified files (`rm -f`) followed by `rmdir`
+            #     (NEVER `rm -rf`), `rmdir` fails on the non-empty device segment, preserving
+            #     `f0000000040.raw` intact, marking capture_manifest `failed`, recording repull
+            #     instructions, and causing `release.py manifest` to refuse publication (both full
+            #     and `stopped_by_request` early-stopped runs)!
+            for jid_both, b_cnt, s_err in (
+                ("8899aabbccdd", 1, ""),
+                ("99aabbccddee", 3, "stopped_by_request"),
+            ):
+                rc_b, job_b, rep_b, man_b, rm_b, dev_b, seg_b = _run_burst_case(
+                    jid_both, burst_read="tone", extra_args=[], duplicate_entry=False,
+                    burst_count=b_cnt, summary_err=s_err,
+                    extra_device_files={"f0000000040.raw": present_payload},
+                    tar_omit=("f0000000040.raw",),
+                    ls_omit=("f0000000040.raw",),
+                )
+                self.assertNotEqual(rc_b, 0)
+                self.assertFalse(any(c.startswith("rm -rf ") for c in rm_b), f"must NEVER run rm -rf on burst: {rm_b}")
+                self.assertEqual(man_b["status"], "failed")
+                self.assertEqual((dev_b / seg_b.lstrip("/") / "f0000000040.raw").read_bytes(), present_payload)
+                self.assertEqual([s["segment"] for s in rep_b["preserved_device_segments"]], ["burst"])
+                self.assertIn("rmdir", rep_b["burst"].get("verify_error", ""))
+                res_b = subprocess.run([
+                    sys.executable, str(HERE / "release.py"), "manifest",
+                    "--template", str(tpl), "--job", str(job_b), "--include-rejected",
+                    "--out", str(root / f"pub_both_{jid_both}.json"),
+                ], capture_output=True, text=True)
+                self.assertNotEqual(res_b.returncode, 0)
 
     def test_rd_capture_early_disconnect_timeout_and_partial_frames(self):
         """Findings #1 & #2 (cc73cbbd): rd_capture MUST persist game-dir RDC path & repull command

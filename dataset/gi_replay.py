@@ -89,6 +89,30 @@ def _dev_shell(dev, cmd, *, check=True, ok=(0,), timeout=None):
     return dev.shell(cmd) if timeout is None else dev.shell(cmd, timeout=timeout)
 
 
+_RM_OK_TOKEN = "__GI_RM_OK__"
+
+
+def _remove_verified_device_dir(dev, seg_dir, verified_names):
+    """Remove ONLY the exact SHA-256 verified filenames inside `seg_dir`, then remove `seg_dir`
+    via `rmdir` (NEVER `rm -rf`) so any unverified file — even one silently omitted by both `ls`
+    and `tar` — prevents directory removal and stays preserved on device."""
+    names = sorted(dict.fromkeys(verified_names))
+    if not names:
+        raise RuntimeError(f"refusing to delete {seg_dir}: empty verified file list")
+    for name in names:
+        if not isinstance(name, str) or not name or "/" in name or name in (".", ".."):
+            raise RuntimeError(f"refusing to delete unsafe filename {name!r} in {seg_dir}")
+    quoted_dir = shlex.quote(seg_dir)
+    for idx in range(0, len(names), 120):
+        chunk = " ".join(shlex.quote(n) for n in names[idx:idx + 120])
+        out = _dev_su(dev, f"cd {quoted_dir} && rm -f -- {chunk} && echo {_RM_OK_TOKEN}", timeout=120) or ""
+        if _RM_OK_TOKEN not in out.splitlines():
+            raise RuntimeError(f"failed to remove verified files in {seg_dir}: {out[-200:]!r}")
+    out = _dev_su(dev, f"rmdir {quoted_dir} && echo {_RM_OK_TOKEN}", timeout=60) or ""
+    if _RM_OK_TOKEN not in out.splitlines():
+        raise RuntimeError(f"rmdir {seg_dir} failed (unverified file(s) remain on device): {out[-200:]!r}")
+
+
 def _dev_su(dev, cmd, *, check=True, ok=(0,), timeout=None):
     if isinstance(dev, ab.Dev):
         kw = {"check": check, "ok": ok}
@@ -1777,6 +1801,10 @@ def burst_finish(a, out, bur, step, *, run=None, dev=None):
     step(f"连拍: {len(frames)}/{a.burst} 帧 (帧 {numbers[0] if numbers else '-'}–{numbers[-1] if numbers else '-'}), "
          f"err={summary.get('err')!r}, 带时域历史 {bur['native_history_frames']} 帧, 问题 {len(problems)} 条")
     rc = 0 if len(frames) == a.burst and not problems and not summary.get("err") and not bur["pid_changed"] and not bur.get("input_error") else 1
+    if dev_sha is not None and not problems:
+        bur["verified_device_files"] = sorted(dev_sha)
+    else:
+        bur.pop("verified_device_files", None)
     bur["finish_rc"] = rc
     return rc
 
@@ -3191,14 +3219,30 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
                     burst_finished = 1
                     rec["burst"]["verify_error"] = f"{type(e).__name__}: {e}"
                     step(f"连拍本地校验异常: {rec['burst']['verify_error']}")
-                if not rec["burst"].get("problems") and not rec["burst"].get("verify_error") and rec["burst"].get("captured", 0) > 0:
+                if (
+                    not rec["burst"].get("problems")
+                    and not rec["burst"].get("verify_error")
+                    and rec["burst"].get("captured", 0) > 0
+                    and rec["burst"].get("verified_device_files")
+                ):
                     burst_verified_clean = True
-                    run_cleanup(
-                        "remove_burst_seg",
-                        lambda: run.complete_device_segment("burst", lambda: dev.su(f"rm -rf {shlex.quote(rec['burst']['seg'])}")),
-                    )
-                    if not run.should_preserve_device_base:
-                        rec["_preserve_device_files"] = False
+                    try:
+                        run.complete_device_segment(
+                            "burst",
+                            lambda: _remove_verified_device_dir(
+                                dev, rec["burst"]["seg"], rec["burst"]["verified_device_files"]
+                            ),
+                        )
+                    except Exception as exc:
+                        burst_verified_clean = False
+                        err_msg = f"remove_burst_seg: {exc}"
+                        cleanup_errors.append(err_msg)
+                        rec["burst"]["verify_error"] = err_msg
+                        run.fail_device_segment("burst", err_msg)
+                        step(f"连拍删段失败，已保留设备原件: {err_msg}")
+                    else:
+                        if not run.should_preserve_device_base:
+                            rec["_preserve_device_files"] = False
                 elif "verify_error" not in rec["burst"]:
                     rec["burst"]["verify_error"] = "burst validation failed; device originals preserved"
                     run.fail_device_segment("burst", rec["burst"]["verify_error"])
@@ -3261,7 +3305,16 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
             if isinstance(rec.get("burst"), dict) and rec["burst"].get("seg"):
                 rec["burst"]["preserved_device_dir"] = rec["burst"]["seg"]
         else:
-            run_cleanup("remove_base", lambda: dev.su(f"rm -rf {shlex.quote(base)}"))
+            if a.burst:
+                def _remove_burst_base():
+                    qbase = shlex.quote(base)
+                    out_rm = _dev_su(dev, f"( [ ! -e {qbase} ] || rmdir {qbase} ) && echo {_RM_OK_TOKEN}", timeout=60) or ""
+                    if _RM_OK_TOKEN not in out_rm.splitlines():
+                        raise RuntimeError(f"rmdir {base} failed: {out_rm[-200:]!r}")
+
+                run_cleanup("remove_base", _remove_burst_base)
+            else:
+                run_cleanup("remove_base", lambda: dev.su(f"rm -rf {shlex.quote(base)}"))
     dir_left = (run_cleanup("ls_base_after", lambda: chk.su(f"if [ -e {shlex.quote(base)} ]; then echo {shlex.quote(base)}; fi"), default="") or "").strip()
     rec["restore"]["output_dir_left"] = dir_left
     base_ok = preserve_device or (not dir_left)
