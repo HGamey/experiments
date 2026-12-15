@@ -9,10 +9,20 @@ from beauty_batch import decode_lit, decode_rgba8, tonemap_png
 from gi_mv_check import mv_pixels
 from PIL import Image, ImageDraw
 from release_manifest import CHANNELS, job_roots, read, save
+from ui_matte import composite
 
 MOTION_FULL_PX = 16   # 运动矢量预览: 折成 1080p 的位移达到这么多像素时最亮
 # 带界面的画面里显示游戏账号的位置 (相对宽高的 x0, y0, x1, y1): 预览里盖掉, raw 不动。原神是右下角的 UID。
-ACCOUNT_ID_BOX = {"com.miHoYo.Yuanshen": (0.845, 0.955, 0.955, 1.0)}
+GENSHIN_UID = (0.845, 0.955, 0.955, 1.0)
+ACCOUNT_ID_BOX = {"com.miHoYo.Yuanshen": GENSHIN_UID, "genshin": GENSHIN_UID}   # 清单的 game_id: 包名或平台的游戏 ID
+HUD_CHANNELS = ("ui", "ui_layer")   # 画着界面的通道, 预览里都盖掉账号
+
+
+def checker(h, w, cell=None):
+    """只有界面的一层贴在这个棋盘格上预览 (透明的地方看得出来): 两种灰, 格子边长约为档高的 1/36。"""
+    cell = cell or max(h // 36, 2)
+    y, x = np.indices((h, w)) // cell
+    return np.where(((y + x) % 2 == 0)[..., None], np.uint8(96), np.uint8(160)).repeat(3, axis=2)
 
 
 def motion_png(v, h):
@@ -106,17 +116,20 @@ def display(tiers, read, hide=None):
                         raise ValueError("motion_vectors 暂不支持 row_order=top_first（当前解码仅适用于 Unity A2R10G10B10 编码）")
                     mv = mv_pixels(data, w, h)
                 decoded[tier][channel] = Image.fromarray(motion_png(mv, h))
+            elif channel == "ui_layer":
+                layer = data if array else np.frombuffer(data, np.uint8).reshape(h, w, 4)
+                decoded[tier][channel] = Image.fromarray(composite(layer, checker(h, w)))
             elif array or top_first:
                 if array:
                     decoded[tier][channel] = Image.fromarray(data[..., :3] if data.ndim == 3 and data.shape[-1] == 4 else data)
                 else:
                     decoded[tier][channel] = Image.frombytes("RGBA", (w, h), data).convert("RGB")
-                if channel == "ui" and hide:
-                    x0, y0, x1, y1 = hide
-                    ImageDraw.Draw(decoded[tier][channel]).rectangle(
-                        (round(x0 * w), round(y0 * h), round(x1 * w) - 1, round(y1 * h) - 1), fill=(32, 32, 32))
             else:
                 decoded[tier][channel] = Image.fromarray(decode_rgba8(data, w, h))
+            if channel in HUD_CHANNELS and hide:
+                x0, y0, x1, y1 = hide
+                ImageDraw.Draw(decoded[tier][channel]).rectangle(
+                    (round(x0 * w), round(y0 * h), round(x1 * w) - 1, round(y1 * h) - 1), fill=(32, 32, 32))
     if depths:
         ref = min(depths.values(), key=lambda a: abs(a.shape[0] - 1080))
         valid = ref[ref > 0]
@@ -178,7 +191,8 @@ def make_previews(args):
         if key in keys:
             raise ValueError(f"duplicate dashboard frame key: {key}")
         keys.add(key)
-    hide = ACCOUNT_ID_BOX.get(doc["game_id"]) if "ui" in doc["channels"] else None
+    shown = [c for c in HUD_CHANNELS if c in doc["channels"]]
+    hide = ACCOUNT_ID_BOX.get(doc["game_id"]) if shown else None
     work = [(frame, roots, out, doc["channels"], args.whole_format, args.legacy_previews, hide) for frame in doc["frames"]]
     if args.workers > 1:   # 长连拍上千帧: 逐帧出图分到多个进程, 索引按清单顺序
         with ProcessPoolExecutor(args.workers) as pool:
@@ -212,7 +226,7 @@ def make_previews(args):
             "channels": list(doc["channels"]),
             "full": full,
             "detail": {"format": "png", "pixels": "native tier pixels from the same rectangle"},
-            **({"hidden": {"ui": {"box": list(hide), "reason": "game account ID; the raw files are unchanged"}}} if hide else {}),
+            **({"hidden": {c: {"box": list(hide), "reason": "game account ID; the raw files are unchanged"} for c in shown}} if hide else {}),
             "frames": indices,
             "files": files,
         },

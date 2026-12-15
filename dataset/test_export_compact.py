@@ -151,10 +151,36 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(tier["depth"]["size"], [96, 48])
         self.assertIn("reverse-Z", tier["depth"]["meaning"])
         self.assertIn("OPENCV_IO_ENABLE_OPENEXR", (self.work / "out" / "README.md").read_text(encoding="utf-8"))
+        self.assertNotIn("ui_layer", (self.work / "out" / "README.md").read_text(encoding="utf-8"), "only channels exported")
         with OpenEXR.File(str(folder / tier["lit_hdr"]["file"])) as f:
             self.assertEqual(f.header()["compression"], OpenEXR.ZIP_COMPRESSION)
             self.assertEqual(f.channels()["RGB"].pixels.dtype, np.float16)
         self.assertIn("motion_vectors", out)
+
+    def test_ui_layer_keeps_its_alpha(self):
+        layer = self.rgba(8, 4, self.rng.integers(0, 256, (4, 8)))   # premultiplied UI colour, alpha: both kept as they are
+        frame = write_frame(self.work / "in" / "ds-test-123456ab-40", {(8, 4): {"ui_layer": layer.tobytes()}})
+        code, out = run(frame, "--out", self.work / "out", "--workers", 1)
+        self.assertEqual(code, 0, out)
+        folder, entry = exported(self.work / "out", "ds-test-123456ab-40")
+        item = entry["tiers"]["8x4"]["ui_layer"]
+        self.assertEqual((item["file"], item["format"]), ("8x4/ui_layer.png", "PNG 8 位 RGBA"))
+        self.assertEqual(rebuild_raw(item, folder), layer.tobytes())
+        for source in (frame, folder):
+            self.assertEqual(load_frame(source)["8x4"]["ui_layer"].tobytes(), layer.tobytes())
+        self.assertIn("ui_layer.png", (self.work / "out" / "README.md").read_text(encoding="utf-8"))
+
+    def test_the_readme_covers_every_frame_in_the_output_including_earlier_runs(self):
+        layer = self.rgba(8, 4, self.rng.integers(0, 256, (4, 8))).tobytes()
+        with_layer = write_frame(self.work / "in" / "ds-test-123456ab-41", {(8, 4): {"ui_layer": layer}}, "123456ab-41")
+        plain = write_frame(self.work / "in" / "ds-test-123456ab-40", {(8, 4): {"tonemapped": self.rgba(8, 4).tobytes()}})
+        for first, second in ((with_layer, plain), (plain, with_layer)):
+            out = self.work / f"out-{first.name}"
+            for frame in (first, second, first):   # the last run skips the frame it already converted
+                code, log = run(frame, "--out", out, "--workers", 1)
+                self.assertEqual(code, 0, log)
+                if frame is with_layer or (out / "ds-test-123456ab-41").exists():
+                    self.assertIn("ui_layer.png", (out / "README.md").read_text(encoding="utf-8"))
 
     def test_every_depth_code_survives_float32(self):
         """All 2^24 depth codes in one 4096×4096 tier: float32 of code / (2^24 − 1) tells every code apart."""

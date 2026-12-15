@@ -2456,6 +2456,86 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             self.assertIn("sha256 mismatch", yh_sha_rep["preserved_device_segments"][0]["reason"])
             self.assertIn("adb -s <SERIAL> exec-out", yh_sha_rep["repull_command"])
 
+    def test_gi_ui_layer_capture_resume_lock_and_release_manifest(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            job_dir = root / "e1e2e3e4e5e6"
+            job_dir.mkdir()
+            fake_so = root / "libVkLayer_refknobs.so"
+            fake_so.write_bytes(b"\x7fELF" + b"\x00" * 64)
+
+            chans = ("t_a0", "l_a0", "g_a3", "g_a1", "u_a0", "h_a0", "v_a0")
+            rc1, run1_dir, _, _ = self._run_gi_capture_via_main(
+                job_dir,
+                fake_so,
+                heights=[16],
+                frames_spec=[(40, [16], chans), (41, [16], chans)],
+                ui=False,
+                extra_args=("--ui-layer", "--scene", "界面层测试"),
+            )
+            self.assertEqual(rc1, 0)
+            self.assertIsNotNone(run1_dir)
+            owner = json.loads((run1_dir / capture_run.OWNERSHIP_FILE).read_text(encoding="utf-8"))
+            meta = owner["metadata"]
+            self.assertTrue(meta["ui"])
+            self.assertTrue(meta["ui_layer"])
+            self.assertIn("uimatte", meta["effective_props"]["debug.knobs.framedump_beauty_read"].split(","))
+            run1_id = owner["run_id"]
+            man_doc = json.loads((run1_dir / capture_run.MANIFEST_FILE).read_text(encoding="utf-8"))
+            h_files = [rel for rel in man_doc["files"] if "_replay_h_a0_" in rel]
+            self.assertEqual(len(h_files), 2)
+
+            # Resuming with --ui only (dropping --ui-layer) MUST be rejected because effective_props/ui_layer differ
+            rep_before = (run1_dir / "report.json").read_bytes()
+            man_before = (run1_dir / capture_run.MANIFEST_FILE).read_bytes()
+            err_buf = io.StringIO()
+            with mock.patch("sys.stderr", err_buf):
+                rc_bad, _, _, _ = self._run_gi_capture_via_main(
+                    job_dir,
+                    fake_so,
+                    heights=[16],
+                    frames_spec=[
+                        (42, [16], ("t_a0", "l_a0", "g_a3", "g_a1", "u_a0")),
+                        (43, [16], ("t_a0", "l_a0", "g_a3", "g_a1", "u_a0")),
+                    ],
+                    ui=True,
+                    extra_args=("--resume", run1_id, "--scene", "界面层测试"),
+                )
+            self.assertEqual(rc_bad, 1)
+            self.assertIn("capture settings differ", err_buf.getvalue())
+            self.assertEqual((run1_dir / "report.json").read_bytes(), rep_before)
+            self.assertEqual((run1_dir / capture_run.MANIFEST_FILE).read_bytes(), man_before)
+
+            # Release manifest on this run publishes ui_layer channel, qc.ui_layer, summary, and UI_LAYER_NOTE
+            tpl = root / "template_ui_layer.json"
+            tpl.write_text(json.dumps({
+                "result_id": "gi-ui-layer-test",
+                "title": "原神界面层测试",
+                "labels": {"game_id": "com.miHoYo.Yuanshen"},
+                "dataset": {"name": "原神界面层", "version": "20261215", "purpose": "界面层归属回归"},
+                "limitations": ["test"],
+            }), encoding="utf-8")
+            pub_manifest = root / "pub_ui_layer" / "dataset-manifest.json"
+            import release_manifest
+            from types import SimpleNamespace
+            with mock.patch("release_manifest.beauty.qc_frame", side_effect=lambda *args: (True, {"reasons": []}, {})):
+                release_manifest.make_manifest(SimpleNamespace(
+                    template=tpl, job=[str(job_dir)], scene=None, include_rejected=False,
+                    workers=1, out=pub_manifest, render_description=None, dedupe=None,
+                    exclude=None, run_ids=[run1_id],
+                ))
+            pub = json.loads(pub_manifest.read_text(encoding="utf-8"))
+            self.assertEqual([f["frame"] for f in pub["frames"]], [40, 41])
+            self.assertIn("ui_layer", pub["channels"])
+            for fr in pub["frames"]:
+                tier = fr["tiers"]["32x16"]
+                self.assertIn("ui_layer", tier)
+                self.assertIn("ui", tier)
+                self.assertIn("ui_layer", fr["qc"])
+            self.assertIn("ui_layer", pub)
+            self.assertEqual(pub["ui_layer"]["frames"], 2)
+            self.assertTrue(any(x.startswith("ui_layer（只有界面的一层）：") for x in pub["limitations"]))
+
 
 if __name__ == "__main__":
     unittest.main()
