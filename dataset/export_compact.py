@@ -199,6 +199,10 @@ def depth(item, data):
 
 
 def motion_vectors(item, data):
+    if item.get("row_order") == "top_first":
+        raise ExportError(
+            f"{item['file']}: motion_vectors 暂不支持 row_order=top_first（当前解码仅适用于 Unity A2R10G10B10 编码）"
+        )
     w, h = item["size"]
     words = np.frombuffer(data, "<u4").reshape(h, w)[::-1]   # 和 gi_mv_check.decode_mv 一样: 运动矢量的 raw 从下往上存
     mv = decode("motion_vectors", item, data)

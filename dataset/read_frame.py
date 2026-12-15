@@ -65,16 +65,23 @@ def decode(channel, item, data):
         raise ValueError(f"不认识的通道或格式: {channel} {fmt!r}")
     if len(data) != w * h * 4:
         raise ValueError(f"{channel}: {len(data)} 字节, {w}x{h} 应是 {w * h * 4}")
+    top_first = item.get("row_order") == "top_first"
     if channel == "depth":
+        if top_first:
+            words = np.frombuffer(data, "<u4").reshape(h, w) & 0x00FFFFFF
+            return (words.astype(np.float64) / float(0x00FFFFFF)).astype(np.float32)
         return decode_depth(data, w, h).astype(np.float32)
     if channel == "lit_hdr":
-        return decode_lit(data, w, h)[::-1].astype(np.float32)
+        lit = decode_lit(data, w, h)
+        return (lit if top_first else lit[::-1]).astype(np.float32).copy()
     if channel == "motion_vectors":
+        if top_first:
+            raise ValueError("motion_vectors 暂不支持 row_order=top_first（当前解码仅适用于 Unity A2R10G10B10 编码）")
         return mv_pixels(data, w, h).astype(np.float32)
     if channel in RGBA8_KEEP_ALPHA:
         arr = np.frombuffer(data, np.uint8).reshape(h, w, 4)
-        return (arr if item.get("row_order") == "top_first" else arr[::-1]).copy()
-    if item.get("row_order") == "top_first":
+        return (arr if top_first else arr[::-1]).copy()
+    if top_first:
         return np.frombuffer(data, np.uint8).reshape(h, w, 4)[..., :3].copy()
     return decode_rgba8(data, w, h)
 

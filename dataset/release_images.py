@@ -84,16 +84,29 @@ def display(tiers, read, hide=None):
             w, h = artifact["size"]
             data = read(tier, channel)
             array = isinstance(data, np.ndarray)   # 行序已是从上往下
+            top_first = artifact.get("row_order") == "top_first"
             if channel == "depth":   # D24 的整数值; 数组是它除以 2^24−1 的 float32, 乘回去取整就是原值
-                depths[tier] = (np.rint(data.astype(np.float64) * 0xFFFFFF).astype(np.uint32) if array
-                                else np.frombuffer(data, "<u4").reshape(h, w)[::-1] & 0xFFFFFF)
-            elif channel == "lit_hdr":   # tonemap_png 收从下往上的行序
-                lit = data[::-1].astype(np.float64) if array else decode_lit(data, w, h)
+                if array:
+                    depths[tier] = np.rint(data.astype(np.float64) * 0xFFFFFF).astype(np.uint32)
+                else:
+                    words = np.frombuffer(data, "<u4").reshape(h, w)
+                    depths[tier] = (words if top_first else words[::-1]) & 0xFFFFFF
+            elif channel == "lit_hdr":   # tonemap_png 收从下往上的行序并翻成从上往下
+                if array:
+                    lit = data[::-1].astype(np.float64)
+                else:
+                    raw_lit = decode_lit(data, w, h)
+                    lit = raw_lit[::-1] if top_first else raw_lit
                 decoded[tier][channel] = Image.fromarray(tonemap_png(lit))
             elif channel == "motion_vectors":
-                mv = data.astype(np.float64) if array else mv_pixels(data, w, h)
+                if array:
+                    mv = data.astype(np.float64)
+                else:
+                    if top_first:
+                        raise ValueError("motion_vectors 暂不支持 row_order=top_first（当前解码仅适用于 Unity A2R10G10B10 编码）")
+                    mv = mv_pixels(data, w, h)
                 decoded[tier][channel] = Image.fromarray(motion_png(mv, h))
-            elif array or artifact.get("row_order") == "top_first":
+            elif array or top_first:
                 if array:
                     decoded[tier][channel] = Image.fromarray(data[..., :3] if data.ndim == 3 and data.shape[-1] == 4 else data)
                 else:

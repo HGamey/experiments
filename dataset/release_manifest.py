@@ -18,6 +18,8 @@ RAW = re.compile(r"f(\d+)_replay_(?:(g|l|t|u|v)_)?a(\d+)_(\d+)x(\d+)\.raw")
 GAME_TONE = re.compile(r"f\d+_replay_T_a0_\d+x\d+\.raw")   # tone-check: 游戏自己的成品, 在游戏渲染尺寸
 ROLES = {"t0": "tonemapped", "l0": "lit_hdr", "g3": "depth", "g1": "albedo", "g0": "normal", "g2": "material",
          "u0": "ui", "v0": "motion_vectors", "1": "lit_hdr", "0": "depth"}
+YH_PACKAGE = "com.hottagames.yh.laohu"
+YH_DEFAULT_ATT_ROLES = {"0": "lit_hdr", "4": "depth"}
 BEAUTY_CHANNELS = ("tonemapped", "lit_hdr", "depth", "albedo")
 CHANNELS = (*BEAUTY_CHANNELS, "normal", "material", "ui", "motion_vectors")
 # gi_replay 连拍的 --burst-read 通道名
@@ -64,12 +66,13 @@ def job_roots(paths):
     return roots
 
 
-def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_id=None):
+def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_id=None, roles=None, top_first=False, samples=None):
     job = job_id or root.name
     tiers, paths = {}, {}
     # 原神 tone-check 诊断段在游戏渲染尺寸多画一档, 和游戏的成品 T 比字节 (带 ui 时界面按送显尺寸画, 和送显比);
     # 这几个尺寸没要的话不算进档位
     check = any(GAME_TONE.fullmatch(n) for n in replay["files"])
+    active_roles = roles if roles is not None else (ROLES if beauty_pass else {"0": "depth", "1": "lit_hdr", "t1": "tonemapped", "u1": "ui"})
     for name in replay["files"]:
         match = RAW.fullmatch(name)
         if not match:  # e.g. the optional native-size source comparison
@@ -78,11 +81,10 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_
         if check and int(height) not in heights:
             continue
         key = (stage or "") + att
-        roles = ROLES if beauty_pass else {"0": "depth", "1": "lit_hdr", "t1": "tonemapped", "u1": "ui"}
         if stage == "u" and "ui" not in channels:
             # Older forward captures include the native presentation check as a sidecar.
             continue
-        channel = roles.get(key)
+        channel = active_roles.get(key)
         w, h = int(width), int(height)
         tier = f"{w}x{h}"
         if channel not in channels or (beauty_pass and not stage) or int(number) != replay["frame"]:
@@ -102,7 +104,7 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_
             fmt = beauty.TONE_FMT  # Genshin presents the tonemapped RGBA8 UNORM image
         else:
             fmt = "R8G8B8A8_SRGB(43)" if display_color else beauty.CHAN_FMT[channel]
-        if not beauty_pass and channel == "depth":
+        if not beauty_pass and channel == "depth" and (samples is None or samples > 1):
             fmt += ", sample 0"
         members[channel] = {
             "path": f"job:{job}:{source.relative_to(root).as_posix()}",
@@ -113,8 +115,8 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_
         }
         if beauty_pass and channel in ("normal", "material"):
             members[channel]["encoding"] = CHANNEL_ENCODINGS[channel]
-        if display_color:
-            # The final presentation pass has already flipped the offscreen camera image.
+        if display_color or top_first:
+            # Top-first offscreen renderers (e.g. UE5) and final presentation passes do not need vertical flip.
             members[channel]["row_order"] = "top_first"
         paths.setdefault(channel, {})[w, h] = source
     sizes = sorted((tuple(next(iter(t.values()))["size"]) for t in tiers.values()), key=lambda s: s[1])
@@ -196,7 +198,7 @@ def burst_times(base, captured, count):
     return csv_path, times
 
 
-def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst, scene, times, first, job_id=None):
+def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst, scene, times, first, job_id=None, roles=None, top_first=False, samples=None):
     """One replay record: inventory (sizes and digests) and, for beauty, the per-frame QC decision."""
     job, number = job_id or root.name, replay["frame"]
     if replay.get("fence_ok") is not True:
@@ -208,7 +210,8 @@ def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst
                       "source": source, "job": job, "frame": number}
     evidence = entry.get("files")
     tiers, paths = inventory(
-        root, path, replay, channels, heights, is_beauty, evidence if isinstance(evidence, dict) else None, job_id=job
+        root, path, replay, channels, heights, is_beauty, evidence if isinstance(evidence, dict) else None,
+        job_id=job, roles=roles, top_first=top_first, samples=samples,
     )
     segment = path.name.removesuffix("_replay.json") if path.name.endswith("_replay.json") else path.parent.name
     frame = {"job": job, "frame": number, "scene": scene, "segment": segment, "tiers": tiers}
@@ -261,7 +264,11 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
     reports = []
     for path in root.glob("*/report.json"):
         report = read(path)
-        if {"height_tiers", "package"} <= report.keys() or {"heights", "pkg"} <= report.keys():
+        if (
+            {"height_tiers", "package"} <= report.keys()
+            or {"heights", "pkg"} <= report.keys()
+            or {"heights", "package", "sig"} <= report.keys()
+        ):
             reports.append((path, report))
     if len(reports) != 1:
         raise ValueError(f"{root}: expected one replay capture report, found {len(reports)}")
@@ -272,10 +279,13 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
     # Platform game IDs can also be logical catalog slugs, distinct from the Android package.
     if "." in game_id and package != game_id:
         raise ValueError(f"{report_file}: package {package} differs from template game_id")
-    scene = scene_name or report.get("batch", {}).get("scene")
+    scene = scene_name or report.get("scene") or report.get("batch", {}).get("scene")
     if not scene:
         raise ValueError(f"{report_file}: pass --scene for captures without a scene label")
     render = None
+    roles = None
+    top_first = False
+    samples = None
     if is_beauty:
         if not beauty.HAVE_NP:
             raise ValueError("beauty QC requires NumPy and Pillow")
@@ -286,23 +296,48 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
                     else BEAUTY_CHANNELS)
     burst = is_beauty and isinstance(report.get("burst"), dict)   # 原神连拍: 每帧的文件和 sha 在 burst_manifest.json
     if not is_beauty:
-        heights = report["height_tiers"]
-        channels = [
-            c
-            for c, k in [("tonemapped", "tone"), ("ui", "ui"), ("lit_hdr", "hdr"), ("depth", "depth")]
-            if k in report.get("channels", ["hdr", "depth"])
-        ]
+        heights = [int(h) for h in (report.get("height_tiers") or report["heights"])]
+        if isinstance(report.get("attachment_roles"), dict):
+            roles = {str(k): v for k, v in report["attachment_roles"].items()}
+            channels = [c for c in CHANNELS if c in set(roles.values())]
+        elif package == YH_PACKAGE:
+            atts = [a.strip() for a in str(report.get("atts", "0,4")).split(",") if a.strip()]
+            roles = {a: YH_DEFAULT_ATT_ROLES[a] for a in atts if a in YH_DEFAULT_ATT_ROLES}
+            channels = [c for c in CHANNELS if c in set(roles.values())]
+        else:
+            channels = [
+                c
+                for c, k in [("tonemapped", "tone"), ("ui", "ui"), ("lit_hdr", "hdr"), ("depth", "depth")]
+                if k in report.get("channels", ["hdr", "depth"])
+            ]
+        top_first = report.get("row_order") == "top_first" or package == YH_PACKAGE
+        samples = report.get("samples", 1 if package == YH_PACKAGE else None)
         render = {
-            "signature": report["pass_signature"],
-            "samples": report["samples"],
-            "source_size": report["source_size"],
+            "signature": report.get("pass_signature") or report["sig"],
+            "samples": samples if samples is not None else report.get("samples", 1),
         }
+        if report.get("source_size"):
+            render["source_size"] = report["source_size"]
     if burst:
         captured = read(base / "burst" / "burst_manifest.json")["frames"]
     else:
         captured = report.get("frames", report.get("batch", {}).get("frames", []))
     # A missed batch segment has a null frame and no replay sidecar.
-    reported = {int(f["frame"]): f for f in captured if f.get("frame") is not None}
+    reported = {}
+    for f in captured:
+        fnum = f.get("frame")
+        if fnum is None and isinstance(f.get("replay"), dict):
+            fnum = f["replay"].get("frame")
+        if fnum is None:
+            continue
+        entry = dict(f)
+        if "files" not in entry and isinstance(f.get("checks"), dict):
+            entry["files"] = {
+                name: {"bytes": info["bytes"], "sha256": info["sha256"]}
+                for name, info in f["checks"].items()
+                if isinstance(info, dict) and "bytes" in info and "sha256" in info
+            }
+        reported[int(fnum)] = entry
     clock, times, first = None, {}, None
     if report.get("burst"):
         csv_path, times = burst_times(base, reported, report["burst"])
@@ -319,7 +354,7 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
     if not records or len(set(ids)) != len(ids) or (captured and set(ids) != set(reported)):
         raise ValueError(f"{base}: replay records missing, duplicated or inconsistent with report")
     work = [
-        (root, path, replay, reported.get(replay["frame"], {}), channels, heights, is_beauty, burst, scene, times, first, job)
+        (root, path, replay, reported.get(replay["frame"], {}), channels, heights, is_beauty, burst, scene, times, first, job, roles, top_first, samples)
         for replay, path in records
     ]
     if workers > 1:   # 长连拍上千帧: 逐帧核对 sha 和 QC 分到多个进程, 结果按帧号顺序
@@ -357,10 +392,19 @@ def near_duplicates(frames, roots, threshold):
 
     kept, small, dropped = [], [], {}
     for frame in frames:
-        tone = min((t["tonemapped"] for t in frame["tiers"].values()), key=lambda a: a["size"][1])
-        _, job, rel = tone["path"].split(":", 2)
-        w, h = tone["size"]
-        image = dedupe_image(np.fromfile(roots[job] / rel, np.uint8).reshape(h, w, 4))
+        tiers = frame["tiers"].values()
+        has_tone = any("tonemapped" in t for t in tiers)
+        ch = "tonemapped" if has_tone else "lit_hdr"
+        art = min((t[ch] for t in frame["tiers"].values() if ch in t), key=lambda a: a["size"][1])
+        _, job, rel = art["path"].split(":", 2)
+        w, h = art["size"]
+        raw = (roots[job] / rel).read_bytes()
+        if ch == "tonemapped":
+            rgb = np.frombuffer(raw, np.uint8).reshape(h, w, 4)
+        else:
+            lit = beauty.decode_lit(raw, w, h)
+            rgb = beauty.tonemap_png(lit[::-1] if art.get("row_order") == "top_first" else lit)
+        image = dedupe_image(rgb)
         if small:
             diffs = [float(np.abs(image - other).mean()) for other in small]
             nearest = min(range(len(diffs)), key=diffs.__getitem__)
@@ -399,13 +443,16 @@ def make_manifest(args):
                 item["reasons"] = [*item["reasons"], f"excluded: {excluded[key]}"]
         frames = [f for f in frames if f.get("qc", {}).get("keep", True) or args.include_rejected]
     if args.dedupe:
-        dropped = near_duplicates([f for f in frames if f["qc"]["keep"]], roots, args.dedupe)
-        for item, key in [(f["qc"], (f["job"], f["frame"])) for f in frames] + [(d, (d["job"], d["frame"])) for d in qc]:
+        dropped = near_duplicates([f for f in frames if f.get("qc", {}).get("keep", True)], roots, args.dedupe)
+        for item, key in [(f["qc"], (f["job"], f["frame"])) for f in frames if "qc" in f] + [(d, (d["job"], d["frame"])) for d in qc]:
             if key in dropped:
                 job, number, diff = dropped[key]
                 item["keep"] = False
                 item["reasons"] = [*item["reasons"], f"near_duplicate of {job} f{number}: mean diff {diff} < {args.dedupe:g}"]
-        frames = [f for f in frames if f["qc"]["keep"] or args.include_rejected]
+        frames = [
+            f for f in frames
+            if (f["qc"]["keep"] if "qc" in f else (f["job"], f["frame"]) not in dropped) or args.include_rejected
+        ]
     for frame in frames:
         for tier, members in frame["tiers"].items():
             sizes[tier] = next(iter(members.values()))["size"]
@@ -438,7 +485,18 @@ def make_manifest(args):
             render = {"by_job": renderers}
         if args.render_description:
             render["description"] = args.render_description
-        doc["render"] = {**render, "raw_layout": "4 字节/像素，小端紧密打包，预览时垂直翻正。"}
+        all_top_first = all(
+            a.get("row_order") == "top_first"
+            for f in frames
+            for t in f["tiers"].values()
+            for a in t.values()
+        )
+        raw_layout = (
+            "4 字节/像素，小端紧密打包，行序自上而下（top_first）。"
+            if all_top_first
+            else "4 字节/像素，小端紧密打包，预览时垂直翻正。"
+        )
+        doc["render"] = {**render, "raw_layout": raw_layout}
     if clocks:
         max_gap_s = getattr(args, "max_gap_s", translucent_qc.DEFAULT_MAX_GAP_S)
         timing = {
