@@ -392,7 +392,7 @@ def _validate_rel_path(run_dir, rel):
     return resolved
 
 
-def _build_device_base(device_parent, device_prefix, run_id):
+def _build_device_base(device_parent, device_prefix, run_id, *, attempt=0):
     if not device_parent:
         return None
     parent = str(device_parent).rstrip("/")
@@ -400,14 +400,15 @@ def _build_device_base(device_parent, device_prefix, run_id):
         raise CaptureRunError(f"invalid device_parent: {device_parent!r}")
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,24}", device_prefix):
         raise CaptureRunError(f"invalid device_prefix: {device_prefix!r}")
-    base = f"{parent}/{device_prefix}_{run_id}"
+    suffix = f"_r{int(attempt)}" if int(attempt) > 0 else ""
+    base = f"{parent}/{device_prefix}_{run_id}{suffix}"
     if len(base) > ANDROID_PROP_MAX:
         # Keep the unique tag intact while staying safely under Android's 91-byte setprop limit.
         tag = _device_tag(run_id)
         compact_ts = re.sub(r"[^0-9]", "", run_id.split("-", 1)[0])[-8:] or time.strftime("%H%M%S")
-        base = f"{parent}/{device_prefix}_{compact_ts}_{tag}"
+        base = f"{parent}/{device_prefix}_{compact_ts}_{tag}{suffix}"
     if len(base) > ANDROID_PROP_MAX:
-        base = f"{parent}/{device_prefix}_{_device_tag(run_id)}"
+        base = f"{parent}/{device_prefix}_{_device_tag(run_id)}{suffix}"
     if len(base) > ANDROID_PROP_MAX:
         raise CaptureRunError(f"device_base exceeds Android setprop limit ({len(base)} > {ANDROID_PROP_MAX}): {base}")
     return base
@@ -541,6 +542,8 @@ class CaptureRun:
                 script=script,
                 package=package,
                 run_dir=run_dir,
+                device_parent=device_parent,
+                device_prefix=device_prefix,
                 metadata=norm_meta,
             )
 
@@ -620,6 +623,9 @@ class CaptureRun:
                 "created_at": now,
                 "resumed_count": 0,
                 "device_base": dev_base,
+                "device_parent": device_parent,
+                "device_prefix": device_prefix,
+                "device_bases": [dev_base] if dev_base is not None else [],
                 "device_tag": tag,
             }
             if norm_meta is not None:
@@ -656,7 +662,7 @@ class CaptureRun:
             raise
 
     @classmethod
-    def _resume(cls, *, resume, out_root, prefix, script, package, run_dir, metadata=None):
+    def _resume(cls, *, resume, out_root, prefix, script, package, run_dir, device_parent=None, device_prefix="run", metadata=None):
         resume_str = str(resume).strip()
         if not resume_str:
             raise CaptureRunError("--resume requires a run_id or existing run directory")
@@ -744,11 +750,28 @@ class CaptureRun:
             report_path = target / "report.json"
             prior_report_bytes = report_path.read_bytes() if report_path.is_file() else None
             resumed_count = int(owner.get("resumed_count", 0)) + 1
+            eff_parent = owner.get("device_parent") or device_parent
+            eff_prefix = owner.get("device_prefix") or device_prefix
+            orig_dev_base = owner.get("device_base")
+            if eff_parent:
+                attempt_dev_base = _build_device_base(eff_parent, eff_prefix, rid, attempt=resumed_count)
+            elif orig_dev_base:
+                p_orig = PurePosixPath(str(orig_dev_base))
+                attempt_dev_base = _build_device_base(str(p_orig.parent), eff_prefix, rid, attempt=resumed_count)
+            else:
+                attempt_dev_base = None
+            prev_bases = list(owner.get("device_bases") or ([orig_dev_base] if orig_dev_base else []))
+            if attempt_dev_base and attempt_dev_base not in prev_bases:
+                prev_bases.append(attempt_dev_base)
             updated_owner = {
                 **owner,
                 "pid": os.getpid(),
                 "resumed_count": resumed_count,
                 "resumed_at": time.time(),
+                "device_base": attempt_dev_base,
+                "device_parent": eff_parent,
+                "device_prefix": eff_prefix,
+                "device_bases": prev_bases,
             }
             _save_json_atomic(owner_path, updated_owner)
             return cls(
@@ -757,7 +780,7 @@ class CaptureRun:
                 prefix=owner.get("prefix", prefix),
                 script=script,
                 package=package,
-                device_base=owner.get("device_base"),
+                device_base=attempt_dev_base,
                 device_tag=owner.get("device_tag") or _device_tag(rid),
                 created_at=owner.get("created_at", time.time()),
                 resumed_count=resumed_count,
@@ -1039,40 +1062,100 @@ class CaptureRun:
                     pass
                 raise
         new_frames = list(self.frames[self._prior_frame_count:])
+        salvaged_files = {}
+        salvage_errors = {}
+        protected_rels = set()
+        recorded_new_rels = set()
         if new_frames:
+            for fr in new_frames:
+                for key_f in ("replay_json", "summary"):
+                    if isinstance(fr.get(key_f), str):
+                        recorded_new_rels.add(fr[key_f])
+                for r_rel in fr.get("raw_files") or ():
+                    if isinstance(r_rel, str):
+                        recorded_new_rels.add(r_rel)
+            ordered_new = list(dict.fromkeys([*self._new_files, *sorted(recorded_new_rels)]))
             salvage_dir = self._fresh_salvage_dir()
             salvage_dir.mkdir(parents=True, exist_ok=False)
-            salvaged_files = {}
-            for rel in self._new_files:
+            for rel in ordered_new:
+                exp = self.files.get(rel)
+                src = None
+                dst = salvage_dir / rel
                 try:
                     src = _validate_rel_path(self.run_dir, rel)
                     if not src.is_file():
+                        if rel in recorded_new_rels:
+                            salvage_errors[rel] = {
+                                "original_path": str(src),
+                                "exists": src.exists(),
+                                "error": "source file missing during salvage",
+                                **({"expected_bytes": exp["bytes"], "expected_sha256": exp["sha256"]} if isinstance(exp, dict) else {}),
+                            }
+                            protected_rels.add(rel)
                         continue
-                    dst = salvage_dir / rel
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     os.replace(src, dst)
                     sz, sha = sha256_file(dst)
+                    if isinstance(exp, dict) and (sz != exp.get("bytes") or sha != exp.get("sha256")):
+                        salvage_errors[rel] = {
+                            "salvaged_path": str(dst),
+                            "exists": dst.is_file(),
+                            "bytes": sz,
+                            "sha256": sha,
+                            "expected_bytes": exp.get("bytes"),
+                            "expected_sha256": exp.get("sha256"),
+                            "error": "salvaged digest/size mismatch against recorded manifest",
+                        }
+                        protected_rels.add(rel)
+                        continue
                     salvaged_files[rel] = {"path": str(dst), "bytes": sz, "sha256": sha}
-                except (CaptureRunError, OSError):
-                    pass
+                except (CaptureRunError, OSError) as exc:
+                    err_entry = {
+                        "original_path": str(src if src is not None else (self.run_dir / rel)),
+                        "exists": bool(src is not None and src.exists()),
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                    if dst.exists():
+                        err_entry["salvaged_path"] = str(dst)
+                    if isinstance(exp, dict):
+                        err_entry["expected_bytes"] = exp.get("bytes")
+                        err_entry["expected_sha256"] = exp.get("sha256")
+                    salvage_errors[rel] = err_entry
+                    protected_rels.add(rel)
+            complete_frames = []
+            incomplete_frames = []
+            for fr in new_frames:
+                fr_rels = [fr["replay_json"], *(fr.get("raw_files") or ())]
+                if fr.get("summary"):
+                    fr_rels.append(fr["summary"])
+                if all(r in salvaged_files and r not in salvage_errors for r in fr_rels):
+                    complete_frames.append(fr)
+                else:
+                    incomplete_frames.append(fr)
             salvage_manifest_path = salvage_dir / "salvage_manifest.json"
-            _save_json_atomic(
-                salvage_manifest_path,
-                {
-                    "schema": "hgamey/capture-salvage@1",
-                    "run_id": self.run_id,
-                    "resumed_count": self.resumed_count,
-                    "salvage_dir": str(salvage_dir),
-                    "frames": new_frames,
-                    "files": salvaged_files,
-                },
-            )
+            salvage_manifest_doc = {
+                "schema": "hgamey/capture-salvage@1",
+                "run_id": self.run_id,
+                "resumed_count": self.resumed_count,
+                "salvage_dir": str(salvage_dir),
+                "frames": complete_frames,
+                "files": salvaged_files,
+            }
+            if incomplete_frames:
+                salvage_manifest_doc["incomplete_frames"] = incomplete_frames
+            if salvage_errors:
+                salvage_manifest_doc["salvage_errors"] = salvage_errors
+            _save_json_atomic(salvage_manifest_path, salvage_manifest_doc)
             self._salvaged_local_info = {
                 "salvaged_local_dir": str(salvage_dir),
                 "salvaged_manifest": str(salvage_manifest_path),
-                "salvaged_frames": [f["frame"] for f in new_frames],
+                "salvaged_frames": [f["frame"] for f in complete_frames],
                 "salvaged_files": salvaged_files,
             }
+            if incomplete_frames:
+                self._salvaged_local_info["incomplete_salvage_frames"] = [f["frame"] for f in incomplete_frames]
+            if salvage_errors:
+                self._salvaged_local_info["salvage_errors"] = salvage_errors
         else:
             for rel in reversed(self._new_files):
                 try:
@@ -1089,6 +1172,11 @@ class CaptureRun:
                     continue
                 seg_rel = seg_resolved.relative_to(self.run_dir).as_posix()
                 if any(r == seg_rel or r.startswith(seg_rel + "/") for r in self._prior_files):
+                    continue
+                if any(r == seg_rel or r.startswith(seg_rel + "/") for r in protected_rels):
+                    continue
+                seg_recorded = [r for r in recorded_new_rels if r == seg_rel or r.startswith(seg_rel + "/")]
+                if any(r not in salvaged_files for r in seg_recorded):
                     continue
                 if seg_resolved.is_dir():
                     shutil.rmtree(seg_resolved, ignore_errors=True)
