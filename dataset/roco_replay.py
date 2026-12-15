@@ -44,7 +44,7 @@ def adb(serial, *args, binary=False, timeout=90):
 
 def pull_files(serial, directory, local, names):
     if not names:
-        return
+        return set()
     command = shlex.join(["tar", "-cf", "-", "-C", directory, *names]) + " | gzip -1"
     with subprocess.Popen(
         ["adb", "-s", serial, "exec-out", "su -c " + shlex.quote(command)],
@@ -59,6 +59,7 @@ def pull_files(serial, directory, local, names):
             source.stdout.close()
             if source.poll() is None:
                 source.kill()
+    return {p.name for p in local.iterdir() if p.is_file()}
 
 
 def landscape_size(serial):
@@ -175,8 +176,33 @@ def phonefarm_supports_gles_api():
         return False
 
 
-def validate_segment(segment, local, heights, compare_source):
+TERMINAL_ACTION_STATUSES = ("completed", "failed", "rejected", "not_executed", "unknown")
+
+
+def run_managed_action(ctrl, req_path, request_id, proc=None, timeout=180.0):
+    """Submit a managed phonefarm session-action and poll session-status until terminal."""
+    code, rec = replay.ab.pf_json(
+        replay.PF, "gray-layer", "session-action", "--out", ctrl, "--request", str(req_path), "--json"
+    )
+    deadline = time.monotonic() + timeout
+    while code == 0 and rec.get("status") not in TERMINAL_ACTION_STATUSES:
+        if proc is not None and proc.poll() is not None:
+            raise RuntimeError(f"managed session exited while waiting for {request_id} (last={rec})")
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"managed action {request_id} timed out (last={rec})")
+        time.sleep(1)
+        code, rec = replay.ab.pf_json(
+            replay.PF, "gray-layer", "session-status", "--out", ctrl, "--request-id", request_id, "--json"
+        )
+    return code, rec
+
+
+def validate_segment(segment, local, heights, compare_source, acquired_files=None):
     """Validate replay.json, replay_summary.json, all requested tiers x channels, GL errors, and source compare."""
+    if acquired_files is not None:
+        for req_meta in ("replay.json", "replay_summary.json"):
+            if req_meta not in acquired_files:
+                raise RuntimeError(f"{segment}: {req_meta} was not acquired in this run")
     manifest = json.loads((local / "replay.json").read_text())
     summary = json.loads((local / "replay_summary.json").read_text())
     if not manifest.get("fence_ok"):
@@ -194,6 +220,8 @@ def validate_segment(segment, local, heights, compare_source):
     file_digests = {}
     seen_pairs = set()
     for name in raw_files:
+        if acquired_files is not None and name not in acquired_files:
+            raise RuntimeError(f"{segment}: listed raw file not acquired in this run: {name}")
         ch, rw, rh = parse_raw_meta(name)
         p = local / name
         if not p.is_file():
@@ -305,6 +333,7 @@ def capture(args, out):
     owned_props = False
     owned_gles_layers = False
     owned_app_launched = False
+    owned_markers = False
     marker_paths = (
         f"/storage/emulated/0/Android/data/{PACKAGE}/files/gles_layer_out.json",
         f"/data/data/{PACKAGE}/gles_layer_out.json",
@@ -383,32 +412,34 @@ def capture(args, out):
                 raise RuntimeError(f"staging path already exists: {cand_staging}")
             if root("test ! -e " + shlex.quote(base) + " && echo absent") != "absent":
                 raise RuntimeError(f"replay output directory already exists: {base}")
+            for mp in marker_paths:
+                if root("test ! -e " + shlex.quote(mp) + " && echo absent") != "absent":
+                    raise RuntimeError(f"pre-existing GLES marker {mp}; refusing overwrite")
 
             resolved = [line.strip() for line in shell("cmd package resolve-activity --brief " + PACKAGE).splitlines() if line.strip()]
             if not resolved or "/" not in resolved[-1]:
                 raise RuntimeError("could not resolve launcher activity for " + PACKAGE)
             comp = resolved[-1]
 
-            # Preflight passed; acquire and record each resource as it is created.
+            # Preflight passed; mark each resource owned BEFORE mutating so partial failures still restore.
             owned_base = True
             owned_app_launched = True
             shell("am force-stop " + PACKAGE)
-            for mp in marker_paths:
-                root("rm -f " + shlex.quote(mp))
-            shell("mkdir -p " + shlex.quote(cand_staging))
             owned_staging = cand_staging
+            shell("mkdir -p " + shlex.quote(cand_staging))
             adb(serial, "push", args.so, f"{cand_staging}/{GLES_SO_NAME}")
+            owned_installed = cand_installed
             root(
                 f"cp {shlex.quote(cand_staging + '/' + GLES_SO_NAME)} {shlex.quote(cand_installed)} && "
                 f"chmod 755 {shlex.quote(cand_installed)} && "
                 f"chown system:system {shlex.quote(cand_installed)} && "
                 f"chcon u:object_r:apk_data_file:s0 {shlex.quote(cand_installed)}"
             )
-            owned_installed = cand_installed
-            apply(props)
             owned_props = True
-            shell(f"setprop debug.gles.layers {shlex.quote(GLES_SO_NAME)}")
+            apply(props)
             owned_gles_layers = True
+            shell(f"setprop debug.gles.layers {shlex.quote(GLES_SO_NAME)}")
+            owned_markers = True
             launch_t0 = time.monotonic()
             shell("am start -n " + shlex.quote(comp))
             step(f"direct GLES mount launched {comp}")
@@ -494,13 +525,17 @@ def capture(args, out):
 
             segment = f"seg_{i + 1}"
             local = out / segment
-            local.mkdir(exist_ok=True)
+            if local.exists():
+                raise RuntimeError(f"{segment}: segment output directory already exists: {local}")
+            local.mkdir(parents=True, exist_ok=False)
+            acquired_files = set()
             if use_session:
                 req_path = out / f"action_{segment}.json"
+                request_id = f"replay-{segment}"
                 ctrl_meta = session_info.get("controller") or {}
                 req_doc = {
                     "schema": "phonefarm/gray-control-action@1",
-                    "request_id": f"replay-{segment}",
+                    "request_id": request_id,
                     "session_id": session_info["session_id"],
                     "actor_id": ctrl_meta.get("actor_id", "agent"),
                     "control_epoch": int(ctrl_meta.get("epoch", 1)),
@@ -513,17 +548,16 @@ def capture(args, out):
                 }
                 req_path.write_text(json.dumps(req_doc))
                 step(f"triggered {segment} via managed session-action")
-                act_code, act_res = replay.ab.pf_json(
-                    replay.PF, "gray-layer", "session-action", "--out", ctrl, "--request", str(req_path)
-                )
+                act_code, act_res = run_managed_action(ctrl, req_path, request_id, proc=proc, timeout=180.0)
                 if act_code != 0 or act_res.get("status") != "completed":
                     raise RuntimeError(f"{segment}: managed replay action failed: code={act_code} res={act_res}")
                 art_dir = Path(ctrl) / "gray-control" / "artifacts" / f"replay-{segment}"
                 if not art_dir.is_dir():
                     raise RuntimeError(f"{segment}: managed replay artifact directory missing: {art_dir}")
-                for item in art_dir.iterdir():
-                    if item.is_file():
-                        shutil.copy2(item, local / item.name)
+                for item in sorted(art_dir.iterdir()):
+                    if item.is_file() and (item.name in ("replay.json", "replay_summary.json") or item.name.endswith(".raw")):
+                        shutil.move(str(item), str(local / item.name))
+                        acquired_files.add(item.name)
             else:
                 seg_dir = base + "/" + segment
                 shell("setprop debug.knobs.gles_replay_go " + segment)
@@ -541,10 +575,10 @@ def capture(args, out):
                 else:
                     raise RuntimeError(f"{segment} timed out; files={files}")
 
-                pull_files(serial, seg_dir, local, files)
+                acquired_files = pull_files(serial, seg_dir, local, files)
                 root(f"rm -rf {shlex.quote(seg_dir)}")
 
-            entry = validate_segment(segment, local, heights, args.compare_source)
+            entry = validate_segment(segment, local, heights, args.compare_source, acquired_files=acquired_files)
             report["frames"].append(entry)
             step(f"{segment} done (frame={entry['frame']} files={len(entry['checks'])})")
     except Exception as exc:
@@ -593,8 +627,12 @@ def capture(args, out):
 
         if owned_base:
             run_cleanup("remove_base", lambda: root("rm -rf " + shlex.quote(base)))
+        if owned_markers:
+            for idx, mp in enumerate(marker_paths):
+                run_cleanup(f"remove_marker_{idx}", lambda p=mp: root("rm -f " + shlex.quote(p)))
         if owned_props:
-            run_cleanup("restore_props", lambda: apply(originals))
+            for k, v in originals.items():
+                run_cleanup(f"restore_prop:{k}", lambda key=k, val=v: shell(f"setprop {key} {shlex.quote(val)}"))
 
         def verify_restored():
             if cleanup_errors:
@@ -610,6 +648,10 @@ def capture(args, out):
             if owned_app_launched and shell("pidof " + PACKAGE + " || true"):
                 return False
             if owned_installed and root("test ! -e " + shlex.quote(owned_installed) + " && echo absent") != "absent":
+                return False
+            if owned_staging and root("test ! -e " + shlex.quote(owned_staging) + " && echo absent") != "absent":
+                return False
+            if owned_markers and not all(root("test ! -e " + shlex.quote(mp) + " && echo absent") == "absent" for mp in marker_paths):
                 return False
             return True
 

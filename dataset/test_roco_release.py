@@ -375,12 +375,14 @@ class RocoReleasePipelineTests(unittest.TestCase):
             self.assertIn("failed to confirm 3D scene entry", rep["error"])
             self.assertEqual(rep["frames"], [])
 
-    def test_managed_phonefarm_gles_session_end_to_end(self):
+    def test_managed_phonefarm_gles_session_end_to_end_and_release(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            out = root / "out"
-            out.mkdir()
+            job_dir = root / "b2c3d4e5f6a1"
+            out = job_dir / "roco_replay"
+            out.mkdir(parents=True)
             captured_cmds = []
+            status_polls = {}
 
             class FakeProc:
                 def __init__(self, cmd, ctrl_dir):
@@ -409,17 +411,25 @@ class RocoReleasePipelineTests(unittest.TestCase):
 
             def fake_pf_json(_pf, *args):
                 if args[1] == "session-status":
+                    if "--request-id" in args:
+                        rid = args[args.index("--request-id") + 1]
+                        ctrl_dir = Path(args[args.index("--out") + 1])
+                        n = status_polls.get(rid, 0) + 1
+                        status_polls[rid] = n
+                        if n == 1:
+                            return 0, {"status": "accepted", "request_id": rid}
+                        art_dir = ctrl_dir / "gray-control" / "artifacts" / rid
+                        _write_seg_files(art_dir, [(44, 20), (88, 40)], frame=950, gl_errors=0)
+                        (art_dir / "replay-manifest.json").write_text(json.dumps({"schema": "phonefarm/gray-control-replay@1"}))
+                        (art_dir / "marker.json").write_text(json.dumps({"layer_loaded": True}))
+                        return 0, {"status": "completed", "request_id": rid}
                     return 0, {"phase": "ready", "session_id": "gray-sess-1", "controller": {"actor_id": "agent", "epoch": 1}}
                 if args[1] == "session-action":
-                    ctrl_dir = Path(args[args.index("--out") + 1])
                     req_file = Path(args[args.index("--request") + 1])
                     req = json.loads(req_file.read_text())
                     self.assertEqual(req["action"], "replay")
                     self.assertEqual(req["params"]["heights"], [20, 40])
-                    label = req["params"]["label"]
-                    art_dir = ctrl_dir / "gray-control" / "artifacts" / f"replay-{label}"
-                    _write_seg_files(art_dir, [(44, 20), (88, 40)], frame=950, gl_errors=0)
-                    return 0, {"status": "completed", "label": label}
+                    return 0, {"status": "accepted", "request_id": req["request_id"]}
                 return 1, {}
 
             def fake_adb(_serial, *args, binary=False, timeout=90):
@@ -455,6 +465,7 @@ class RocoReleasePipelineTests(unittest.TestCase):
                 rc = roco_replay.capture(_base_args(None, direct_mount=False), out)
 
             self.assertEqual(rc, 0)
+            self.assertEqual(status_polls.get("replay-seg_1"), 2)
             self.assertEqual(len(captured_cmds), 1)
             self.assertIn("--api", captured_cmds[0])
             self.assertIn("gles", captured_cmds[0])
@@ -464,6 +475,222 @@ class RocoReleasePipelineTests(unittest.TestCase):
             self.assertTrue(rep["restored"])
             self.assertEqual(len(rep["frames"]), 1)
             self.assertEqual(rep["frames"][0]["frame"], 950)
+
+            # Control receipts remain intact; only one replay.json exists under job_dir
+            art_dir = out / "control" / "gray-control" / "artifacts" / "replay-seg_1"
+            self.assertTrue((art_dir / "replay-manifest.json").is_file())
+            self.assertTrue((art_dir / "marker.json").is_file())
+            self.assertFalse((art_dir / "replay.json").exists())
+            self.assertEqual(len(list(job_dir.rglob("replay.json"))), 1)
+
+            # Release manifest + previews succeed directly on the managed capture output
+            tpl = root / "template.json"
+            tpl.write_text(json.dumps({
+                "result_id": "roco-managed-test-v1",
+                "title": "洛克王国世界托管测试",
+                "labels": {"game_id": "com.tencent.nrc"},
+                "dataset": {"name": "洛克王国世界新手湖", "version": "20261215", "purpose": "GLES托管四档测试"},
+                "limitations": ["托管测试"],
+            }), encoding="utf-8")
+            pub_dir = root / "pub_managed"
+            manifest = pub_dir / "dataset-manifest.json"
+            subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(job_dir), "--out", str(manifest),
+            ], check=True)
+            subprocess.run([
+                sys.executable, str(HERE / "release.py"), "previews",
+                "--manifest", str(manifest), "--job", str(job_dir),
+            ], check=True)
+            doc = json.loads(manifest.read_text(encoding="utf-8"))
+            self.assertEqual(len(doc["frames"]), 1)
+            self.assertTrue((pub_dir / "frames/b2c3d4e5-950/88x40.tonemapped.original.png").is_file())
+
+    def test_partial_install_and_partial_setprop_cleanup_and_verification(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_so = root / "libGLES_layer_refknobs.so"
+            fake_so.write_bytes(b"\x7fELF")
+
+            # Case A: cp succeeds then chcon fails -> installed .so must be removed & verified
+            for stuck_file in (False, True):
+                out_a = root / f"out_chcon_{stuck_file}"
+                out_a.mkdir()
+                device_files = set()
+
+                def fake_adb_chcon(_serial, *args, binary=False, timeout=90, _files=device_files, _stuck=stuck_file):
+                    cmd = args[1] if len(args) > 1 and args[0] == "shell" else " ".join(args)
+                    if cmd.startswith("getprop "):
+                        return ""
+                    if "dumpsys package" in cmd:
+                        return "legacyNativeLibraryDir=/data/app/pkg/lib"
+                    if "test ! -e" in cmd:
+                        for f in _files:
+                            if f in cmd:
+                                return ""
+                        return "absent"
+                    if "resolve-activity" in cmd:
+                        return "com.tencent.nrc/com.example.Main"
+                    if "mkdir -p " in cmd:
+                        _files.add(cmd.split("mkdir -p ", 1)[1].strip("'\""))
+                        return ""
+                    if "chcon " in cmd:
+                        _files.add("/data/app/pkg/lib/arm64/libGLES_layer_refknobs.so")
+                        raise subprocess.CalledProcessError(1, ["adb"])
+                    if "rm -f " in cmd and "libGLES_layer_refknobs.so" in cmd:
+                        if not _stuck:
+                            _files.discard("/data/app/pkg/lib/arm64/libGLES_layer_refknobs.so")
+                        return ""
+                    if "rm -rf " in cmd and "roco-gles-" in cmd:
+                        for f in list(_files):
+                            if "roco-gles-" in f:
+                                _files.discard(f)
+                        return ""
+                    return ""
+
+                with mock.patch.object(roco_replay, "adb", side_effect=fake_adb_chcon):
+                    rc = roco_replay.capture(_base_args(fake_so), out_a)
+                self.assertEqual(rc, 1)
+                rep = json.loads((out_a / "report.json").read_text())
+                if not stuck_file:
+                    self.assertNotIn("/data/app/pkg/lib/arm64/libGLES_layer_refknobs.so", device_files)
+                    self.assertTrue(rep["restored"])
+                else:
+                    self.assertFalse(rep["restored"])
+
+            # Case B: setprop writes first 2 props then fails on 3rd -> all props restored individually
+            for stuck_prop in (False, True):
+                out_b = root / f"out_prop_{stuck_prop}"
+                out_b.mkdir()
+                props = {}
+                failed_once = [False]
+
+                def fake_adb_prop(_serial, *args, binary=False, timeout=90, _props=props, _stuck=stuck_prop, _f=failed_once):
+                    cmd = args[1] if len(args) > 1 and args[0] == "shell" else " ".join(args)
+                    if cmd.startswith("getprop "):
+                        return _props.get(cmd.split()[1], "")
+                    if "dumpsys package" in cmd:
+                        return "legacyNativeLibraryDir=/data/app/pkg/lib"
+                    if "test ! -e" in cmd:
+                        return "absent"
+                    if "resolve-activity" in cmd:
+                        return "com.tencent.nrc/com.example.Main"
+                    if "setprop " in cmd:
+                        parts = [p.strip() for p in cmd.split("&&")]
+                        if len(parts) > 2 and not _f[0]:
+                            _f[0] = True
+                            for p in parts[:2]:
+                                toks = p.split()
+                                _props[toks[1]] = toks[2].strip("'\"") if len(toks) >= 3 else ""
+                            raise subprocess.CalledProcessError(1, ["adb"])
+                        for p in parts:
+                            toks = p.split()
+                            if len(toks) >= 2 and toks[0] == "setprop":
+                                val = toks[2].strip("'\"") if len(toks) >= 3 else ""
+                                if _stuck and toks[1] == "debug.knobs.gles_target" and val == "":
+                                    continue
+                                _props[toks[1]] = val
+                        return ""
+                    return ""
+
+                with mock.patch.object(roco_replay, "adb", side_effect=fake_adb_prop):
+                    rc = roco_replay.capture(_base_args(fake_so), out_b)
+                self.assertEqual(rc, 1)
+                rep = json.loads((out_b / "report.json").read_text())
+                if not stuck_prop:
+                    self.assertEqual(props.get("debug.knobs.gles_target"), "")
+                    self.assertEqual(props.get("debug.knobs.gles_replay"), "")
+                    self.assertTrue(rep["restored"])
+                else:
+                    self.assertFalse(rep["restored"])
+
+    def test_direct_mount_refuses_preexisting_marker_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_so = root / "libGLES_layer_refknobs.so"
+            fake_so.write_bytes(b"\x7fELF")
+            out = root / "out"
+            out.mkdir()
+            cmds = []
+
+            def fake_adb(_serial, *args, binary=False, timeout=90):
+                cmd = args[1] if len(args) > 1 and args[0] == "shell" else " ".join(args)
+                cmds.append(cmd)
+                if cmd.startswith("getprop "):
+                    return ""
+                if "dumpsys package" in cmd:
+                    return "legacyNativeLibraryDir=/data/app/pkg/lib"
+                if "gles_layer_out.json" in cmd and "test ! -e" in cmd:
+                    return ""  # marker already exists!
+                if "test ! -e" in cmd:
+                    return "absent"
+                return ""
+
+            with mock.patch.object(roco_replay, "adb", side_effect=fake_adb):
+                rc = roco_replay.capture(_base_args(fake_so), out)
+            self.assertEqual(rc, 1)
+            self.assertFalse(any("rm -f" in c for c in cmds), cmds)
+            self.assertFalse(any("force-stop" in c for c in cmds), cmds)
+            rep = json.loads((out / "report.json").read_text())
+            self.assertIn("pre-existing GLES marker", rep["error"])
+
+    def test_reused_segment_dir_and_unacquired_stale_raw_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. validate_segment rejects file present on disk but not in acquired_files
+            seg = root / "seg_stale"
+            replay_doc, _, _ = _write_seg_files(seg, [(44, 20), (88, 40)], frame=901)
+            all_names = {"replay.json", "replay_summary.json", *replay_doc["files"]}
+            missing_one = replay_doc["files"][-1]
+            acquired_incomplete = all_names - {missing_one}
+            with self.assertRaisesRegex(RuntimeError, f"not acquired in this run: {missing_one}"):
+                roco_replay.validate_segment("seg_stale", seg, (20, 40), False, acquired_files=acquired_incomplete)
+
+            # 2. capture rejects pre-existing seg_1 directory instead of mixing stale files
+            fake_so = root / "libGLES_layer_refknobs.so"
+            fake_so.write_bytes(b"\x7fELF")
+            out = root / "out_reuse"
+            (out / "seg_1").mkdir(parents=True)
+            (out / "seg_1" / "stale.raw").write_bytes(b"OLD")
+            props = {}
+
+            def fake_adb(_serial, *args, binary=False, timeout=90):
+                if binary:
+                    return b"\x89PNGFAKE"
+                cmd = args[1] if len(args) > 1 and args[0] == "shell" else " ".join(args)
+                if cmd.startswith("getprop "):
+                    return props.get(cmd.split()[1], "")
+                if "dumpsys package" in cmd:
+                    return "legacyNativeLibraryDir=/data/app/pkg/lib"
+                if "test ! -e" in cmd:
+                    return "absent"
+                if "resolve-activity" in cmd:
+                    return "com.tencent.nrc/com.example.Main"
+                if "setprop " in cmd:
+                    for part in cmd.split("&&"):
+                        toks = part.strip().split()
+                        if len(toks) >= 2 and toks[0] == "setprop":
+                            props[toks[1]] = toks[2].strip("'\"") if len(toks) >= 3 else ""
+                    return ""
+                if "cat " in cmd and "gles_layer_out.json" in cmd:
+                    return json.dumps({"frames": 50, "last_frame_draws": 150})
+                if cmd.startswith("pidof "):
+                    return "" if "am force-stop" in props else "12345"
+                if "am force-stop" in cmd:
+                    props["am force-stop"] = "1"
+                    return ""
+                if "am start" in cmd:
+                    props.pop("am force-stop", None)
+                    return ""
+                return ""
+
+            with mock.patch.object(roco_replay, "adb", side_effect=fake_adb), \
+                 mock.patch.object(roco_replay.time, "sleep", return_value=None):
+                rc = roco_replay.capture(_base_args(fake_so, stay_title=True), out)
+            self.assertEqual(rc, 1)
+            rep = json.loads((out / "report.json").read_text())
+            self.assertIn("segment output directory already exists", rep["error"])
+            self.assertTrue((out / "seg_1" / "stale.raw").is_file())
 
 
 if __name__ == "__main__":
