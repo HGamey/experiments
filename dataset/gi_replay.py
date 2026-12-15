@@ -1749,7 +1749,7 @@ def segment_frame(names):
     批量每段一帧时清单是 replay.json。--segment-frames N 时这一段是 N 帧的连拍, 清单是 f<帧>.replay.json, 只收最后一帧:
     层在一段之内拿本档上一帧的重画当时域历史, 第一帧没有, 读的是游戏原生的上一帧 (native_history)。"""
     raws = sorted(x for x in names if "_replay_" in x and x.endswith(".raw"))
-    frames = sorted({re.fullmatch(r"f(\d+)_replay_.*", x).group(1) for x in raws})
+    frames = sorted({m.group(1) for x in raws if (m := re.fullmatch(r"f(\d+)_replay_.*", x))}, key=int)
     if "summary.json" not in names or not frames:
         return None
     frame = frames[-1]
@@ -2016,7 +2016,7 @@ def run_batch(a, dev, out, base, step, rec, *, run=None):
                 rep_frame = int(rep_doc["frame"])
                 if rep_frame != int(frame):
                     raise CaptureRunError(f"{label}: replay.json frame {rep_frame} != expected {int(frame)}")
-                verify_segment_metadata(
+                _sum_doc, _idx_frames = verify_segment_metadata(
                     stage,
                     label,
                     rep_frame,
@@ -2026,9 +2026,16 @@ def run_batch(a, dev, out, base, step, rec, *, run=None):
                     check_previous_present=bool(a.segment_pairs and "tone_check" not in record),
                     dir_names=seg_names,
                 )
+                if a.segment_pairs and _idx_frames:
+                    record["previous_is_segment_first"] = previous is not None and int(previous) == _idx_frames[0]
                 if run is not None and run.has_frame(rep_frame):
                     raise CaptureRunError(f"duplicate frame {rep_frame} in capture run {run.run_id}")
                 listed_hint = rep_doc.get("files") if isinstance(rep_doc.get("files"), list) else []
+                missing_in_dir = [n for n in listed_hint if n not in set(seg_names)]
+                if missing_in_dir:
+                    raise CaptureRunError(
+                        f"{label}: replay.json references files missing from device directory listing: {missing_in_dir[:8]}"
+                    )
                 check_raws = list(listed_hint)
                 if checked and f"f{frame}.raw" not in check_raws:
                     check_raws.append(f"f{frame}.raw")

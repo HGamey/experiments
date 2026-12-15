@@ -119,7 +119,14 @@ def checked_device_cmd(run_fn, cmd, *, ok=(0,)):
     try:
         out = run_fn(wrapped)
     except Exception as exc:
-        raise CaptureRunError(f"device command failed: {cmd} ({type(exc).__name__}: {exc})") from exc
+        stderr_raw = getattr(exc, "stderr", None)
+        stderr_txt = (
+            stderr_raw.decode("utf-8", "replace").strip()
+            if isinstance(stderr_raw, bytes)
+            else (stderr_raw or "").strip()
+        )
+        detail = f"{type(exc).__name__}: {stderr_txt or exc}"
+        raise CaptureRunError(f"device command failed: {cmd} ({detail})") from exc
     head, sep, code = (out or "").replace("\r", "").rstrip().rpartition(_CMD_DONE_MARK)
     if not sep or not code.isdigit():
         raise CaptureRunError(f"device command did not return completion sentinel: {cmd}")
@@ -210,6 +217,14 @@ def verify_segment_metadata(
             raise CaptureRunError(f"{label}: failed to parse index.csv: {exc}") from exc
         if not idx_frames:
             raise CaptureRunError(f"{label}: index.csv has no frame rows")
+        if any(a >= b for a, b in zip(idx_frames, idx_frames[1:])):
+            raise CaptureRunError(
+                f"{label}: index.csv frame numbers are not strictly increasing: {idx_frames[-6:]}"
+            )
+        if sum_first is not None and idx_frames[0] != sum_first:
+            raise CaptureRunError(
+                f"{label}: summary.json first_frame {sum_first} != index.csv first frame {idx_frames[0]}"
+            )
         if require_last_frame:
             if idx_frames[-1] != expected_frame or max(idx_frames) != expected_frame:
                 raise CaptureRunError(
@@ -223,9 +238,14 @@ def verify_segment_metadata(
         idx_has_prev = len(idx_frames) >= 2 and idx_frames[-2] == prev_expected
         dir_set = set(dir_names) if dir_names is not None else None
         if dir_set is not None:
-            prev_prefix = f"f{prev_expected:010d}"
-            dir_has_prev_json = f"{prev_prefix}.replay.json" in dir_set
-            dir_has_prev_raw = any(n.startswith(f"{prev_prefix}_replay_") and n.endswith(".raw") for n in dir_set)
+            dir_has_prev_json = any(
+                (m := re.fullmatch(r"f(\d+)\.replay\.json", n)) is not None and int(m.group(1)) == prev_expected
+                for n in dir_set
+            )
+            dir_has_prev_raw = any(
+                (m := re.fullmatch(r"f(\d+)_replay_.*\.raw", n)) is not None and int(m.group(1)) == prev_expected
+                for n in dir_set
+            )
         else:
             dir_has_prev_json = dir_has_prev_raw = None
         if idx_has_prev:
@@ -257,6 +277,13 @@ def verify_segment_metadata(
                 )
 
     if expected_files is not None:
+        if dir_names is not None:
+            dir_set = set(dir_names)
+            missing_in_dir = [name for name in expected_files if name not in dir_set]
+            if missing_in_dir:
+                raise CaptureRunError(
+                    f"{label}: expected files missing from device directory listing: {missing_in_dir[:8]}"
+                )
         missing = []
         for name in expected_files:
             p = root / name

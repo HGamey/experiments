@@ -50,24 +50,207 @@ def adb(serial, *args, binary=False, timeout=90):
     return result.stdout if binary else result.stdout.decode(errors="replace").strip()
 
 
+MAX_STAGE_CMD_BYTES = 28000
+
+
+class StageCleanupError(RuntimeError):
+    def __init__(self, message, stage_cleanup_errors):
+        super().__init__(message)
+        self.stage_cleanup_errors = list(stage_cleanup_errors)
+
+
+def _validate_pull_names(names):
+    clean = []
+    seen = set()
+    for name in names:
+        if not name or name in (".", "..") or "/" in name or "\\" in name or name.startswith("-"):
+            raise ValueError(f"invalid pull filename: {name!r}")
+        if name not in seen:
+            seen.add(name)
+            clean.append(name)
+    return clean
+
+
+def _chunk_names(names, base_overhead, per_item_bytes, max_bytes=MAX_STAGE_CMD_BYTES):
+    chunks = []
+    cur = []
+    cur_len = base_overhead
+    for name in names:
+        item_len = per_item_bytes(name)
+        if cur and cur_len + item_len > max_bytes:
+            chunks.append(cur)
+            cur = [name]
+            cur_len = base_overhead + item_len
+        else:
+            cur.append(name)
+            cur_len += item_len
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def _parse_stat_sizes(text):
+    sizes = {}
+    for raw_line in (text or "").replace("\r", "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            raise RuntimeError(f"unexpected stat output line: {raw_line!r}")
+        name = parts[1].strip()
+        if name.startswith("./"):
+            name = name[2:]
+        if name in sizes:
+            raise RuntimeError(f"duplicate filename in stat output: {name!r}")
+        sizes[name] = int(parts[0])
+    return sizes
+
+
+def _parse_sha256sum(text):
+    digests = {}
+    for raw_line in (text or "").replace("\r", "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2 or len(parts[0]) != 64:
+            raise RuntimeError(f"unexpected sha256sum output line: {raw_line!r}")
+        digest = parts[0].lower()
+        if any(c not in "0123456789abcdef" for c in digest):
+            raise RuntimeError(f"invalid sha256 digest in output: {raw_line!r}")
+        name = parts[1].strip()
+        if name.startswith("*"):
+            name = name[1:]
+        if name.startswith("./"):
+            name = name[2:]
+        if name in digests:
+            raise RuntimeError(f"duplicate filename in sha256sum output: {name!r}")
+        digests[name] = digest
+    return digests
+
+
+def _adb_root_cmd(serial, inner, *, timeout=180, label="device command"):
+    try:
+        return adb(serial, "shell", "su -c " + shlex.quote(inner), timeout=timeout)
+    except subprocess.CalledProcessError as exc:
+        err = exc.stderr.decode(errors="replace").strip() if isinstance(exc.stderr, bytes) else (exc.stderr or "").strip()
+        raise RuntimeError(f"{label} failed (rc={exc.returncode}): {err or exc}") from exc
+
+
+def _device_source_digests(serial, directory, clean):
+    dir_q = shlex.quote(directory)
+    sizes = {}
+    shas = {}
+    base_overhead = len(f"su -c 'cd {dir_q} && sha256sum '") + 64
+    for chunk in _chunk_names(clean, base_overhead, lambda n: len(shlex.quote(n)) + 2):
+        stat_cmd = f"cd {dir_q} && stat -c '%s %n' {shlex.join(chunk)}"
+        stat_out = _adb_root_cmd(serial, stat_cmd, timeout=180, label="device stat")
+        parsed_sizes = _parse_stat_sizes(stat_out)
+        if set(parsed_sizes) != set(chunk):
+            missing = sorted(set(chunk) - set(parsed_sizes))
+            extra = sorted(set(parsed_sizes) - set(chunk))
+            raise RuntimeError(f"{directory}: device stat mismatch (missing={missing[:5]}, extra={extra[:5]})")
+        sizes.update(parsed_sizes)
+
+        sha_cmd = f"cd {dir_q} && sha256sum {shlex.join(chunk)}"
+        sha_out = _adb_root_cmd(serial, sha_cmd, timeout=240, label="device sha256sum")
+        parsed_shas = _parse_sha256sum(sha_out)
+        if set(parsed_shas) != set(chunk):
+            missing = sorted(set(chunk) - set(parsed_shas))
+            extra = sorted(set(parsed_shas) - set(chunk))
+            raise RuntimeError(f"{directory}: device sha256sum mismatch (missing={missing[:5]}, extra={extra[:5]})")
+        shas.update(parsed_shas)
+    return sizes, shas
+
+
 def pull_files(serial, directory, local, names, fast=False):
-    if not names:
-        return
-    # Always stream through fast gzip -1 so large multi-GB raw bursts transfer ~2.5-3x faster over USB.
-    command = shlex.join(["tar", "-cf", "-", "-C", directory, *names]) + " | gzip -1"
-    with subprocess.Popen(
-        ["adb", "-s", serial, "exec-out", "su -c " + shlex.quote(command)],
-        stdout=subprocess.PIPE,
-        pass_fds=replay.lock_fds(),
-    ) as source:
-        try:
-            subprocess.run(["tar", "-C", str(local), "-xzf", "-"], stdin=source.stdout, check=True, timeout=240)
-            if source.wait(timeout=15):
-                raise RuntimeError("device archive failed")
-        finally:
-            source.stdout.close()
-            if source.poll() is None:
-                source.kill()
+    clean = _validate_pull_names(names)
+    if not clean:
+        return {}
+    if not directory:
+        raise ValueError("empty device directory")
+    import tempfile
+
+    local_dir = Path(local)
+    local_dir.mkdir(parents=True, exist_ok=True)
+    # Query original device sizes & SHA-256 before staging so any corruption across cp/adb pull is caught.
+    dev_sizes, dev_shas = _device_source_digests(serial, directory, clean)
+
+    # Stage into /data/local/tmp (fresh inodes with shell-readable SELinux context) in bounded command
+    # chunks and transfer via atomic `adb pull` (~35 MB/s vs ~0.6-1.1 MB/s on HONOR `su -c tar`).
+    stage = f"/data/local/tmp/yh_pull_{os.getpid()}_{time.time_ns()}"
+    src_root = directory.rstrip("/")
+    stage_q = shlex.quote(stage)
+    stage_attempted = False
+    primary_err = None
+    try:
+        stage_attempted = True
+        _adb_root_cmd(serial, f"mkdir -p {stage_q} && chmod 755 {stage_q}", timeout=60, label="stage mkdir")
+        cp_overhead = len(f"su -c 'cp -f  {stage_q}/ && chmod 644 '") + 64
+        for chunk in _chunk_names(
+            clean,
+            cp_overhead,
+            lambda n: len(shlex.quote(f"{src_root}/{n}")) + len(shlex.quote(f"{stage}/{n}")) + 4,
+        ):
+            src_paths = [f"{src_root}/{n}" for n in chunk]
+            dst_paths = [f"{stage}/{n}" for n in chunk]
+            cp_cmd = f"cp -f {shlex.join(src_paths)} {stage_q}/ && chmod 644 {shlex.join(dst_paths)}"
+            _adb_root_cmd(serial, cp_cmd, timeout=180, label="stage copy")
+
+        with tempfile.TemporaryDirectory(dir=local_dir, prefix=".yh_pull_") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            res = subprocess.run(
+                ["adb", "-s", serial, "pull", f"{stage}/.", str(tmp_path)],
+                capture_output=True,
+                text=True,
+                timeout=240,
+                pass_fds=replay.lock_fds(),
+            )
+            if res.returncode != 0:
+                detail = (res.stderr or res.stdout or "").strip()
+                raise RuntimeError(f"adb pull failed (rc={res.returncode}): {detail}")
+            missing = [n for n in clean if (tmp_path / n).is_symlink() or not (tmp_path / n).is_file()]
+            if missing:
+                raise RuntimeError(f"adb pull missing files: {', '.join(missing[:5])}")
+            for name in clean:
+                p = tmp_path / name
+                got_size = p.stat().st_size
+                if got_size != dev_sizes[name]:
+                    raise RuntimeError(
+                        f"pulled file size mismatch for {name}: device={dev_sizes[name]} local={got_size}"
+                    )
+                got_sha = sha256_file(p)
+                if got_sha != dev_shas[name]:
+                    raise RuntimeError(
+                        f"pulled file sha256 mismatch for {name}: device={dev_shas[name]} local={got_sha}"
+                    )
+            for name in clean:
+                os.replace(tmp_path / name, local_dir / name)
+        return dict(dev_shas)
+    except BaseException as exc:
+        primary_err = exc
+        raise
+    finally:
+        if stage_attempted:
+            try:
+                _adb_root_cmd(serial, f"rm -rf {stage_q} && test ! -e {stage_q}", timeout=30, label="stage cleanup")
+            except Exception as cleanup_exc:
+                err_item = {"stage_dir": stage, "error": str(cleanup_exc)}
+                if primary_err is not None:
+                    existing = getattr(primary_err, "stage_cleanup_errors", None)
+                    if isinstance(existing, list):
+                        existing.append(err_item)
+                    else:
+                        try:
+                            setattr(primary_err, "stage_cleanup_errors", [err_item])
+                        except Exception:
+                            pass
+                else:
+                    raise StageCleanupError(
+                        f"failed to clean device stage dir {stage}: {cleanup_exc}",
+                        [err_item],
+                    ) from cleanup_exc
 
 
 def interval_stats(times_ns):
@@ -326,6 +509,7 @@ def capture(args, out):
     created = False
     preserve_device_files = False
     diagnostics_collected = False
+    stage_cleanup_errors = []
 
     def stop_rendering():
         nonlocal diagnostics_collected
@@ -542,11 +726,16 @@ def capture(args, out):
             step("stopped game before pulling burst raw files")
 
             all_names = list_device_dir(lambda c: root(c, timeout=60), bdir)
+            all_names_set = set(all_names)
             meta_names = [n for n in all_names if n.endswith((".json", ".csv"))]
             if "summary.json" not in meta_names or "index.csv" not in meta_names:
                 raise CaptureRunError(f"burst directory listing missing summary.json/index.csv: {all_names[:12]}")
-            pull_files(serial, bdir, local, meta_names)
-            meta_sha = device_sha256_files(lambda c: root(c, timeout=300), bdir, meta_names)
+            pulled_meta = pull_files(serial, bdir, local, meta_names)
+            meta_sha = (
+                pulled_meta
+                if isinstance(pulled_meta, dict) and set(meta_names).issubset(pulled_meta)
+                else device_sha256_files(lambda c: root(c, timeout=300), bdir, meta_names)
+            )
             verify_pulled_files(local, meta_names, expected_sha256=meta_sha)
             run.set_clock(local / "index.csv")
             if (local / "summary.json").is_file():
@@ -575,7 +764,10 @@ def capture(args, out):
                     raise RuntimeError(f"burst discontinuity (gap_before={gb_raw!r}) at frame {fnum}")
                 if idx and (dt <= 0 or dt != ts - times[idx - 1]):
                     raise RuntimeError(f"burst interval mismatch at frame {fnum}: dt={dt}")
-                mpath = local / f"f{fnum:010d}.replay.json"
+                mname = f"f{fnum:010d}.replay.json"
+                if mname not in all_names_set:
+                    raise CaptureRunError(f"burst directory listing missing replay manifest {mname}")
+                mpath = local / mname
                 manifest = json.loads(mpath.read_text(encoding="utf-8"))
                 if (
                     not manifest.get("fence_ok")
@@ -606,9 +798,18 @@ def capture(args, out):
                     missing = sorted(want_pairs - seen_pairs)
                     raise RuntimeError(f"frame {fnum}: missing expected attachments {missing}")
 
-                pull_files(serial, bdir, local, raw_files)
+                missing_in_dir = [n for n in raw_files if n not in all_names_set]
+                if missing_in_dir:
+                    raise CaptureRunError(
+                        f"frame {fnum}: replay manifest lists raw files missing from device directory listing: {missing_in_dir[:8]}"
+                    )
+                pulled_raw = pull_files(serial, bdir, local, raw_files)
                 expected_sizes = {name: parsed_meta[name][1] * parsed_meta[name][2] * 4 for name in raw_files}
-                raw_sha = device_sha256_files(lambda c: root(c, timeout=300), bdir, raw_files)
+                raw_sha = (
+                    pulled_raw
+                    if isinstance(pulled_raw, dict) and set(raw_files).issubset(pulled_raw)
+                    else device_sha256_files(lambda c: root(c, timeout=300), bdir, raw_files)
+                )
                 verify_pulled_files(local, raw_files, expected_sizes=expected_sizes, expected_sha256=raw_sha)
                 grids = {}
                 for name in raw_files:
@@ -735,7 +936,7 @@ def capture(args, out):
                         f for f in files
                         if not (f.startswith("f") and f.endswith(".raw") and "_replay_" not in f)
                     ]
-                pull_files(serial, seg_dir, local, want_pull)
+                pulled_seg = pull_files(serial, seg_dir, local, want_pull)
                 summary = json.loads((local / "summary.json").read_text()) if (local / "summary.json").exists() else {}
                 entry = {
                     "segment": segment,
@@ -746,7 +947,11 @@ def capture(args, out):
 
                 if args.probe:
                     if want_pull:
-                        probe_sha = device_sha256_files(lambda c: root(c, timeout=300), seg_dir, want_pull)
+                        probe_sha = (
+                            pulled_seg
+                            if isinstance(pulled_seg, dict) and set(want_pull).issubset(pulled_seg)
+                            else device_sha256_files(lambda c: root(c, timeout=300), seg_dir, want_pull)
+                        )
                         verify_pulled_files(local, want_pull, expected_sha256=probe_sha)
                     for name in sorted(want_pull):
                         p = local / name
@@ -769,7 +974,16 @@ def capture(args, out):
                     verify_names = list(dict.fromkeys(
                         raw_files + ["replay.json", "summary.json"] + (["index.csv"] if "index.csv" in want_pull else [])
                     ))
-                    seg_sha = device_sha256_files(lambda c: root(c, timeout=300), seg_dir, verify_names)
+                    missing_from_pull = [n for n in verify_names if n not in want_pull]
+                    if missing_from_pull:
+                        raise CaptureRunError(
+                            f"{segment}: replay.json references files missing from device directory listing: {missing_from_pull[:8]}"
+                        )
+                    seg_sha = (
+                        {n: pulled_seg[n] for n in verify_names}
+                        if isinstance(pulled_seg, dict) and set(verify_names).issubset(pulled_seg)
+                        else device_sha256_files(lambda c: root(c, timeout=300), seg_dir, verify_names)
+                    )
                     verify_pulled_files(local, verify_names, expected_sizes=expected_sizes, expected_sha256=seg_sha)
                     verify_segment_metadata(
                         local,
@@ -778,6 +992,7 @@ def capture(args, out):
                         dev_label=dev_label,
                         require_last_frame=False,
                         require_index=(local / "index.csv").is_file(),
+                        dir_names=files,
                         expected_files=raw_files,
                     )
                     grids = {}
@@ -843,6 +1058,9 @@ def capture(args, out):
                     allow_unrecorded=bool(args.probe),
                 )
     except Exception as exc:
+        extra_cleanup = getattr(exc, "stage_cleanup_errors", None)
+        if extra_cleanup:
+            stage_cleanup_errors.extend(extra_cleanup)
         report["error"] = str(exc)
         run.fail_pending_device_segments(str(exc))
         step(f"ERROR: {exc}")
@@ -885,6 +1103,9 @@ def capture(args, out):
                 apply(originals)
             except Exception as exc:
                 recovery_errors.append(f"restore_props: {exc}")
+            if stage_cleanup_errors:
+                report["stage_cleanup_errors"] = stage_cleanup_errors
+                recovery_errors.append(f"stage_cleanup: {len(stage_cleanup_errors)} dir(s) uncleaned")
             try:
                 base_ok = True if preserve_base else (root("test ! -e " + shlex.quote(base) + " && echo absent") == "absent")
                 report["restored"] = (
