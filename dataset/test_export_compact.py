@@ -354,6 +354,69 @@ class ExportTests(unittest.TestCase):
                 data,
             )
 
+    def test_already_done_rejects_raw_format_row_order_or_size_change(self):
+        raw_u16 = np.array([[[0, 0], [32768 + 6554, 32768 - 3277]]], dtype="<u2")
+        data = raw_u16.tobytes()
+        sha = hashlib.sha256(data).hexdigest()
+        src_item = {
+            "file": "2x1/motion_vectors.raw",
+            "size": [2, 1],
+            "format": "R16G16_UNORM(77)",
+            "row_order": "top_first",
+            "bytes": len(data),
+            "sha256": sha,
+        }
+        src_meta = {"frame": 1, "tiers": {"2x1": {"motion_vectors": src_item}}}
+        out_root = self.work / "out_mv_reuse"
+        done_dir = out_root / "f1"
+        done_dir.mkdir(parents=True)
+        done_entry = {
+            "frame": 1,
+            "tiers": {
+                "2x1": {
+                    "motion_vectors": {
+                        "file": "2x1/motion_vectors.exr",
+                        "size": [2, 1],
+                        "format": "OpenEXR ZIP, R G B float32",
+                        "row_order": "top_first",
+                        "raw": {k: src_item[k] for k in ("format", "bytes", "sha256", "row_order")},
+                    }
+                }
+            },
+        }
+        (done_dir / "frame.json").write_text(json.dumps(done_entry), encoding="utf-8")
+
+        # Identical source metadata -> skip cleanly
+        self.assertTrue(export_compact.already_done(out_root, "f1", src_meta))
+
+        # Removing row_order while keeping identical bytes/sha256 -> refuse reuse
+        no_row_order = json.loads(json.dumps(src_meta))
+        del no_row_order["tiers"]["2x1"]["motion_vectors"]["row_order"]
+        with self.assertRaisesRegex(ExportError, "不是同一份 raw"):
+            export_compact.already_done(out_root, "f1", no_row_order)
+
+        # Switching format to Unity A2R10G10B10_UNORM (same bytes/sha256) -> refuse reuse
+        unity_meta = json.loads(json.dumps(no_row_order))
+        unity_meta["tiers"]["2x1"]["motion_vectors"]["format"] = "A2R10G10B10_UNORM(58)"
+        with self.assertRaisesRegex(ExportError, "不是同一份 raw"):
+            export_compact.already_done(out_root, "f1", unity_meta)
+
+        # End-to-end run() verification when OpenEXR is available
+        if OpenEXR is not None:
+            in_dir = self.work / "in_mv_reuse" / "f1"
+            (in_dir / "2x1").mkdir(parents=True)
+            (in_dir / "2x1" / "motion_vectors.raw").write_bytes(data)
+            (in_dir / "frame.json").write_text(json.dumps(src_meta), encoding="utf-8")
+            exr_out = self.work / "out_mv_exr"
+            self.assertEqual(run(in_dir, "--out", exr_out)[0], 0)
+            self.assertEqual(run(in_dir, "--out", exr_out)[0], 0)  # identical rerun skips cleanly
+            (in_dir / "frame.json").write_text(json.dumps(no_row_order), encoding="utf-8")
+            with self.assertRaisesRegex(ExportError, "不是同一份 raw"):
+                run(in_dir, "--out", exr_out)
+            (in_dir / "frame.json").write_text(json.dumps(unity_meta), encoding="utf-8")
+            with self.assertRaisesRegex(ExportError, "不是同一份 raw"):
+                run(in_dir, "--out", exr_out)
+
 
 if __name__ == "__main__":
     unittest.main()

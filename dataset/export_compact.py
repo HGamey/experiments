@@ -339,15 +339,27 @@ def convert_frame(job, out_root):
     return sizes, time.monotonic() - start
 
 
+def _raw_signature(item, size=None):
+    return (
+        item.get("sha256"),
+        item.get("format"),
+        item.get("row_order") == "top_first",
+        tuple(size if size is not None else (item.get("size") or ())),
+    )
+
+
 def already_done(out_root, name, meta):
-    """输出里已有这一帧的 frame.json: 记的 raw sha256 要和输入的一致, 一致就跳过, 不一致报错。"""
+    """输出里已有这一帧的 frame.json: 记的 raw 元数据 (sha256/format/有效行序/尺寸) 要和输入一致, 一致就跳过, 不一致报错。"""
     path = Path(out_root) / name / "frame.json"
     if not path.is_file():
         return False
     done = json.loads(path.read_text(encoding="utf-8"))["tiers"]
     listed = {(tier, channel) for tier, members in done.items() for channel in members}
-    wanted = {(tier, channel): item.get("sha256") for tier, channel, item in _items(meta)}
-    if listed != set(wanted) or any(done[t][c]["raw"].get("sha256") != sha for (t, c), sha in wanted.items()):
+    wanted = {(tier, channel): _raw_signature(item) for tier, channel, item in _items(meta)}
+    if listed != set(wanted) or any(
+        _raw_signature(done[t][c].get("raw") or {}, done[t][c].get("size")) != sig
+        for (t, c), sig in wanted.items()
+    ):
         raise ExportError(f"{path.parent}: 已经有这一帧的输出, 但和输入的不是同一份 raw; 换个 --out 或删掉它")
     return True
 
