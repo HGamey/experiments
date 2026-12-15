@@ -241,6 +241,66 @@ def pull_files_staged(serial, directory, local, names):
                     ) from cleanup_exc
 
 
+def _list_device_dir_strict(serial, directory):
+    """List every entry directly inside directory (excluding . and ..), failing on error or truncation."""
+    dir_q = shlex.quote(directory)
+    sentinel = "__ROCO_LS_OK__"
+    out = _adb_root_cmd(
+        serial,
+        f"ls -1A {dir_q} && echo {sentinel}",
+        timeout=60,
+        label="burst dir list",
+    )
+    lines = [line.rstrip("\r") for line in (out or "").splitlines()]
+    while lines and lines[-1] == "":
+        lines.pop()
+    if not lines or lines[-1] != sentinel:
+        raise RuntimeError(f"{directory}: incomplete directory listing (missing sentinel)")
+    return sorted(line for line in lines[:-1] if line)
+
+
+def _rm_device_files_chunked(serial, directory, names, *, label="rm verified device files"):
+    clean = _validate_pull_names(names)
+    if not clean:
+        return
+    src_root = directory.rstrip("/")
+    base_overhead = len("su -c 'rm -f '") + 64
+    for chunk in _chunk_names(
+        clean,
+        base_overhead,
+        lambda n: len(shlex.quote(f"{src_root}/{n}")) + 2,
+    ):
+        paths = [f"{src_root}/{n}" for n in chunk]
+        _adb_root_cmd(serial, "rm -f " + shlex.join(paths), timeout=60, label=label)
+
+
+def _parse_single_wall_ns(text, label="device wall clock"):
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    if not lines or not lines[-1].isdigit():
+        raise RuntimeError(f"invalid {label} output: {text!r}")
+    val = int(lines[-1])
+    if val <= 0:
+        raise RuntimeError(f"non-positive {label}: {val}")
+    return val
+
+
+def _timed_device_input(shell_fn, input_cmd, timeout=15):
+    out = shell_fn(
+        f"t0=$(date +%s%N) && {input_cmd} && t1=$(date +%s%N) && printf '%s %s\\n' \"$t0\" \"$t1\"",
+        timeout=timeout,
+    )
+    lines = [line.strip() for line in (out or "").splitlines() if line.strip()]
+    if not lines:
+        raise RuntimeError(f"missing device clock output for {input_cmd!r}")
+    parts = lines[-1].split()
+    if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+        raise RuntimeError(f"invalid device clock output for {input_cmd!r}: {lines[-1]!r}")
+    t0_ns, t1_ns = int(parts[0]), int(parts[1])
+    if t0_ns <= 0 or t1_ns < t0_ns:
+        raise RuntimeError(f"non-monotonic device clock ({t0_ns}..{t1_ns}) for {input_cmd!r}")
+    return t0_ns, t1_ns
+
+
 def interval_stats(times_ns):
     deltas_ms = [(b - a) / 1e6 for a, b in zip(times_ns, times_ns[1:])]
     if not deltas_ms:
@@ -901,27 +961,26 @@ def capture(args, out):
                             return
                     k = 0
                     while not stop_move.is_set():
-                        act_start = time.monotonic()
                         if burst_motion == "pan":
                             a, b = (px0, px1) if k % 2 == 0 else (px1, px0)
-                            shell(f"input swipe {a} {py} {b} {py} 950", timeout=10)
+                            cmd = f"input swipe {a} {py} {b} {py} 950"
                         elif burst_motion == "walk":
                             if k % 3 == 2:
                                 a, b = (px0, px1) if (k // 3) % 2 == 0 else (px1, px0)
-                                shell(f"input swipe {a} {py} {b} {py} 700", timeout=10)
+                                cmd = f"input swipe {a} {py} {b} {py} 700"
                             else:
                                 dx = 0.05 if k % 2 == 0 else -0.05
-                                shell(f"input swipe {jx} {jy} {int(jx + mw * dx)} {int(mh * 0.42)} 950", timeout=10)
+                                cmd = f"input swipe {jx} {jy} {int(jx + mw * dx)} {int(mh * 0.42)} 950"
                         elif burst_motion == "run":
                             if k == 0:
-                                shell(f"input tap {sprint_x} {sprint_y}", timeout=10)
+                                cmd = f"input tap {sprint_x} {sprint_y} && input swipe {jx} {jy} {jx} {int(mh * 0.40)} 1050"
                             elif k % 4 == 3:
                                 a, b = (px0, px1) if (k // 4) % 2 == 0 else (px1, px0)
-                                shell(f"input swipe {a} {py} {b} {py} 650", timeout=10)
+                                cmd = f"input swipe {a} {py} {b} {py} 650"
                             else:
-                                shell(f"input swipe {jx} {jy} {jx} {int(mh * 0.40)} 1050", timeout=10)
-                        act_end = time.monotonic()
-                        action_windows.append((act_start, act_end))
+                                cmd = f"input swipe {jx} {jy} {jx} {int(mh * 0.40)} 1050"
+                        act_start_ns, act_end_ns = _timed_device_input(shell, cmd, timeout=15)
+                        action_windows.append((act_start_ns, act_end_ns))
                         k += 1
                         stop_move.wait(0.2)
                 except Exception as exc:
@@ -934,15 +993,15 @@ def capture(args, out):
                 mw, mh = landscape_size(serial)
                 mover = threading.Thread(target=motion_worker, daemon=True)
                 mover.start()
-            setprop_done_t = None
-            confirmed_active_t = None
+            trigger_wall_ns = None
+            burst_refused = False
             try:
                 if mover is not None:
                     if not motion_ready.wait(timeout=15):
                         raise RuntimeError(f"burst motion '{burst_motion}' failed to initialize")
                 preserve_device_files = True
-                shell("setprop debug.knobs.gles_replay_go burst")
-                setprop_done_t = time.monotonic()
+                trigger_out = shell("setprop debug.knobs.gles_replay_go burst && date +%s%N")
+                trigger_wall_ns = _parse_single_wall_ns(trigger_out, label="burst trigger wall clock")
                 if mover is not None:
                     burst_triggered.set()
                 step(f"triggered continuous GLES burst ({burst} frames, motion={burst_motion})")
@@ -951,15 +1010,10 @@ def capture(args, out):
                     if move_err:
                         raise RuntimeError(f"burst motion failed: {move_err[0]}")
                     if root(f"test -e {shlex.quote(bdir)}/refused.json && echo yes || true") == "yes":
-                        reason_txt = root(f"cat {shlex.quote(bdir)}/refused.json")
-                        (local / "refused.json").write_text(reason_txt, encoding="utf-8")
-                        root(f"rm -rf {shlex.quote(bdir)}")
-                        preserve_device_files = False
-                        raise RuntimeError("burst refused: " + reason_txt)
-                    probe_sent_t = time.monotonic()
+                        burst_refused = True
+                        break
                     if root(f"test -e {shlex.quote(bdir)}/summary.json && echo yes || true") == "yes":
                         break
-                    confirmed_active_t = probe_sent_t
                     if shell("pidof " + PACKAGE + " || true") != pid:
                         raise RuntimeError("game exited during burst")
                     time.sleep(0.25)
@@ -972,24 +1026,40 @@ def capture(args, out):
                     mover.join(timeout=15)
             if mover is not None and mover.is_alive():
                 raise RuntimeError("burst motion thread did not finish before teardown")
-            if move_err:
+            if move_err and not burst_refused:
                 raise RuntimeError(f"burst motion failed: {move_err[0]}")
-            confirmed_actions = [
-                (a0, a1) for (a0, a1) in action_windows
-                if setprop_done_t is not None
-                and confirmed_active_t is not None
-                and a0 >= setprop_done_t
-                and a1 <= confirmed_active_t
-            ]
-            if burst_motion != "static" and len(confirmed_actions) < 1:
-                raise RuntimeError(
-                    f"burst motion '{burst_motion}' had 0 actions confirmed within capture window "
-                    f"(total_actions={len(action_windows)})"
-                )
-            report["burst_motion"] = burst_motion
-            report["burst_motion_actions"] = len(confirmed_actions)
 
-            summary = json.loads(root(f"cat {shlex.quote(bdir)}/summary.json"))
+            if burst_refused:
+                stop_rendering()
+                step("stopped game after burst refusal")
+                pull_files_staged(serial, bdir, local, ["refused.json"])
+                reason_txt = (local / "refused.json").read_text(encoding="utf-8").strip()
+                try:
+                    refusal_entries = _list_device_dir_strict(serial, bdir)
+                except Exception:
+                    refusal_entries = None
+                if refusal_entries == ["refused.json"]:
+                    try:
+                        _rm_device_files_chunked(serial, bdir, ["refused.json"], label="rm refused.json")
+                        _adb_root_cmd(serial, f"rmdir {shlex.quote(bdir)}", timeout=60, label="rmdir refused burst dir")
+                        preserve_device_files = False
+                    except Exception:
+                        preserve_device_files = True
+                else:
+                    preserve_device_files = True
+                raise RuntimeError("burst refused: " + reason_txt)
+
+            if shell("pidof " + PACKAGE + " || true") != pid:
+                raise RuntimeError("game process changed before burst readback completed")
+
+            # Stop the game and gray-layer session BEFORE inspecting/pulling burst files so the device
+            # directory is quiescent, CPU/USB are idle, and session max-seconds cannot interrupt transfer.
+            stop_rendering()
+            step("stopped game before pulling burst files")
+
+            # Pull & SHA-256 verify summary.json directly by required name (never via ls or unverified cat).
+            pull_files_staged(serial, bdir, local, ["summary.json"])
+            summary = json.loads((local / "summary.json").read_text(encoding="utf-8"))
             report["capture_summary"] = summary
             first_f = summary.get("first_frame")
             last_f = summary.get("last_frame")
@@ -997,7 +1067,9 @@ def capture(args, out):
                 summary.get("err")
                 or summary.get("gl_errors") != 0
                 or not isinstance(first_f, int)
+                or isinstance(first_f, bool)
                 or not isinstance(last_f, int)
+                or isinstance(last_f, bool)
                 or summary.get("replay_frames_written") != burst
                 or last_f - first_f + 1 != burst
             ):
@@ -1006,33 +1078,25 @@ def capture(args, out):
                 f"GPU burst completed ({summary['first_frame']}..{summary['last_frame']}, "
                 f"written={summary['replay_frames_written']}, peak_inflight={summary.get('peak_frames_inflight')})"
             )
-            if shell("pidof " + PACKAGE + " || true") != pid:
-                raise RuntimeError("game process changed before burst readback completed")
 
-            # Stop the game and gray-layer session BEFORE pulling multi-GB raw files so CPU/USB are idle
-            # and session max-seconds cannot interrupt transfer.
-            stop_rendering()
-            step("stopped game before pulling burst raw files")
-
-            all_names = _adb_root_cmd(serial, f"ls {shlex.quote(bdir)}", timeout=60, label="burst ls").split()
-            meta_names = [n for n in all_names if n.endswith((".json", ".csv"))]
-            pull_files_staged(serial, bdir, local, meta_names)
+            pull_files_staged(serial, bdir, local, ["index.csv"])
             with (local / "index.csv").open(encoding="utf-8") as f:
                 reader = csv.DictReader(f)
                 if not reader.fieldnames or "gap_before" not in reader.fieldnames:
                     raise RuntimeError("burst index.csv missing required 'gap_before' column")
                 rows = sorted(reader, key=lambda r: int(r["frame"]))
-            expected_frames = list(range(summary["first_frame"], summary["last_frame"] + 1))
+            expected_frames = list(range(first_f, last_f + 1))
             if [int(r["frame"]) for r in rows] != expected_frames:
                 raise RuntimeError("burst index.csv frame numbers have a gap")
             times = [int(r["t_ns"]) for r in rows]
             report["timing"] = interval_stats(times)
 
+            expected_manifests = [f"f{fnum:010d}.replay.json" for fnum in expected_frames]
+            pull_files_staged(serial, bdir, local, expected_manifests)
+
             want_pairs = {(role_k, h) for role_k in ATTACHMENT_ROLES for h in heights}
-            previous = {}
-            raw_bytes = 0
-            min_h = min(heights)
-            pull_t0 = time.monotonic()
+            parsed_frames = []
+            expected_raw_names = set()
             for idx, row in enumerate(rows):
                 fnum = int(row["frame"])
                 ts, dt = int(row["t_ns"]), int(row["dt_ns"])
@@ -1041,21 +1105,33 @@ def capture(args, out):
                     raise RuntimeError(f"burst discontinuity (gap_before={gb_raw!r}) at frame {fnum}")
                 if idx and (dt <= 0 or dt != ts - times[idx - 1]):
                     raise RuntimeError(f"burst interval mismatch at frame {fnum}: dt={dt}")
-                mpath = local / f"f{fnum:010d}.replay.json"
+                mname = f"f{fnum:010d}.replay.json"
+                if row.get("file") and row.get("file") != mname:
+                    raise RuntimeError(f"burst index.csv manifest mismatch at frame {fnum}: {row.get('file')!r} != {mname!r}")
+                mpath = local / mname
                 if not mpath.is_file():
                     raise RuntimeError(f"missing burst manifest {mpath.name}")
                 manifest = json.loads(mpath.read_text(encoding="utf-8"))
+                wall_ns = manifest.get("wall_ns")
                 if (
                     manifest.get("fence_ok") is not True
                     or manifest.get("gl_errors", 0) != 0
                     or manifest.get("frame") != fnum
                     or manifest.get("present_ns") != ts
                     or manifest.get("interval_ns") != dt
+                    or not isinstance(wall_ns, int)
+                    or isinstance(wall_ns, bool)
+                    or wall_ns <= 0
                 ):
                     raise RuntimeError(f"invalid burst replay manifest for frame {fnum}: {manifest}")
-                raw_files = [n for n in manifest.get("files", []) if n.endswith(".raw")]
-                if not raw_files:
-                    raise RuntimeError(f"frame {fnum}: replay manifest listed no raw files")
+                all_listed = manifest.get("files")
+                if (
+                    not isinstance(all_listed, list)
+                    or not all_listed
+                    or not all(isinstance(n, str) and n.endswith(".raw") for n in all_listed)
+                ):
+                    raise RuntimeError(f"frame {fnum}: replay manifest has invalid raw file list: {all_listed!r}")
+                raw_files = list(all_listed)
                 seen_pairs = set()
                 parsed_meta = {}
                 tier_widths = {}
@@ -1071,10 +1147,55 @@ def capture(args, out):
                     tier_widths[rh] = rw
                     seen_pairs.add((rkey, rh))
                     parsed_meta[name] = (ch, rw, rh)
+                    expected_raw_names.add(name)
                 if seen_pairs != want_pairs:
                     missing = sorted(want_pairs - seen_pairs)
                     raise RuntimeError(f"frame {fnum}: missing expected attachments {missing}")
+                parsed_frames.append((fnum, ts, dt, wall_ns, raw_files, parsed_meta))
 
+            # Confirm causal motion on the SAME device CLOCK_REALTIME window [first_wall_ns, last_wall_ns]
+            # (never using summary.json visibility as an upper bound).
+            first_wall_ns = parsed_frames[0][3]
+            last_wall_ns = parsed_frames[-1][3]
+            if last_wall_ns < first_wall_ns or (burst > 1 and last_wall_ns == first_wall_ns):
+                raise RuntimeError(f"invalid burst wall_ns span: first={first_wall_ns} last={last_wall_ns}")
+            confirmed_actions = [
+                (a0, a1) for (a0, a1) in action_windows
+                if trigger_wall_ns is not None
+                and a0 >= trigger_wall_ns
+                and a0 < last_wall_ns
+                and a1 > first_wall_ns
+                and a1 <= last_wall_ns
+            ]
+            if burst_motion != "static" and len(confirmed_actions) < 1:
+                raise RuntimeError(
+                    f"burst motion '{burst_motion}' had 0 actions confirmed within capture frame window "
+                    f"(total_actions={len(action_windows)}, trigger_wall_ns={trigger_wall_ns}, "
+                    f"frame_wall_ns=[{first_wall_ns}, {last_wall_ns}])"
+                )
+            report["burst_motion"] = burst_motion
+            report["burst_motion_actions"] = len(confirmed_actions)
+            report["burst_motion_window_wall_ns"] = {
+                "trigger": trigger_wall_ns,
+                "first_frame": first_wall_ns,
+                "last_frame": last_wall_ns,
+            }
+
+            # Strictly verify full device directory coverage BEFORE removing anything from device.
+            expected_all_names = {"summary.json", "index.csv", *expected_manifests, *expected_raw_names}
+            dev_entries = set(_list_device_dir_strict(serial, bdir))
+            unexpected_dev = sorted(dev_entries - expected_all_names)
+            missing_dev = sorted(expected_all_names - dev_entries)
+            if unexpected_dev or missing_dev:
+                raise RuntimeError(
+                    f"burst device directory mismatch (unexpected={unexpected_dev[:5]}, missing={missing_dev[:5]})"
+                )
+
+            previous = {}
+            raw_bytes = 0
+            min_h = min(heights)
+            pull_t0 = time.monotonic()
+            for idx, (fnum, ts, dt, _wall_ns, raw_files, parsed_meta) in enumerate(parsed_frames):
                 pull_files_staged(serial, bdir, local, raw_files)
                 file_digests = {}
                 grids = {}
@@ -1100,13 +1221,6 @@ def capture(args, out):
                     elif (rh, ch) in previous:
                         adjacent[ch] = round(statistics.mean(abs(a - b) for a, b in zip(g, previous[(rh, ch)])), 4)
                 previous = grids
-                # Remove this frame's source raw files from device ONLY AFTER full local verification passed.
-                _adb_root_cmd(
-                    serial,
-                    "rm -f " + " ".join(shlex.quote(f"{bdir}/{n}") for n in raw_files),
-                    timeout=60,
-                    label=f"rm frame {fnum}",
-                )
                 report["frames"].append({
                     "frame": fnum,
                     "present_ns": ts,
@@ -1116,10 +1230,10 @@ def capture(args, out):
                     "cross_tier_normalized_rmse": alignment,
                     "best_grid_offset_xy": offsets,
                 })
-                if idx == 0 or (idx + 1) % 10 == 0 or idx + 1 == len(rows):
+                if idx == 0 or (idx + 1) % 10 == 0 or idx + 1 == len(parsed_frames):
                     dt_pull = max(0.001, time.monotonic() - pull_t0)
                     step(
-                        f"verified burst {idx + 1}/{len(rows)} "
+                        f"verified burst {idx + 1}/{len(parsed_frames)} "
                         f"(frame {fnum}, {raw_bytes / 1e6:.1f} MB, {raw_bytes / 1e6 / dt_pull:.2f} MB/s)"
                     )
             report["raw_bytes"] = raw_bytes
@@ -1130,7 +1244,11 @@ def capture(args, out):
                 raise RuntimeError(
                     f"burst writer totals differ from verified raw files: summary={summary}, verified={raw_bytes}"
                 )
-            _adb_root_cmd(serial, f"rm -rf {shlex.quote(bdir)}", timeout=60, label="rm burst dir")
+
+            # Remove ONLY the exact verified files and remove bdir via rmdir (never rm -rf),
+            # so any unverified file—even one silently omitted by ls—prevents deletion and is preserved.
+            _rm_device_files_chunked(serial, bdir, sorted(expected_all_names), label="rm verified burst files")
+            _adb_root_cmd(serial, f"rmdir {shlex.quote(bdir)}", timeout=60, label="rmdir burst dir")
             preserve_device_files = False
         else:
             for i in range(args.frames):
@@ -1258,7 +1376,13 @@ def capture(args, out):
         if owned_base and preserve_device_files:
             report["preserved_device_dir"] = base
         elif owned_base:
-            run_cleanup("remove_base", lambda: root("rm -rf " + shlex.quote(base)))
+            if burst > 0:
+                run_cleanup(
+                    "remove_base",
+                    lambda: root(f"if [ -e {shlex.quote(base)} ]; then rmdir {shlex.quote(base)}; fi"),
+                )
+            else:
+                run_cleanup("remove_base", lambda: root("rm -rf " + shlex.quote(base)))
         if owned_markers:
             for idx, mp in enumerate(marker_paths):
                 run_cleanup(f"remove_marker_{idx}", lambda p=mp: root("rm -f " + shlex.quote(p)))

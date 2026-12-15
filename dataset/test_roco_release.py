@@ -808,14 +808,17 @@ class RocoReleasePipelineTests(unittest.TestCase):
             job_dir = root / "b1c2d3e4f5a6"
             out = job_dir / "roco_replay"
             ctrl = job_dir / "roco_replay_control"
-            dev_bdir = root / "fake_device_burst"
+            base_wall = 1797367000000000000
+            dev_base = root / "fake_device_base"
+            dev_bdir = dev_base / "burst"
             tiers = [(44, 20), (88, 40)]
             self._make_fake_burst_device_files(dev_bdir, tiers, frames=(1000, 1001, 1002))
 
             events = []
             summary_probes = [0]
-            base_deleted = [False]
             sess_cmd_seen = []
+            rm_rf_seen = []
+            swipe_clock = [base_wall + 50_000_000]  # inside [first_wall_ns, last_wall_ns] = [base_wall, base_wall+400ms]
 
             class FakeProc:
                 def __init__(self, cmd, **_kw):
@@ -837,60 +840,107 @@ class RocoReleasePipelineTests(unittest.TestCase):
                     self._rc = 0
                     return 0
 
+            def _map_dev_path(p):
+                if "/burst/" in p:
+                    return dev_bdir / p.split("/burst/", 1)[1]
+                if p.endswith("/burst"):
+                    return dev_bdir
+                return dev_base
+
             def fake_adb(_serial, *args, binary=False, timeout=90):
                 if binary:
                     return b"\x89PNG"
-                cmd = " ".join(args)
-                if "test ! -e" in cmd and "rb_" in cmd:
-                    return "absent"
-                if "pidof" in cmd:
+                cmd = args[1] if len(args) > 1 and args[0] == "shell" else " ".join(args)
+                if cmd.startswith("su -c "):
+                    inner = roco_replay.shlex.split(cmd)[2]
+                else:
+                    inner = cmd
+                if "test ! -e" in inner and "rb_" in inner:
+                    return "absent" if not dev_base.exists() else ""
+                if "pidof" in inner:
                     return "33333"
-                if "wm size" in cmd:
+                if "wm size" in inner:
                     return "Physical size: 1272x2800"
-                if "gles_layer_out.json" in cmd:
+                if "gles_layer_out.json" in inner:
                     return json.dumps({"frames": 100, "last_frame_draws": 220})
-                if "setprop debug.knobs.gles_replay_go burst" in cmd:
+                if "setprop debug.knobs.gles_replay_go burst" in inner:
                     events.append("trigger_burst")
-                    return ""
-                if "input swipe" in cmd:
+                    return str(base_wall - 10_000_000)
+                if "input swipe" in inner:
                     events.append("swipe")
+                    t0 = swipe_clock[0]
+                    t1 = t0 + 80_000_000
+                    swipe_clock[0] = t1 + 20_000_000
+                    return f"{t0} {t1}"
+                if "refused.json" in inner:
                     return ""
-                if "refused.json" in cmd:
-                    return ""
-                if "test -e" in cmd and "summary.json" in cmd:
+                if "test -e" in inner and "summary.json" in inner:
                     summary_probes[0] += 1
-                    # Keep burst active until at least 1 swipe happened, then report summary.json ready
                     if summary_probes[0] >= 3 and "swipe" in events:
                         return "yes"
                     return ""
-                if "cat " in cmd and "summary.json" in cmd:
-                    return (dev_bdir / "summary.json").read_text(encoding="utf-8")
-                if "ls " in cmd and "/burst" in cmd:
-                    return "\n".join(sorted(p.name for p in dev_bdir.iterdir()))
-                if "rm -f " in cmd:
-                    events.append("rm_frame_raw")
+                if inner.startswith("ls -1A "):
+                    names = sorted(p.name for p in dev_bdir.iterdir())
+                    return "\n".join(names + ["__ROCO_LS_OK__"])
+                if inner.startswith("rm -f "):
+                    for tok in roco_replay.shlex.split(inner)[2:]:
+                        _map_dev_path(tok).unlink(missing_ok=True)
+                    events.append("rm_verified")
                     return ""
-                if "rm -rf " in cmd:
-                    base_deleted[0] = True
+                if inner.startswith("rmdir "):
+                    target = _map_dev_path(roco_replay.shlex.split(inner)[1])
+                    try:
+                        target.rmdir()
+                    except OSError as exc:
+                        raise subprocess.CalledProcessError(1, ["adb"], stderr=str(exc)) from exc
                     return ""
-                if "logcat" in cmd:
+                if "if [ -e " in inner and "rmdir " in inner:
+                    if dev_base.exists():
+                        try:
+                            dev_base.rmdir()
+                        except OSError as exc:
+                            raise subprocess.CalledProcessError(1, ["adb"], stderr=str(exc)) from exc
+                    return ""
+                if "rm -rf " in inner:
+                    rm_rf_seen.append(inner)
+                    return ""
+                if "logcat" in inner:
                     return "BURST DONE"
                 return ""
 
             def fake_pull(_serial, _directory, local, names):
                 events.append("pull:" + (names[0] if names else ""))
-                # Ensure session was stopped BEFORE pulling any raw files!
-                if any(n.endswith(".raw") for n in names):
-                    self.assertIn("stop_session", events)
+                # Ensure session was stopped BEFORE pulling any burst files!
+                self.assertIn("stop_session", events)
                 for n in names:
-                    (Path(local) / n).write_bytes((dev_bdir / n).read_bytes())
+                    src = dev_bdir / n
+                    if not src.is_file():
+                        raise RuntimeError(f"missing on device: {n}")
+                    (Path(local) / n).write_bytes(src.read_bytes())
                 return set(names)
 
             args = _base_args(None, direct_mount=False, burst=3, burst_motion="pan", scene="星月村广场")
+            # Pre-start with dev_base absent until trigger creates dev_bdir (simulate clean preflight)
+            staged_files = {p.name: p.read_bytes() for p in dev_bdir.iterdir()}
+            for p in list(dev_bdir.iterdir()):
+                p.unlink()
+            dev_bdir.rmdir()
+            dev_base.rmdir()
+
+            orig_fake_adb = fake_adb
+
+            def fake_adb_with_trigger(_serial, *a, binary=False, timeout=90):
+                cmd = a[1] if len(a) > 1 and a[0] == "shell" else " ".join(a)
+                if "setprop debug.knobs.gles_replay_go burst" in cmd:
+                    dev_bdir.mkdir(parents=True, exist_ok=True)
+                    for fname, data in staged_files.items():
+                        (dev_bdir / fname).write_bytes(data)
+                return orig_fake_adb(_serial, *a, binary=binary, timeout=timeout)
+
             with mock.patch.object(roco_replay, "phonefarm_supports_gles_api", return_value=True), \
                  mock.patch.object(roco_replay.subprocess, "Popen", side_effect=FakeProc), \
                  mock.patch.object(roco_replay.replay.ab, "pf_json", return_value=(0, {"phase": "ready", "session_id": "s1"})), \
-                 mock.patch.object(roco_replay, "adb", side_effect=fake_adb), \
+                 mock.patch.object(roco_replay, "adb", side_effect=fake_adb_with_trigger), \
                  mock.patch.object(roco_replay, "pull_files_staged", side_effect=fake_pull):
                 rc = roco_replay.capture(args, out)
 
@@ -899,13 +949,16 @@ class RocoReleasePipelineTests(unittest.TestCase):
             self.assertEqual(sess_cmd_seen[sess_cmd_seen.index("--mode") + 1], "probe")
             self.assertIn("--keep-prop", sess_cmd_seen)
             self.assertIn("gles_replay_burst=3", sess_cmd_seen)
-            self.assertTrue(base_deleted[0])
+            self.assertEqual(rm_rf_seen, [])
+            self.assertFalse(dev_base.exists())
 
             rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
             self.assertTrue(rep["restored"])
             self.assertEqual(rep["burst"], 3)
             self.assertEqual(rep["burst_motion"], "pan")
             self.assertGreaterEqual(rep["burst_motion_actions"], 1)
+            self.assertEqual(rep["burst_motion_window_wall_ns"]["first_frame"], base_wall)
+            self.assertEqual(rep["burst_motion_window_wall_ns"]["last_frame"], base_wall + 400_000_000)
             self.assertEqual([f["frame"] for f in rep["frames"]], [1000, 1001, 1002])
             self.assertEqual(rep["timing"]["frames"], 3)
             self.assertEqual(rep["timing"]["median_ms"], 200.0)
@@ -973,14 +1026,14 @@ class RocoReleasePipelineTests(unittest.TestCase):
                     return "Physical size: 1272x2800"
                 if "gles_layer_out.json" in cmd:
                     return json.dumps({"frames": 50, "last_frame_draws": 180})
+                if "setprop debug.knobs.gles_replay_go burst" in cmd:
+                    return "1797366999990000000"
                 if "refused.json" in cmd:
                     return ""
                 if "test -e" in cmd and "summary.json" in cmd:
                     return "yes"
-                if "cat " in cmd and "summary.json" in cmd:
-                    return (dev_gap / "summary.json").read_text()
-                if "ls " in cmd:
-                    return "\n".join(sorted(p.name for p in dev_gap.iterdir()))
+                if "ls -1A " in cmd:
+                    return "\n".join(sorted(p.name for p in dev_gap.iterdir()) + ["__ROCO_LS_OK__"])
                 return ""
 
             def fake_pull_gap(_s, _d, local, names):
@@ -1082,6 +1135,311 @@ class RocoReleasePipelineTests(unittest.TestCase):
                  mock.patch.object(roco_replay.subprocess, "run", side_effect=fake_sub_pull):
                 with self.assertRaises(roco_replay.StageCleanupError):
                     roco_replay.pull_files_staged("SER", "/data/dev", dst3, ["a.raw"])
+
+    def _run_simulated_burst_fs(
+        self,
+        root,
+        case_name,
+        *,
+        tiers=((44, 20),),
+        frames=(1000, 1001),
+        burst_motion="static",
+        extra_files=None,
+        ls_omit=(),
+        ls_drop_sentinel=False,
+        refused_payload=None,
+        trigger_wall_ns=1797366999990000000,
+        swipe_windows=(),
+        summary_delay_polls=0,
+    ):
+        job_dir = root / case_name
+        out = job_dir / "roco_replay"
+        ctrl = job_dir / "roco_replay_control"
+        dev_base = root / f"dev_{case_name}"
+        dev_bdir = dev_base / "burst"
+        staged = {}
+        if refused_payload is None:
+            self._make_fake_burst_device_files(dev_bdir, tiers, frames=frames)
+        else:
+            dev_bdir.mkdir(parents=True, exist_ok=True)
+            (dev_bdir / "refused.json").write_text(refused_payload, encoding="utf-8")
+        for fname, data in (extra_files or {}).items():
+            (dev_bdir / fname).write_bytes(data)
+        for p in list(dev_bdir.iterdir()):
+            staged[p.name] = p.read_bytes()
+            p.unlink()
+        dev_bdir.rmdir()
+        dev_base.rmdir()
+
+        polls = [0]
+        swipe_idx = [0]
+        swipes_run = [0]
+
+        class FakeProc:
+            def __init__(self, *_a, **_kw):
+                self._rc = None
+
+            def poll(self):
+                return self._rc
+
+            def send_signal(self, _s):
+                self._rc = 0
+                (ctrl / "session-control.json").write_text(
+                    json.dumps({"recovery": {"status": "reported_complete"}}),
+                    encoding="utf-8",
+                )
+
+            def wait(self, timeout=None):
+                self._rc = 0
+                return 0
+
+        def _map_path(p):
+            if "/burst/" in p:
+                return dev_bdir / p.split("/burst/", 1)[1]
+            if p.endswith("/burst"):
+                return dev_bdir
+            return dev_base
+
+        def fake_adb(_serial, *args, binary=False, timeout=90):
+            if binary:
+                return b"\x89PNG"
+            cmd = args[1] if len(args) > 1 and args[0] == "shell" else " ".join(args)
+            inner = roco_replay.shlex.split(cmd)[2] if cmd.startswith("su -c ") else cmd
+            if "test ! -e" in inner and "rb_" in inner:
+                return "absent" if not dev_base.exists() else ""
+            if "pidof" in inner:
+                return "55555"
+            if "wm size" in inner:
+                return "Physical size: 1272x2800"
+            if "gles_layer_out.json" in inner:
+                return json.dumps({"frames": 80, "last_frame_draws": 190})
+            if "setprop debug.knobs.gles_replay_go burst" in inner:
+                dev_bdir.mkdir(parents=True, exist_ok=True)
+                for fname, data in staged.items():
+                    (dev_bdir / fname).write_bytes(data)
+                return str(trigger_wall_ns)
+            if "input swipe" in inner:
+                i = swipe_idx[0]
+                swipe_idx[0] += 1
+                swipes_run[0] += 1
+                if i < len(swipe_windows):
+                    t0, t1 = swipe_windows[i]
+                elif swipe_windows:
+                    t0, t1 = swipe_windows[-1]
+                else:
+                    t0, t1 = trigger_wall_ns + 50_000_000, trigger_wall_ns + 100_000_000
+                return f"{t0} {t1}"
+            if "test -e" in inner and "refused.json" in inner:
+                return "yes" if (dev_bdir / "refused.json").exists() else ""
+            if "test -e" in inner and "summary.json" in inner:
+                polls[0] += 1
+                if polls[0] <= summary_delay_polls:
+                    return ""
+                return "yes" if (dev_bdir / "summary.json").exists() else ""
+            if inner.startswith("ls -1A "):
+                names = sorted(p.name for p in dev_bdir.iterdir() if p.name not in ls_omit)
+                if not ls_drop_sentinel:
+                    names.append("__ROCO_LS_OK__")
+                return "\n".join(names)
+            if inner.startswith("rm -f "):
+                for tok in roco_replay.shlex.split(inner)[2:]:
+                    _map_path(tok).unlink(missing_ok=True)
+                return ""
+            if inner.startswith("rmdir "):
+                target = _map_path(roco_replay.shlex.split(inner)[1])
+                try:
+                    target.rmdir()
+                except OSError as exc:
+                    raise subprocess.CalledProcessError(1, ["adb"], stderr=str(exc)) from exc
+                return ""
+            if "if [ -e " in inner and "rmdir " in inner:
+                if dev_base.exists():
+                    try:
+                        dev_base.rmdir()
+                    except OSError as exc:
+                        raise subprocess.CalledProcessError(1, ["adb"], stderr=str(exc)) from exc
+                return ""
+            return ""
+
+        def fake_pull(_serial, _directory, local, names):
+            for n in names:
+                src = dev_bdir / n
+                if not src.is_file():
+                    raise RuntimeError(f"device file missing: {n}")
+                (Path(local) / n).write_bytes(src.read_bytes())
+            return set(names)
+
+        args = _base_args(
+            None,
+            direct_mount=False,
+            stay_title=True,
+            heights=tuple(h for _, h in tiers),
+            burst=len(frames),
+            burst_motion=burst_motion,
+        )
+        with mock.patch.object(roco_replay, "phonefarm_supports_gles_api", return_value=True), \
+             mock.patch.object(roco_replay.subprocess, "Popen", side_effect=FakeProc), \
+             mock.patch.object(roco_replay.replay.ab, "pf_json", return_value=(0, {"phase": "ready", "session_id": "s"})), \
+             mock.patch.object(roco_replay, "adb", side_effect=fake_adb), \
+             mock.patch.object(roco_replay, "pull_files_staged", side_effect=fake_pull):
+            rc = roco_replay.capture(args, out)
+        rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
+        return rc, rep, job_dir, dev_base, dev_bdir, swipes_run[0]
+
+    def test_burst_preserves_unverified_device_files_on_extra_raw_or_ls_omission(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            extra_name = "f0000001002_replay_t_a0_44x20.raw"
+            extra_payload = _make_top_bright_rgba8(44, 20)
+
+            # A. Extra unreferenced raw listed by ls -> fails before deleting anything; extra & all files preserved
+            rc_a, rep_a, _, _, bdir_a, _ = self._run_simulated_burst_fs(
+                root, "extra_listed", extra_files={extra_name: extra_payload}
+            )
+            self.assertEqual(rc_a, 1)
+            self.assertIn("directory mismatch", rep_a["error"])
+            self.assertIn("preserved_device_dir", rep_a)
+            self.assertTrue((bdir_a / extra_name).is_file())
+            self.assertEqual((bdir_a / extra_name).read_bytes(), extra_payload)
+            self.assertTrue((bdir_a / "summary.json").is_file())
+
+            # B. Extra unreferenced raw silently omitted by ls (exit 0) -> rmdir fails, extra raw preserved!
+            rc_b, rep_b, _, _, bdir_b, _ = self._run_simulated_burst_fs(
+                root, "extra_hidden_from_ls", extra_files={extra_name: extra_payload}, ls_omit=(extra_name,)
+            )
+            self.assertEqual(rc_b, 1)
+            self.assertIn("rmdir burst dir", rep_b["error"])
+            self.assertIn("preserved_device_dir", rep_b)
+            self.assertTrue((bdir_b / extra_name).is_file())
+            self.assertEqual((bdir_b / extra_name).read_bytes(), extra_payload)
+
+            # C. ls silently omits summary.json (exit 0) -> fails closed, preserves device files, local verified copy kept
+            rc_c, rep_c, jdir_c, _, bdir_c, _ = self._run_simulated_burst_fs(
+                root, "ls_omits_summary", ls_omit=("summary.json",)
+            )
+            self.assertEqual(rc_c, 1)
+            self.assertIn("summary.json", rep_c["error"])
+            self.assertIn("preserved_device_dir", rep_c)
+            self.assertTrue((bdir_c / "summary.json").is_file())
+            self.assertTrue((jdir_c / "roco_replay" / "burst" / "summary.json").is_file())
+
+            # D. Truncated ls output (missing completion sentinel) -> fails closed & preserves device files
+            rc_d, rep_d, _, _, bdir_d, _ = self._run_simulated_burst_fs(
+                root, "ls_truncated", ls_drop_sentinel=True
+            )
+            self.assertEqual(rc_d, 1)
+            self.assertIn("incomplete directory listing", rep_d["error"])
+            self.assertIn("preserved_device_dir", rep_d)
+            self.assertTrue((bdir_d / "summary.json").is_file())
+
+    def test_burst_refusal_preserves_raw_files_and_cleans_sole_refused_json(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            raw_map = {
+                f"f000000100{i}_replay_{s}_44x20.raw": _make_top_bright_rgba8(44, 20)
+                for i in (0, 1)
+                for s in ("t_a0", "l_a0", "g_a3")
+            }
+
+            # A. Refusal dir containing refused.json + 6 raw files (listed) -> all 6 raw files preserved
+            rc_a, rep_a, jdir_a, _, bdir_a, _ = self._run_simulated_burst_fs(
+                root, "refused_with_raws", refused_payload='{"reason":"low_disk"}', extra_files=raw_map
+            )
+            self.assertEqual(rc_a, 1)
+            self.assertIn("burst refused", rep_a["error"])
+            self.assertIn("preserved_device_dir", rep_a)
+            self.assertTrue((jdir_a / "roco_replay" / "burst" / "refused.json").is_file())
+            for fname, payload in raw_map.items():
+                self.assertTrue((bdir_a / fname).is_file(), f"raw lost on refusal: {fname}")
+                self.assertEqual((bdir_a / fname).read_bytes(), payload)
+
+            # B. Refusal dir containing refused.json + 6 raw files hidden from ls -> rmdir fails, all 6 raw preserved
+            rc_b, rep_b, _, _, bdir_b, _ = self._run_simulated_burst_fs(
+                root,
+                "refused_with_hidden_raws",
+                refused_payload='{"reason":"low_disk"}',
+                extra_files=raw_map,
+                ls_omit=tuple(raw_map.keys()),
+            )
+            self.assertEqual(rc_b, 1)
+            self.assertIn("burst refused", rep_b["error"])
+            self.assertIn("preserved_device_dir", rep_b)
+            for fname, payload in raw_map.items():
+                self.assertTrue((bdir_b / fname).is_file(), f"hidden raw lost on refusal: {fname}")
+                self.assertEqual((bdir_b / fname).read_bytes(), payload)
+
+            # C. Clean refusal (only refused.json in bdir) -> local copy saved, device dirs removed via rmdir
+            rc_c, rep_c, jdir_c, base_c, _, _ = self._run_simulated_burst_fs(
+                root, "refused_clean", refused_payload='{"reason":"insufficient_storage"}'
+            )
+            self.assertEqual(rc_c, 1)
+            self.assertIn("burst refused", rep_c["error"])
+            self.assertNotIn("preserved_device_dir", rep_c)
+            self.assertTrue(rep_c["restored"])
+            self.assertFalse(base_c.exists())
+            self.assertTrue((jdir_c / "roco_replay" / "burst" / "refused.json").is_file())
+
+    def test_burst_motion_rejects_late_input_after_last_present_while_summary_delayed(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Frame wall_ns range in _make_fake_burst_device_files for 3 frames is:
+            #   first_wall_ns = 1797367000_000_000_000
+            #   last_wall_ns  = 1797367000_400_000_000
+            # Simulate last present completing BEFORE first swipe (+61ms after last_wall_ns),
+            # while summary.json stays absent across multiple polls.
+            last_wall = 1797367000_400_000_000
+            late_windows = [
+                (last_wall + 61_000_000, last_wall + 120_000_000),
+                (last_wall + 150_000_000, last_wall + 210_000_000),
+                (last_wall + 240_000_000, last_wall + 300_000_000),
+            ]
+            rc, rep, job_dir, _, bdir, swipes_run = self._run_simulated_burst_fs(
+                root,
+                "late_motion",
+                frames=(1000, 1001, 1002),
+                burst_motion="pan",
+                trigger_wall_ns=last_wall + 10_000_000,  # trigger even returned after last present
+                swipe_windows=late_windows,
+                summary_delay_polls=4,
+            )
+            self.assertEqual(rc, 1)
+            self.assertGreaterEqual(swipes_run, 1)
+            self.assertIn("0 actions confirmed within capture frame window", rep["error"])
+            self.assertIn("preserved_device_dir", rep)
+            self.assertTrue((bdir / "summary.json").is_file())
+
+            # Also test swipe that started just before last_wall_ns but finished AFTER last_wall_ns
+            straddle_windows = [
+                (last_wall - 10_000_000, last_wall + 90_000_000),
+            ]
+            rc2, rep2, _, _, bdir2, _ = self._run_simulated_burst_fs(
+                root,
+                "straddle_motion",
+                frames=(1000, 1001, 1002),
+                burst_motion="pan",
+                trigger_wall_ns=1797366999_990_000_000,
+                swipe_windows=straddle_windows,
+                summary_delay_polls=3,
+            )
+            self.assertEqual(rc2, 1)
+            self.assertIn("0 actions confirmed within capture frame window", rep2["error"])
+            self.assertIn("preserved_device_dir", rep2)
+            self.assertTrue((bdir2 / "summary.json").is_file())
+
+            # Release manifest refuses to publish the rejected late-motion burst
+            tpl = root / "tpl_late.json"
+            tpl.write_text(json.dumps({
+                "result_id": "roco-late-v1",
+                "title": "迟滞运动拒收测试",
+                "labels": {"game_id": "com.tencent.nrc"},
+                "dataset": {"name": "迟滞测试", "version": "20261215", "purpose": "测试"},
+                "limitations": ["测试"],
+            }), encoding="utf-8")
+            res = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(job_dir), "--out", str(root / "late_m.json"),
+            ], capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
 
 
 if __name__ == "__main__":
