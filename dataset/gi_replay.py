@@ -2140,9 +2140,12 @@ def main():
                 rdir, qc_out, jobid, a.scene, a.result_id, a.dataset_name, a.version,
                 supersedes=(a.supersedes or None), expect_tiers=a.expect_tiers, mindiff=a.mindiff, jobsub=jobsub)
             # 把最小档 tonemapped 拷进 batch_qc (跨帧覆盖去重用, 聚合时只下 batch_qc)
-            staged = rec.get("batch", {}).get("staged")   # 分段批量只从已提交的段里拿 (上面的 QC 已按报告核过)
-            dirs = [os.path.join(rdir, r["label"]) for r in rec["batch"]["frames"] if r.get("committed")] if staged else [rdir]
-            for sm in [p for d in dirs for p in _glob.glob(os.path.join(d, "f*_replay_t_a0_*x540.raw"))][:1]:
+            if rec.get("batch", {}).get("staged"):   # 分段批量只拿已提交段报告里记的读回 (上面的 QC 已按报告核过)
+                smallest = sorted(os.path.join(rdir, r["label"], n) for r in rec["batch"]["frames"] if r.get("committed")
+                                  for n in r["files"] if re.fullmatch(r"f\d+_replay_t_a0_\d+x540\.raw", n))
+            else:
+                smallest = sorted(_glob.glob(os.path.join(rdir, "f*_replay_t_a0_*x540.raw")))
+            for sm in smallest[:1]:
                 _shutil.copy(sm, qc_out)
             rec["batch_qc"] = summary["aggregate"]
             step(f"批量 QC: 保留 {summary['aggregate']['frames_kept']}/{summary['aggregate']['frames_total']} 帧, "
