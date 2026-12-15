@@ -181,6 +181,31 @@ class ReleaseTests(unittest.TestCase):
                          [(40, 41, None), (41, None, 40), (51, None, None), (60, 61, None), (61, None, 60)])
         self.assertEqual(doc["previous_frames"]["pairs"], 2)
 
+    def test_genshin_frames_that_failed_the_capture_check_are_not_published(self):
+        import hashlib
+        root, replay = self.segment_pairs()
+        report = read(replay.parent / "report.json")
+        report["batch"]["frames"][2].update(broken=True, previous=None, previous_error="收的那一帧拉回的和设备上的对不上")
+        digest = lambda name: {"bytes": (replay / name).stat().st_size, "sha256": hashlib.sha256((replay / name).read_bytes()).hexdigest()}
+        report["batch"]["frames"][0]["files"] = {p.name: digest(p.name) for p in replay.glob("f0000000041_replay_*.raw")}
+        report["batch"]["frames"][0]["previous_files"] = {p.name: digest(p.name) for p in replay.glob("f0000000040_replay_*.raw")}
+        save(replay.parent / "report.json", report)
+        (replay / "b2_prev_replay.json").unlink()
+        for path in replay.glob("f0000000060_*"):
+            path.unlink()
+        frames, qc, *_ = self.capture_quietly(root)
+        self.assertEqual([f["frame"] for f in frames], [40, 41, 50, 51])
+        self.assertEqual({d["frame"]: d["reasons"] for d in qc}[61], ["capture: local copy did not match the device"])
+        # the digests checked against the phone at capture are checked again: a local copy changed since stops the release
+        (replay / "f0000000040_replay_v_a0_32x16.raw").write_bytes(b"\1" * 2048)
+        with self.assertRaisesRegex(ValueError, "capture digest mismatch"):
+            self.capture_quietly(root)
+
+    def capture_quietly(self, root):
+        with patch("release_manifest.beauty.qc_frame", side_effect=lambda *args: (True, {"reasons": []}, {})), \
+                patch("release_manifest.beauty.native_history", return_value=[]):
+            return capture(root, "com.miHoYo.Yuanshen", None, False)
+
     def test_genshin_segment_pairs_are_checked_against_the_capture_report(self):
         root, replay = self.segment_pairs()
         # a previous frame that is not right before its frame is a broken pull, not a pair
