@@ -174,13 +174,25 @@ def capture(args, out):
     def apply(values):
         shell(" && ".join(f"setprop {k} {shlex.quote(v)}" for k, v in values.items()))
 
+    att_roles = {}
+    for tok in (a.strip() for a in args.atts.split(",") if a.strip()):
+        if tok == "0":
+            att_roles["0"] = "lit_hdr"
+        elif tok == "4":
+            att_roles["4"] = "depth"
     report = {
         "package": PACKAGE,
         "sig": args.sig,
+        "pass_signature": args.sig,
+        "samples": 1,
+        "row_order": "top_first",
+        "attachment_roles": att_roles,
         "probe": args.probe,
         "compare_source": args.compare_source,
         "heights": list(heights),
+        "height_tiers": list(heights),
         "atts": args.atts,
+        "scene": args.scene,
         "frames": [],
         "steps": [],
     }
@@ -196,17 +208,19 @@ def capture(args, out):
         created = True
         apply(props)
         with (out / "control.log").open("w") as log:
+            sess_cmd = [
+                replay.PF, "gray-layer", "session",
+                "--package", PACKAGE,
+                "--serial", serial,
+                "--mode", "probe",
+                "--keep-prop",
+                "--out", ctrl,
+                "--max-seconds", str(args.session_seconds),
+            ]
+            if args.so:
+                sess_cmd.extend(["--so", args.so])
             proc = subprocess.Popen(
-                [
-                    replay.PF, "gray-layer", "session",
-                    "--package", PACKAGE,
-                    "--so", args.so,
-                    "--serial", serial,
-                    "--mode", "probe",
-                    "--keep-prop",
-                    "--out", ctrl,
-                    "--max-seconds", str(args.session_seconds),
-                ],
+                sess_cmd,
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 env=replay.ab.SESSION_ENV,
@@ -246,8 +260,23 @@ def capture(args, out):
             if i > 0:
                 if args.walk:
                     w, h = landscape_size(serial)
-                    sx, sy = int(w * 0.185), int(h * 0.75)
-                    shell(f"input swipe {sx} {sy} {sx} {int(h * 0.57)} 700")
+                    # Alternate joystick movement directions and periodic gentle right-side camera pan
+                    # so multi-frame city captures cover diverse viewpoints without walking straight into walls.
+                    jx, jy = int(w * 0.185), int(h * 0.75)
+                    dirs = [
+                        (0.0, -0.18),
+                        (0.08, -0.16),
+                        (-0.08, -0.16),
+                        (0.0, -0.18),
+                        (-0.10, -0.14),
+                        (0.10, -0.14),
+                    ]
+                    dx, dy = dirs[(i - 1) % len(dirs)]
+                    shell(f"input swipe {jx} {jy} {int(jx + w * dx)} {int(jy + h * dy)} 800")
+                    if i % 2 == 0:
+                        px, py = int(w * 0.68), int(h * 0.45)
+                        pan = 0.14 if (i // 2) % 2 == 1 else -0.12
+                        shell(f"input swipe {px} {py} {int(px + w * pan)} {py} 450")
                 time.sleep(args.interval)
             if shell("pidof " + PACKAGE) != pid:
                 raise RuntimeError("game exited before capture segment")
@@ -278,14 +307,22 @@ def capture(args, out):
 
             local = out / segment
             local.mkdir(exist_ok=True)
-            pull_files(serial, seg_dir, local, files)
+            if args.probe or args.keep_presents:
+                want_pull = files
+            else:
+                want_pull = [
+                    f for f in files
+                    if not (f.startswith("f") and f.endswith(".raw") and "_replay_" not in f)
+                ]
+            pull_files(serial, seg_dir, local, want_pull)
             summary = json.loads((local / "summary.json").read_text()) if (local / "summary.json").exists() else {}
-            entry = {"segment": segment, "files": sorted(files), "summary": summary}
+            entry = {"segment": segment, "files": sorted(want_pull), "summary": summary}
 
             if not args.probe:
                 if not (local / "replay.json").exists():
                     raise RuntimeError(f"{segment}: missing replay.json; summary={summary}")
                 manifest = json.loads((local / "replay.json").read_text())
+                entry["frame"] = int(manifest["frame"])
                 entry["replay"] = manifest
                 if not manifest.get("fence_ok"):
                     raise RuntimeError(f"{segment}: fence_ok is false: {manifest}")
@@ -295,16 +332,20 @@ def capture(args, out):
 
                 grids = {}
                 checks = {}
+                file_digests = {}
                 for name in raw_files:
                     rw, rh = parse_raw_dims(name)
                     is_depth = "_a4_" in name
                     p = local / name
                     check_raw(p, rw, rh, depth=is_depth)
                     sha = hashlib.sha256(p.read_bytes()).hexdigest()
-                    checks[name] = {"w": rw, "h": rh, "bytes": p.stat().st_size, "sha256": sha}
+                    sz = p.stat().st_size
+                    checks[name] = {"w": rw, "h": rh, "bytes": sz, "sha256": sha}
+                    file_digests[name] = {"bytes": sz, "sha256": sha}
                     if "_replay_s_" not in name:
                         grids[(rh, "depth" if is_depth else "hdr")] = preview_grid(p, rw, rh, depth=is_depth)
                 entry["checks"] = checks
+                entry["files"] = file_digests
 
                 if args.compare_source:
                     for name in raw_files:
@@ -385,12 +426,14 @@ def capture(args, out):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("serial")
-    ap.add_argument("--so", required=True)
+    ap.add_argument("--so", default=None, help="Path to gray-layer .so (omit to use platform default layer)")
+    ap.add_argument("--scene", default="新手城", help="Scene label stored in report.json for dataset release")
     ap.add_argument("--sig", default=DEFAULT_SIG, help="Target render-pass signature prefix or fmt rule")
     ap.add_argument("--heights", default="540,720,1080,1440", help="Comma-separated target heights")
     ap.add_argument("--atts", default="0,4", help="Comma-separated attachment indices to read back (0=Lit HDR, 4=Depth)")
     ap.add_argument("--probe", action="store_true", help="Read-only command-stream probe without injecting replay")
     ap.add_argument("--compare-source", action="store_true", help="Replay at native height and compare with same-frame source HDR")
+    ap.add_argument("--keep-presents", action="store_true", help="Also pull raw swapchain present frames per segment")
     ap.add_argument("--stay-title", action="store_true", help="Capture on 3D title screen without tapping Enter Game")
     ap.add_argument("--enter-wait", type=float, default=70.0, help="Seconds to wait for title screen after launch")
     ap.add_argument("--enter-tap", default="0.5,0.896", help="Fractional landscape coordinates x,y for Enter Game button")

@@ -200,7 +200,9 @@ def depth(item, data):
 
 def motion_vectors(item, data):
     w, h = item["size"]
-    words = np.frombuffer(data, "<u4").reshape(h, w)[::-1]   # 和 gi_mv_check.decode_mv 一样: 运动矢量的 raw 从下往上存
+    words = np.frombuffer(data, "<u4").reshape(h, w)
+    if item.get("row_order") != "top_first":
+        words = words[::-1]   # 和 gi_mv_check.decode_mv 一样: Unity 运动矢量的 raw 从下往上存
     mv = decode("motion_vectors", item, data)
     channels = {"R": mv[..., 0], "G": mv[..., 1], "B": (words & 1023).astype(np.float32) / np.float32(1023)}
     meaning = ("运动矢量。R、G: 本档像素的位移, 屏幕坐标 (x 向右, y 向下), 像素 (x, y) 在上一帧的位置是 (x − R, y − G)。"
