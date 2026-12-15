@@ -105,6 +105,7 @@ def _read_json(path):
 UNWRITTEN_ONLY_DEVICE_FILES = frozenset({"refused.json", "session.json"})
 _SEG_ABSENT_TOKEN = "__CAPTURE_SEG_ABSENT__"
 _SEG_OK_TOKEN = "__CAPTURE_SEG_OK__"
+_PROC_STOPPED_TOKEN = "__CAPTURE_PROC_STOPPED__"
 
 
 def has_device_capture_files(names):
@@ -112,13 +113,36 @@ def has_device_capture_files(names):
     return bool({str(n).strip() for n in (names or ()) if str(n).strip()} - UNWRITTEN_ONLY_DEVICE_FILES)
 
 
+def confirm_process_stopped(run_shell_fn, package, *, force_stop=False):
+    """Fail-closed confirmation that package has stopped on device.
+
+    When force_stop=True, runs `am force-stop <pkg>` first and requires exit status 0.
+    Then runs `pidof <pkg>` once and returns True ONLY when pidof outputs nothing and exits 1
+    (echoing the completion sentinel); ADB/shell errors or running processes return False.
+    """
+    q_pkg = shlex.quote(str(package))
+    check = (
+        f"out=$(pidof {q_pkg} 2>&1); rc=$?; "
+        f'if [ -z "$out" ] && [ "$rc" -eq 1 ]; then echo {_PROC_STOPPED_TOKEN}; fi'
+    )
+    cmd = f"am force-stop {q_pkg} >/dev/null 2>&1 && {{ {check}; }}" if force_stop else check
+    try:
+        out = run_shell_fn(cmd)
+    except Exception:
+        return False
+    lines = [line.strip() for line in (out or "").replace("\r", "").splitlines() if line.strip()]
+    return lines == [_PROC_STOPPED_TOKEN]
+
+
 def probe_device_segment_files(run_root_fn, device_dir):
     """Fail-closed device directory listing returning (confirmed_ok, names).
 
-    Only returns confirmed_ok=True when the device explicitly echoes an ok sentinel for a readable
-    directory, or confirms absence by listing a readable+traversable parent (or grandparent) and
-    verifying the segment/base name is not present. Empty stdout or permission/traversal errors
-    (e.g. parent missing +x) return (False, []) so callers never treat errors as empty/absent.
+    Reads each checked directory at most once via `ls -A` and verifies the `ls` exit code
+    before deciding absence or emptiness. Only returns confirmed_ok=True when the device
+    explicitly echoes an ok sentinel for a readable non-symlink directory, or confirms absence
+    from a single successful listing of a readable+traversable parent (or grandparent) where
+    `grep -Fx` explicitly returns exit code 1 (not found). Any permission, traversal, or I/O
+    error returns (False, []) so callers never treat errors as empty/absent.
     """
     p = PurePosixPath(str(device_dir))
     parent = str(p.parent)
@@ -129,20 +153,25 @@ def probe_device_segment_files(run_root_fn, device_dir):
     q_parent = shlex.quote(parent)
     q_name = shlex.quote(seg_name)
     cmd_parts = [
-        f"if [ -d {q_seg} ]; then ls -A {q_seg} && echo {_SEG_OK_TOKEN};",
         (
-            f"elif [ -d {q_parent} ] && [ -r {q_parent} ] && [ -x {q_parent} ] && ls -A {q_parent} >/dev/null 2>&1; then "
-            f"if ls -A {q_parent} | grep -Fx -- {q_name} >/dev/null 2>&1; then exit 1; "
-            f"else echo {_SEG_ABSENT_TOKEN}; fi;"
+            f"if [ ! -L {q_seg} ] && [ -d {q_seg} ]; then "
+            f'entries=$(ls -A {q_seg}) && {{ [ -n "$entries" ] && printf "%s\\n" "$entries"; echo {_SEG_OK_TOKEN}; }};'
+        ),
+        (
+            f"elif [ -d {q_parent} ] && [ -r {q_parent} ] && [ -x {q_parent} ]; then "
+            f"entries=$(ls -A {q_parent}) || exit 1; "
+            f'printf "%s\\n" "$entries" | grep -Fx -- {q_name} >/dev/null 2>&1; '
+            f'[ "$?" -eq 1 ] && echo {_SEG_ABSENT_TOKEN};'
         ),
     ]
     if parent_name and grandparent != parent:
         q_gp = shlex.quote(grandparent)
         q_pname = shlex.quote(parent_name)
         cmd_parts.append(
-            f"elif [ -d {q_gp} ] && [ -r {q_gp} ] && [ -x {q_gp} ] && ls -A {q_gp} >/dev/null 2>&1; then "
-            f"if ls -A {q_gp} | grep -Fx -- {q_pname} >/dev/null 2>&1; then exit 1; "
-            f"else echo {_SEG_ABSENT_TOKEN}; fi;"
+            f"elif [ -d {q_gp} ] && [ -r {q_gp} ] && [ -x {q_gp} ]; then "
+            f"entries=$(ls -A {q_gp}) || exit 1; "
+            f'printf "%s\\n" "$entries" | grep -Fx -- {q_pname} >/dev/null 2>&1; '
+            f'[ "$?" -eq 1 ] && echo {_SEG_ABSENT_TOKEN};'
         )
     cmd_parts.append("fi")
     cmd = " ".join(cmd_parts)
@@ -823,11 +852,19 @@ class CaptureRun:
             if reason is not None:
                 self._preserved_device_segments[key]["reason"] = str(reason)
 
-    def reconcile_deferred_unwritten_segments(self, run_root_fn):
-        """Re-check deferred unwritten segments AFTER the writer has stopped; release only if still confirmed empty."""
+    @property
+    def has_deferred_unwritten_segments(self):
+        return any(entry.get("_deferred_unwritten") for entry in self._preserved_device_segments.values())
+
+    def reconcile_deferred_unwritten_segments(self, run_root_fn, *, writer_stopped=True):
+        """Re-check deferred unwritten segments AFTER the writer is confirmed stopped; release only if still empty."""
         for key in list(self._preserved_device_segments):
             entry = self._preserved_device_segments.get(key)
             if not entry or not entry.get("_deferred_unwritten"):
+                continue
+            if not writer_stopped:
+                entry.pop("_deferred_unwritten", None)
+                entry["reason"] = "writer stop could not be confirmed; preserving device segment"
                 continue
             probe_ok, names = probe_device_segment_files(run_root_fn, entry["device_dir"])
             if probe_ok and not has_device_capture_files(names):

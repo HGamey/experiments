@@ -55,7 +55,7 @@ def _fake_sha256sum(cmd, get_bytes_fn):
 
 def _fake_probe_seg(cmd, get_names_fn):
     """Answer `probe_device_segment_files` shell probe in fake device mocks."""
-    seg_path = shlex.split(cmd.split("if [ -d ", 1)[1].split(" ];", 1)[0])[0]
+    seg_path = shlex.split(cmd.split("&& [ -d ", 1)[1].split(" ];", 1)[0])[0]
     names = get_names_fn(seg_path)
     if names is None:
         return capture_run._SEG_ABSENT_TOKEN
@@ -2157,6 +2157,8 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                                 return "\n".join(f"[{k}]: [{v}]" for k, v in dev_props.items() if v)
                             if "dumpsys power" in cmd:
                                 return "mWakefulness=Awake"
+                            if capture_run._PROC_STOPPED_TOKEN in cmd:
+                                return "" if props_l.get("debug.knobs.framedump") == "1" else capture_run._PROC_STOPPED_TOKEN
                             if cmd.startswith("pidof "):
                                 return "7777" if dev_props.get("debug.knobs.framedump") == "1" else ""
                             if "setprop " in cmd:
@@ -3331,6 +3333,8 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                                 return "\n".join(f"[{k}]: [{v}]" for k, v in props_l.items() if v)
                             if "dumpsys power" in cmd:
                                 return "mWakefulness=Awake"
+                            if capture_run._PROC_STOPPED_TOKEN in cmd:
+                                return "" if props_l.get("debug.knobs.framedump") == "1" else capture_run._PROC_STOPPED_TOKEN
                             if cmd.startswith("pidof "):
                                 return "7777" if props_l.get("debug.knobs.framedump") == "1" else ""
                             if "setprop " in cmd:
@@ -3426,6 +3430,393 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                         self.assertEqual(len(rm_l), 1)
                         self.assertNotIn("preserved_device_segments", rep_l)
                         self.assertEqual(man_l["status"], "completed")
+
+    def test_stop_failure_session_only_probe_and_single_read_ls_probe(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_so = root / "libVkLayer_refknobs.so"
+            fake_so.write_bytes(b"\x7fELF" + b"\x00" * 64)
+            chans = ("t_a0", "l_a0", "g_a3", "g_a1")
+
+            # (a1) Single-read ls probe: wrapper ls fails with rc=2 on grandparent -> MUST run ls at most once
+            #      and MUST return (False, []), never absent!
+            gp = root / "dev_files_single_ls"
+            parent = gp / "i3d_base"
+            seg = parent / "r9999_b0"
+            seg.mkdir(parents=True)
+            (seg / "f0000000040_replay_t_a0_32x16.raw").write_bytes(b"\x22" * 16)
+            bin_dir = root / "fake_bin"
+            bin_dir.mkdir()
+            ls_log = root / "ls_calls.log"
+            real_ls = "/bin/ls" if Path("/bin/ls").exists() else "/usr/bin/ls"
+            ls_wrap = bin_dir / "ls"
+            ls_wrap.write_text(
+                f"#!/bin/sh\n"
+                f"echo \"$*\" >> {shlex.quote(str(ls_log))}\n"
+                f"case \"$*\" in\n"
+                f"  *{shlex.quote(str(gp))}) exit 2 ;;\n"
+                f"esac\n"
+                f"exec {shlex.quote(real_ls)} \"$@\"\n",
+                encoding="utf-8",
+            )
+            os.chmod(ls_wrap, 0o755)
+            env_ls = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}
+            if os.geteuid() != 0:
+                os.chmod(parent, 0o600)
+                try:
+                    ok_err, names_err = capture_run.probe_device_segment_files(
+                        lambda cmd: subprocess.run(["/bin/sh", "-c", cmd], env=env_ls, capture_output=True, text=True).stdout,
+                        str(seg),
+                    )
+                    self.assertFalse(ok_err)
+                    self.assertEqual(names_err, [])
+                finally:
+                    os.chmod(parent, 0o755)
+                calls = [ln for ln in ls_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                self.assertEqual(len(calls), 1, f"expected single ls invocation, got {calls}")
+            # Even when parent IS readable+traversable and seg is absent, if ls on parent returns exit 2 -> fail-closed!
+            ls_log.write_text("", encoding="utf-8")
+            ls_wrap.write_text(
+                f"#!/bin/sh\n"
+                f"echo \"$*\" >> {shlex.quote(str(ls_log))}\n"
+                f"exit 2\n",
+                encoding="utf-8",
+            )
+            ok_p_err, names_p_err = capture_run.probe_device_segment_files(
+                lambda cmd: subprocess.run(["/bin/sh", "-c", cmd], env=env_ls, capture_output=True, text=True).stdout,
+                str(parent / "r9999_missing"),
+            )
+            self.assertFalse(ok_p_err)
+            self.assertEqual(names_p_err, [])
+            self.assertEqual(len([ln for ln in ls_log.read_text(encoding="utf-8").splitlines() if ln.strip()]), 1)
+
+            # (a2) Real /bin/sh tests for confirm_process_stopped
+            def _run_stop_check(am_rc, pidof_rc, pidof_out, force_stop=True):
+                pbin = root / f"pbin_{am_rc}_{pidof_rc}_{len(pidof_out)}_{int(force_stop)}"
+                pbin.mkdir(exist_ok=True)
+                (pbin / "am").write_text(f"#!/bin/sh\nexit {am_rc}\n", encoding="utf-8")
+                (pbin / "pidof").write_text(f"#!/bin/sh\nprintf '%s' {shlex.quote(pidof_out)}\nexit {pidof_rc}\n", encoding="utf-8")
+                os.chmod(pbin / "am", 0o755)
+                os.chmod(pbin / "pidof", 0o755)
+                env_p = {**os.environ, "PATH": f"{pbin}:{os.environ.get('PATH', '')}"}
+                return capture_run.confirm_process_stopped(
+                    lambda cmd: subprocess.run(["/bin/sh", "-c", cmd], env=env_p, capture_output=True, text=True).stdout,
+                    "com.example.game",
+                    force_stop=force_stop,
+                )
+
+            self.assertTrue(_run_stop_check(0, 1, "", force_stop=True))
+            self.assertFalse(_run_stop_check(1, 1, "", force_stop=True))
+            self.assertFalse(_run_stop_check(0, 0, "7777", force_stop=True))
+            self.assertFalse(_run_stop_check(0, 2, "", force_stop=True))
+            self.assertTrue(_run_stop_check(1, 1, "", force_stop=False))
+            self.assertFalse(_run_stop_check(0, 0, "7777", force_stop=False))
+
+            # (b) GI batch: b0 times out empty, b1 succeeds, am force-stop fails (confirm_process_stopped -> False)
+            #     MUST NOT release b0, MUST preserve base, return 1, and include repull_command!
+            job_fs = root / "ee11ff22aa01"
+            job_fs.mkdir()
+            props_fs, bases_fs, rm_fs, payloads_fs = {}, [], [], {}
+            idx_fs = [0]
+
+            class FakeForceStopFailDev:
+                def __init__(self, _s):
+                    pass
+                def prop(self, name):
+                    return props_fs.get(name, "")
+                def shell(self, cmd):
+                    if "dumpsys package" in cmd:
+                        return "versionName=5.0"
+                    if cmd == "wm size":
+                        return "Physical size: 1216x2688"
+                    if "getprop |" in cmd:
+                        return ""
+                    if cmd == "getprop":
+                        return "\n".join(f"[{k}]: [{v}]" for k, v in props_fs.items() if v)
+                    if "dumpsys power" in cmd:
+                        return "mWakefulness=Awake"
+                    if capture_run._PROC_STOPPED_TOKEN in cmd:
+                        return ""  # simulate am force-stop failure -> writer stop NOT confirmed!
+                    if cmd.startswith("pidof "):
+                        return "7777" if props_fs.get("debug.knobs.framedump") == "1" else ""
+                    if "setprop " in cmd:
+                        for part in cmd.split(";"):
+                            toks = part.strip().split(None, 2)
+                            if len(toks) >= 2 and toks[0] == "setprop":
+                                k, v = toks[1], (toks[2].strip("'\"") if len(toks) >= 3 else "")
+                                props_fs[k] = v
+                                if k == "debug.knobs.framedump_dir" and v:
+                                    bases_fs.append(v)
+                                if k == "debug.knobs.framedump_go" and v:
+                                    seg_path = f"{props_fs['debug.knobs.framedump_dir']}/{v}"
+                                    cur = idx_fs[0]
+                                    idx_fs[0] += 1
+                                    if cur == 1:
+                                        fmap = {}
+                                        raw_names = []
+                                        for ch in chans:
+                                            rn = f"f0000000041_replay_{ch}_32x16.raw"
+                                            fmap[rn] = _make_gi_raw(32, 16, 41)
+                                            raw_names.append(rn)
+                                        fmap["replay.json"] = json.dumps({
+                                            "frame": 41, "fence_ok": True, "files": raw_names,
+                                            "passes": {"gbuf": True, "light": True, "tone": True},
+                                        }).encode("utf-8")
+                                        fmap["summary.json"] = json.dumps({"label": v, "err": "", "first_frame": 41, "last_frame": 41}).encode("utf-8")
+                                        fmap["index.csv"] = b"frame,t_ns,dt_ns,gap_before\n41,1000,16,0\n"
+                                        payloads_fs[seg_path] = fmap
+                    return ""
+                def su(self, cmd, timeout=30):
+                    if capture_run._SEG_OK_TOKEN in cmd:
+                        return _fake_probe_seg(cmd, lambda d: list(payloads_fs[d]) if d in payloads_fs else None)
+                    if "&& sha256sum " in cmd:
+                        return _fake_sha256sum(cmd, lambda d, n: payloads_fs[d][n])
+                    if "test ! -e " in cmd and "echo absent" in cmd:
+                        return "absent"
+                    if cmd.startswith("rm -rf "):
+                        rm_fs.append(cmd)
+                        return ""
+                    if cmd.startswith("ls -d "):
+                        return bases_fs[-1] if (bases_fs and not rm_fs) else ""
+                    if cmd.startswith("ls "):
+                        target = cmd.split()[1].strip("'\"")
+                        return "\n".join(sorted(payloads_fs.get(target, {})))
+                    return ""
+
+            class FakeProcSimple3:
+                def __init__(self, props_map):
+                    self._props = props_map
+                def poll(self):
+                    return None
+                def wait(self, timeout=None):
+                    self._props.clear()
+                    return 0
+
+            t_fs = [0.0]
+            def mono_fs():
+                t_fs[0] += 40.0
+                return t_fs[0]
+
+            with mock.patch.object(sys, "argv", [
+                "gi_replay.py", "TESTSER", "--so", str(fake_so), "--beauty",
+                "--heights", "16", "--batch", "2", "--batch-gap", "0", "--settle", "0",
+                "--move", "none", "--scene", "停写失败保源", "--out", str(job_fs),
+            ]), \
+                 mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
+                 mock.patch.object(gi_replay.ab, "Dev", FakeForceStopFailDev), \
+                 mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                 mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
+                 mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
+                 mock.patch.object(gi_replay.ab, "batt_temp_c", return_value=30.0), \
+                 mock.patch.object(gi_replay.subprocess, "Popen", return_value=FakeProcSimple3(props_fs)), \
+                 mock.patch.object(gi_replay.gi_enter, "enter_world", return_value=(True, 1.0, 0)), \
+                 mock.patch.object(gi_replay.gi_enter, "save_png", return_value=None), \
+                 mock.patch.object(gi_replay.gi_enter, "focus", return_value="com.miHoYo.Yuanshen"), \
+                 mock.patch.object(gi_replay, "lenient_in_world", return_value=(True, 4, 80.0)), \
+                 mock.patch.object(gi_replay, "navigate_between", return_value=None), \
+                 mock.patch.object(gi_replay, "pull_bytes", return_value=b""), \
+                 mock.patch.object(gi_replay, "pull_replay_segment", side_effect=lambda _s, seg, _fr, d, **_kw: [
+                     (Path(d) / n).write_bytes(b) for n, b in payloads_fs[seg].items()
+                 ]), \
+                 mock.patch.object(gi_replay.time, "monotonic", side_effect=mono_fs), \
+                 mock.patch.object(gi_replay.time, "sleep", return_value=None):
+                rc_fs = gi_replay.main()
+            self.assertEqual(rc_fs, 1)
+            self.assertEqual(rm_fs, [])
+            run_fs = next(job_fs.iterdir())
+            rep_fs = json.loads((run_fs / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual([s["segment"] for s in rep_fs["preserved_device_segments"]], ["b0"])
+            self.assertIn("writer stop could not be confirmed", rep_fs["preserved_device_segments"][0]["reason"])
+            self.assertIn("adb -s <SERIAL> exec-out", rep_fs["repull_command"])
+            self.assertNotEqual(json.loads((run_fs / capture_run.MANIFEST_FILE).read_text(encoding="utf-8"))["status"], "completed")
+
+            # (c) YH: seg_1 sees refused.json (deferred), then stop_rendering() times out with TimeoutExpired ->
+            #     MUST NOT release seg_1 or delete base, MUST return 1 and write repull_command!
+            yh_job = root / "ee11ff22aa02"
+            yh_job.mkdir()
+            yh_dev = root / "yh_stop_timeout_dev"
+            yh_dev.mkdir()
+            yh_state = {"props": {}, "base": None, "rm_cmds": []}
+
+            def yh_to_adb(_serial, *cmd_args, binary=False, timeout=90):
+                if cmd_args[:2] == ("exec-out", "screencap -p"):
+                    return b"\x89PNG\r\n\x1a\n"
+                if cmd_args[0] == "shell":
+                    cmd = cmd_args[1]
+                    if cmd.startswith("getprop "):
+                        return yh_state["props"].get(cmd.split()[1], "")
+                    if "setprop " in cmd:
+                        for part in cmd.split(" && "):
+                            toks = part.strip().split(None, 2)
+                            if len(toks) >= 2 and toks[0] == "setprop":
+                                k, v = toks[1], (toks[2].strip("'\"") if len(toks) > 2 else "")
+                                yh_state["props"][k] = v
+                                if k == "debug.knobs.framedump_dir" and v:
+                                    yh_state["base"] = v
+                                if k == "debug.knobs.framedump_go" and v:
+                                    sd = yh_dev / f"{yh_state['base'].lstrip('/')}/{v}"
+                                    sd.mkdir(parents=True, exist_ok=True)
+                                    (sd / "refused.json").write_text('{"reason":"busy"}', encoding="utf-8")
+                        return ""
+                    if cmd == "wm size":
+                        return "Physical size: 2800x1272"
+                    if cmd.startswith("pidof "):
+                        return "54321"
+                    if cmd.startswith("su -c "):
+                        inner = shlex.split(cmd)[2]
+                        if capture_run._SEG_OK_TOKEN in inner:
+                            return _fake_probe_seg(
+                                inner,
+                                lambda d: [x.name for x in (yh_dev / d.lstrip("/")).iterdir()]
+                                if (yh_dev / d.lstrip("/")).is_dir() else None,
+                            )
+                        if inner.startswith("test ! -e "):
+                            p = yh_dev / shlex.split(inner)[3].lstrip("/")
+                            return ("" if p.exists() else "absent") if "&& echo absent" in inner else ""
+                        if inner.startswith("cat "):
+                            p = yh_dev / shlex.split(inner)[1].lstrip("/")
+                            return p.read_text(encoding="utf-8") if p.exists() else ""
+                        if inner.startswith("ls "):
+                            p = yh_dev / shlex.split(inner)[1].lstrip("/")
+                            return "\n".join(sorted(x.name for x in p.iterdir())) if p.is_dir() else ""
+                        if inner.startswith("rm -rf "):
+                            yh_state["rm_cmds"].append(inner)
+                            return ""
+                return ""
+
+            class FakeYhTimeoutProc:
+                def __init__(self, ctrl_dir):
+                    self._ctrl = Path(ctrl_dir)
+                def poll(self):
+                    return None
+                def send_signal(self, _sig):
+                    pass
+                def wait(self, timeout=None):
+                    raise subprocess.TimeoutExpired(["phonefarm"], timeout or 125)
+
+            with mock.patch.object(sys, "argv", [
+                "yh_replay.py", "TESTSER", "--stay-title", "--enter-wait", "0", "--ingame-wait", "0",
+                "--interval", "0", "--heights", "64", "--atts", "0", "--frames", "1",
+                "--scene", "异环停写超时保源", "--out", str(yh_job),
+            ]), \
+                 mock.patch.object(yh_replay.replay, "lock_fds", return_value=[3]), \
+                 mock.patch.object(yh_replay, "adb", side_effect=yh_to_adb), \
+                 mock.patch.object(yh_replay.subprocess, "Popen", side_effect=lambda cmd, **kw: FakeYhTimeoutProc(cmd[cmd.index("--out") + 1])), \
+                 mock.patch.object(yh_replay.replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                 mock.patch.object(yh_replay.time, "sleep", return_value=None):
+                self.assertEqual(yh_replay.main(), 1)
+            self.assertEqual(yh_state["rm_cmds"], [])
+            yh_run = next(yh_job.iterdir())
+            yh_rep = json.loads((yh_run / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(yh_rep["preserved_device_dir"], yh_state["base"])
+            self.assertEqual([s["segment"] for s in yh_rep["preserved_device_segments"]], ["seg_1"])
+            self.assertIn("writer stop could not be confirmed", yh_rep["preserved_device_segments"][0]["reason"])
+            self.assertIn("adb -s <SERIAL> exec-out", yh_rep["repull_command"])
+
+            # (d) GI --beauty --probe: times out when only session.json is present; device writes late
+            #     beauty.json & summary.json before session stops -> MUST NOT prematurely release on session.json,
+            #     post-stop reconciliation detects late beauty.json, preserves base, returns 1, writes repull_command!
+            job_sp = root / "ee11ff22aa03"
+            job_sp.mkdir()
+            props_sp, bases_sp, rm_sp, payloads_sp = {}, [], [], {}
+            sp_seg = []
+
+            class FakeSessionOnlyProbeDev:
+                def __init__(self, _s):
+                    pass
+                def prop(self, name):
+                    return props_sp.get(name, "")
+                def shell(self, cmd):
+                    if "dumpsys package" in cmd:
+                        return "versionName=5.0"
+                    if cmd == "wm size":
+                        return "Physical size: 1216x2688"
+                    if "getprop |" in cmd:
+                        return ""
+                    if cmd == "getprop":
+                        return "\n".join(f"[{k}]: [{v}]" for k, v in props_sp.items() if v)
+                    if "dumpsys power" in cmd:
+                        return "mWakefulness=Awake"
+                    if capture_run._PROC_STOPPED_TOKEN in cmd:
+                        return capture_run._PROC_STOPPED_TOKEN
+                    if cmd.startswith("pidof "):
+                        return "7777" if props_sp.get("debug.knobs.framedump") == "1" else ""
+                    if "setprop " in cmd:
+                        for part in cmd.split(";"):
+                            toks = part.strip().split(None, 2)
+                            if len(toks) >= 2 and toks[0] == "setprop":
+                                k, v = toks[1], (toks[2].strip("'\"") if len(toks) >= 3 else "")
+                                props_sp[k] = v
+                                if k == "debug.knobs.framedump_dir" and v:
+                                    bases_sp.append(v)
+                                if k == "debug.knobs.framedump_go" and v:
+                                    seg_p = f"{props_sp['debug.knobs.framedump_dir']}/{v}"
+                                    sp_seg.append(seg_p)
+                                    # Initially ONLY session.json exists when probe polling times out
+                                    payloads_sp[seg_p] = {
+                                        "session.json": json.dumps({"label": v, "started": True}).encode("utf-8"),
+                                    }
+                    return ""
+                def su(self, cmd, timeout=30):
+                    if capture_run._SEG_OK_TOKEN in cmd:
+                        return _fake_probe_seg(cmd, lambda d: list(payloads_sp[d]) if d in payloads_sp else None)
+                    if "&& sha256sum " in cmd:
+                        return _fake_sha256sum(cmd, lambda d, n: payloads_sp[d][n])
+                    if "test ! -e " in cmd and "echo absent" in cmd:
+                        return "absent"
+                    if cmd.startswith("rm -rf "):
+                        rm_sp.append(cmd)
+                        return ""
+                    if cmd.startswith("ls -d "):
+                        return bases_sp[-1] if (bases_sp and not rm_sp) else ""
+                    if cmd.startswith("ls "):
+                        target = cmd.split()[1].strip("'\"")
+                        return "\n".join(sorted(payloads_sp.get(target, {})))
+                    return ""
+
+            class FakeLateProbeProc:
+                def poll(self):
+                    return None
+                def wait(self, timeout=None):
+                    # Before session exits, device finishes writing late beauty.json & summary.json!
+                    if sp_seg:
+                        payloads_sp[sp_seg[0]]["beauty.json"] = json.dumps({"beauty_probe": True, "light_gbuf_hits": 111}).encode("utf-8")
+                        payloads_sp[sp_seg[0]]["summary.json"] = json.dumps({"err": ""}).encode("utf-8")
+                    props_sp.clear()
+                    return 0
+
+            t_sp = [0.0]
+            def mono_sp():
+                t_sp[0] += 100.0
+                return t_sp[0]
+
+            with mock.patch.object(sys, "argv", [
+                "gi_replay.py", "TESTSER", "--so", str(fake_so), "--beauty", "--probe",
+                "--heights", "16", "--batch", "1", "--settle", "0", "--move", "none",
+                "--scene", "探针仅session保源", "--out", str(job_sp),
+            ]), \
+                 mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
+                 mock.patch.object(gi_replay.ab, "Dev", FakeSessionOnlyProbeDev), \
+                 mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                 mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
+                 mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
+                 mock.patch.object(gi_replay.subprocess, "Popen", return_value=FakeLateProbeProc()), \
+                 mock.patch.object(gi_replay.gi_enter, "enter_world", return_value=(True, 1.0, 0)), \
+                 mock.patch.object(gi_replay.gi_enter, "save_png", return_value=None), \
+                 mock.patch.object(gi_replay.gi_enter, "focus", return_value="com.miHoYo.Yuanshen"), \
+                 mock.patch.object(gi_replay, "pull_bytes", side_effect=lambda _s, rp, timeout=600: payloads_sp[rp.rsplit("/", 1)[0]][rp.rsplit("/", 1)[1]]), \
+                 mock.patch.object(gi_replay.time, "monotonic", side_effect=mono_sp), \
+                 mock.patch.object(gi_replay.time, "time", side_effect=mono_sp), \
+                 mock.patch.object(gi_replay.time, "sleep", return_value=None):
+                rc_sp = gi_replay.main()
+            self.assertEqual(rc_sp, 1)
+            self.assertEqual(rm_sp, [])
+            run_sp = next(job_sp.iterdir())
+            rep_sp = json.loads((run_sp / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep_sp["preserved_device_dir"], bases_sp[0])
+            self.assertEqual([s["segment"] for s in rep_sp["preserved_device_segments"]], ["replay_probe"])
+            self.assertIn("late device files", rep_sp["preserved_device_segments"][0]["reason"])
+            self.assertIn("adb -s <SERIAL> exec-out", rep_sp["repull_command"])
 
 
 if __name__ == "__main__":

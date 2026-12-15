@@ -48,6 +48,7 @@ import gi_enter  # noqa: E402
 from capture_run import (  # noqa: E402
     CaptureRun,
     CaptureRunError,
+    confirm_process_stopped,
     device_sha256_files,
     has_device_capture_files,
     probe_device_segment_files,
@@ -2107,15 +2108,22 @@ def main():
                 "files": file_digests,
             }]
         elif a.probe:
-            if want_unique:
+            if done and want_unique and has_device_capture_files(want_unique):
                 for pname in want_unique:
                     run.record_file(os.path.join(sdir_out, pname), kind="probe")
                 run.write_manifest(status="in_progress")
                 run.complete_device_segment(label, allow_unrecorded=True)
             elif not has_device_capture_files(allf):
-                run.defer_unwritten_device_segment(label, "probe empty; awaiting post-stop confirmation")
+                for pname in want_unique:
+                    run.record_file(os.path.join(sdir_out, pname), kind="probe")
+                if want_unique:
+                    run.write_manifest(status="in_progress")
+                run.defer_unwritten_device_segment(
+                    label,
+                    "probe incomplete (no probe outputs yet); awaiting post-stop confirmation",
+                )
             else:
-                run.fail_device_segment(label, f"unverified probe device files remain: {allf[:12]}")
+                run.fail_device_segment(label, f"incomplete/unverified probe device files remain (done={done}; ls={allf[:12]})")
         elif not done:
             if not has_device_capture_files(allf):
                 run.defer_unwritten_device_segment(label, "single-frame empty; awaiting post-stop confirmation")
@@ -2157,20 +2165,35 @@ def main():
         step(rec["error"])
         result = 1
     finally:
-        if proc and proc.poll() is None:
-            if a.human_play and cancelled.is_set():
-                # The gray session handles SIGINT by restoring its own device state.
-                proc.send_signal(signal.SIGINT)
-            else:
-                ab.session_action(PF, sdir, "stop")
+        session_stopped = (proc is None)
         if proc:
             try:
-                proc.wait(timeout=300)
-            except subprocess.TimeoutExpired:
-                proc.terminate()
-                proc.wait(timeout=60)
-        dev.shell(f"am force-stop {a.pkg}")
-        run.reconcile_deferred_unwritten_segments(lambda c: dev.su(c, timeout=60))
+                if proc.poll() is None:
+                    if a.human_play and cancelled.is_set():
+                        # The gray session handles SIGINT by restoring its own device state.
+                        proc.send_signal(signal.SIGINT)
+                    else:
+                        ab.session_action(PF, sdir, "stop")
+                try:
+                    wait_rc = proc.wait(timeout=300)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    wait_rc = proc.wait(timeout=60)
+                session_stopped = (wait_rc is not None)
+            except Exception as exc:
+                step(f"会话停止异常: {exc}")
+                session_stopped = False
+        if run.has_deferred_unwritten_segments:
+            writer_stopped = session_stopped and confirm_process_stopped(dev.shell, a.pkg, force_stop=True)
+            if not writer_stopped:
+                dev.shell(f"am force-stop {a.pkg}")
+        else:
+            dev.shell(f"am force-stop {a.pkg}")
+            writer_stopped = session_stopped
+        run.reconcile_deferred_unwritten_segments(
+            lambda c: dev.su(c, timeout=60),
+            writer_stopped=writer_stopped,
+        )
         burst_finished = None
         if rec.get("burst", {}).get("seg"):   # 连拍段在会话结束、游戏关掉之后才拉回并本地核验，核验通过才删设备原件
             try:

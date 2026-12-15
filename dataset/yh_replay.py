@@ -24,6 +24,7 @@ sys.path.insert(0, str(HERE))
 from capture_run import (
     CaptureRun,
     CaptureRunError,
+    confirm_process_stopped,
     device_sha256_files,
     has_device_capture_files,
     probe_device_segment_files,
@@ -835,11 +836,20 @@ def capture(args, out):
         step(f"ERROR: {exc}")
     finally:
         recovery_errors = []
+        writer_stopped = False
         try:
             try:
                 stop_rendering()
             except Exception as exc:
                 recovery_errors.append(f"stop_rendering: {exc}")
+            else:
+                writer_stopped = (proc is None) or (proc.poll() is not None)
+                if writer_stopped and run.has_deferred_unwritten_segments:
+                    writer_stopped = confirm_process_stopped(
+                        lambda c: shell(c, timeout=30),
+                        PACKAGE,
+                        force_stop=False,
+                    )
             try:
                 control = Path(ctrl) / "session-control.json"
                 report["recovery"] = json.loads(control.read_text())["recovery"] if control.exists() else None
@@ -847,7 +857,10 @@ def capture(args, out):
                 recovery_errors.append(f"read_recovery: {exc}")
                 report["recovery"] = None
         finally:
-            run.reconcile_deferred_unwritten_segments(lambda c: root(c, timeout=60))
+            run.reconcile_deferred_unwritten_segments(
+                lambda c: root(c, timeout=60),
+                writer_stopped=writer_stopped,
+            )
             preserve_base = preserve_device_files or run.should_preserve_device_base
             if created and preserve_base:
                 report["preserved_device_dir"] = base
