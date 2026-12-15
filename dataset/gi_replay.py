@@ -447,9 +447,10 @@ def file_sums(directory, names):
 def check_pair_segment(serial, seg, frame, previous, directory, label, tries=3):
     """--segment-pairs 每段拉回之后: 收的那一帧 (已拉回) 和前一帧 (这里拉, 最多 tries 次) 的读回都和设备上的逐个核对 sha256,
     每个读回 宽×高×4 字节。返回 (这一段不成对的原因, 收的那一帧坏了, 这一段要留在设备上):
-    收的那一帧和设备上的对不上或长度不对 -> 坏了 (采集算失败); 前一帧在设备上就不全 (没有清单、读回和这一帧的不一一对应、长度不对)
-    或拉了 tries 次都和设备上的对不上 -> 不成对。核对没过的段都留在设备上 (设备上的原件核对过才删)。
-    成对时前一帧的清单存成 <段>_prev_replay.json; 不成对时拉回的前一帧文件都删掉。"""
+    收的那一帧和设备上的对不上或长度不对 -> 坏了 (采集算失败), 留在设备上; 前一帧在设备上就不全 (没有清单、读回和这一帧的
+    不一一对应、长度不对) -> 不成对, 留在设备上; 前一帧拉了 tries 次都没和设备上的对上 (传输失败) -> 可选的前一帧丢掉
+    (TEAM.md 合并规则第 3 条的例外), 不成对, 这一段照常删。成对时前一帧的清单存成 <段>_prev_replay.json;
+    不成对时拉回的前一帧文件都删掉。"""
     expected = lambda name: (lambda w, h: int(w) * int(h) * 4)(*re.search(r"_(\d+)x(\d+)\.raw$", name).groups())
     raws = lambda sums: {n: s for n, s in sums.items() if n.endswith(".raw")}
     sized = lambda names: all(os.path.getsize(os.path.join(directory, n)) == expected(n) for n in names)
@@ -478,7 +479,7 @@ def check_pair_segment(serial, seg, frame, previous, directory, label, tries=3):
             error = exc
     else:
         clear()
-        return f"前一帧拉了 {tries} 次都没和设备上的对上: {error}", False, True
+        return f"前帧 {int(previous)} 缺失：传输失败 {tries} 次，已丢弃（最后一次：{error}）", False, False
     if not sized(raws(prev)):
         clear()
         return "前一帧的读回长度不对 (设备上的就是这样)", False, True

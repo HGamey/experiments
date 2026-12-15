@@ -160,6 +160,27 @@ class ReleaseTests(unittest.TestCase):
                          [(40, 41, None), (41, None, 40), (50, 51, None), (51, None, 50), (60, 61, None), (61, None, 60)])
         self.assertEqual(doc["previous_frames"]["pairs"], 1)
 
+    def test_genshin_a_dropped_previous_frame_leaves_its_frame_unpaired(self):
+        root, replay = self.segment_pairs()
+        report = read(replay.parent / "report.json")
+        report["batch"]["frames"][1].update(previous=None, previous_error="前帧 50 缺失：传输失败 3 次，已丢弃")
+        save(replay.parent / "report.json", report)
+        for path in replay.glob("f0000000050_*"):
+            path.unlink()
+        (replay / "b1_prev_replay.json").unlink()
+        template = self.work / "template.json"
+        save(template, {"labels": {"game_id": "com.miHoYo.Yuanshen"}, "dataset": {"name": "d", "version": "v"}})
+        out = self.work / "publish/dataset-manifest.json"
+        history = lambda replay: [(32, 16, "light")] if replay["frame"] % 10 == 0 else []
+        with patch("release_manifest.beauty.qc_frame", side_effect=lambda *args: (True, {"reasons": []}, {})), \
+                patch("release_manifest.beauty.native_history", side_effect=history):
+            make_manifest(SimpleNamespace(template=template, job=[str(root)], scene=None, include_rejected=False,
+                                          workers=1, out=out, render_description=None, dedupe=None, exclude=None))
+        doc = read(out)
+        self.assertEqual([(f["frame"], f.get("previous_of"), f.get("previous")) for f in doc["frames"]],
+                         [(40, 41, None), (41, None, 40), (51, None, None), (60, 61, None), (61, None, 60)])
+        self.assertEqual(doc["previous_frames"]["pairs"], 2)
+
     def test_genshin_segment_pairs_are_checked_against_the_capture_report(self):
         root, replay = self.segment_pairs()
         # a previous frame that is not right before its frame is a broken pull, not a pair

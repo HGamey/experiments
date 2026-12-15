@@ -96,19 +96,20 @@ class SegmentFrameTests(unittest.TestCase):
         (error, broken, keep), files = run(device, frame(41), [None, {**frame(40), **manifest}])
         self.assertEqual((error, broken, keep), (None, False, False))
         self.assertEqual(files, ["b0_prev_replay.json", *sorted(frame(40)), *main])
-        # interrupted every time, or brought back different bytes: unpaired, the segment stays on the phone
+        # interrupted every time, or brought back different bytes: the optional previous frame is dropped, reported as such
         for pulls in ([None, None, None], [{**frame(40, 12), **manifest}] * 3):
             (error, broken, keep), files = run(device, frame(41), pulls)
-            self.assertIn("前一帧拉了 3 次都没和设备上的对上", error)
-            self.assertEqual((broken, keep, files), (False, True, main))
+            self.assertTrue(error.startswith("前帧 40 缺失：传输失败 3 次，已丢弃"), error)
+            self.assertEqual((broken, keep, files), (False, False, main))
         # the phone's previous frame itself is short or has no record: unpaired, kept
         for phone in ({**frame(40, 12), **manifest, **frame(41)}, {**frame(40), **frame(41)}):
             (error, broken, keep), files = run(phone, frame(41), [{n: d for n, d in phone.items() if n.startswith("f0000000040")}])
             self.assertEqual((broken, keep, files), (False, True, main))
             self.assertIsNotNone(error)
-        # the kept frame came back different from the phone, or the phone has it short too: broken, kept, no pair tried
+        # the kept frame came back different from the phone, or the phone has it short too: broken and kept, checked before
+        # (and whatever happens to) the previous frame's pull, which is not even tried
         for phone, local in ((device, frame(41, 12)), ({**frame(40), **manifest, **frame(41, 12)}, frame(41, 12))):
-            (error, broken, keep), _ = run(phone, local)
+            (error, broken, keep), _ = run(phone, local, [None, None, None])
             self.assertEqual((broken, keep), (True, True))
             self.assertIn("收的那一帧", error)
 
