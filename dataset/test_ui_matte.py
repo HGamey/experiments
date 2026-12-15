@@ -3,7 +3,7 @@ import unittest
 
 import numpy as np
 
-from ui_matte import check_tier, composite, matte
+from ui_matte import check_tier, composite, matte, summarize
 
 
 def draw(dst, color, alpha, additive=False):
@@ -28,32 +28,36 @@ class UiMatteTests(unittest.TestCase):
         self.scene = rng.integers(0, 256, (6, 8, 3), dtype=np.uint8)
 
     def tier(self, draws):
-        rgba = lambda rgb, a: np.concatenate([rgb, np.full(rgb.shape[:2] + (1,), a, np.uint8)], axis=2)
+        """(scene, ui, layer) as the layer writes them: the layer is packed from the black and the white redraw."""
         black, white = np.zeros_like(self.scene), np.full_like(self.scene, 255)
-        t = rgba(self.scene, 255)[::-1]   # the tonemap raw is stored bottom row first
-        return t, rgba(frame(self.scene, draws), 255), rgba(frame(black, draws), 0), rgba(frame(white, draws), 255)
+        return self.scene, frame(self.scene, draws), matte(frame(black, draws), frame(white, draws))
 
-    def test_one_opaque_and_one_translucent_draw_composite_exactly(self):
-        t, u, i, j = self.tier([(1, 3, 1, 4, (0.9, 0.2, 0.1), 1.0, False), (4, 6, 2, 7, (0.1, 0.8, 0.6), 0.5, False)])
-        row = check_tier(t, u, i, j)
-        self.assertLessEqual(row["alpha_spread_max"], 1)   # each channel's alpha comes out of its own rounding
-        self.assertEqual(row["premult_over_alpha"], 0.0)
-        self.assertEqual(row["no_ui_u_equals_t"], 1.0)
-        self.assertLessEqual(row["composite_vs_u"]["max_diff"], 1)
-        self.assertAlmostEqual(row["ui_pixels"], (2 * 3 + 2 * 5) / 48, places=5)
+    def test_opaque_draw_composites_exactly_and_translucent_within_three(self):
+        scene, ui, layer = self.tier([(1, 3, 1, 4, (0.9, 0.2, 0.1), 1.0, False), (4, 6, 2, 7, (0.1, 0.8, 0.6), 0.5, False)])
+        row = check_tier(scene, ui, layer)
+        self.assertEqual((row["ui_pixels"], row["opaque"], row["translucent"]), (2 * 3 + 2 * 5, 2 * 3, 2 * 5))
+        self.assertEqual(row["opaque_exact"], row["opaque"])
+        self.assertEqual(row["translucent_within"], row["translucent"])
+        self.assertLessEqual(row["max_diff"], 1)
+        self.assertEqual((row["no_ui_differs"], row["premult_over_alpha"]), (0, 0))
+        self.assertEqual(summarize([row, row])["opaque_exact"], 1.0)
 
-    def test_additive_draw_saturates_white_and_is_reported(self):
-        # an additive draw on white clips at 255, so its alpha comes out as its colour, not 0: flagged, not hidden
-        t, u, i, j = self.tier([(0, 2, 0, 2, (0.2, 0.2, 0.2), 1.0, True)])
-        _, alpha, _ = matte(i[..., :3], j[..., :3])
-        self.assertTrue((alpha[:2, :2] == 51).all() and (alpha[2:] == 0).all())
-        self.assertEqual(check_tier(t, u, i, j)["premult_over_alpha"], 0.0)   # 51 == 51: colour equals alpha, at the edge
-        t, u, i, j = self.tier([(0, 2, 0, 2, (0.4, 0.2, 0.2), 1.0, True)])
-        self.assertAlmostEqual(check_tier(t, u, i, j)["premult_over_alpha"], 4 / 48, places=5)
+    def test_alpha_is_255_only_where_black_and_white_agree(self):
+        # the same vectors as the layer's test_ui_matte_pack (framedump_burst_test.cpp)
+        black = np.array([[[10, 20, 30], [10, 20, 30], [10, 20, 30], [200, 200, 200], [0, 0, 0], [129, 130, 85], [129, 130, 85]]], np.uint8)
+        white = np.array([[[138, 148, 158], [138, 149, 159], [138, 148, 159], [100, 100, 100], [255, 255, 255], [129, 131, 85], [129, 130, 85]]], np.uint8)
+        layer = matte(black, white)
+        self.assertEqual(layer[0, :, 3].tolist(), [127, 126, 126, 255, 0, 254, 255])
+        self.assertTrue((layer[..., :3] == black).all())
+
+    def test_additive_draw_saturates_white_and_is_counted(self):
+        # an additive draw on white clips at 255, so its alpha comes out as its colour, not 0: counted, not hidden
+        scene, ui, layer = self.tier([(0, 2, 0, 2, (0.4, 0.2, 0.2), 1.0, True)])
+        self.assertEqual(check_tier(scene, ui, layer)["premult_over_alpha"], 4)
 
     def test_composite_of_an_empty_layer_is_the_scene(self):
-        empty = np.zeros_like(self.scene)
-        self.assertTrue((composite(empty, np.zeros(self.scene.shape[:2], np.uint8), self.scene) == self.scene).all())
+        empty = np.zeros(self.scene.shape[:2] + (4,), np.uint8)
+        self.assertTrue((composite(empty, self.scene) == self.scene).all())
 
 
 if __name__ == "__main__":

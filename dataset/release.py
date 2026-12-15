@@ -62,7 +62,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from release_manifest import make_manifest, read, save
+from release_manifest import make_manifest, read, save, ui_layer_note
 from translucent_qc import DEFAULT_MAX_GAP_S
 
 HERE = Path(__file__).resolve()
@@ -187,6 +187,9 @@ def result(args):
         raise ValueError(
             "inspection manifest contains rejected frames; use the default manifest selection to register"
         )
+    note = doc.get("ui_layer", {}).get("limitation")   # 有界面层时登记也写编码、贴回公式和这一版的实测
+    if note and note not in template.setdefault("limitations", []):
+        template["limitations"].append(note)
     template.update(schema="phonefarm/result@1")
     template.setdefault("job_id", doc["jobs"][0])
     if template["job_id"] not in doc["jobs"]:
@@ -304,6 +307,11 @@ def compact_manifest(args):
             "原 raw 的格式、字节数、sha256、位置记在 raw 里",
         },
     )
+    note = ui_layer_note(frames)   # 追加了帧时实测要按这一版的帧重算
+    if note:
+        old = doc.get("ui_layer", {}).get("limitation")
+        doc["limitations"] = [*(x for x in doc.get("limitations", []) if x != old), note["limitation"]]
+        doc["ui_layer"] = note
     save(args.out, doc)
     print(f"{args.out}: {len(frames)} frames, {doc['size_bytes']} bytes, raw {doc['compact']['raw_size_bytes']}")
     print(publish_command(args.out.parent))

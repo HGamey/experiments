@@ -13,22 +13,26 @@ from pathlib import Path
 import beauty_batch as beauty
 import read_frame
 import translucent_qc
+import ui_matte
 
-RAW = re.compile(r"f(\d+)_replay_(?:(g|l|t|u|v)_)?a(\d+)_(\d+)x(\d+)\.raw")
+RAW = re.compile(r"f(\d+)_replay_(?:(g|l|t|u|v|h)_)?a(\d+)_(\d+)x(\d+)\.raw")
 GAME_TONE = re.compile(r"f\d+_replay_T_a0_\d+x\d+\.raw")   # tone-check: 游戏自己的成品, 在游戏渲染尺寸
 ROLES = {"t0": "tonemapped", "l0": "lit_hdr", "g3": "depth", "g1": "albedo", "g0": "normal", "g2": "material",
-         "u0": "ui", "v0": "motion_vectors", "1": "lit_hdr", "0": "depth"}
+         "u0": "ui", "h0": "ui_layer", "v0": "motion_vectors", "1": "lit_hdr", "0": "depth"}
 YH_PACKAGE = "com.hottagames.yh.laohu"
 YH_DEFAULT_ATT_ROLES = {"0": "lit_hdr", "4": "depth"}
 BEAUTY_CHANNELS = ("tonemapped", "lit_hdr", "depth", "albedo")
-CHANNELS = (*BEAUTY_CHANNELS, "normal", "material", "ui", "motion_vectors")
+CHANNELS = (*BEAUTY_CHANNELS, "normal", "material", "ui", "ui_layer", "motion_vectors")
 # gi_replay 连拍的 --burst-read 通道名
 BURST_READ = {"tone": "tonemapped", "light": "lit_hdr", "depth": "depth", "albedo": "albedo",
-              "normal": "normal", "material": "material", "mv": "motion_vectors", "ui": "ui"}
+              "normal": "normal", "material": "material", "mv": "motion_vectors", "ui": "ui", "uimatte": "ui_layer"}
 CHANNEL_ENCODINGS = {
     "normal": "G-buffer g_a0 (R8G8B8A8_UNORM): RGB=world unit normal (N*0.5+0.5, decode N=RGB/255*2-1), A=smoothness (0..255)",
     "material": "G-buffer g_a2 (R8G8B8A8_SRGB): RGB=specular F0 (terrain const 56~0.04 linear) / foliage tint / character lit toon color, A=discrete shading model ID (0=PBR terrain, 2=foliage, 4=character toon, 5=character outline)",
     "albedo": "G-buffer g_a1 (R8G8B8A8_SRGB): RGB=BaseColor/Albedo (sRGB), A=entity/material group tag (0=terrain, 1=foliage, 57..60=character)",
+    "ui_layer": "UI only (R8G8B8A8_UNORM, top_first): the present pass redrawn over transparent black (B) and opaque white (W); "
+                "RGB=B (UI colour premultiplied by alpha), A=255-(W-B) averaged over RGB, rounded down (255 only where B==W); "
+                "composite over tonemapped S: out = RGB + round(S*(255-A)/255)",
 }
 
 
@@ -99,8 +103,8 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_
         members = tiers.setdefault(tier, {})
         if channel in members:
             raise ValueError(f"{path}: duplicate {tier}/{channel}")
-        display_color = channel == "ui" or (not beauty_pass and channel == "tonemapped")
-        if beauty_pass and channel == "ui":
+        display_color = channel in ("ui", "ui_layer") or (not beauty_pass and channel == "tonemapped")
+        if beauty_pass and channel in ("ui", "ui_layer"):
             fmt = beauty.TONE_FMT  # Genshin presents the tonemapped RGBA8 UNORM image
         else:
             fmt = "R8G8B8A8_SRGB(43)" if display_color else beauty.CHAN_FMT[channel]
@@ -113,7 +117,7 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_
             "bytes": size,
             "sha256": sha,
         }
-        if beauty_pass and channel in ("normal", "material"):
+        if beauty_pass and channel in ("normal", "material", "ui_layer"):
             members[channel]["encoding"] = CHANNEL_ENCODINGS[channel]
         if display_color or top_first:
             # Top-first offscreen renderers (e.g. UE5) and final presentation passes do not need vertical flip.
@@ -162,6 +166,11 @@ def beauty_qc(path, replay, paths, heights, burst=False, warmup=False):
                 stats["reasons"].append(
                     f"{translucent_qc.TAG_TRANSLUCENT}: lap_frac_005={t_res['lap_frac_005']:.4f} >= {translucent_qc.DEFAULT_THRESHOLD:g}"
                 )
+    layer = {}
+    for w, h in sorted(paths.get("ui_layer", {}), key=lambda wh: wh[1]):   # 界面层贴回本档成品和带界面的比 (只记数, 不拿来不收帧)
+        if (w, h) in paths.get("tonemapped", {}) and (w, h) in paths.get("ui", {}):
+            load = lambda c: ui_matte.load(paths[c][w, h], w, h)
+            layer[f"{w}x{h}"] = ui_matte.check_tier(load("tonemapped")[::-1], load("ui"), load("ui_layer"))
     out = {
         **stats,
         "keep": keep and not stats["reasons"],
@@ -175,7 +184,26 @@ def beauty_qc(path, replay, paths, heights, burst=False, warmup=False):
     if translucent_info is not None:
         out["translucent"] = translucent_info
         out["tags"] = tags
+    if layer:
+        out["ui_layer"] = layer
     return out
+
+
+def ui_layer_note(frames):
+    """有界面层的版本: 这一版的帧贴回实测 (ui_matte.summarize) 和写进 limitations 的一条 (编码、贴回公式、实测、为什么不能逐字节)。"""
+    rows = [r for f in frames for r in (f.get("qc") or {}).get("ui_layer", {}).values()]
+    if not rows:
+        return None
+    m = ui_matte.summarize(rows)
+    pct = lambda x: "无" if x is None else f"{x * 100:.3f}%".replace(".000%", "%")
+    text = (f"ui_layer（只有界面的一层）：RGBA8，从上往下。RGB = 界面 pass 在透明黑底上重画的结果（预乘过 α 的界面颜色），"
+            f"A = 255 −（白底重画 − 黑底重画），三通道平均、向下取整（黑白底完全一样才是 255）；"
+            f"贴回：out = RGB + round(tonemapped ×（255 − A）/ 255)。本版 {len(frames)} 帧 {m['tiers']} 档贴回和 ui 比："
+            f"A = 255 的像素逐字节一样 {pct(m['opaque_exact'])}，半透明像素（占界面 {pct(m['translucent_share_of_ui'])}）"
+            f"差 ≤{ui_matte.TRANSLUCENT_MAX} 的 {pct(m[f'translucent_within_{ui_matte.TRANSLUCENT_MAX}'])}、最大差 {m['translucent_max_diff']}；"
+            f"全画面逐字节一样 {pct(m['exact'])}、差 ≤1 的 {pct(m['within_1'])}、最大差 {m['max_diff']}（8 位）。"
+            f"{ui_matte.WHY_NOT_EXACT}。")
+    return {"measured": m, "limitation": text}
 
 
 def burst_times(base, captured, count):
@@ -483,6 +511,10 @@ def make_manifest(args):
         "frames": frames,
         "size_bytes": sum(a["bytes"] for f in frames for t in f["tiers"].values() for a in t.values()),
     }
+    note = ui_layer_note(frames)
+    if note:
+        doc["ui_layer"] = note
+        doc["limitations"] = [*doc["limitations"], note["limitation"]]
     if renderers:
         if all(v == next(iter(renderers.values())) for v in renderers.values()):
             render = dict(next(iter(renderers.values())))

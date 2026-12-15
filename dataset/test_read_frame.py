@@ -28,7 +28,7 @@ except ImportError:
     OpenEXR = None
 
 FORMATS = {"tonemapped": TONE_FMT, "lit_hdr": LIT_FMT, "depth": DEPTH_FMT, "albedo": ALBEDO_FMT, "ui": TONE_FMT,
-           "motion_vectors": MV_FMT}
+           "ui_layer": TONE_FMT, "motion_vectors": MV_FMT}
 
 
 def rgba(top_first_rgb, bottom_first=True):
@@ -62,7 +62,7 @@ def write_frame(folder, tiers, name="123456ab-40"):
             tier[channel] = {"path": f"job:123456abcdef:replay/f40_{channel}_{w}x{h}.raw", "size": [w, h],
                              "format": FORMATS[channel], "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
                              "file": file}
-            if channel == "ui":
+            if channel in ("ui", "ui_layer"):
                 tier[channel]["row_order"] = "top_first"
     (folder / "frame.json").write_text(json.dumps(entry), encoding="utf-8")
     return folder

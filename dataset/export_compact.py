@@ -44,8 +44,8 @@ except ImportError:
 
 NO_OPENEXR = ("缺少 Python 包 OpenEXR, 写不了 EXR。先装: pip install OpenEXR "
               "(国内可用镜像: pip install -i https://mirrors.aliyun.com/pypi/simple OpenEXR)")
-RGBA8 = ("tonemapped", "albedo", "normal", "material", "ui")
-FORCE_RGBA8 = ("albedo", "normal", "material")
+RGBA8 = ("tonemapped", "albedo", "normal", "material", "ui", "ui_layer")
+FORCE_RGBA8 = ("albedo", "normal", "material", "ui_layer")
 PNG_LEVEL = 6   # zlib 级别: 9 只小 3%, 慢 6 倍
 WHAT = {
     "tonemapped": "成品画面 (tonemap 之后)",
@@ -53,6 +53,8 @@ WHAT = {
     "normal": "世界空间单位法线与表面光滑度 (G-buffer g_a0, UNORM): RGB=N*0.5+0.5 (解码 N=RGB/255*2-1, 非天空区 ||N||≈1.0), A=光滑度 (0-255)",
     "material": "镜面 F0/二次着色色与着色模型 ID (G-buffer g_a2, sRGB): RGB=地形F0(恒56≈0.04线性)/植被透射色/角色亮面色, A=离散着色模型ID (0地形PBR/2植被/4角色本体/5角色1px描边)",
     "ui": "带界面的画面",
+    "ui_layer": "只有界面的一层: RGB=预乘过 α 的界面颜色 (透明黑底上重画), A=255-(白底重画-黑底重画) 三通道平均向下取整; "
+                "贴回 out=RGB+round(tonemapped*(255-A)/255)",
 }
 README = """\
 # 原神多分辨率帧（无损转换版）
@@ -72,6 +74,7 @@ README = """\
 | normal.png | 世界空间法线与光滑度（`g_a0`，无损 8 位 RGBA）：RGB = `N*0.5+0.5`（解码 `N = RGB/255*2 - 1`，非天空区为单位向量 `||N||≈1.0`），A = 表面光滑度（0–255） |
 | material.png | 镜面 F0/二次着色色与着色模型 ID（`g_a2`，无损 8 位 RGBA）：RGB = 地形 F0（恒 56≈0.04 线性）/植被透射色/角色亮面卡通色，A = 离散着色模型 ID（`0`=地形 PBR，`2`=植被，`4`=角色本体卡通，`5`=角色 1px 描边） |
 | ui.png | 带界面的画面，8 位 RGBA，A 是 raw 的 alpha 原样 |
+| ui_layer.png | 只有界面的一层，8 位 RGBA：灰层把画界面的 pass 在透明黑底（B）和不透明白底（W）上各重画一遍，RGB = B（预乘过 α 的界面颜色），A = 255 − (W − B)，三通道平均、向下取整（黑白底完全一样才是 255）。贴回本档成品：`out = RGB + round(tonemapped × (255 − A) / 255)`，A = 255 的地方和 ui.png 逐字节一样；半透明处差几个色阶（游戏每画一个半透明 draw 都舍入成 8 位再画下一个，单独一层只有一个 8 位的颜色和 α），这一版的实测见清单的 limitations |
 | lit_hdr.exr | 光照，线性 RGB，没有 tonemap；通道 R G B，half（个别帧是 float32，见 frame.json） |
 | depth.exr | 深度，通道 Y，float32，0–1，reverse-Z：越近越大，0 是远平面（天空） |
 | motion_vectors.exr | 通道 R G B，float32。R、G 是本档像素的位移：像素 (x, y) 在上一帧的位置是 (x − R, y − G)；B 实拍只有 0 和 1，1 落在角色、怪物这类会动的物体上（动态物体掩码）。raw 的 2 位 A 不全是 0 的帧（4K 数据集）多一个通道 A（0 或 1，raw 的 A / 3），frame.json 的 format 会写明 |
@@ -87,6 +90,8 @@ rgb    = np.asarray(Image.open("2388x1080/tonemapped.png"))                     
 n_rgba = np.asarray(Image.open("2388x1080/normal.png"))                           # (H, W, 4) uint8: N=RGB/255*2-1, smoothness=A
 m_rgba = np.asarray(Image.open("2388x1080/material.png"))                         # (H, W, 4) uint8: F0/toon=RGB, shading_model_id=A
 a_rgba = np.asarray(Image.open("2388x1080/albedo.png"))                           # (H, W, 4) uint8: albedo(sRGB)=RGB, material_group=A
+layer  = np.asarray(Image.open("2388x1080/ui_layer.png")).astype(np.int32)        # (H, W, 4): 预乘界面颜色=RGB, α=A
+hud    = layer[..., :3] + (rgb[..., :3] * (255 - layer[..., 3:]) + 127) // 255     # 贴回本档成品 = ui.png（半透明处差几个色阶）
 depth  = OpenEXR.File("2388x1080/depth.exr").channels()["Y"].pixels               # (H, W) float32
 lit    = OpenEXR.File("2388x1080/lit_hdr.exr").channels()["RGB"].pixels           # (H, W, 3) float16，R G B
 mv     = OpenEXR.File("2388x1080/motion_vectors.exr").channels()["RGB"].pixels    # (H, W, 3) float32：x, y, 动态物体
