@@ -1942,6 +1942,14 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                                         json.dumps({"frame": 50, "fence_ok": True, "files": raw_list}),
                                         encoding="utf-8",
                                     )
+                                    (sd / "summary.json").write_text(
+                                        json.dumps({"label": v, "err": "", "first_frame": 50, "last_frame": 50}),
+                                        encoding="utf-8",
+                                    )
+                                    (sd / "index.csv").write_text(
+                                        "frame,t_ns,dt_ns,gap_before\n50,1000,16,0\n",
+                                        encoding="utf-8",
+                                    )
                     return ""
                 def prop(self, name):
                     return props_b.get(name, "")
@@ -6733,9 +6741,10 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                 return rep, man
 
             # ------------------------------------------------------------------
-            # 1. --sessions 1: (a) ls partial stdout + exit 1; (b) ls exit 0 omitting a raw file
+            # 1. --sessions 1: (a) ls partial + exit 1; (b) ls exit 0 omitting a raw;
+            #    (c) both strict ls AND tar omit summary.json + index.csv; (d) complete control
             # ------------------------------------------------------------------
-            for mode in ("exit1_partial", "exit0_missing_raw"):
+            for mode in ("exit1_partial", "exit0_missing_raw", "exit0_both_omit_meta", "ok_control"):
                 job_s = root / f"sess_{mode}"
                 job_s.mkdir()
                 dev_root_s = root / f"dev_sess_{mode}"
@@ -6813,9 +6822,13 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                                 names = sorted(p.name for p in sd.iterdir()) if sd.is_dir() else []
                                 if mode == "exit1_partial":
                                     return f"replay.json\n{names[0]}\n{mark}1\n"
-                                # exit0_missing_raw: omit the last raw file while returning rc=0
-                                omitted = [n for n in names if not n.endswith("_g_a2_32x16.raw")]
-                                return "\n".join(omitted) + f"\n{mark}0\n"
+                                if mode == "exit0_missing_raw":
+                                    omitted = [n for n in names if not n.endswith("_g_a2_32x16.raw")]
+                                    return "\n".join(omitted) + f"\n{mark}0\n"
+                                if mode == "exit0_both_omit_meta":
+                                    omitted = [n for n in names if n not in ("summary.json", "index.csv")]
+                                    return "\n".join(omitted) + f"\n{mark}0\n"
+                                return "\n".join(names) + f"\n{mark}0\n"
                             return f"\n{mark}0\n"
                         if "&& sha256sum " in cmd:
                             return _fake_sha256sum(cmd, lambda d, n: (dev_root_s / d.lstrip("/") / n).read_bytes())
@@ -6827,6 +6840,10 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                             return ""
                         if cmd.startswith("rm -rf "):
                             rm_s.append(cmd)
+                            t = cmd.split("rm -rf ", 1)[1].strip().strip("'\"")
+                            p = dev_root_s / t.lstrip("/")
+                            if p.exists():
+                                __import__("shutil").rmtree(p)
                             return ""
                         if cmd.startswith("ls "):
                             target = cmd.split()[1].strip("'\"")
@@ -6840,8 +6857,13 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                         self.stdout = None
                         if isinstance(cmd, list) and cmd[:1] == ["adb"]:
                             sd = dev_root_s / seg_paths[-1].lstrip("/")
+                            payload = {
+                                p.name: p.read_bytes()
+                                for p in sd.iterdir()
+                                if not (mode == "exit0_both_omit_meta" and p.name in ("summary.json", "index.csv"))
+                            }
                             tf = tempfile.TemporaryFile()
-                            tf.write(_make_tar_bytes({p.name: p.read_bytes() for p in sd.iterdir()}))
+                            tf.write(_make_tar_bytes(payload))
                             tf.seek(0)
                             self.stdout = tf
                     def poll(self):
@@ -6886,8 +6908,19 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                      mock.patch.object(gi_replay.gi_enter, "focus", return_value="com.miHoYo.Yuanshen"), \
                      mock.patch.object(gi_replay.time, "sleep", return_value=None):
                     rc_s = gi_replay.main()
-                _assert_preserved_failure(rc_s, job_s, "s0", rm_s)
-                self.assertEqual(len(list((dev_root_s / seg_paths[-1].lstrip("/")).glob("*.raw"))), 12)
+                if mode == "ok_control":
+                    self.assertEqual(rc_s, 0)
+                    run_ok = next(job_s.iterdir())
+                    man_ok = json.loads((run_ok / capture_run.MANIFEST_FILE).read_text(encoding="utf-8"))
+                    self.assertEqual(man_ok["status"], "completed")
+                    self.assertEqual([f["frame"] for f in man_ok["frames"]], [50])
+                    self.assertTrue(any(k.endswith("s0_summary.json") for k in man_ok["files"]))
+                    self.assertFalse((dev_root_s / seg_paths[-1].lstrip("/")).exists())
+                else:
+                    _assert_preserved_failure(rc_s, job_s, "s0", rm_s)
+                    self.assertEqual(len(list((dev_root_s / seg_paths[-1].lstrip("/")).glob("*.raw"))), 12)
+                    self.assertTrue((dev_root_s / seg_paths[-1].lstrip("/") / "summary.json").is_file())
+                    self.assertTrue((dev_root_s / seg_paths[-1].lstrip("/") / "index.csv").is_file())
 
             # ------------------------------------------------------------------
             # 2. --human-play: (a) ls partial stdout + exit 1; (b) ls exit 0 omitting a raw file

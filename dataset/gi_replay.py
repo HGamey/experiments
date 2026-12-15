@@ -548,11 +548,12 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
         frame, rf = None, []
         deadline = time.time() + 80
         while time.time() < deadline:
-            rf = [x.strip() for x in _dev_su(dev, f"ls {seg} 2>/dev/null", check=False).split() if "_replay_" in x]
+            polled = _dev_su(dev, f"ls {seg} 2>/dev/null", check=False).split()
+            rf = [x.strip() for x in polled if "_replay_" in x]
             if rf:
                 m = re.search(r"f(\d+)_replay_", rf[0])
                 frame = m.group(1) if m else "?"
-                if len(rf) >= 12:
+                if len(rf) >= 12 and "replay.json" in polled and "summary.json" in polled:
                     break
             time.sleep(1)
         mover.__exit__()
@@ -580,8 +581,10 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
                 run.fail_device_segment(label, str(exc))
             raise
         confirmed_set = set(confirmed_ls)
-        if "replay.json" not in confirmed_set:
-            err_msg = f"{label}: confirmed device listing missing replay.json (ls={confirmed_ls[:12]})"
+        required_meta = ("replay.json", "summary.json", "index.csv")
+        missing_meta = [m for m in required_meta if m not in confirmed_set]
+        if missing_meta:
+            err_msg = f"{label}: confirmed device listing missing required metadata {missing_meta} (ls={confirmed_ls[:12]})"
             if run is not None:
                 run.fail_device_segment(label, err_msg)
             raise CaptureRunError(err_msg)
@@ -592,9 +595,10 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
         rec["_preserve_device_files"] = True
         ses["preserved_device_dir"] = seg
         file_digests = {}
+        tar_members = [*required_meta, *sorted(rf)]
+        tar_cmd = f"cd {shlex.quote(seg)} && tar -cf - " + " ".join(shlex.quote(n) for n in tar_members)
         with tempfile.TemporaryDirectory(prefix=f".stage_{label}_", dir=sdir_out) as stage:
-            p = subprocess.Popen(["adb", "-s", serial, "exec-out",
-                                  f"su -c {shlex.quote(f'cd {seg} && tar -cf - $(ls -d f*_replay_*.raw replay.json summary.json index.csv 2>/dev/null)')}"],
+            p = subprocess.Popen(["adb", "-s", serial, "exec-out", f"su -c {shlex.quote(tar_cmd)}"],
                                  stdout=subprocess.PIPE, pass_fds=lock_fds())
             try:
                 t = subprocess.run(["tar", "-C", stage, "-xf", "-"], stdin=p.stdout, timeout=1800)
@@ -609,18 +613,17 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
                 if p.poll() is None:
                     p.kill()
             rj = os.path.join(stage, "replay.json")
-            if p_rc != 0 or t.returncode != 0 or not os.path.isfile(rj):
-                err_msg = f"{label}: session pull failed (device_rc={p_rc}, tar_rc={t.returncode}, has_replay={os.path.isfile(rj)})"
+            missing_staged_meta = [m for m in required_meta if not os.path.isfile(os.path.join(stage, m))]
+            if p_rc != 0 or t.returncode != 0 or missing_staged_meta:
+                err_msg = (
+                    f"{label}: session pull failed "
+                    f"(device_rc={p_rc}, tar_rc={t.returncode}, missing_meta={missing_staged_meta})"
+                )
                 if run is not None:
                     run.fail_device_segment(label, err_msg)
                 raise RuntimeError(err_msg)
             try:
-                for extra_meta in ("summary.json", "index.csv"):
-                    if os.path.isfile(os.path.join(stage, extra_meta)) and extra_meta not in confirmed_set:
-                        raise CaptureRunError(
-                            f"{label}: {extra_meta} pulled from device but omitted from device directory listing"
-                        )
-                meta_files = ["replay.json"] + [m for m in ("summary.json", "index.csv") if m in confirmed_set]
+                meta_files = list(required_meta)
                 meta_sha = device_sha256_files(lambda c: dev.su(c, timeout=600), seg, meta_files)
                 verify_pulled_files(stage, meta_files, expected_sha256=meta_sha)
                 with open(rj, encoding="utf-8") as _rf:
@@ -642,17 +645,17 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
                     else None
                 )
                 listed_raws = _verify_staged_replay_files(stage, rep_doc, label, expected_sha256=dev_sha)
-                if "summary.json" in confirmed_set:
-                    verify_segment_metadata(
-                        stage,
-                        label,
-                        rep_frame,
-                        dev_label=dev_label,
-                        require_last_frame=False,
-                        require_index=("index.csv" in confirmed_set),
-                        dir_names=confirmed_ls,
-                        expected_files=listed_raws,
-                    )
+                verify_segment_metadata(
+                    stage,
+                    label,
+                    rep_frame,
+                    dev_label=dev_label,
+                    require_last_frame=False,
+                    require_summary_fields=True,
+                    require_index=True,
+                    dir_names=confirmed_ls,
+                    expected_files=listed_raws,
+                )
             except Exception as exc:
                 if run is not None:
                     run.fail_device_segment(label, str(exc))
@@ -2718,9 +2721,10 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
                     raise CaptureRunError(
                         f"{label}: replay.json references files missing from device directory listing: {missing_in_dir[:8]}"
                     )
-                if "summary.json" not in allf:
+                missing_req_meta = [m for m in ("summary.json", "index.csv") if m not in allf]
+                if missing_req_meta:
                     raise CaptureRunError(
-                        f"{label}: confirmed device listing missing summary.json (ls={allf[:12]})"
+                        f"{label}: confirmed device listing missing required metadata {missing_req_meta} (ls={allf[:12]})"
                     )
                 if listed_hint and (want_sha is None or not set(listed_hint) <= set(want_sha)):
                     dev_sha = device_sha256_files(lambda c: dev.su(c, timeout=600), seg, listed_hint)
@@ -2734,7 +2738,8 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
                     int(rep_doc["frame"]),
                     dev_label=dev_label,
                     require_last_frame=False,
-                    require_index=os.path.isfile(os.path.join(sdir_out, "index.csv")),
+                    require_summary_fields=True,
+                    require_index=True,
                     dir_names=allf,
                     expected_files=listed_raws,
                 )
