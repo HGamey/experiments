@@ -2468,7 +2468,7 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
                     run_rel = rel
                     break
             if run_rel is None:
-                run_rel = beauty_batch._infer_run_job_prefix(real_out, rdir, None)
+                run_rel = beauty_batch._infer_run_job_prefix(real_out, rdir, None, job=jobid)
             jobsub = f"{run_rel}/replay"
             # 写到 $PF_JOB_OUT/batch_qc (已知顶层路径, 便于 `pf-node out <job> batch_qc` 只下这一小块)
             qc_out = os.path.join(out, "batch_qc")

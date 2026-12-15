@@ -414,6 +414,77 @@ def _build_device_base(device_parent, device_prefix, run_id, *, attempt=0):
     return base
 
 
+HEX_JOB_RE = re.compile(r"^[0-9a-f]{12}$")
+
+
+def is_capture_report_doc(report):
+    """Return True if report is a valid replay capture report (managed or legacy)."""
+    return isinstance(report, dict) and (
+        {"height_tiers", "package"} <= report.keys()
+        or {"heights", "pkg"} <= report.keys()
+        or {"heights", "package", "sig"} <= report.keys()
+    )
+
+
+def _assert_no_hidden_run_components(dest_path, out_root=None, *, check_leaf=True):
+    """Reject hidden directory components reserved for internal staging/temporary artifacts."""
+    if check_leaf and dest_path.name.startswith("."):
+        raise CaptureRunError(
+            f"refusing hidden capture run directory {dest_path}: hidden directories are reserved for temporary artifacts"
+        )
+    roots = []
+    for raw in (out_root, os.environ.get("PF_JOB_OUT")):
+        if not raw:
+            continue
+        p = Path(raw).resolve()
+        if p not in roots:
+            roots.append(p)
+    cur = dest_path.parent
+    while cur != cur.parent:
+        if cur.name == "out" and HEX_JOB_RE.fullmatch(cur.parent.name):
+            if cur not in roots:
+                roots.append(cur)
+        elif HEX_JOB_RE.fullmatch(cur.name):
+            if cur not in roots:
+                roots.append(cur)
+        cur = cur.parent
+    for base in roots:
+        if dest_path == base or not dest_path.is_relative_to(base):
+            continue
+        rel_parts = dest_path.relative_to(base).parts
+        if any(part.startswith(".") for part in rel_parts):
+            raise CaptureRunError(
+                f"refusing capture run under hidden directory {dest_path}: "
+                "hidden directories under a job/output root are reserved for temporary artifacts"
+            )
+
+
+def _assert_no_enclosing_run(dest_path):
+    """Refuse to create a new capture run inside any existing managed or legacy capture run directory."""
+    for anc in dest_path.parents:
+        if anc == anc.parent:
+            break
+        if (anc / OWNERSHIP_FILE).exists() or (anc / MANIFEST_FILE).exists():
+            raise CaptureRunError(
+                f"refusing to create capture run {dest_path} inside existing capture run {anc}"
+            )
+        rep_p = anc / "report.json"
+        if rep_p.is_file():
+            try:
+                rep_doc = _read_json(rep_p)
+            except (OSError, ValueError):
+                rep_doc = None
+            if isinstance(rep_doc, dict) and (
+                is_capture_report_doc(rep_doc)
+                or rep_doc.get("capture_manifest")
+                or rep_doc.get("capture_run")
+                or rep_doc.get("run_id")
+            ):
+                raise CaptureRunError(
+                    f"refusing to create capture run {dest_path} inside existing capture run {anc}"
+                )
+
+
 class CaptureRun:
     """Owns one exclusive capture directory on host and matching exclusive segment namespace on device."""
 
@@ -548,33 +619,12 @@ class CaptureRun:
             )
 
         now = time.time()
-
-        def _assert_no_enclosing_run(dest_path):
-            for anc in dest_path.parents:
-                if anc == anc.parent:
-                    break
-                if (anc / OWNERSHIP_FILE).exists() or (anc / MANIFEST_FILE).exists():
-                    raise CaptureRunError(
-                        f"refusing to create capture run {dest_path} inside existing capture run {anc}"
-                    )
-                rep_p = anc / "report.json"
-                if rep_p.is_file():
-                    try:
-                        rep_doc = _read_json(rep_p)
-                    except (OSError, ValueError):
-                        rep_doc = None
-                    if isinstance(rep_doc, dict) and (
-                        rep_doc.get("capture_manifest") or rep_doc.get("capture_run") or rep_doc.get("run_id")
-                    ):
-                        raise CaptureRunError(
-                            f"refusing to create capture run {dest_path} inside existing capture run {anc}"
-                        )
-
         if run_dir is not None:
             raw_target = Path(run_dir)
             if raw_target.is_symlink():
                 raise CaptureRunError(f"target run_dir must not be a symlink: {raw_target}")
             target = raw_target.resolve()
+            _assert_no_hidden_run_components(target, out_root=out_root, check_leaf=True)
             _assert_no_enclosing_run(target)
             rid = str(run_id) if run_id is not None else generate_run_id()
             if target.exists():
@@ -598,6 +648,7 @@ class CaptureRun:
             if out_root is None:
                 raise CaptureRunError("either out_root or run_dir is required")
             root = Path(out_root).resolve()
+            _assert_no_hidden_run_components(root, out_root=None, check_leaf=False)
             _assert_no_enclosing_run(root)
             if root.exists():
                 if not root.is_dir():

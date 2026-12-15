@@ -5054,6 +5054,141 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                 )
             self.assertFalse((run1_dir / "nested_bad").exists())
 
+            # Finding 4 (unreadable sibling directory must NOT block explicit --job <job>/round2/take):
+            unreadable_sib = job_dir / "other-artifacts"
+            unreadable_sib.mkdir()
+            (unreadable_sib / "secret.txt").write_text("x", encoding="utf-8")
+            os.chmod(unreadable_sib, 0o000)
+            try:
+                pub_unreadable = root / "pub_with_unreadable_sib" / "dataset-manifest.json"
+                res_unr = subprocess.run([
+                    sys.executable, str(HERE / "release.py"), "manifest",
+                    "--template", str(tpl), "--job", str(run2_dir), "--out", str(pub_unreadable),
+                ], capture_output=True, text=True)
+                self.assertEqual(res_unr.returncode, 0, res_unr.stderr)
+                unr_doc = json.loads(pub_unreadable.read_text(encoding="utf-8"))
+                self.assertEqual([f["frame"] for f in unr_doc["frames"]], [40, 41])
+                for fr in unr_doc["frames"]:
+                    for item in fr["tiers"]["32x16"].values():
+                        self.assertTrue(
+                            item["path"].startswith(f"job:{job_dir.name}:round2/take/replay/"),
+                            item["path"],
+                        )
+            finally:
+                os.chmod(unreadable_sib, 0o755)
+
+            # Finding 1 (12-hex intermediate directory under job_dir):
+            # Capture into <job_dir>/1234abcd5678/take: --job <job_dir> --run <id> preserves real job ID,
+            # while ambiguous direct --job <job_dir>/1234abcd5678/take MUST fail instead of registering job:1234abcd5678!
+            hex_sub_dir = job_dir / "1234abcd5678" / "take"
+            rc_hex, sha_hex = _run_into(hex_sub_dir, seed_bias=9, result_id="res-hex")
+            self.assertEqual(rc_hex, 0)
+            hex_run_id = json.loads((hex_sub_dir / "report.json").read_text(encoding="utf-8"))["run_id"]
+
+            pub_hex_ok = root / "pub_hex_by_id" / "dataset-manifest.json"
+            res_hex_ok = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(job_dir), "--run", hex_run_id, "--out", str(pub_hex_ok),
+            ], capture_output=True, text=True)
+            self.assertEqual(res_hex_ok.returncode, 0, res_hex_ok.stderr)
+            hex_doc = json.loads(pub_hex_ok.read_text(encoding="utf-8"))
+            hex_raws = 0
+            for fr in hex_doc["frames"]:
+                fnum = fr["frame"]
+                for chan, item in fr["tiers"]["32x16"].items():
+                    self.assertTrue(
+                        item["path"].startswith(f"job:{job_dir.name}:1234abcd5678/take/replay/"),
+                        item["path"],
+                    )
+                    rel = item["path"].split(":", 2)[2]
+                    exp_sha = sha_hex[(fnum, f"f{fnum:010d}_replay_{chan_to_tag[chan]}_32x16.raw")]
+                    self.assertEqual(item["sha256"], exp_sha)
+                    self.assertEqual(hashlib.sha256((job_dir / rel).read_bytes()).hexdigest(), exp_sha)
+                    hex_raws += 1
+            self.assertEqual(hex_raws, 8)
+
+            res_hex_ambig = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(hex_sub_dir),
+                "--out", str(root / "pub_hex_ambig" / "dataset-manifest.json"),
+            ], capture_output=True, text=True)
+            self.assertNotEqual(res_hex_ambig.returncode, 0)
+            self.assertIn("ambiguous", res_hex_ambig.stderr)
+            self.assertIn(job_dir.name, res_hex_ambig.stderr)
+            self.assertIn("1234abcd5678", res_hex_ambig.stderr)
+
+            # Finding 3 (hidden directories under job_dir rejected consistently before mkdir / device access):
+            for hidden_target in (job_dir / ".captures" / "take", job_dir / ".hidden_take"):
+                err_buf = io.StringIO()
+                argv_hid = [
+                    "gi_replay.py", "TESTSER", "--so", str(fake_so), "--beauty",
+                    "--heights", "16", "--batch", "2", "--batch-gap", "0", "--settle", "0",
+                    "--move", "none", "--scene", "隐藏目录拒绝",
+                    "--run-dir", str(hidden_target),
+                ]
+                with mock.patch.object(sys, "argv", argv_hid), \
+                     mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3", "PF_JOB_OUT": str(job_dir)}, clear=False), \
+                     mock.patch.object(gi_replay.ab, "Dev", side_effect=AssertionError("device must not be accessed")), \
+                     mock.patch.object(sys, "stderr", err_buf):
+                    rc_hid = gi_replay.main()
+                self.assertEqual(rc_hid, 1, str(hidden_target))
+                self.assertIn("hidden", err_buf.getvalue().lower())
+                self.assertFalse(hidden_target.exists())
+            self.assertFalse((job_dir / ".captures").exists())
+
+            # Even if a hidden run directory is manually created on disk, direct --job <job>/.captures/take MUST also reject!
+            manual_hidden = job_dir / ".captures" / "take"
+            shutil.copytree(run1_dir, manual_hidden)
+            res_hid_pub = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(manual_hidden),
+                "--out", str(root / "pub_hidden" / "dataset-manifest.json"),
+            ], capture_output=True, text=True)
+            self.assertNotEqual(res_hid_pub.returncode, 0)
+            self.assertIn("hidden", res_hid_pub.stderr.lower())
+
+            # Finding 2 (legacy capture run without capture_run.json / run_id MUST refuse nested --run-dir take/next
+            #            before mkdir / device access, keeping legacy take/ publishable with its original [40, 41]):
+            legacy_job = root / "cc33dd44ee55"
+            legacy_take = legacy_job / "take"
+            shutil.copytree(run1_dir / "replay", legacy_take / "replay")
+            legacy_rep = json.loads((run1_dir / "report.json").read_text(encoding="utf-8"))
+            for k in ("run_id", "capture_run", "capture_manifest", "device_base", "run_files"):
+                legacy_rep.pop(k, None)
+            (legacy_take / "report.json").write_text(json.dumps(legacy_rep), encoding="utf-8")
+
+            pub_leg_before = root / "pub_legacy_before" / "dataset-manifest.json"
+            res_leg1 = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(legacy_job), "--out", str(pub_leg_before),
+            ], capture_output=True, text=True)
+            self.assertEqual(res_leg1.returncode, 0, res_leg1.stderr)
+            self.assertEqual([f["frame"] for f in json.loads(pub_leg_before.read_text(encoding="utf-8"))["frames"]], [40, 41])
+
+            err_leg = io.StringIO()
+            argv_leg = [
+                "gi_replay.py", "TESTSER", "--so", str(fake_so), "--beauty",
+                "--heights", "16", "--batch", "2", "--batch-gap", "0", "--settle", "0",
+                "--move", "none", "--scene", "旧轮嵌套拒绝",
+                "--run-dir", str(legacy_take / "next"),
+            ]
+            with mock.patch.object(sys, "argv", argv_leg), \
+                 mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3", "PF_JOB_OUT": str(legacy_job)}, clear=False), \
+                 mock.patch.object(gi_replay.ab, "Dev", side_effect=AssertionError("device must not be accessed")), \
+                 mock.patch.object(sys, "stderr", err_leg):
+                rc_leg_nest = gi_replay.main()
+            self.assertEqual(rc_leg_nest, 1)
+            self.assertIn("inside existing capture run", err_leg.getvalue())
+            self.assertFalse((legacy_take / "next").exists())
+
+            pub_leg_after = root / "pub_legacy_after" / "dataset-manifest.json"
+            res_leg2 = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(legacy_job), "--out", str(pub_leg_after),
+            ], capture_output=True, text=True)
+            self.assertEqual(res_leg2.returncode, 0, res_leg2.stderr)
+            self.assertEqual([f["frame"] for f in json.loads(pub_leg_after.read_text(encoding="utf-8"))["frames"]], [40, 41])
+
 
 if __name__ == "__main__":
     unittest.main()

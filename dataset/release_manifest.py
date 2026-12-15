@@ -74,24 +74,31 @@ def parse_job_specs(paths, run_selectors=None):
                 or (root / capture_run.OWNERSHIP_FILE).is_file()
                 or (root / capture_run.MANIFEST_FILE).is_file()
             )
-            if re.fullmatch(r"[0-9a-f]{12}", root.name) and root.is_dir():
+            if re.fullmatch(r"[0-9a-f]{12}", root.name) and root.is_dir() and not has_run_marker:
                 jid = root.name
-            elif root.is_dir() and root.name == "out" and re.fullmatch(r"[0-9a-f]{12}", root.parent.name):
+            elif root.is_dir() and root.name == "out" and re.fullmatch(r"[0-9a-f]{12}", root.parent.name) and not has_run_marker:
                 jid = root.parent.name
             elif root.is_dir() and has_run_marker:
-                found_job = None
+                job_candidates = []
                 cur = root.parent
                 while cur != cur.parent:
                     if cur.name == "out" and re.fullmatch(r"[0-9a-f]{12}", cur.parent.name):
-                        found_job = (cur.parent.name, root.relative_to(cur).as_posix(), cur)
-                        break
+                        job_candidates.append((cur.parent.name, root.relative_to(cur).as_posix(), cur))
+                        cur = cur.parent.parent
+                        continue
                     if re.fullmatch(r"[0-9a-f]{12}", cur.name):
-                        found_job = (cur.name, root.relative_to(cur).as_posix(), cur)
-                        break
+                        job_candidates.append((cur.name, root.relative_to(cur).as_posix(), cur))
                     cur = cur.parent
-                if found_job is None:
+                if len(job_candidates) == 1:
+                    jid, run_hint, root = job_candidates[0]
+                elif len(job_candidates) > 1:
+                    found_jobs = [f"{cid} ({croot})" for cid, _, croot in job_candidates]
+                    raise ValueError(
+                        f"ambiguous job root for capture directory {path}: multiple 12-hex ancestors found "
+                        f"({found_jobs}); pass --job <job_dir> --run <run_id>"
+                    )
+                else:
                     raise ValueError(f"expected a downloaded job directory named by its 12-digit hex ID: {path}")
-                jid, run_hint, root = found_job
             else:
                 raise ValueError(f"expected a downloaded job directory named by its 12-digit hex ID: {path}")
         if jid in roots:
@@ -348,11 +355,7 @@ def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst
 
 
 def _is_capture_report_doc(report):
-    return isinstance(report, dict) and (
-        {"height_tiers", "package"} <= report.keys()
-        or {"heights", "pkg"} <= report.keys()
-        or {"heights", "package", "sig"} <= report.keys()
-    )
+    return capture_run.is_capture_report_doc(report)
 
 
 def _discover_run_dirs(root):
@@ -388,7 +391,6 @@ def _select_capture_report(root, run_id=None, run_dir_name=None):
     if isinstance(run_id, dict):
         run_dir_name = run_id.get("dir", run_dir_name)
         run_id = run_id.get("id")
-    subdirs = _discover_run_dirs(root)
 
     def _has_run_markers(d):
         return (d / capture_run.OWNERSHIP_FILE).exists() or (d / capture_run.MANIFEST_FILE).exists()
@@ -407,6 +409,10 @@ def _select_capture_report(root, run_id=None, run_dir_name=None):
         rel_p = Path(run_dir_name)
         if rel_p.is_absolute() or not rel_p.parts or any(part in ("", ".", "..") for part in rel_p.parts):
             raise ValueError(f"{root}: invalid capture directory selector: {run_dir_name!r}")
+        if any(part.startswith(".") for part in rel_p.parts):
+            raise ValueError(
+                f"{root}: hidden directory component not allowed in capture directory selector: {run_dir_name!r}"
+            )
         cur = root
         for part in rel_p.parts:
             cur = cur / part
@@ -431,6 +437,8 @@ def _select_capture_report(root, run_id=None, run_dir_name=None):
         if not _is_capture_report_doc(report):
             raise ValueError(f"{report_file}: not a valid replay capture report")
         return report_file, report
+
+    subdirs = _discover_run_dirs(root)
 
     if run_id is not None:
         matched = []

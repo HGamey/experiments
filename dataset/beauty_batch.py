@@ -513,7 +513,7 @@ def _resolve_manifest_run_dir(replay_dir, run_dir):
     return None, None
 
 
-def _infer_run_job_prefix(effective_run_dir, replay_dir, explicit_jobsub):
+def _infer_run_job_prefix(effective_run_dir, replay_dir, explicit_jobsub, job=None):
     """Return the job-relative prefix for effective_run_dir (preserving nested paths like 'round2/take')."""
     real_run = os.path.realpath(effective_run_dir)
     if explicit_jobsub:
@@ -534,15 +534,30 @@ def _infer_run_job_prefix(effective_run_dir, replay_dir, explicit_jobsub):
             rel = None
         if rel and rel != "." and rel != ".." and not rel.startswith("../"):
             return rel
+    hex_candidates = []
     cur = os.path.dirname(real_run)
     while cur and cur != os.path.dirname(cur):
         base = os.path.basename(cur)
-        parent_base = os.path.basename(os.path.dirname(cur))
+        parent_dir = os.path.dirname(cur)
+        parent_base = os.path.basename(parent_dir)
         if base == "out" and re.fullmatch(r"[0-9a-f]{12}", parent_base):
-            return os.path.relpath(real_run, cur).replace(os.sep, "/")
+            hex_candidates.append((parent_base, cur))
+            cur = os.path.dirname(parent_dir)
+            continue
         if re.fullmatch(r"[0-9a-f]{12}", base):
-            return os.path.relpath(real_run, cur).replace(os.sep, "/")
-        cur = os.path.dirname(cur)
+            hex_candidates.append((base, cur))
+        cur = parent_dir
+    if len(hex_candidates) == 1:
+        return os.path.relpath(real_run, hex_candidates[0][1]).replace(os.sep, "/")
+    if len(hex_candidates) > 1:
+        matched = [c for c in hex_candidates if job and c[0] == job]
+        if len(matched) == 1:
+            return os.path.relpath(real_run, matched[0][1]).replace(os.sep, "/")
+        found = [f"{cid} ({croot})" for cid, croot in hex_candidates]
+        raise ValueError(
+            f"ambiguous job root for {effective_run_dir}: multiple 12-hex ancestors found ({found}); "
+            "pass --job <job_id> or --jobsub"
+        )
     return os.path.basename(real_run)
 
 
@@ -556,13 +571,13 @@ def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, ve
     else:
         frames = group_frames(replay_dir)
         flags = manifest_flags(replay_dir)
-    os.makedirs(out_dir, exist_ok=True)
     explicit_jobsub = jobsub
     jobsub = jobsub or "/".join(replay_dir.rstrip("/").split("/")[-2:])   # gi_replay_<时间>/replay
     if effective_run_dir is not None:
-        run_job_prefix = _infer_run_job_prefix(effective_run_dir, replay_dir, explicit_jobsub)
+        run_job_prefix = _infer_run_job_prefix(effective_run_dir, replay_dir, explicit_jobsub, job=job)
     else:
         run_job_prefix = "/".join(jobsub.rstrip("/").split("/")[:-1])
+    os.makedirs(out_dir, exist_ok=True)
     fr_order = sorted(frames.keys(), key=lambda s: int(s))
     kept, per_frame, prev_small = [], [], None
     sharp_evidence = []
