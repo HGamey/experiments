@@ -1639,8 +1639,22 @@ def burst_finish(a, out, bur, step, *, run=None, dev=None):
                 all_raw_names.append(name)
     for req_meta in ("summary.json", "index.csv"):
         meta_names.append(req_meta)
+    pulled_files = sorted(
+        os.path.relpath(os.path.join(d, n), local)
+        for d, _, names in os.walk(local)
+        for n in names
+        if n != "burst_manifest.json"
+    )
+    dev_files = None
     if bur.get("device_files") is not None:
         dev_files = set(bur["device_files"])
+        pulled_set = set(pulled_files)
+        if pulled_set != dev_files:
+            missing_f = sorted(dev_files - pulled_set)
+            extra_f = sorted(pulled_set - dev_files)
+            problems.append(
+                f"拉回文件集与设备目录不一致: 少 {missing_f[:5]} 多 {extra_f[:5]}"
+            )
         for req_meta in ("summary.json", "index.csv"):
             if req_meta not in dev_files:
                 problems.append(f"设备目录列表缺失 {req_meta}")
@@ -1654,19 +1668,22 @@ def burst_finish(a, out, bur, step, *, run=None, dev=None):
         if missing_in_dev_ls:
             problems.append(f"设备目录列表缺失读回文件: {missing_in_dev_ls[:8]}")
     dev_sha = None
-    if dev is not None and bur.get("seg") and (all_raw_names or meta_names):
+    extra_device_names = sorted(dev_files - set(meta_names) - set(all_raw_names)) if dev_files is not None else []
+    if dev is not None and bur.get("seg") and (all_raw_names or meta_names or extra_device_names):
         try:
+            all_verify_names = list(dict.fromkeys(meta_names + all_raw_names + extra_device_names))
             dev_sha = device_sha256_files(
                 lambda c: dev.su(c, timeout=1800),
                 bur["seg"],
-                list(dict.fromkeys(meta_names + all_raw_names)),
+                all_verify_names,
             )
-            for mname in dict.fromkeys(meta_names):
-                mp = os.path.join(local, mname)
-                if os.path.islink(mp) or not os.path.isfile(mp):
-                    problems.append(f"{mname} 缺失或为符号链接")
-                elif dev_sha.get(mname) != ab_sha256(mp):
-                    problems.append(f"{mname} sha256 不一致 (device={dev_sha.get(mname)}, local={ab_sha256(mp)})")
+            bur["pull_verified_files"] = len(dev_sha)
+            for fname in dict.fromkeys(meta_names + extra_device_names):
+                fp = os.path.join(local, fname)
+                if os.path.islink(fp) or not os.path.isfile(fp):
+                    problems.append(f"{fname} 缺失或为符号链接")
+                elif dev_sha.get(fname) != ab_sha256(fp):
+                    problems.append(f"{fname} sha256 不一致 (device={dev_sha.get(fname)}, local={ab_sha256(fp)})")
         except Exception as exc:
             problems.append(f"device sha256sum failed: {exc}")
     for path, manifest in manifest_docs:

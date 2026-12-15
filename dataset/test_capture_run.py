@@ -8146,7 +8146,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                                         )
                                         (sd / "summary.json").write_text(
                                             json.dumps({"captured": 1, "first_frame": 40, "last_frame": 40,
-                                                        "replay_bytes_written": len(raw_b), "err": summary_err}),
+                                                        "replay_bytes_written": len(raw_b), "err": ""}),
                                             encoding="utf-8",
                                         )
                         return ""
@@ -8621,7 +8621,10 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                 "limitations": ["test"],
             }), encoding="utf-8")
 
-            def _run_burst_case(job_id, *, burst_read, extra_args, duplicate_entry, burst_count=1, summary_err=""):
+            def _run_burst_case(
+                job_id, *, burst_read, extra_args, duplicate_entry,
+                burst_count=1, summary_err="", extra_device_files=None, tar_omit=(),
+            ):
                 job_bu = root / job_id
                 job_bu.mkdir()
                 dev_root = root / f"dev_{job_id}"
@@ -8682,6 +8685,8 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                                                         "replay_bytes_written": len(raw_b), "err": summary_err}),
                                             encoding="utf-8",
                                         )
+                                        for ename, edata in (extra_device_files or {}).items():
+                                            (sd / ename).write_bytes(edata)
                         return ""
                     def su(self, cmd, timeout=30, **_kw):
                         if isinstance(cmd, str) and cmd.endswith(suffix):
@@ -8726,7 +8731,9 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                         if isinstance(cmd, list) and cmd[:1] == ["adb"]:
                             sd = dev_root / segs[-1].lstrip("/")
                             tf = tempfile.TemporaryFile()
-                            tf.write(_make_tar_bytes({p.name: p.read_bytes() for p in sd.iterdir()}))
+                            tf.write(_make_tar_bytes({
+                                p.name: p.read_bytes() for p in sd.iterdir() if p.name not in tar_omit
+                            }))
                             tf.seek(0)
                             self.stdout = tf
                     def __enter__(self):
@@ -8829,6 +8836,56 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             ], capture_output=True, text=True)
             self.assertEqual(res_early.returncode, 0, res_early.stderr)
             self.assertEqual(len(json.loads(pub_early.read_text(encoding="utf-8"))["frames"]), 1)
+
+            # (4) Unlisted present image `f0000000040.raw` present on device:
+            #     (a) When tar exits 0 while omitting `f0000000040.raw`, BOTH full burst AND
+            #         `stopped_by_request` early burst MUST fail closed, preserve device originals,
+            #         leave capture_manifest `failed`, and be refused by `release.py manifest`!
+            present_payload = _make_gi_raw(32, 16, 40)
+            for jid_miss, b_cnt, s_err in (
+                ("445566778899", 1, ""),
+                ("5566778899aa", 3, "stopped_by_request"),
+            ):
+                rc_m, job_m, rep_m, man_m, rm_m, dev_m, seg_m = _run_burst_case(
+                    jid_miss, burst_read="tone", extra_args=[], duplicate_entry=False,
+                    burst_count=b_cnt, summary_err=s_err,
+                    extra_device_files={"f0000000040.raw": present_payload},
+                    tar_omit=("f0000000040.raw",),
+                )
+                self.assertEqual(rc_m, 1)
+                self.assertEqual(man_m["status"], "failed")
+                self.assertEqual(rm_m, [], f"must not delete device segment when present image omitted ({jid_miss})")
+                self.assertEqual((dev_m / seg_m.lstrip("/") / "f0000000040.raw").read_bytes(), present_payload)
+                self.assertTrue(rep_m["burst"]["problems"])
+                self.assertEqual([s["segment"] for s in rep_m["preserved_device_segments"]], ["burst"])
+                res_m = subprocess.run([
+                    sys.executable, str(HERE / "release.py"), "manifest",
+                    "--template", str(tpl), "--job", str(job_m), "--include-rejected",
+                    "--out", str(root / f"pub_miss_{jid_miss}.json"),
+                ], capture_output=True, text=True)
+                self.assertNotEqual(res_m.returncode, 0)
+
+            #     (b) Healthy controls with `f0000000040.raw` delivered intact (both full & early stop)
+            #         pass full SHA-256 verification, delete device copy, and publish cleanly!
+            for jid_ok, b_cnt, s_err, exp_rc in (
+                ("66778899aabb", 1, "", 0),
+                ("778899aabbcc", 3, "stopped_by_request", 1),
+            ):
+                rc_ok, job_ok, rep_ok, man_ok, _rm_ok, dev_ok, seg_ok = _run_burst_case(
+                    jid_ok, burst_read="tone", extra_args=[], duplicate_entry=False,
+                    burst_count=b_cnt, summary_err=s_err,
+                    extra_device_files={"f0000000040.raw": present_payload},
+                )
+                self.assertEqual(rc_ok, exp_rc)
+                self.assertEqual(rep_ok["burst"]["problems"], [])
+                self.assertEqual(man_ok["status"], "completed")
+                self.assertFalse((dev_ok / seg_ok.lstrip("/")).exists())
+                res_ok = subprocess.run([
+                    sys.executable, str(HERE / "release.py"), "manifest",
+                    "--template", str(tpl), "--job", str(job_ok), "--include-rejected",
+                    "--out", str(root / f"pub_ok_{jid_ok}.json"),
+                ], capture_output=True, text=True)
+                self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
 
     def test_rd_capture_early_disconnect_timeout_and_partial_frames(self):
         """Findings #1 & #2 (cc73cbbd): rd_capture MUST persist game-dir RDC path & repull command
