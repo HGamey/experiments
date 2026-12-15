@@ -520,19 +520,36 @@ def dump_base(a):
 def pair_cleanup(dev, base, bat, step):
     """--segment-pairs 收尾: base 是本轮独占的目录 (别的采集和 restore 只删 i3dump, 碰不到它)。核对过的段已经当场删了;
     没命中的段只删空目录, 有东西的 (比如缺 summary 的半段) 和没核对上的段一样没核对过。目录空了 (或根本没建) 就算干净;
-    否则整个挪到 KEEP_ROOT, 报告记路径; 挪不走就留在原处。只用 rmdir 删, 设备命令失败时什么也不删。"""
-    for label in bat.get("missed", []):
-        dev.su(f"rmdir {shlex.quote(f'{base}/{label}')} 2>/dev/null")
-    if dev.su(f"{{ [ ! -e {base} ] || rmdir {base}; }} 2>/dev/null && echo clean").strip().endswith("clean"):
-        return
-    left = dev.su(f"ls {base} 2>/dev/null").split()
+    否则整个挪到 KEEP_ROOT, 报告记实际位置。只用 rmdir 删, 设备命令失败时什么也不删。
+    动手前先把原位置和要挪去的位置落盘 (step 写报告); 挪的回执丢了或超时就到设备上看哪边在, 还看不到就两个都留着, 记待核实和原因。"""
     kept = f"{KEEP_ROOT}/{os.path.basename(base)}"
-    if dev.su(f"mkdir -p {KEEP_ROOT} && mv {base} {shlex.quote(kept)} && echo moved").strip().endswith("moved"):
-        bat["kept_on_device"] = {"path": kept, "segments": left}
-        step(f"没核对过的段 {left} 留在设备 {kept} (可以重拉)")
+    bat["kept_on_device"] = {"path": None, "candidates": [base, kept], "state": "待核实"}
+    step(f"收尾: 本轮目录 {base}, 没核对过的段会挪到 {kept}")
+    try:
+        for label in bat.get("missed", []):
+            dev.su(f"rmdir {shlex.quote(f'{base}/{label}')} 2>/dev/null")
+        if dev.su(f"{{ [ ! -e {base} ] || rmdir {base}; }} 2>/dev/null && echo clean").strip().endswith("clean"):
+            del bat["kept_on_device"]
+            return
+        bat["kept_on_device"]["segments"] = dev.su(f"ls {base} 2>/dev/null").split()
+        moved = dev.su(f"mkdir -p {KEEP_ROOT} && mv {base} {shlex.quote(kept)} && echo moved").strip().endswith("moved")
+        reason = None if moved else "挪目录没有回执"
+    except (subprocess.SubprocessError, OSError) as exc:
+        reason = f"{type(exc).__name__}: {exc}"
+    where = kept
+    if reason:
+        try:
+            where = {"kept": kept, "base": base}.get(
+                dev.su(f"if [ -e {kept} ]; then echo kept; elif [ -e {base} ]; then echo base; fi").strip())
+        except (subprocess.SubprocessError, OSError):
+            where = None
+    entry = bat["kept_on_device"]
+    if where:
+        entry.update(path=where, state="已核实", **({"reason": reason} if reason else {}))
+        step(f"没核对过的段 {entry.get('segments')} 在设备 {where}" + (" (可以重拉)" if where == kept else f", 没挪成 ({reason})"))
     else:
-        bat["kept_on_device"] = {"path": base, "segments": left}
-        step(f"没核对过的段 {left} 没挪成, 留在 {base}")
+        entry["reason"] = reason
+        step(f"没核对过的段的位置待核实: {base} 或 {kept} ({reason})")
 
 
 def pull_tar(serial, seg, members, directory, timeout):
@@ -1856,7 +1873,8 @@ def main():
     if a.fan:
         rec["restore"]["fan"] = dev.su(f"cat {fan_path} 2>/dev/null").strip()
     rec["restore"]["ok"] = bool(layer_ok and not rec["restore"]["knobs_left"] and not rec["restore"]["output_dir_left"]
-                                and "Override" not in rec["restore"]["wm_size"] and not rec["restore"]["game_running"])
+                                and "Override" not in rec["restore"]["wm_size"] and not rec["restore"]["game_running"]
+                                and (rec["restore"]["kept_on_device"] or {}).get("state") != "待核实")
     if a.human_play:
         play = rec["human_play"]
         play.setdefault("end_reason", "cancelled" if cancelled.is_set() else "error")

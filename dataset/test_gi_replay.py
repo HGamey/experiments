@@ -128,13 +128,18 @@ class SegmentFrameTests(unittest.TestCase):
 
     def test_pair_cleanup_deletes_only_empty_directories(self):
         import re
+        import subprocess
         import types
         from gi_replay import KEEP_ROOT, dump_base, pair_cleanup
 
         class Phone:
-            """The phone's directories as {path: set of file names}; down = every command fails (empty stdout)."""
-            def __init__(self, dirs, down=(), mv_fails=False):
-                self.dirs, self.down, self.mv_fails = {k: set(v) for k, v in dirs.items()}, set(down), mv_fails
+            """The phone's directories as {path: set of file names}. down: kinds of command that fail (empty stdout); mv: "ok",
+            "fails", "no-receipt" (moved, empty stdout) or "timeout" (moved, then the command times out)."""
+            def __init__(self, dirs, down=(), mv="ok"):
+                self.dirs, self.down, self.mv = {k: set(v) for k, v in dirs.items()}, set(down), mv
+
+            def has(self, path):
+                return path in self.dirs
 
             def su(self, cmd):
                 kind = cmd.lstrip("{ ").split()[0]
@@ -157,35 +162,55 @@ class SegmentFrameTests(unittest.TestCase):
                     path = cmd.split()[1]
                     return "\n".join(sorted(d[len(path) + 1:] for d in self.dirs if d.startswith(path + "/")))
                 if kind == "mkdir":
-                    if self.mv_fails:
+                    if self.mv == "fails":
                         return ""
                     src, dst = re.search(r"mv (\S+) (\S+)", cmd).groups()
                     self.dirs = {(dst + k[len(src):] if k == src or k.startswith(src + "/") else k): v for k, v in self.dirs.items()}
-                    return "moved\n"
+                    if self.mv == "timeout":
+                        raise subprocess.TimeoutExpired(cmd, 120)
+                    return "moved\n" if self.mv == "ok" else ""
+                if kind == "if":
+                    first, second = re.findall(r"-e (\S+)", cmd)
+                    return "kept\n" if self.has(first) else "base\n" if self.has(second) else ""
                 raise AssertionError(cmd)
 
+        def clean(phone, bat):
+            steps = []
+            pair_cleanup(phone, base, bat, steps.append)
+            return steps
+
         base = "/data/data/pkg/files/i3dump-job-1"
-        half = {"f0000000041_replay_t_a0_32x16.raw", "f0000000041.replay.json"}   # no summary.json: missed, not empty
+        kept = f"{KEEP_ROOT}/i3dump-job-1"
+        half = {f"f0000000041_replay_{k}_a0_32x16.raw" for k in "tvgld"}   # five raws, no summary.json: missed, not empty
         # verified segments are gone already; a missed segment with data is kept with the rest, an empty one is removed
         phone = Phone({base: set(), f"{base}/b0": half, f"{base}/b1": set(), f"{base}/b2": {"f0000000061_replay_t_a0_32x16.raw"}})
         bat = {"missed": ["b0", "b1"]}
-        pair_cleanup(phone, base, bat, lambda _m: None)
-        kept = f"{KEEP_ROOT}/i3dump-job-1"
-        self.assertEqual(bat["kept_on_device"], {"path": kept, "segments": ["b0", "b2"]})
+        steps = clean(phone, bat)
+        self.assertEqual(bat["kept_on_device"], {"path": kept, "candidates": [base, kept], "state": "已核实", "segments": ["b0", "b2"]})
         self.assertEqual(phone.dirs, {kept: set(), f"{kept}/b0": half, f"{kept}/b2": {"f0000000061_replay_t_a0_32x16.raw"}})
+        self.assertIn(base, steps[0])   # both places are in the report before anything is moved
+        self.assertIn(kept, steps[0])
         # all verified and the missed one empty, or the layer never made the directory: clean, nothing kept
         for dirs in ({base: set(), f"{base}/b1": set()}, {}):
             phone, bat = Phone(dirs), {"missed": ["b1"]}
-            pair_cleanup(phone, base, bat, lambda _m: None)
+            clean(phone, bat)
             self.assertEqual((phone.dirs, "kept_on_device" in bat), ({}, False))
-        # listing fails, or every command fails, or the move fails: nothing on the phone is deleted
+        # listing fails, the move fails, the move's receipt is lost or times out, or the phone stops answering: nothing is
+        # deleted, and the report names where the frame-41 raws are, or both places with the reason when nobody can tell
         layout = {base: set(), f"{base}/b0": half, f"{base}/b1": {"f0000000051_replay_t_a0_32x16.raw"}}
-        for down, mv_fails in ((("ls",), False), (("rmdir", "[", "ls", "mkdir"), False), ((), True)):
-            phone, bat = Phone(layout, down, mv_fails), {"missed": ["b0"]}
-            pair_cleanup(phone, base, bat, lambda _m: None)
-            moved = {(kept + k[len(base):]): v for k, v in layout.items()}
-            self.assertIn(phone.dirs, (layout, moved))
-            self.assertIn(bat["kept_on_device"]["path"], (base, kept))
+        for down, mv in ((("ls",), "ok"), ((), "fails"), ((), "no-receipt"), ((), "timeout"), (("if",), "no-receipt"),
+                         (("if",), "timeout"), (("rmdir", "[", "ls", "mkdir", "if"), "ok")):
+            phone, bat = Phone(layout, down, mv), {"missed": ["b0"]}
+            clean(phone, bat)
+            entry = bat["kept_on_device"]
+            where = [d for d in (base, kept) if phone.dirs.get(f"{d}/b0") == half]
+            self.assertEqual(len(where), 1)
+            self.assertEqual(entry["candidates"], [base, kept])
+            if entry["state"] == "已核实":
+                self.assertEqual(entry["path"], where[0], (down, mv))
+            else:
+                self.assertEqual((entry["path"], "if" in down), (None, True), (down, mv))
+                self.assertTrue(entry["reason"])
         # each pairs run writes into its own directory, which the other captures (they clear i3dump) never touch
         a = types.SimpleNamespace(pkg="pkg", segment_pairs=True)
         with patch.dict("os.environ", {"PF_JOB_ID": "abc"}):
