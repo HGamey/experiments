@@ -42,12 +42,15 @@ def _sha(data):
 class _FakeDeviceFS:
     """Simulated Android device filesystem supporting stat, sha256sum, cp, chmod, rm, ls, cat, test, and adb pull."""
 
-    def __init__(self, root_dir, *, flip_raw_bit=False, fail_cp_enospc=False, fail_stage_rm=False, fail_adb_pull=False):
+    def __init__(self, root_dir, *, flip_raw_bit=False, fail_cp_enospc=False, fail_stage_rm=False, fail_adb_pull=False,
+                 include_present_raw=False, fail_strict_ls_partial=False):
         self.root = Path(root_dir)
         self.flip_raw_bit = flip_raw_bit
         self.fail_cp_enospc = fail_cp_enospc
         self.fail_stage_rm = fail_stage_rm
         self.fail_adb_pull = fail_adb_pull
+        self.include_present_raw = include_present_raw
+        self.fail_strict_ls_partial = fail_strict_ls_partial
         self.adb_shell_args = []
         self.stage_dirs_seen = []
         self.props = {}
@@ -115,6 +118,11 @@ class _FakeDeviceFS:
                 files.append(name)
         (d / "replay.json").write_text(json.dumps({"frame": fnum, "fence_ok": True, "files": files}), encoding="utf-8")
         (d / "summary.json").write_text(json.dumps({"captured": 1, "err": ""}), encoding="utf-8")
+        if self.include_present_raw:
+            pname = f"f{fnum:010d}.raw"
+            ppayload = _make_raw(32, 16, depth=False, seed=99)
+            (d / pname).write_bytes(ppayload)
+            self.raw_digests[f"{seg_dir}/{pname}"] = _sha(ppayload)
 
     def _exec_root_step(self, step):
         tokens = shlex.split(step)
@@ -170,7 +178,13 @@ class _FakeDeviceFS:
             p = self.map_path(tokens[1])
             if not p.is_dir():
                 return ""
-            return "\n".join(sorted(x.name for x in p.iterdir()))
+            entries = sorted(x.name for x in p.iterdir())
+            if self.fail_strict_ls_partial and getattr(self, "_in_strict_root", False):
+                partial = [n for n in entries if not (n.startswith("f") and n.endswith(".raw") and "_replay_" not in n)]
+                raise subprocess.CalledProcessError(
+                    1, ["adb"], output=("\n".join(partial)).encode("utf-8"), stderr=b"ls: I/O error"
+                )
+            return "\n".join(entries)
         if op == "true":
             return ""
         raise AssertionError(f"unsupported fake root op: {step!r}")
@@ -209,6 +223,7 @@ class _FakeDeviceFS:
             inner = inner[:-len(" || true")].strip()
             allow_fail = True
         out = ""
+        self._in_strict_root = not allow_fail
         try:
             for part in inner.split(" && "):
                 out = self._exec_root_step(part.strip())
@@ -216,6 +231,8 @@ class _FakeDeviceFS:
             if allow_fail:
                 return ""
             raise
+        finally:
+            self._in_strict_root = False
         return out
 
     def fake_adb(self, serial, *args, binary=False, timeout=90):
@@ -442,6 +459,31 @@ class YhFastPullTests(unittest.TestCase):
         self.assertIn("protocol fault", rep_both.get("error", ""))
         self.assertTrue(rep_both.get("stage_cleanup_errors"))
         self.assertTrue(rep_both.get("preserved_device_dir"))
+
+    def test_non_burst_keep_presents_partial_ls_failure_preserves_present_raw(self):
+        # Control: --keep-presents succeeds and delivers the present raw f0000000040.raw.
+        args_ok = _capture_args(burst=0, frames=1)
+        args_ok.keep_presents = True
+        fs_ok = _FakeDeviceFS(self.work / "dev_kp_ok", include_present_raw=True)
+        rc_ok, rep_ok, out_ok = _run_capture_with_fs(self.work / "run_kp_ok", fs_ok, args_ok)
+        self.assertEqual(rc_ok, 0)
+        self.assertTrue(rep_ok["restored"])
+        self.assertTrue((out_ok / "seg_1" / "f0000000040.raw").is_file())
+
+        # Fault: strict `ls` outputs partial stdout omitting f0000000040.raw and exits 1 -> fail & preserve present raw!
+        args_bad = _capture_args(burst=0, frames=1)
+        args_bad.keep_presents = True
+        fs_bad = _FakeDeviceFS(self.work / "dev_kp_bad", include_present_raw=True, fail_strict_ls_partial=True)
+        rc_bad, rep_bad, _ = _run_capture_with_fs(self.work / "run_kp_bad", fs_bad, args_bad)
+        self.assertEqual(rc_bad, 1)
+        self.assertIn("seg_1 ls failed", rep_bad.get("error", ""))
+        preserved = rep_bad.get("preserved_device_dir")
+        self.assertTrue(preserved)
+        present_dev = f"{preserved}/seg_1/f0000000040.raw"
+        self.assertIn(present_dev, fs_bad.raw_digests)
+        p = fs_bad.map_path(present_dev)
+        self.assertTrue(p.is_file(), "present raw was lost when strict ls failed with partial stdout")
+        self.assertEqual(_sha(p.read_bytes()), fs_bad.raw_digests[present_dev])
 
     def test_invalid_filenames_rejected_before_touching_device(self):
         with mock.patch.object(yh_replay, "adb") as m_adb:

@@ -832,6 +832,9 @@ def capture(args, out):
                 else:
                     raise RuntimeError(f"{segment} timed out; files={files}")
 
+                # Enumerate the completed segment directory strictly (no `|| true`) before building want_pull
+                # so partial stdout + non-zero `ls` exit can never cause unpulled files to be deleted.
+                files = _adb_root_cmd(serial, f"ls {shlex.quote(seg_dir)}", timeout=60, label=f"{segment} ls").split()
                 local = out / segment
                 local.mkdir(exist_ok=True)
                 if args.probe or args.keep_presents:
