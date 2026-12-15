@@ -274,6 +274,16 @@ def validate_segment(segment, local, heights, compare_source, acquired_files=Non
     return entry
 
 
+def _capture_metadata(args):
+    heights = (720,) if args.compare_source else args.heights
+    return {
+        "scene": args.scene,
+        "heights": list(heights),
+        "sig": DEFAULT_SIG,
+        "compare_source": bool(args.compare_source),
+    }
+
+
 def capture(args, out):
     if isinstance(out, CaptureRun):
         run = out
@@ -288,6 +298,7 @@ def capture(args, out):
                 device_parent=f"/storage/emulated/0/Android/data/{PACKAGE}/files",
                 device_prefix="roco_replay",
                 allow_empty_dir=True,
+                metadata=_capture_metadata(args),
             )
         except CaptureRunError as exc:
             print(
@@ -297,8 +308,11 @@ def capture(args, out):
             return 1
     out = run.run_dir
     use_session = (not args.direct_mount) and phonefarm_supports_gles_api()
-    ctrl_path = out.parent / f"{out.name}_control"
+    ctrl_name = f"{out.name}_control" if run.resumed_count == 0 else f"{out.name}_control_r{run.resumed_count}"
+    ctrl_path = out.parent / ctrl_name
     if use_session and ctrl_path.exists() and any(ctrl_path.iterdir()):
+        run.finalize(ok=False)
+        run.close()
         print(
             json.dumps(
                 {"error": f"control directory already exists and is non-empty: {ctrl_path}", "restored": True},
@@ -715,9 +729,10 @@ def capture(args, out):
         ok = bool(report.get("restored") and not report.get("error") and len(report["frames"]) >= prior_frames + args.frames)
         run.finalize(ok=ok)
         report = run.write_report(report)
+        run.close()
 
     print(json.dumps({k: v for k, v in report.items() if k not in ("recovery", "steps", "run_files")}, ensure_ascii=False), flush=True)
-    return 0 if report.get("restored") and not report.get("error") and len(report["frames"]) >= prior_frames + args.frames else 1
+    return 0 if ok else 1
 
 
 def main():
@@ -772,6 +787,7 @@ def main():
             device_parent=f"/storage/emulated/0/Android/data/{PACKAGE}/files",
             device_prefix="roco_replay",
             allow_empty_dir=False,
+            metadata=_capture_metadata(args),
         )
     except CaptureRunError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

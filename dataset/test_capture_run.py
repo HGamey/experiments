@@ -116,6 +116,17 @@ class CaptureRunUnitTests(unittest.TestCase):
                     package="com.miHoYo.Yuanshen",
                 )
 
+            # While r1 is still open, concurrent resume is rejected by the single-writer lock
+            with self.assertRaises(capture_run.CaptureRunError):
+                capture_run.CaptureRun.open(
+                    root,
+                    prefix="test_cap",
+                    script="gi_replay.py",
+                    package="com.miHoYo.Yuanshen",
+                    resume=r1.run_id,
+                )
+            r1.close()
+
             # Resuming with wrong script/package is refused
             with self.assertRaises(capture_run.CaptureRunError):
                 capture_run.CaptureRun.open(
@@ -142,6 +153,7 @@ class CaptureRunUnitTests(unittest.TestCase):
                 resumed.reserve_segment_dir("seg_1")
             resumed.finalize(ok=True)
             rep_doc = resumed.write_report({"pkg": "com.miHoYo.Yuanshen", "heights": "2", "props": {}})
+            resumed.close()
             # Mismatched --run-dir and --resume directories are rejected
             with self.assertRaises(capture_run.CaptureRunError):
                 capture_run.CaptureRun.open(
@@ -168,6 +180,97 @@ class CaptureRunUnitTests(unittest.TestCase):
                     package="com.miHoYo.Yuanshen",
                     resume=r1.run_id,
                 )
+            r2.close()
+
+    def test_concurrent_resume_locked_across_processes(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            r1 = capture_run.CaptureRun.open(
+                root,
+                prefix="lock_cap",
+                script="yh_replay.py",
+                package=yh_replay.PACKAGE,
+                device_parent=f"/data/data/{yh_replay.PACKAGE}/files",
+                device_prefix="yh_replay",
+                metadata={"scene": "S", "heights": [64], "atts": "0", "sig": "abc", "mode": "segment", "compare_source": False},
+            )
+            seg1 = r1.reserve_segment_dir("seg_1")
+            raw1 = seg1 / "f0000000001_replay_a0_128x64.raw"
+            raw1.write_bytes(b"\x11" * 16)
+            rep1 = seg1 / "replay.json"
+            rep1.write_text(json.dumps({"frame": 1, "fence_ok": True, "files": [raw1.name]}), encoding="utf-8")
+            r1.record_frame(1, segment="seg_1", replay_path=rep1, raw_paths=[raw1])
+            r1.finalize(ok=True)
+            r1.write_report({"package": yh_replay.PACKAGE, "scene": "S", "heights": [64], "atts": "0", "sig": "abc", "frames": [{"frame": 1}]})
+            run_id = r1.run_id
+            run_dir = r1.run_dir
+            r1.close()
+
+            helper = (
+                "import json, sys; from pathlib import Path; "
+                f"sys.path.insert(0, {str(HERE)!r}); "
+                "import capture_run; "
+                "run = capture_run.CaptureRun.open(Path(sys.argv[1]), prefix='lock_cap', script='yh_replay.py', "
+                f"package={yh_replay.PACKAGE!r}, resume=sys.argv[2]); "
+                "print('LOCKED', flush=True); "
+                "sys.stdin.readline(); "
+                "seg = run.reserve_segment_dir('seg_2'); "
+                "raw = seg / 'f0000000002_replay_a0_128x64.raw'; raw.write_bytes(b'\\x22' * 16); "
+                "rep = seg / 'replay.json'; rep.write_text(json.dumps({'frame': 2, 'fence_ok': True, 'files': [raw.name]})); "
+                "run.record_frame(2, segment='seg_2', replay_path=rep, raw_paths=[raw]); "
+                "run.finalize(ok=True); "
+                "run.close(); "
+                "print('DONE', flush=True)"
+            )
+            p1 = subprocess.Popen(
+                [sys.executable, "-c", helper, str(root), run_id],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                line = p1.stdout.readline().strip()
+                if line != "LOCKED":
+                    self.fail(f"expected LOCKED, got {line!r}; stderr={p1.stderr.read()!r}")
+                # Second writer attempting concurrent --resume fails immediately without losing any frames
+                with self.assertRaises(capture_run.CaptureRunError) as ctx:
+                    capture_run.CaptureRun.open(
+                        root,
+                        prefix="lock_cap",
+                        script="yh_replay.py",
+                        package=yh_replay.PACKAGE,
+                        resume=run_id,
+                    )
+                self.assertIn("locked by another active writer", str(ctx.exception))
+                p1.stdin.write("go\n")
+                p1.stdin.flush()
+                done_line = p1.stdout.readline().strip()
+                self.assertEqual(done_line, "DONE")
+                self.assertEqual(p1.wait(timeout=10), 0)
+            finally:
+                if p1.poll() is None:
+                    p1.kill()
+                    p1.wait(timeout=5)
+
+            # After p1 exits cleanly, sequential resume succeeds and preserves frames 1, 2, and adds 3
+            r3 = capture_run.CaptureRun.open(
+                root,
+                prefix="lock_cap",
+                script="yh_replay.py",
+                package=yh_replay.PACKAGE,
+                resume=run_id,
+            )
+            seg3 = r3.reserve_segment_dir("seg_3")
+            raw3 = seg3 / "f0000000003_replay_a0_128x64.raw"
+            raw3.write_bytes(b"\x33" * 16)
+            rep3 = seg3 / "replay.json"
+            rep3.write_text(json.dumps({"frame": 3, "fence_ok": True, "files": [raw3.name]}), encoding="utf-8")
+            r3.record_frame(3, segment="seg_3", replay_path=rep3, raw_paths=[raw3])
+            r3.finalize(ok=True)
+            r3.close()
+            verified = capture_run.load_verified_run(run_dir)
+            self.assertEqual([f["frame"] for f in verified["frames"]], [1, 2, 3])
 
 
 class ConsecutiveCaptureIsolationTests(unittest.TestCase):
@@ -876,6 +979,478 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             ], capture_output=True, text=True)
             self.assertNotEqual(tampered.returncode, 0)
             clock_file.write_bytes(orig_clock)
+
+    def test_gi_resume_duplicate_frame_preserves_original_raw_and_completed_manifest(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            job_dir = root / "112233aabbcc"
+            job_dir.mkdir()
+            fake_so = root / "libVkLayer_refknobs.so"
+            fake_so.write_bytes(b"\x7fELF" + b"\x00" * 64)
+
+            rc1, run1_dir, _, _ = self._run_gi_capture_via_main(
+                job_dir, fake_so,
+                heights=[16],
+                frames_spec=[
+                    (40, [16], ("t_a0", "l_a0", "g_a3", "g_a1")),
+                    (41, [16], ("t_a0", "l_a0", "g_a3", "g_a1")),
+                ],
+                ui=False,
+                extra_args=("--scene", "原神场景A"),
+            )
+            self.assertEqual(rc1, 0)
+            rep1_before = (run1_dir / "report.json").read_bytes()
+            man1_before = (run1_dir / capture_run.MANIFEST_FILE).read_bytes()
+            run1_id = json.loads(rep1_before)["run_id"]
+            f40_path = run1_dir / "replay" / "f0000000040_replay_t_a0_32x16.raw"
+            f40_before = f40_path.read_bytes()
+
+            # Resuming with duplicate frame 40 (with different pixel bytes) must fail WITHOUT overwriting f40 or manifest
+            with mock.patch("test_capture_run._make_gi_raw", side_effect=lambda w, h, seed: bytes([0xAA]) * (w * h * 4)):
+                rc_dup, _, _, _ = self._run_gi_capture_via_main(
+                    job_dir, fake_so,
+                    heights=[16],
+                    frames_spec=[
+                        (40, [16], ("t_a0", "l_a0", "g_a3", "g_a1")),
+                        (42, [16], ("t_a0", "l_a0", "g_a3", "g_a1")),
+                    ],
+                    ui=False,
+                    extra_args=("--scene", "原神场景A", "--resume", run1_id),
+                )
+            self.assertEqual(rc_dup, 1)
+            self.assertEqual(f40_path.read_bytes(), f40_before)
+            self.assertEqual((run1_dir / capture_run.MANIFEST_FILE).read_bytes(), man1_before)
+            self.assertEqual((run1_dir / "report.json").read_bytes(), rep1_before)
+            self.assertEqual(json.loads((run1_dir / capture_run.MANIFEST_FILE).read_text())["status"], "completed")
+            verified = capture_run.load_verified_run(run1_dir, report=json.loads(rep1_before))
+            self.assertEqual([f["frame"] for f in verified["frames"]], [40, 41])
+
+            # Control: resuming with new frames 60, 61 succeeds and preserves all 4 frames
+            rc_ok, _, _, _ = self._run_gi_capture_via_main(
+                job_dir, fake_so,
+                heights=[16],
+                frames_spec=[
+                    (60, [16], ("t_a0", "l_a0", "g_a3", "g_a1")),
+                    (61, [16], ("t_a0", "l_a0", "g_a3", "g_a1")),
+                ],
+                ui=False,
+                extra_args=("--scene", "原神场景A", "--resume", run1_id),
+            )
+            self.assertEqual(rc_ok, 0)
+            rep_after = json.loads((run1_dir / "report.json").read_text(encoding="utf-8"))
+            verified2 = capture_run.load_verified_run(run1_dir, report=rep_after)
+            self.assertEqual([f["frame"] for f in verified2["frames"]], [40, 41, 60, 61])
+
+    def test_burst_resume_refused_gi_burst_pull_failure_preserves_device_and_roco_session_resume(self):
+        # (a) GI burst pull failure must preserve device originals and not rm -rf device_base
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            job_dir = root / "aa11bb22cc33"
+            job_dir.mkdir()
+            fake_so = root / "libVkLayer_refknobs.so"
+            fake_so.write_bytes(b"\x7fELF" + b"\x00" * 64)
+            dev_root = root / "fake_dev"
+            dev_root.mkdir()
+            device_props = {}
+            rm_cmds = []
+
+            class FakeBurstDev:
+                def __init__(self, _serial):
+                    pass
+                def shell(self, cmd, timeout=30):
+                    if "dumpsys package" in cmd:
+                        return "versionName=5.0"
+                    if "wm size" in cmd:
+                        return "Physical size: 1216x2688"
+                    if "dumpsys power" in cmd:
+                        return "mWakefulness=Awake"
+                    if "pidof" in cmd:
+                        return "7777" if device_props.get("debug.knobs.framedump") == "1" else ""
+                    if cmd.startswith("getprop"):
+                        return "\n".join(f"[{k}]: [{v}]" for k, v in device_props.items() if v)
+                    if "setprop " in cmd:
+                        for part in cmd.split(";"):
+                            toks = part.strip().split(None, 2)
+                            if len(toks) >= 2 and toks[0] == "setprop":
+                                k = toks[1]
+                                v = toks[2].strip("'\"") if len(toks) >= 3 else ""
+                                if v:
+                                    device_props[k] = v
+                                else:
+                                    device_props.pop(k, None)
+                                if k == "debug.knobs.framedump_go" and v:
+                                    seg_dir = dev_root / f"{device_props['debug.knobs.framedump_dir'].lstrip('/')}/{v}"
+                                    seg_dir.mkdir(parents=True, exist_ok=True)
+                                    (seg_dir / "f0000000010_replay_t_a0_32x16.raw").write_bytes(b"\x44" * 2048)
+                                    (seg_dir / "summary.json").write_text(
+                                        json.dumps({"captured": 1, "first_frame": 10, "last_frame": 10, "replay_bytes_written": 2048, "err": ""}),
+                                        encoding="utf-8",
+                                    )
+                    return ""
+                def prop(self, name):
+                    return device_props.get(name, "")
+                def su(self, cmd, timeout=30):
+                    if "test ! -e " in cmd and "echo absent" in cmd:
+                        target = cmd.split("test ! -e ", 1)[1].split("&&", 1)[0].strip().strip("'\"")
+                        p = dev_root / target.lstrip("/")
+                        return "" if p.exists() else "absent"
+                    if cmd.startswith("mkdir -p "):
+                        p = dev_root / cmd.split()[-1].strip("'\"").lstrip("/")
+                        p.mkdir(parents=True, exist_ok=True)
+                        return ""
+                    if cmd.startswith("rm -rf "):
+                        rm_cmds.append(cmd)
+                        return ""
+                    if cmd.startswith("ls -d "):
+                        p = dev_root / cmd.split()[2].strip("'\"").lstrip("/")
+                        return cmd.split()[2] if p.exists() else ""
+                    if "echo files" in cmd:
+                        return "files 1\nsummary.json\ndf /data 100 50 50 50%\nbattery 300"
+                    return ""
+
+            class FakeSessProc:
+                def __enter__(self):
+                    return self
+                def __exit__(self, *_a):
+                    return False
+                def poll(self):
+                    return None
+                def wait(self, timeout=None):
+                    device_props.pop("debug.knobs.framedump", None)
+                    return 0
+
+            argv = [
+                "gi_replay.py", "TESTSER", "--so", str(fake_so), "--beauty",
+                "--heights", "16", "--burst", "1", "--burst-pan-lead", "0", "--burst-pan-s", "0.01",
+                "--scene", "连拍保护", "--out", str(job_dir),
+            ]
+            with mock.patch.object(sys, "argv", argv), \
+                 mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
+                 mock.patch.object(gi_replay.ab, "Dev", FakeBurstDev), \
+                 mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                 mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
+                 mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
+                 mock.patch.object(gi_replay.ab, "batt_temp_c", return_value=30.0), \
+                 mock.patch.object(gi_replay.subprocess, "Popen", return_value=FakeSessProc()), \
+                 mock.patch.object(gi_replay.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)), \
+                 mock.patch.object(gi_replay.gi_enter, "enter_world", return_value=(True, 1.0, 0)), \
+                 mock.patch.object(gi_replay.gi_enter, "save_png", return_value=None), \
+                 mock.patch.object(gi_replay.gi_enter, "focus", return_value="com.miHoYo.Yuanshen"), \
+                 mock.patch.object(gi_replay, "lenient_in_world", return_value=(True, 4, 80.0)), \
+                 mock.patch.object(gi_replay, "pull_bytes", side_effect=lambda _s, rp, timeout=120: (dev_root / rp.lstrip("/")).read_bytes()), \
+                 mock.patch.object(gi_replay, "burst_pull", side_effect=RuntimeError("simulated pull failure")), \
+                 mock.patch.object(gi_replay.time, "sleep", return_value=None):
+                rc = gi_replay.main()
+            self.assertEqual(rc, 1)
+            run_dir = next(job_dir.iterdir())
+            rep = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
+            self.assertIn("preserved_device_dir", rep)
+            self.assertIn("pull_error", rep["burst"])
+            self.assertEqual(rm_cmds, [])
+            preserved_seg = dev_root / rep["burst"]["preserved_device_dir"].lstrip("/")
+            self.assertTrue((preserved_seg / "f0000000010_replay_t_a0_32x16.raw").is_file())
+
+            # Attempting --burst --resume on an existing completed run must be refused BEFORE mutating it
+            r_done = capture_run.CaptureRun.open(
+                job_dir,
+                prefix="gi_replay",
+                script="gi_replay.py",
+                package="com.miHoYo.Yuanshen",
+                device_parent="/data/data/com.miHoYo.Yuanshen/files",
+                device_prefix="i3d",
+            )
+            r_done.finalize(ok=True)
+            r_done.close()
+            man_before = (r_done.run_dir / capture_run.MANIFEST_FILE).read_bytes()
+            with mock.patch.object(sys, "argv", [*argv, "--resume", r_done.run_id]), \
+                 mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False):
+                rc_br = gi_replay.main()
+            self.assertEqual(rc_br, 1)
+            self.assertEqual((r_done.run_dir / capture_run.MANIFEST_FILE).read_bytes(), man_before)
+
+        # (b) Roco managed phonefarm session --resume allocates a separate control dir and preserves both frames
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            job_dir = root / "cc33dd44ee55"
+            job_dir.mkdir()
+            ctrl_dirs_used = []
+
+            def _run_roco_session(frame_num, extra_args=()):
+                props = {}
+                state = {"stopped": False}
+                seg_files = {}
+
+                def fake_adb(_serial, *args, binary=False, timeout=90):
+                    if binary:
+                        return b"\x89PNGFAKE"
+                    cmd = args[1] if len(args) > 1 and args[0] == "shell" else " ".join(args)
+                    if cmd.startswith("getprop "):
+                        return props.get(cmd.split()[1], "")
+                    if "test ! -e" in cmd:
+                        return "absent"
+                    if "wm size" in cmd:
+                        return "Physical size: 1080x2376"
+                    if "cat " in cmd and "gles_layer_out.json" in cmd:
+                        return json.dumps({"frames": 60, "last_frame_draws": 150})
+                    if cmd.startswith("pidof "):
+                        return "" if state["stopped"] else "4242"
+                    if "setprop " in cmd:
+                        for part in cmd.split("&&"):
+                            toks = part.strip().split(None, 2)
+                            if len(toks) >= 2 and toks[0] == "setprop":
+                                props[toks[1]] = toks[2].strip("'\"") if len(toks) >= 3 else ""
+                    return ""
+
+                class FakeSessionProc:
+                    def __init__(self, ctrl_dir):
+                        self._ctrl = Path(ctrl_dir)
+                        ctrl_dirs_used.append(self._ctrl.name)
+                        self._done = False
+                        self._ctrl.mkdir(parents=True, exist_ok=True)
+                    def poll(self):
+                        return 0 if self._done else None
+                    def send_signal(self, _sig):
+                        self._done = True
+                        state["stopped"] = True
+                        (self._ctrl / "session-control.json").write_text(
+                            json.dumps({"recovery": {"status": "reported_complete"}}), encoding="utf-8"
+                        )
+                    def wait(self, timeout=None):
+                        self._done = True
+                        state["stopped"] = True
+                        return 0
+
+                def fake_pf_json(_pf, *cmd_args):
+                    if cmd_args[1] == "session-status":
+                        return 0, {"phase": "ready", "session_id": "sess-1", "controller": {"actor_id": "agent", "epoch": 1}}
+                    return 0, {}
+
+                def fake_run_action(ctrl_dir, req_path, _request_id, proc=None, timeout=180.0):
+                    req = json.loads(Path(req_path).read_text(encoding="utf-8"))
+                    lbl = req["params"]["label"]
+                    art = Path(ctrl_dir) / "gray-control" / "artifacts" / f"replay-{lbl}"
+                    _write_roco_seg(art, [(132, 64)], frame=frame_num)
+                    return 0, {"status": "completed"}
+
+                argv = [
+                    "roco_replay.py", "TESTSER", "--stay-title",
+                    "--heights", "64", "--frames", "1", "--interval", "0", "--enter-wait", "0",
+                    "--scene", "托管湖", "--out", str(job_dir), *extra_args,
+                ]
+                with mock.patch.object(sys, "argv", argv), \
+                     mock.patch.object(roco_replay.replay, "lock_fds", return_value=[3]), \
+                     mock.patch.object(roco_replay, "phonefarm_supports_gles_api", return_value=True), \
+                     mock.patch.object(roco_replay, "adb", side_effect=fake_adb), \
+                     mock.patch.object(
+                         roco_replay.subprocess, "Popen",
+                         side_effect=lambda cmd, **kw: FakeSessionProc(cmd[cmd.index("--out") + 1]),
+                     ), \
+                     mock.patch.object(roco_replay.replay.ab, "pf_json", side_effect=fake_pf_json), \
+                     mock.patch.object(roco_replay, "run_managed_action", side_effect=fake_run_action), \
+                     mock.patch.object(roco_replay.time, "sleep", return_value=None):
+                    return roco_replay.main()
+
+            self.assertEqual(_run_roco_session(900), 0)
+            run_dir = next(p for p in job_dir.iterdir() if p.is_dir() and (p / capture_run.OWNERSHIP_FILE).is_file())
+            run_id = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))["run_id"]
+            self.assertEqual(_run_roco_session(901, extra_args=("--resume", run_id)), 0)
+            self.assertEqual(len(set(ctrl_dirs_used)), 2, ctrl_dirs_used)
+            verified = capture_run.load_verified_run(run_dir, report=json.loads((run_dir / "report.json").read_text(encoding="utf-8")))
+            self.assertEqual([f["frame"] for f in verified["frames"]], [900, 901])
+
+    def test_metadata_enforcement_multi_run_ambiguity_and_relative_paths(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            job_name = "998877665544"
+            job_dir = root / job_name
+            job_dir.mkdir()
+
+            def _run_yh(out_arg, heights, atts, *, first_frame, scene, burst=0, extra_args=(), cwd=None):
+                dev_root = root / f"_dev_rel_{first_frame}_{scene}_{burst}_{len(extra_args)}"
+                dev_root.mkdir(exist_ok=True)
+                state = {"base": None, "props": {}, "stopped": False}
+
+                def map_dev(p):
+                    return dev_root / p.lstrip("/")
+
+                def populate_seg(seg_dir):
+                    seg_dir.mkdir(parents=True, exist_ok=True)
+                    rfiles = []
+                    for h in heights:
+                        w = h * 2
+                        for att in (a.strip() for a in atts.split(",") if a.strip()):
+                            data = _make_top_bright_hdr(w, h) if att == "0" else _make_top_near_depth(w, h)
+                            name = f"f{first_frame:010d}_replay_a{att}_{w}x{h}.raw"
+                            (seg_dir / name).write_bytes(data)
+                            rfiles.append(name)
+                    (seg_dir / "replay.json").write_text(
+                        json.dumps({"frame": first_frame, "fence_ok": True, "files": rfiles, "wall_ns": 1797330000000000000}),
+                        encoding="utf-8",
+                    )
+                    (seg_dir / "summary.json").write_text(json.dumps({"frame": first_frame, "err": ""}), encoding="utf-8")
+
+                def fake_adb(_serial, *cmd_args, binary=False, timeout=90):
+                    if cmd_args[:2] == ("exec-out", "screencap -p"):
+                        return b"\x89PNG\r\n\x1a\n"
+                    if cmd_args[0] == "logcat":
+                        return ""
+                    if cmd_args[0] == "shell":
+                        cmd = cmd_args[1]
+                        if cmd.startswith("getprop "):
+                            return state["props"].get(cmd.split()[1], "")
+                        if "setprop " in cmd:
+                            for part in cmd.split(" && "):
+                                toks = part.strip().split(None, 2)
+                                if len(toks) >= 2 and toks[0] == "setprop":
+                                    k, v = toks[1], (toks[2].strip("'\"") if len(toks) > 2 else "")
+                                    state["props"][k] = v
+                                    if k == "debug.knobs.framedump_dir" and v:
+                                        state["base"] = v
+                                    if k == "debug.knobs.framedump_go" and v:
+                                        populate_seg(map_dev(state["base"]) / v)
+                            return ""
+                        if cmd == "wm size":
+                            return "Physical size: 2800x1272"
+                        if cmd.startswith("pidof "):
+                            return "" if state["stopped"] else "54321"
+                        if cmd.startswith("su -c "):
+                            import shlex, shutil
+                            inner = shlex.split(cmd)[2]
+                            if inner.startswith("test ! -e "):
+                                exists = map_dev(shlex.split(inner)[3]).exists()
+                                if "&& echo absent" in inner:
+                                    return "" if exists else "absent"
+                                if exists:
+                                    raise subprocess.CalledProcessError(1, ["adb", "shell", cmd])
+                                return ""
+                            if inner.startswith("ls "):
+                                p = map_dev(shlex.split(inner)[1])
+                                return "\n".join(sorted(x.name for x in p.iterdir())) if p.is_dir() else ""
+                            if inner.startswith("rm -rf "):
+                                for t in shlex.split(inner)[2:]:
+                                    shutil.rmtree(map_dev(t), ignore_errors=True)
+                                return ""
+                    return ""
+
+                def fake_pull(_serial, directory, local, names, fast=False):
+                    src = map_dev(directory)
+                    for name in names:
+                        (Path(local) / name).write_bytes((src / name).read_bytes())
+
+                class FakeProc:
+                    def __init__(self, ctrl_dir):
+                        self._ctrl = Path(ctrl_dir)
+                        self._done = False
+                    def poll(self):
+                        return 0 if self._done else None
+                    def send_signal(self, _sig):
+                        self._done = True
+                        state["stopped"] = True
+                        self._ctrl.mkdir(parents=True, exist_ok=True)
+                        (self._ctrl / "session-control.json").write_text(
+                            json.dumps({"recovery": {"status": "reported_complete"}}), encoding="utf-8"
+                        )
+                    def wait(self, timeout=None):
+                        self._done = True
+                        state["stopped"] = True
+                        return 0
+
+                argv = [
+                    "yh_replay.py", "TESTSER", "--stay-title", "--enter-wait", "0", "--ingame-wait", "0",
+                    "--interval", "0", "--heights", ",".join(map(str, heights)), "--atts", atts,
+                    "--scene", scene, "--out", out_arg,
+                    *(["--burst", str(burst), "--burst-motion", "static"] if burst else ["--frames", "1"]),
+                    *extra_args,
+                ]
+                prev_cwd = os.getcwd()
+                try:
+                    if cwd is not None:
+                        os.chdir(cwd)
+                    with mock.patch.object(sys, "argv", argv), \
+                         mock.patch.object(yh_replay.replay, "lock_fds", return_value=[3]), \
+                         mock.patch.object(yh_replay, "adb", side_effect=fake_adb), \
+                         mock.patch.object(yh_replay, "pull_files", side_effect=fake_pull), \
+                         mock.patch.object(yh_replay.subprocess, "Popen", side_effect=lambda cmd, **kw: FakeProc(cmd[cmd.index("--out") + 1])), \
+                         mock.patch.object(yh_replay.replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                         mock.patch.object(yh_replay.time, "sleep", return_value=None):
+                        return yh_replay.main()
+                finally:
+                    os.chdir(prev_cwd)
+
+            # 1. Relative --out works cleanly
+            self.assertEqual(_run_yh(job_name, [64], "0,4", first_frame=100, scene="新手城A", cwd=root), 0)
+            run1_dir = next(job_dir.iterdir())
+            rep1_orig = (run1_dir / "report.json").read_text(encoding="utf-8")
+            run1_id = json.loads(rep1_orig)["run_id"]
+
+            # 2. Resuming with a different scene is rejected without touching Run 1
+            self.assertEqual(
+                _run_yh(job_name, [64], "0,4", first_frame=200, scene="新手城B", extra_args=("--resume", run1_id), cwd=root),
+                1,
+            )
+            self.assertEqual((run1_dir / "report.json").read_text(encoding="utf-8"), rep1_orig)
+
+            # 2b. Resuming with --burst is also rejected without touching Run 1's completed manifest
+            man1_orig = (run1_dir / capture_run.MANIFEST_FILE).read_bytes()
+            self.assertEqual(
+                _run_yh(job_name, [64], "0,4", first_frame=200, scene="新手城A", burst=2, extra_args=("--resume", run1_id), cwd=root),
+                1,
+            )
+            self.assertEqual((run1_dir / capture_run.MANIFEST_FILE).read_bytes(), man1_orig)
+            self.assertEqual((run1_dir / "report.json").read_text(encoding="utf-8"), rep1_orig)
+
+            # 3. Relative --job from parent directory publishes cleanly with relative job:<id>:<rel> paths
+            tpl = root / "tpl.json"
+            tpl.write_text(json.dumps({
+                "result_id": "yh-rel-test", "title": "异环相对路径",
+                "labels": {"game_id": yh_replay.PACKAGE},
+                "dataset": {"name": "异环", "version": "20261215", "purpose": "test"},
+                "limitations": ["test"],
+            }), encoding="utf-8")
+            rel_manifest = root / "pub_rel" / "dataset-manifest.json"
+            subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", job_name, "--out", str(rel_manifest),
+            ], cwd=root, check=True)
+            rel_doc = json.loads(rel_manifest.read_text(encoding="utf-8"))
+            self.assertEqual([f["frame"] for f in rel_doc["frames"]], [100])
+            self.assertEqual(rel_doc["frames"][0]["scene"], "新手城A")
+
+            # 4. Swapping in a legacy report without run_id (with another scene) inside a managed run dir is rejected
+            swapped = dict(json.loads(rep1_orig))
+            for k in ("run_id", "capture_run", "capture_manifest", "run_files"):
+                swapped.pop(k, None)
+            swapped["scene"] = "伪造场景"
+            (run1_dir / "report.json").write_text(json.dumps(swapped), encoding="utf-8")
+            bad_swap = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", job_name, "--out", str(root / "pub_swap" / "m.json"),
+            ], cwd=root, capture_output=True, text=True)
+            self.assertNotEqual(bad_swap.returncode, 0)
+            (run1_dir / "report.json").write_text(rep1_orig, encoding="utf-8")
+
+            # 5. Adding an in-progress Run 2 (no report.json yet) makes bare --job ambiguous (fail closed)
+            r2 = capture_run.CaptureRun.open(
+                job_dir, prefix="yh_replay", script="yh_replay.py", package=yh_replay.PACKAGE,
+                device_parent=f"/data/data/{yh_replay.PACKAGE}/files", device_prefix="yh_replay",
+            )
+            r2.close()
+            ambig = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", job_name, "--out", str(root / "pub_ambig" / "m.json"),
+            ], cwd=root, capture_output=True, text=True)
+            self.assertNotEqual(ambig.returncode, 0)
+
+            # 6. Even when Run 2 has a half-written/corrupted report.json, explicitly selecting Run 1 succeeds
+            (r2.run_dir / "report.json").write_text("{truncated_json", encoding="utf-8")
+            sel_manifest = root / "pub_sel" / "dataset-manifest.json"
+            subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", f"{job_name}/{run1_dir.name}", "--out", str(sel_manifest),
+            ], cwd=root, check=True)
+            sel_doc = json.loads(sel_manifest.read_text(encoding="utf-8"))
+            self.assertEqual([f["frame"] for f in sel_doc["frames"]], [100])
+            self.assertEqual(sel_doc["frames"][0]["scene"], "新手城A")
 
 
 if __name__ == "__main__":

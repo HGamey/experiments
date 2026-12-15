@@ -55,36 +55,39 @@ def parse_job_specs(paths, run_selectors=None):
     jobs_dir = os.environ.get("HG_JOBS_DIR")
     for path in paths:
         raw = str(path)
-        root = Path(path)
+        raw_path = Path(path)
         run_hint = None
-        if re.fullmatch(r"[0-9a-f]{12}", raw) and not root.is_dir() and jobs_dir:
-            cand = Path(jobs_dir) / raw / "out"
+        if re.fullmatch(r"[0-9a-f]{12}", raw) and not raw_path.is_dir() and jobs_dir:
+            cand = (Path(jobs_dir) / raw / "out").resolve()
             if cand.is_dir():
                 jid, root = raw, cand
             else:
                 raise ValueError(f"job {raw} not found under HG_JOBS_DIR ({cand})")
-        elif re.fullmatch(r"[0-9a-f]{12}", root.name) and root.is_dir():
-            jid = root.name
-        elif root.is_dir() and root.name == "out" and re.fullmatch(r"[0-9a-f]{12}", root.parent.name):
-            jid = root.parent.name
-        elif (
-            root.is_dir()
-            and re.fullmatch(r"[0-9a-f]{12}", root.parent.name)
-            and ((root / "report.json").is_file() or (root / capture_run.OWNERSHIP_FILE).is_file())
-        ):
-            jid, run_hint, root = root.parent.name, root.name, root.parent
-        elif (
-            root.is_dir()
-            and root.parent.name == "out"
-            and re.fullmatch(r"[0-9a-f]{12}", root.parent.parent.name)
-            and ((root / "report.json").is_file() or (root / capture_run.OWNERSHIP_FILE).is_file())
-        ):
-            jid, run_hint, root = root.parent.parent.name, root.name, root.parent
         else:
-            raise ValueError(f"expected a downloaded job directory named by its 12-digit hex ID: {root}")
+            root = raw_path.resolve()
+            has_run_marker = (
+                (root / "report.json").is_file()
+                or (root / capture_run.OWNERSHIP_FILE).is_file()
+                or (root / capture_run.MANIFEST_FILE).is_file()
+            )
+            if re.fullmatch(r"[0-9a-f]{12}", root.name) and root.is_dir():
+                jid = root.name
+            elif root.is_dir() and root.name == "out" and re.fullmatch(r"[0-9a-f]{12}", root.parent.name):
+                jid = root.parent.name
+            elif root.is_dir() and re.fullmatch(r"[0-9a-f]{12}", root.parent.name) and has_run_marker:
+                jid, run_hint, root = root.parent.name, root.name, root.parent
+            elif (
+                root.is_dir()
+                and root.parent.name == "out"
+                and re.fullmatch(r"[0-9a-f]{12}", root.parent.parent.name)
+                and has_run_marker
+            ):
+                jid, run_hint, root = root.parent.parent.name, root.name, root.parent
+            else:
+                raise ValueError(f"expected a downloaded job directory named by its 12-digit hex ID: {path}")
         if jid in roots:
             raise ValueError(f"duplicate job {jid}")
-        roots[jid] = root
+        roots[jid] = root.resolve()
         if run_hint is not None:
             selected[jid] = run_hint
 
@@ -312,46 +315,96 @@ def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst
     return frame, decision
 
 
+def _is_capture_report_doc(report):
+    return isinstance(report, dict) and (
+        {"height_tiers", "package"} <= report.keys()
+        or {"heights", "pkg"} <= report.keys()
+        or {"heights", "package", "sig"} <= report.keys()
+    )
+
+
 def _select_capture_report(root, run_id=None):
-    reports = []
-    for path in sorted(root.glob("*/report.json")):
-        report = read(path)
-        if (
-            {"height_tiers", "package"} <= report.keys()
-            or {"heights", "pkg"} <= report.keys()
-            or {"heights", "package", "sig"} <= report.keys()
-        ):
-            reports.append((path, report))
+    root = Path(root).resolve()
+    subdirs = sorted(p for p in root.iterdir() if p.is_dir()) if root.is_dir() else []
+
+    def _has_run_markers(d):
+        return (d / capture_run.OWNERSHIP_FILE).exists() or (d / capture_run.MANIFEST_FILE).exists()
+
+    def _try_owner_run_id(d):
+        owner_path = d / capture_run.OWNERSHIP_FILE
+        if not owner_path.is_file():
+            return None
+        try:
+            owner = read(owner_path)
+            return owner.get("run_id") if isinstance(owner, dict) else None
+        except (OSError, ValueError):
+            return None
+
     if run_id is not None:
         matched = []
-        for path, report in reports:
-            base = path.parent
-            owner_run_id = None
-            owner_path = base / capture_run.OWNERSHIP_FILE
-            if owner_path.is_file():
+        for d in subdirs:
+            owner_rid = _try_owner_run_id(d)
+            if d.name == run_id or d.name.endswith("_" + run_id) or owner_rid == run_id:
+                matched.append(d)
+        if not matched:
+            for d in subdirs:
+                rpath = d / "report.json"
+                if not rpath.is_file():
+                    continue
                 try:
-                    owner_run_id = read(owner_path).get("run_id")
+                    doc = read(rpath)
                 except (OSError, ValueError):
-                    owner_run_id = None
-            if (
-                base.name == run_id
-                or report.get("run_id") == run_id
-                or owner_run_id == run_id
-                or base.name.endswith("_" + run_id)
-            ):
-                matched.append((path, report))
+                    continue
+                if _is_capture_report_doc(doc) and doc.get("run_id") == run_id:
+                    matched.append(d)
         if len(matched) != 1:
-            found = [f"{p.parent.name}(run_id={r.get('run_id')})" for p, r in reports]
-            raise ValueError(f"{root}: --run {run_id!r} matched {len(matched)} capture reports; found {found}")
-        return matched[0]
-    if len(reports) != 1:
-        found = [p.parent.name for p, _ in reports]
-        hint = "; pass --run <run_id> or a specific run directory" if len(reports) > 1 else ""
-        raise ValueError(f"{root}: expected one replay capture report, found {len(reports)} ({found}){hint}")
-    return reports[0]
+            found = [
+                f"{d.name}(run_id={_try_owner_run_id(d)})"
+                for d in subdirs
+                if _has_run_markers(d) or (d / "report.json").is_file()
+            ]
+            raise ValueError(f"{root}: --run {run_id!r} matched {len(matched)} capture runs; found {found}")
+        chosen = matched[0]
+        report_file = chosen / "report.json"
+        if not report_file.is_file():
+            raise ValueError(f"{chosen}: missing report.json for selected capture run {run_id!r}")
+        report = read(report_file)
+        if not _is_capture_report_doc(report):
+            raise ValueError(f"{report_file}: not a valid replay capture report")
+        return report_file, report
+
+    candidates = []
+    cached_reports = {}
+    for d in subdirs:
+        if _has_run_markers(d):
+            candidates.append(d)
+            continue
+        rpath = d / "report.json"
+        if not rpath.is_file():
+            continue
+        doc = read(rpath)
+        if _is_capture_report_doc(doc):
+            candidates.append(d)
+            cached_reports[d] = (rpath, doc)
+
+    if len(candidates) != 1:
+        found = [d.name for d in candidates]
+        hint = "; pass --run <run_id> or a specific run directory" if len(candidates) > 1 else ""
+        raise ValueError(f"{root}: expected one replay capture run, found {len(candidates)} ({found}){hint}")
+    chosen = candidates[0]
+    if chosen in cached_reports:
+        return cached_reports[chosen]
+    report_file = chosen / "report.json"
+    if not report_file.is_file():
+        raise ValueError(f"{chosen}: capture run has ownership/manifest markers but no report.json")
+    report = read(report_file)
+    if not _is_capture_report_doc(report):
+        raise ValueError(f"{report_file}: not a valid replay capture report")
+    return report_file, report
 
 
 def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None, run_id=None):
+    root = Path(root).resolve()
     job = job_id or root.name
     report_file, report = _select_capture_report(root, run_id=run_id)
     base = report_file.parent

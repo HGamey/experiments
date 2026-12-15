@@ -4,6 +4,7 @@ Shared by gi_replay.py, yh_replay.py, roco_replay.py, and verified by release_ma
 captures into the same output location can never overwrite prior runs or mix stale files into a release.
 """
 
+import fcntl
 import hashlib
 import json
 import os
@@ -15,6 +16,7 @@ from pathlib import Path
 
 OWNERSHIP_FILE = "capture_run.json"
 MANIFEST_FILE = "capture_manifest.json"
+LOCK_FILE = ".capture_run.lock"
 OWNERSHIP_SCHEMA = "hgamey/capture-run@1"
 MANIFEST_SCHEMA = "hgamey/capture-manifest@1"
 
@@ -97,11 +99,44 @@ def _read_json(path):
     return data
 
 
+def _acquire_run_lock(run_dir):
+    lock_path = Path(run_dir).resolve() / LOCK_FILE
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise CaptureRunError(
+            f"capture run directory {Path(run_dir).resolve()} is currently locked by another active writer"
+        ) from None
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _normalize_heights(value):
+    if value is None:
+        return None
+    if isinstance(value, str):
+        parts = [p.strip() for p in value.split(",") if p.strip()]
+        return [int(p) for p in parts]
+    if isinstance(value, (list, tuple)):
+        return [int(x) for x in value]
+    raise CaptureRunError(f"invalid heights value: {value!r}")
+
+
 def _rel_inside(run_dir, path):
     root = Path(run_dir).resolve()
     target = Path(path)
     if not target.is_absolute():
-        target = root / target
+        cand = root / target
+        if cand.exists() or cand.is_symlink():
+            target = cand
+        elif target.exists() or target.is_symlink():
+            target = Path.cwd() / target
+        else:
+            target = cand
     if target.is_symlink():
         raise CaptureRunError(f"{path}: symlinks are not allowed inside a capture run manifest")
     resolved = target.resolve()
@@ -110,8 +145,7 @@ def _rel_inside(run_dir, path):
     if not resolved.is_file():
         raise CaptureRunError(f"{path}: expected a regular file inside {root}")
     rel = resolved.relative_to(root).as_posix()
-    if not rel or rel.startswith("/") or ".." in Path(rel).parts:
-        raise CaptureRunError(f"{path}: invalid relative path {rel!r}")
+    _validate_rel_path(root, rel)
     return rel, resolved
 
 
@@ -172,8 +206,12 @@ class CaptureRun:
         files=None,
         frames=None,
         clock=None,
+        metadata=None,
+        lock_fd=None,
+        prior_status=None,
+        dirty=True,
     ):
-        self.run_dir = Path(run_dir)
+        self.run_dir = Path(run_dir).resolve()
         self.run_id = run_id
         self.prefix = prefix
         self.script = script
@@ -185,7 +223,33 @@ class CaptureRun:
         self.files = dict(files or {})
         self.frames = list(frames or [])
         self.clock = clock
+        self.metadata = dict(metadata) if isinstance(metadata, dict) else None
+        self._lock_fd = lock_fd
+        self._prior_status = prior_status
+        self._dirty = bool(dirty)
         self._recorded_frames = {int(f["frame"]) for f in self.frames if isinstance(f.get("frame"), int)}
+
+    def has_frame(self, frame_num):
+        return int(frame_num) in self._recorded_frames
+
+    def close(self):
+        fd = self._lock_fd
+        if fd is not None:
+            self._lock_fd = None
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb):
+        self.close()
+        return False
+
+    def __del__(self):
+        self.close()
 
     @property
     def ownership_path(self):
@@ -209,6 +273,8 @@ class CaptureRun:
         device_parent=None,
         device_prefix="run",
         allow_empty_dir=False,
+        metadata=None,
+        allow_resume=True,
     ):
         if not re.fullmatch(r"[A-Za-z0-9._-]{1,48}", prefix or ""):
             raise CaptureRunError(f"invalid capture prefix: {prefix!r}")
@@ -218,8 +284,15 @@ class CaptureRun:
             raise CaptureRunError("package name is required")
         if run_id is not None and not RUN_ID_RE.fullmatch(str(run_id)):
             raise CaptureRunError(f"invalid run_id: {run_id!r}")
+        if metadata is not None and not isinstance(metadata, dict):
+            raise CaptureRunError("metadata must be a dict")
+        norm_meta = json.loads(json.dumps(metadata, ensure_ascii=False, allow_nan=False)) if metadata is not None else None
 
         if resume is not None:
+            if not allow_resume:
+                raise CaptureRunError(
+                    f"{script}: this capture mode does not support --resume; start a new run"
+                )
             return cls._resume(
                 resume=resume,
                 out_root=out_root,
@@ -227,13 +300,15 @@ class CaptureRun:
                 script=script,
                 package=package,
                 run_dir=run_dir,
+                metadata=norm_meta,
             )
 
         now = time.time()
         if run_dir is not None:
-            target = Path(run_dir)
-            if target.is_symlink():
-                raise CaptureRunError(f"target run_dir must not be a symlink: {target}")
+            raw_target = Path(run_dir)
+            if raw_target.is_symlink():
+                raise CaptureRunError(f"target run_dir must not be a symlink: {raw_target}")
+            target = raw_target.resolve()
             rid = str(run_id) if run_id is not None else generate_run_id()
             if target.exists():
                 if not target.is_dir():
@@ -255,7 +330,7 @@ class CaptureRun:
         else:
             if out_root is None:
                 raise CaptureRunError("either out_root or run_dir is required")
-            root = Path(out_root)
+            root = Path(out_root).resolve()
             if root.exists():
                 if not root.is_dir():
                     raise CaptureRunError(f"output root exists and is not a directory: {root}")
@@ -285,48 +360,62 @@ class CaptureRun:
                             f"run directory already exists: {cand_dir}; pass --resume to continue it"
                         ) from None
                     continue
-                target, rid = cand_dir, cand_id
+                target, rid = cand_dir.resolve(), cand_id
                 break
             if target is None or rid is None:
                 raise CaptureRunError(f"failed to allocate unique run directory under {root}")
 
-        tag = _device_tag(rid)
-        dev_base = _build_device_base(device_parent, device_prefix, rid)
-        owner_doc = {
-            "schema": OWNERSHIP_SCHEMA,
-            "run_id": rid,
-            "prefix": prefix,
-            "script": script,
-            "package": package,
-            "pid": os.getpid(),
-            "created_at": now,
-            "resumed_count": 0,
-            "device_base": dev_base,
-            "device_tag": tag,
-        }
+        lock_fd = _acquire_run_lock(target)
         try:
-            _write_json_exclusive(target / OWNERSHIP_FILE, owner_doc)
-        except FileExistsError:
-            raise CaptureRunError(
-                f"target directory {target} is already claimed by another run; pass --resume to continue it"
-            ) from None
+            tag = _device_tag(rid)
+            dev_base = _build_device_base(device_parent, device_prefix, rid)
+            owner_doc = {
+                "schema": OWNERSHIP_SCHEMA,
+                "run_id": rid,
+                "prefix": prefix,
+                "script": script,
+                "package": package,
+                "pid": os.getpid(),
+                "created_at": now,
+                "resumed_count": 0,
+                "device_base": dev_base,
+                "device_tag": tag,
+            }
+            if norm_meta is not None:
+                owner_doc["metadata"] = norm_meta
+            try:
+                _write_json_exclusive(target / OWNERSHIP_FILE, owner_doc)
+            except FileExistsError:
+                raise CaptureRunError(
+                    f"target directory {target} is already claimed by another run; pass --resume to continue it"
+                ) from None
 
-        run = cls(
-            run_dir=target,
-            run_id=rid,
-            prefix=prefix,
-            script=script,
-            package=package,
-            device_base=dev_base,
-            device_tag=tag,
-            created_at=now,
-            resumed_count=0,
-        )
-        run.write_manifest(status="in_progress")
-        return run
+            run = cls(
+                run_dir=target,
+                run_id=rid,
+                prefix=prefix,
+                script=script,
+                package=package,
+                device_base=dev_base,
+                device_tag=tag,
+                created_at=now,
+                resumed_count=0,
+                metadata=norm_meta,
+                lock_fd=lock_fd,
+                prior_status=None,
+                dirty=True,
+            )
+            run.write_manifest(status="in_progress")
+            return run
+        except BaseException:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+            raise
 
     @classmethod
-    def _resume(cls, *, resume, out_root, prefix, script, package, run_dir):
+    def _resume(cls, *, resume, out_root, prefix, script, package, run_dir, metadata=None):
         resume_str = str(resume).strip()
         if not resume_str:
             raise CaptureRunError("--resume requires a run_id or existing run directory")
@@ -351,13 +440,13 @@ class CaptureRun:
                 candidates.append(p)
             else:
                 if out_root is not None:
-                    root = Path(out_root)
+                    root = Path(out_root).resolve()
                     candidates.append(root / f"{prefix}_{resume_str}")
                     candidates.append(root / resume_str)
                 if RUN_ID_RE.fullmatch(resume_str):
                     expected_run_id = resume_str
 
-        target = next((c for c in candidates if c.is_dir()), None)
+        target = next((c.resolve() for c in candidates if c.is_dir()), None)
         if target is None:
             raise CaptureRunError(f"cannot resume: capture run directory not found for {resume!r}")
         owner_path = target / OWNERSHIP_FILE
@@ -366,56 +455,75 @@ class CaptureRun:
             raise CaptureRunError(
                 f"cannot resume {target}: missing {OWNERSHIP_FILE} or {MANIFEST_FILE} ownership marker"
             )
-        owner = _read_json(owner_path)
-        manifest = _read_json(manifest_path)
-        if owner.get("schema") != OWNERSHIP_SCHEMA or manifest.get("schema") != MANIFEST_SCHEMA:
-            raise CaptureRunError(f"cannot resume {target}: invalid ownership or manifest schema")
-        rid = owner.get("run_id")
-        if not isinstance(rid, str) or not RUN_ID_RE.fullmatch(rid) or manifest.get("run_id") != rid:
-            raise CaptureRunError(f"cannot resume {target}: ownership and manifest run_id mismatch")
-        if expected_run_id is not None and rid != expected_run_id:
-            raise CaptureRunError(f"cannot resume {target}: directory belongs to run {rid}, not {expected_run_id}")
-        if owner.get("script") != script or owner.get("package") != package:
-            raise CaptureRunError(
-                f"cannot resume {target}: directory belongs to {owner.get('script')} ({owner.get('package')}), "
-                f"not {script} ({package})"
-            )
-        files = manifest.get("files")
-        frames = manifest.get("frames")
-        if not isinstance(files, dict) or not isinstance(frames, list):
-            raise CaptureRunError(f"cannot resume {target}: malformed manifest files/frames")
-        for rel, info in files.items():
-            resolved = _validate_rel_path(target, rel)
-            if not resolved.is_file() or not isinstance(info, dict):
-                raise CaptureRunError(f"cannot resume {target}: recorded file missing or invalid: {rel}")
-            size, sha = sha256_file(resolved)
-            if size != info.get("bytes") or sha != info.get("sha256"):
-                raise CaptureRunError(f"cannot resume {target}: digest mismatch for existing file {rel}")
+        lock_fd = _acquire_run_lock(target)
+        try:
+            owner = _read_json(owner_path)
+            manifest = _read_json(manifest_path)
+            if owner.get("schema") != OWNERSHIP_SCHEMA or manifest.get("schema") != MANIFEST_SCHEMA:
+                raise CaptureRunError(f"cannot resume {target}: invalid ownership or manifest schema")
+            rid = owner.get("run_id")
+            if not isinstance(rid, str) or not RUN_ID_RE.fullmatch(rid) or manifest.get("run_id") != rid:
+                raise CaptureRunError(f"cannot resume {target}: ownership and manifest run_id mismatch")
+            if expected_run_id is not None and rid != expected_run_id:
+                raise CaptureRunError(f"cannot resume {target}: directory belongs to run {rid}, not {expected_run_id}")
+            if owner.get("script") != script or owner.get("package") != package:
+                raise CaptureRunError(
+                    f"cannot resume {target}: directory belongs to {owner.get('script')} ({owner.get('package')}), "
+                    f"not {script} ({package})"
+                )
+            existing_meta = owner.get("metadata")
+            manifest_meta = manifest.get("metadata")
+            if existing_meta is not None and manifest_meta is not None and existing_meta != manifest_meta:
+                raise CaptureRunError(f"cannot resume {target}: ownership and manifest metadata mismatch")
+            if existing_meta is not None and metadata is not None and existing_meta != metadata:
+                raise CaptureRunError(
+                    f"cannot resume {target}: capture settings differ from original run "
+                    f"(existing={existing_meta}, requested={metadata})"
+                )
+            files = manifest.get("files")
+            frames = manifest.get("frames")
+            if not isinstance(files, dict) or not isinstance(frames, list):
+                raise CaptureRunError(f"cannot resume {target}: malformed manifest files/frames")
+            for rel, info in files.items():
+                resolved = _validate_rel_path(target, rel)
+                if not resolved.is_file() or not isinstance(info, dict):
+                    raise CaptureRunError(f"cannot resume {target}: recorded file missing or invalid: {rel}")
+                size, sha = sha256_file(resolved)
+                if size != info.get("bytes") or sha != info.get("sha256"):
+                    raise CaptureRunError(f"cannot resume {target}: digest mismatch for existing file {rel}")
 
-        resumed_count = int(owner.get("resumed_count", 0)) + 1
-        updated_owner = {
-            **owner,
-            "pid": os.getpid(),
-            "resumed_count": resumed_count,
-            "resumed_at": time.time(),
-        }
-        _save_json_atomic(owner_path, updated_owner)
-        run = cls(
-            run_dir=target,
-            run_id=rid,
-            prefix=owner.get("prefix", prefix),
-            script=script,
-            package=package,
-            device_base=owner.get("device_base"),
-            device_tag=owner.get("device_tag") or _device_tag(rid),
-            created_at=owner.get("created_at", time.time()),
-            resumed_count=resumed_count,
-            files=files,
-            frames=frames,
-            clock=manifest.get("clock"),
-        )
-        run.write_manifest(status="in_progress")
-        return run
+            resumed_count = int(owner.get("resumed_count", 0)) + 1
+            updated_owner = {
+                **owner,
+                "pid": os.getpid(),
+                "resumed_count": resumed_count,
+                "resumed_at": time.time(),
+            }
+            _save_json_atomic(owner_path, updated_owner)
+            return cls(
+                run_dir=target,
+                run_id=rid,
+                prefix=owner.get("prefix", prefix),
+                script=script,
+                package=package,
+                device_base=owner.get("device_base"),
+                device_tag=owner.get("device_tag") or _device_tag(rid),
+                created_at=owner.get("created_at", time.time()),
+                resumed_count=resumed_count,
+                files=files,
+                frames=frames,
+                clock=manifest.get("clock"),
+                metadata=existing_meta if existing_meta is not None else metadata,
+                lock_fd=lock_fd,
+                prior_status=manifest.get("status"),
+                dirty=False,
+            )
+        except BaseException:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+            raise
 
     def assert_owned(self):
         if not self.ownership_path.is_file():
@@ -457,6 +565,7 @@ class CaptureRun:
         size, sha = sha256_file(resolved)
         info = {"bytes": size, "sha256": sha, "kind": kind}
         self.files[rel] = info
+        self._dirty = True
         return {"path": rel, **info}
 
     def set_clock(self, path):
@@ -523,6 +632,8 @@ class CaptureRun:
             "files": self.files,
             "frames": self.frames,
         }
+        if self.metadata is not None:
+            doc["metadata"] = self.metadata
         if self.clock is not None:
             doc["clock"] = self.clock
         if extra:
@@ -531,10 +642,15 @@ class CaptureRun:
         return doc
 
     def finalize(self, *, ok=True, extra=None):
+        if not ok and not self._dirty and self._prior_status == "completed":
+            return _read_json(self.manifest_path)
         return self.write_manifest(status="completed" if ok else "failed", extra=extra)
 
-    def write_report(self, report, *, filename="report.json"):
+    def write_report(self, report, *, filename="report.json", force=False):
         self.assert_owned()
+        target = self.run_dir / filename
+        if not force and not self._dirty and self._prior_status == "completed" and target.is_file():
+            return _read_json(target)
         doc = dict(report)
         doc["run_id"] = self.run_id
         doc["capture_run"] = OWNERSHIP_FILE
@@ -545,7 +661,7 @@ class CaptureRun:
             rel: {"bytes": info["bytes"], "sha256": info["sha256"]}
             for rel, info in self.files.items()
         }
-        _save_json_atomic(self.run_dir / filename, doc)
+        _save_json_atomic(target, doc)
         return doc
 
 
@@ -582,8 +698,10 @@ def load_verified_run(run_dir, report=None):
         raise CaptureRunError(f"{owner_path}: invalid run_id {run_id!r}")
     if manifest.get("run_id") != run_id:
         raise CaptureRunError(f"{manifest_path}: run_id {manifest.get('run_id')!r} differs from owner {run_id!r}")
-    if isinstance(report, dict) and report.get("run_id") is not None and report.get("run_id") != run_id:
-        raise CaptureRunError(f"{base}/report.json: run_id {report.get('run_id')!r} differs from owner {run_id!r}")
+    owner_meta = owner.get("metadata")
+    manifest_meta = manifest.get("metadata")
+    if (owner_meta is not None or manifest_meta is not None) and owner_meta != manifest_meta:
+        raise CaptureRunError(f"{manifest_path}: metadata differs from {OWNERSHIP_FILE}")
     if manifest.get("status") != "completed":
         raise CaptureRunError(
             f"{manifest_path}: capture run {run_id} is not completed (status={manifest.get('status')!r})"
@@ -663,13 +781,51 @@ def load_verified_run(run_dir, report=None):
             raise CaptureRunError(f"{manifest_path}: clock {clock_rel!r} not in manifest files")
         clock_path = verified_files[clock_rel]["path"]
 
-    if isinstance(report, dict) and "run_files" in report:
+    if report is not None:
+        if not isinstance(report, dict):
+            raise CaptureRunError(f"{base}/report.json: expected JSON object")
+        if report.get("run_id") != run_id:
+            raise CaptureRunError(
+                f"{base}/report.json: missing or mismatched run_id {report.get('run_id')!r} (expected {run_id!r})"
+            )
+        if report.get("capture_run") != OWNERSHIP_FILE or report.get("capture_manifest") != MANIFEST_FILE:
+            raise CaptureRunError(f"{base}/report.json: missing or mismatched capture_run/capture_manifest markers")
+        rep_pkg = report.get("package", report.get("pkg"))
+        if rep_pkg != owner.get("package"):
+            raise CaptureRunError(
+                f"{base}/report.json: package {rep_pkg!r} differs from owner {owner.get('package')!r}"
+            )
         expected_rf = {
             rel: {"bytes": info["bytes"], "sha256": info["sha256"]}
             for rel, info in verified_files.items()
         }
-        if report["run_files"] != expected_rf:
-            raise CaptureRunError(f"{base}/report.json: run_files differs from {MANIFEST_FILE}")
+        if report.get("run_files") != expected_rf:
+            raise CaptureRunError(f"{base}/report.json: missing or mismatched run_files vs {MANIFEST_FILE}")
+        if isinstance(owner_meta, dict):
+            if "scene" in owner_meta:
+                rep_scene = report.get("scene") if "scene" in report else (report.get("batch") or {}).get("scene")
+                if rep_scene != owner_meta["scene"]:
+                    raise CaptureRunError(
+                        f"{base}/report.json: scene {rep_scene!r} differs from capture metadata {owner_meta['scene']!r}"
+                    )
+            if "heights" in owner_meta:
+                rep_heights = _normalize_heights(report.get("height_tiers") or report.get("heights"))
+                if rep_heights != _normalize_heights(owner_meta["heights"]):
+                    raise CaptureRunError(
+                        f"{base}/report.json: heights {rep_heights!r} differs from capture metadata {owner_meta['heights']!r}"
+                    )
+            if "atts" in owner_meta and str(report.get("atts")) != str(owner_meta["atts"]):
+                raise CaptureRunError(
+                    f"{base}/report.json: atts {report.get('atts')!r} differs from capture metadata {owner_meta['atts']!r}"
+                )
+            if "ui" in owner_meta and bool(report.get("ui")) != bool(owner_meta["ui"]):
+                raise CaptureRunError(
+                    f"{base}/report.json: ui {report.get('ui')!r} differs from capture metadata {owner_meta['ui']!r}"
+                )
+            if "sig" in owner_meta and report.get("pass_signature", report.get("sig")) != owner_meta["sig"]:
+                raise CaptureRunError(
+                    f"{base}/report.json: sig {report.get('pass_signature', report.get('sig'))!r} differs from capture metadata {owner_meta['sig']!r}"
+                )
 
     return {
         "run_id": run_id,

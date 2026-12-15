@@ -330,6 +330,17 @@ def navigate_between(serial, size, i):
     time.sleep(0.6)
 
 
+def _commit_staged_files(stage, dest):
+    """Move all files from an isolated staging directory into dest, refusing to overwrite any existing file."""
+    names = sorted(os.listdir(stage))
+    for name in names:
+        dst = os.path.join(dest, name)
+        if os.path.exists(dst) or os.path.islink(dst):
+            raise CaptureRunError(f"refusing to overwrite existing file {dst}")
+    for name in names:
+        os.replace(os.path.join(stage, name), os.path.join(dest, name))
+
+
 def run_sessions(a, dev, out, base, step, rec, *, run=None):
     """单帧/会话 × N (已验证路径): 每次 force-stop 游戏 → 冷启动进世界 → 采前导航(变机位) → 开一段抓 1 帧 →
     拉回 → force-stop(丢弃该段状态, 规避多段 stall)。所有帧落 out/replay/。防发热靠单帧 + 会话间冷启动留白。"""
@@ -348,6 +359,14 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
         os.makedirs(sdir_out, exist_ok=True)
     captured = []
     prior_offset = len(run.frames) if run is not None else 0
+    if run is not None and run.resumed_count > 0 and os.path.isfile(os.path.join(out, "report.json")):
+        try:
+            with open(os.path.join(out, "report.json"), encoding="utf-8") as _pf:
+                prev_ses = json.load(_pf).get("sessions") or {}
+            if isinstance(prev_ses.get("frames"), list):
+                ses["frames"] = list(prev_ses["frames"])
+        except (OSError, ValueError):
+            pass
     for i in range(a.sessions):
         dev.shell(f"am force-stop {a.pkg}")
         dev.shell("setprop debug.knobs.framedump_go ''")
@@ -388,32 +407,40 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
             continue
         time.sleep(2)
         rf = [x.strip() for x in dev.su(f"ls {seg} 2>/dev/null").split() if "_replay_" in x]
-        p = subprocess.Popen(["adb", "-s", serial, "exec-out",
-                              f"su -c {shlex.quote(f'cd {seg} && tar -cf - $(ls -d f*_replay_*.raw replay.json 2>/dev/null)')}"],
-                             stdout=subprocess.PIPE, pass_fds=lock_fds())
-        t = subprocess.run(["tar", "-C", sdir_out, "-xf", "-"], stdin=p.stdout, timeout=1800)
-        p.wait(timeout=120)
-        rj = os.path.join(sdir_out, "replay.json")
-        kept_rj = os.path.join(sdir_out, f"{label}_replay.json")
+        if run is not None and frame.isdigit() and run.has_frame(int(frame)):
+            raise CaptureRunError(f"duplicate frame {frame} in capture run {run.run_id}")
         file_digests = {}
-        if t.returncode == 0 and os.path.exists(rj):
-            os.replace(rj, kept_rj)
-            if run is not None:
-                with open(kept_rj, encoding="utf-8") as _rf:
+        with tempfile.TemporaryDirectory(prefix=f".stage_{label}_", dir=sdir_out) as stage:
+            p = subprocess.Popen(["adb", "-s", serial, "exec-out",
+                                  f"su -c {shlex.quote(f'cd {seg} && tar -cf - $(ls -d f*_replay_*.raw replay.json 2>/dev/null)')}"],
+                                 stdout=subprocess.PIPE, pass_fds=lock_fds())
+            t = subprocess.run(["tar", "-C", stage, "-xf", "-"], stdin=p.stdout, timeout=1800)
+            p.wait(timeout=120)
+            rj = os.path.join(stage, "replay.json")
+            kept_rj_stage = os.path.join(stage, f"{label}_replay.json")
+            if t.returncode == 0 and os.path.exists(rj):
+                os.replace(rj, kept_rj_stage)
+                with open(kept_rj_stage, encoding="utf-8") as _rf:
                     rep_doc = json.load(_rf)
-                raw_paths = [
-                    os.path.join(sdir_out, name)
-                    for name in rep_doc.get("files", [])
-                    if os.path.isfile(os.path.join(sdir_out, name))
-                ]
-                file_digests = run.record_frame(
-                    int(rep_doc["frame"]),
-                    segment=label,
-                    replay_path=kept_rj,
-                    raw_paths=raw_paths,
-                    diagnostic=bool((rep_doc.get("passes") or {}).get("tone_check")),
-                )
-                run.write_manifest(status="in_progress")
+                rep_frame = int(rep_doc["frame"])
+                if run is not None and run.has_frame(rep_frame):
+                    raise CaptureRunError(f"duplicate frame {rep_frame} in capture run {run.run_id}")
+                _commit_staged_files(stage, sdir_out)
+                kept_rj = os.path.join(sdir_out, f"{label}_replay.json")
+                if run is not None:
+                    raw_paths = [
+                        os.path.join(sdir_out, name)
+                        for name in rep_doc.get("files", [])
+                        if os.path.isfile(os.path.join(sdir_out, name))
+                    ]
+                    file_digests = run.record_frame(
+                        rep_frame,
+                        segment=label,
+                        replay_path=kept_rj,
+                        raw_paths=raw_paths,
+                        diagnostic=bool((rep_doc.get("passes") or {}).get("tone_check")),
+                    )
+                    run.write_manifest(status="in_progress")
         captured.append((label, frame))
         ses["frames"].append({
             "i": prior_offset + i, "label": label, "device_segment": dev_label,
@@ -525,6 +552,8 @@ def capture_play_segment(a, dev, out, base, label, deadline, cancelled, seen, *,
                 raise ValueError(f"重画清单或文件数异常（拉回 {len(raw)} 个）")
             means = beauty_frame_means(group_frames(staging).get(frame, {}), heights)
             byte_count = sum(os.path.getsize(os.path.join(staging, name)) for name in raw)
+            if run is not None and run.has_frame(number):
+                raise CaptureRunError(f"duplicate frame {number} in capture run {run.run_id}")
             os.rename(staging, dest)
         file_digests = None
         if run is not None:
@@ -623,6 +652,7 @@ def run_burst(a, dev, out, base, step, rec, *, run=None):
             bur.setdefault("input_error", f"连拍输入线程停止超时 ({pan_join_s:g}s)")
         step(f"连拍输入启动失败，未开拍: {bur['input_error']}")
         return 1
+    rec["_preserve_device_files"] = True
     dev.shell(f"setprop debug.knobs.framedump_go {label}")
     started = time.monotonic()
     names, samples = [], []
@@ -652,6 +682,7 @@ def run_burst(a, dev, out, base, step, rec, *, run=None):
     if bur.get("stopped_dead"):
         step("连拍中人物死了 (复苏页), 截图 stopped_burst.png, 层已提前收尾")
     if "refused.json" in names:
+        rec["_preserve_device_files"] = False
         bur["refused"] = pull_bytes(a.serial, f"{seg}/refused.json").decode("utf-8", "replace")
         step(f"层拒绝连拍: {bur['refused']}")
         return 1
@@ -894,21 +925,25 @@ def burst_climb(a, dev, bur, stop, label, out):
 
 def burst_pull(a, dev, out, bur, step, *, run=None):
     """灰层会话结束、游戏关掉之后, 把手机上的连拍段打包拉回 out/burst 并删掉手机上的。"""
-    if run is not None:
-        local = str(run.reserve_segment_dir("burst"))
-    else:
-        local = os.path.join(out, "burst")
-        os.makedirs(local)
+    dest = os.path.join(out, "burst")
+    if os.path.exists(dest) or os.path.islink(dest):
+        raise CaptureRunError(f"burst segment directory already exists: {dest}")
     started = time.monotonic()
     archive = f"cd {shlex.quote(bur['seg'])} && tar -cf - ."
-    with subprocess.Popen(["adb", "-s", a.serial, "exec-out", f"su -c {shlex.quote(archive)}"],
-                          stdout=subprocess.PIPE, pass_fds=lock_fds()) as proc:
-        written = bur["summary"].get("replay_bytes_written") or 0
-        subprocess.run(["tar", "-C", local, "-xf", "-"], stdin=proc.stdout, check=True, timeout=max(3600, written / 5e6))
-        if proc.wait(timeout=120):
-            raise RuntimeError("设备归档失败")
+    with tempfile.TemporaryDirectory(prefix=".stage_burst_", dir=out) as stage:
+        with subprocess.Popen(["adb", "-s", a.serial, "exec-out", f"su -c {shlex.quote(archive)}"],
+                              stdout=subprocess.PIPE, pass_fds=lock_fds()) as proc:
+            written = bur["summary"].get("replay_bytes_written") or 0
+            subprocess.run(["tar", "-C", stage, "-xf", "-"], stdin=proc.stdout, check=True, timeout=max(3600, written / 5e6))
+            if proc.wait(timeout=120):
+                raise RuntimeError("设备归档失败")
+        if run is not None:
+            run.assert_owned()
+        if os.path.exists(dest) or os.path.islink(dest):
+            raise CaptureRunError(f"burst segment directory already exists: {dest}")
+        os.rename(stage, dest)
     bur["pull_s"] = round(time.monotonic() - started, 1)
-    bur["pull_bytes"] = sum(os.path.getsize(os.path.join(local, f)) for f in os.listdir(local))
+    bur["pull_bytes"] = sum(os.path.getsize(os.path.join(dest, f)) for f in os.listdir(dest))
     dev.su(f"rm -rf {bur['seg']}")
     step(f"连拍拉回: {bur['pull_bytes'] / 1e9:.2f} GB, {bur['pull_s']} 秒")
 
@@ -1329,25 +1364,33 @@ def run_batch(a, dev, out, base, step, rec, *, run=None):
         sdir_out = os.path.join(out, "replay")
         os.makedirs(sdir_out, exist_ok=True)
     for label, dev_label, frame, manifest in captured:
+        if run is not None and run.has_frame(int(frame)):
+            raise CaptureRunError(f"duplicate frame {frame} in capture run {run.run_id}")
         seg = f"{base}/{dev_label}"
         checked = next((r for r in bat["frames"] if r["label"] == label and r.get("ui_present", {}).get("ui")), None)
-        # 每段连拍时前面的帧只给本档攒时域历史, 不拉回 (帧号记在 report 的 segment 里)
-        pull_replay_segment(serial, seg, frame, sdir_out, present=bool(checked), manifest=manifest)
-        names = [(manifest, "replay.json"), ("summary.json", "summary.json"), ("index.csv", "index.csv")]
-        for name, kept in names:
-            os.rename(os.path.join(sdir_out, name), os.path.join(sdir_out, f"{label}_{kept}"))
+        with tempfile.TemporaryDirectory(prefix=f".stage_{label}_", dir=sdir_out) as stage:
+            # 每段连拍时前面的帧只给本档攒时域历史, 不拉回 (帧号记在 report 的 segment 里)
+            pull_replay_segment(serial, seg, frame, stage, present=bool(checked), manifest=manifest)
+            names = [(manifest, "replay.json"), ("summary.json", "summary.json"), ("index.csv", "index.csv")]
+            for name, kept in names:
+                os.rename(os.path.join(stage, name), os.path.join(stage, f"{label}_{kept}"))
+            kept_rj_stage = os.path.join(stage, f"{label}_replay.json")
+            with open(kept_rj_stage, encoding="utf-8") as _rf:
+                rep_doc = json.load(_rf)
+            rep_frame = int(rep_doc["frame"])
+            if run is not None and run.has_frame(rep_frame):
+                raise CaptureRunError(f"duplicate frame {rep_frame} in capture run {run.run_id}")
+            _commit_staged_files(stage, sdir_out)
         if run is not None:
             kept_rj = os.path.join(sdir_out, f"{label}_replay.json")
             kept_sum = os.path.join(sdir_out, f"{label}_summary.json")
-            with open(kept_rj, encoding="utf-8") as _rf:
-                rep_doc = json.load(_rf)
             raw_paths = [
                 os.path.join(sdir_out, name)
                 for name in rep_doc.get("files", [])
                 if os.path.isfile(os.path.join(sdir_out, name))
             ]
             file_digests = run.record_frame(
-                int(rep_doc["frame"]),
+                rep_frame,
                 segment=label,
                 replay_path=kept_rj,
                 raw_paths=raw_paths,
@@ -1513,6 +1556,20 @@ def main():
     if a.human_play:
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda *_: cancelled.set())
+    mode = "burst" if a.burst else ("human_play" if a.human_play else ("sessions" if a.sessions else ("batch" if a.batch > 1 else "single")))
+    capture_meta = {
+        "scene": a.scene,
+        "heights": a.heights,
+        "sig": a.sig,
+        "beauty": bool(a.beauty),
+        "ui": bool(a.ui),
+        "probe": bool(a.probe),
+        "mode": mode,
+    }
+    if a.burst:
+        capture_meta["burst_read"] = a.burst_read
+    if a.beauty:
+        capture_meta["beauty_stage"] = a.beauty_stage
     try:
         run = CaptureRun.open(
             out_root=a.out or os.environ.get("PF_JOB_OUT") or os.path.join(ROOT, "_runs"),
@@ -1524,6 +1581,8 @@ def main():
             device_parent=f"/data/data/{a.pkg}/files",
             device_prefix="i3d",
             allow_empty_dir=False,
+            metadata=capture_meta,
+            allow_resume=(mode in ("batch", "sessions", "human_play")),
         )
     except CaptureRunError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -1554,6 +1613,7 @@ def main():
     if rec["before"]["debug.vulkan.layers"] or rec["before"]["knobs"] or "Override" in rec["before"]["wm_size"]:
         step(f"手机上已有层/knobs/wm size 覆盖, 不动: {rec['before']}")
         run.finalize(ok=False)
+        run.close()
         return 1
     fan_path = "/sys/kernel/fan/fan_enable"
     if a.fan:
@@ -1561,12 +1621,15 @@ def main():
         if a.human_play and rec["before"]["fan"] not in ("0", "1"):
             step("无法读取风扇原状态，结束真人作业")
             run.finalize(ok=False)
+            run.close()
             return 1
     base = run.device_base
-    proc, sdir = None, os.path.join(out, "session")
+    session_dir_name = "session" if run.resumed_count == 0 else f"session_r{run.resumed_count}"
+    proc, sdir = None, os.path.join(out, session_dir_name)
     if cancelled.is_set():
         run.finalize(ok=False)
         run.write_report(rec)
+        run.close()
         return 130
     result = 1
     created_base = False
@@ -1833,8 +1896,16 @@ def main():
             except Exception as e:
                 rec["burst"]["pull_error"] = f"{type(e).__name__}: {e}"
                 step(f"连拍拉回失败: {rec['burst']['pull_error']}")
+            else:
+                rec["_preserve_device_files"] = False
+        preserve_device = bool(rec.pop("_preserve_device_files", False))
         if created_base:
-            dev.su(f"rm -rf {shlex.quote(base)}")
+            if preserve_device:
+                rec["preserved_device_dir"] = base
+                if isinstance(rec.get("burst"), dict) and rec["burst"].get("seg"):
+                    rec["burst"]["preserved_device_dir"] = rec["burst"]["seg"]
+            else:
+                dev.su(f"rm -rf {shlex.quote(base)}")
         active_knobs = re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", dev.shell("getprop"), re.M)
         if active_knobs:
             dev.shell("; ".join(f"setprop {shlex.quote(k)} ''" for k in active_knobs))
@@ -1854,7 +1925,8 @@ def main():
                       "game_running": bool(dev.shell(f"pidof {a.pkg}").strip())}
     if a.fan:
         rec["restore"]["fan"] = dev.su(f"cat {fan_path} 2>/dev/null").strip()
-    rec["restore"]["ok"] = bool(layer_ok and not rec["restore"]["knobs_left"] and not rec["restore"]["output_dir_left"]
+    base_ok = preserve_device or (not rec["restore"]["output_dir_left"])
+    rec["restore"]["ok"] = bool(layer_ok and not rec["restore"]["knobs_left"] and base_ok
                                 and "Override" not in rec["restore"]["wm_size"] and not rec["restore"]["game_running"])
     if a.human_play:
         play = rec["human_play"]
@@ -1906,6 +1978,7 @@ def main():
             step(rec["batch_qc_error"])
     run.finalize(ok=(result == 0 and bool(rec["restore"]["ok"])))
     run.write_report(rec)
+    run.close()
     if not rec["restore"]["ok"]:
         return 2
     return result

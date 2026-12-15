@@ -206,18 +206,33 @@ def parse_raw_dims(name):
     return w, h
 
 
+def _capture_metadata(args):
+    heights = (792,) if args.compare_source else args.heights
+    return {
+        "scene": args.scene,
+        "heights": list(heights),
+        "atts": args.atts,
+        "sig": args.sig,
+        "mode": "burst" if args.burst else ("probe" if args.probe else "segment"),
+        "compare_source": bool(args.compare_source),
+    }
+
+
 def capture(args, out):
     if isinstance(out, CaptureRun):
         run = out
     else:
         run = CaptureRun.open(
             run_dir=Path(out),
+            resume=getattr(args, "resume", None),
             prefix="yh_replay",
             script="yh_replay.py",
             package=PACKAGE,
             device_parent=f"/data/data/{PACKAGE}/files",
             device_prefix="yh_replay",
             allow_empty_dir=True,
+            metadata=_capture_metadata(args),
+            allow_resume=not bool(args.burst),
         )
     out = run.run_dir
     serial = args.serial
@@ -826,6 +841,7 @@ def capture(args, out):
             ok = bool(report.get("restored") and not report.get("error") and len(report["frames"]) == expected_n)
             run.finalize(ok=ok)
             report = run.write_report(report)
+            run.close()
     print(json.dumps({k: v for k, v in report.items() if k not in ("recovery", "steps")}, ensure_ascii=False), flush=True)
     return 0 if ok else 1
 
@@ -891,6 +907,8 @@ def main():
             device_parent=f"/data/data/{PACKAGE}/files",
             device_prefix="yh_replay",
             allow_empty_dir=False,
+            metadata=_capture_metadata(args),
+            allow_resume=not bool(args.burst),
         )
     except CaptureRunError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
