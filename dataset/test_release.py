@@ -329,9 +329,30 @@ class ReleaseTests(unittest.TestCase):
             for path in paths:   # each file where it is, under its segment's directory in the batch layout
                 self.assertTrue((replay.parent.parent / path).is_file(), path)
                 self.assertEqual(path.split("/")[2].startswith("b"), staged, path)
-        # one frame in two segments' directories: the node QC stops instead of picking one
+        # the run stopped after b1's directory was renamed into replay/ and before the report said committed: the node QC
+        # takes the segments the release takes, from the same report, and leaves b1 out
+        report = read(replay.parent / "report.json")
+        report["batch"]["frames"][1].pop("committed")
+        save(replay.parent / "report.json", report)
+        with patch("beauty_batch.qc_frame", side_effect=lambda fr, *_: (True, {"frame": f"f{fr}", "reasons": []}, {})):
+            summary, _, dataset = beauty_batch.qc_and_manifest(str(replay), str(self.work / "qc"), "123456abcdef", "s", "rid",
+                                                               "ds", "v", expect_tiers=1, make_sheets=False)
+        frames, *_ = self.capture_quietly(replay.parent.parent)
+        self.assertEqual([f["frame"] for f in summary["per_frame"]], [f"f{f['frame']:010d}" for f in frames if "previous_of" not in f])
+        self.assertEqual([f["frame"] for f in summary["per_frame"]], ["f0000000041", "f0000000061"])
+        self.assertFalse([m for f in dataset["frames"] for t in f["tiers"].values() for m in t.values() if "/b1/" in m["path"]])
+        # one frame in two committed segments' directories: the node QC stops instead of picking one; with no committed
+        # segment it has no frame and stops too, instead of a manifest of nothing
         shutil.copytree(replay / "b0", replay / "b3")
+        save(replay.parent / "report.json", {**report, "batch": {**report["batch"], "frames": [
+            *report["batch"]["frames"], {**report["batch"]["frames"][0], "label": "b3"}]}})
         with self.assertRaisesRegex(ValueError, "两份"):
+            beauty_batch.qc_and_manifest(str(replay), str(self.work / "qc"), "123456abcdef", "s", "rid", "ds", "v",
+                                         expect_tiers=1, make_sheets=False)
+        for f in report["batch"]["frames"]:
+            f.pop("committed", None)
+        save(replay.parent / "report.json", report)
+        with self.assertRaisesRegex(ValueError, "没有读回的帧"):
             beauty_batch.qc_and_manifest(str(replay), str(self.work / "qc"), "123456abcdef", "s", "rid", "ds", "v",
                                          expect_tiers=1, make_sheets=False)
 

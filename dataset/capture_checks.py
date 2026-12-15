@@ -1,6 +1,8 @@
 """采集和发布共用的核对 (只用标准库: 采集节点可能没有 NumPy)。gi_replay 删手机上的原件之前用它们验收, release_manifest
 发布时用同样的规则, 两边不会一个放行一个拒收。"""
 import csv
+import json
+import os
 import re
 
 RAW = re.compile(r"f(\d+)_replay_(?:(g|l|t|u|v|h)_)?a(\d+)_(\d+)x(\d+)\.raw")
@@ -84,3 +86,17 @@ def repeated_frames(records):
             if record.get(key) is not None:
                 where.setdefault(f"{int(record[key]):010d}", []).append(record["label"])
     return {frame: labels for frame, labels in sorted(where.items()) if len(labels) > 1}
+
+
+def replay_dirs(replay_dir):
+    """一次采集要读的读回目录。gi_replay 分段暂存的批量 (旁边 report.json 里 batch.staged): 报告记了 committed 的段
+    <replay_dir>/<段>/, 和发布读同一份报告、同一份列表 (改名进 replay/ 之后、报告落盘之前断掉的段不算); 别的 (平铺的
+    采集): replay_dir 本身。"""
+    report = os.path.join(os.path.dirname(os.path.abspath(replay_dir)), "report.json")
+    batch = {}
+    if os.path.isfile(report):
+        with open(report) as f:
+            batch = json.load(f).get("batch") or {}
+    if batch.get("staged"):
+        return [os.path.join(replay_dir, f["label"]) for f in batch["frames"] if f.get("committed")]
+    return [replay_dir]

@@ -48,7 +48,7 @@ if __name__ == "__main__" and not os.environ.get("PF_LOCK_FDS") and not {"-h", "
 sys.path[:0] = [HERE, os.path.join(os.path.dirname(HERE), "selfsr")]
 import selfsr_ab as ab  # noqa: E402
 import gi_enter  # noqa: E402
-from capture_checks import burst_times, frame_channels, read_channels, repeated_frames, times_differ  # noqa: E402
+from capture_checks import burst_times, frame_channels, read_channels, repeated_frames, replay_dirs, times_differ  # noqa: E402
 from cruise import BUTTON_POINTS, CAM_X, CAM_Y, RED_POINTS, REVIVE_TAP, STICK, lock_fds  # noqa: E402
 from framedump_probe import game_layer  # noqa: E402
 from fd_att_probe import MOVER_CMD_TIMEOUT_S, MOVER_UP_TIMEOUT_S, Mover, pull_bytes  # noqa: E402
@@ -2140,7 +2140,7 @@ def main():
                 rdir, qc_out, jobid, a.scene, a.result_id, a.dataset_name, a.version,
                 supersedes=(a.supersedes or None), expect_tiers=a.expect_tiers, mindiff=a.mindiff, jobsub=jobsub)
             # 把最小档 tonemapped 拷进 batch_qc (跨帧覆盖去重用, 聚合时只下 batch_qc)
-            for sm in _glob.glob(os.path.join(rdir, "**", "f*_replay_t_a0_*x540.raw"), recursive=True)[:1]:
+            for sm in [p for d in replay_dirs(rdir) for p in _glob.glob(os.path.join(d, "f*_replay_t_a0_*x540.raw"))][:1]:
                 _shutil.copy(sm, qc_out)
             rec["batch_qc"] = summary["aggregate"]
             step(f"批量 QC: 保留 {summary['aggregate']['frames_kept']}/{summary['aggregate']['frames_total']} 帧, "
