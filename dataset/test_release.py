@@ -58,7 +58,7 @@ class ReleaseTests(unittest.TestCase):
                 "props": {},
                 "batch": {
                     "scene": "sample",
-                    "frames": [{"frame": "0000000040"}, {"frame": None, "nfiles": 0}],
+                    "frames": [{"label": "b0", "frame": "0000000040"}, {"label": "b1", "frame": None, "nfiles": 0}],
                 },
             },
         )
@@ -109,27 +109,35 @@ class ReleaseTests(unittest.TestCase):
             frames, qc, *_ = capture(root, "com.miHoYo.Yuanshen", None, True)
         self.assertEqual([(d["frame"], d["keep"]) for d in qc], [(41, True)])
 
-    def segment_pairs(self, pairs=True, read="albedo,depth,light,tone,mv"):
-        """Three two-frame segments (40/41, 50/51, 60/61) captured with --segment-pairs; b2 looks the same as b0."""
+    def segment_pairs(self, pairs=True, read="albedo,depth,light,tone,mv", staged=False):
+        """Three two-frame segments (40/41, 50/51, 60/61) captured with --segment-pairs; b2 looks the same as b0. staged: as
+        gi_replay batches lay them out now, each committed segment in its own replay/<label>/ (else flat, as before)."""
         root = self.work / "123456abcdef"
         replay = root / "gi_replay_sample" / "replay"
         replay.mkdir(parents=True, exist_ok=True)
         records = [{"label": f"b{i}", "frame": f"00000000{n + 1}", "segment": [f"00000000{n}", f"00000000{n + 1}"],
-                    **({"previous": f"00000000{n}", "previous_is_segment_first": True} if pairs else {})}
+                    **({"previous": f"00000000{n}", "previous_is_segment_first": True} if pairs else {}),
+                    **({"committed": True} if staged else {})}
                    for i, n in enumerate((40, 50, 60))]
-        save(replay.parent / "report.json", {"pkg": "com.miHoYo.Yuanshen", "heights": "16",
-                                             "props": {"debug.knobs.framedump_beauty_read": read},
-                                             "batch": {"scene": "s", "frames": records, **({"segment_pairs": True} if pairs else {})}})
         left = bytes([200, 200, 200, 255] * 16 + [20, 20, 20, 255] * 16) * 16
         keys = ("t_a0", "l_a0", "g_a3", "g_a1") + (("v_a0",) if "mv" in read else ())
         for i, (first, tone) in enumerate({40: left, 50: left[::-1], 60: left}.items()):
-            for number, name in ((first, f"b{i}_prev_replay.json"), (first + 1, f"b{i}_replay.json")):
+            here = replay / f"b{i}" if staged else replay
+            here.mkdir(exist_ok=True)
+            for number, name, key in ((first, f"b{i}_prev_replay.json", "previous_files"), (first + 1, f"b{i}_replay.json", "files")):
                 names = []
-                for key in keys:
-                    raw = f"f{number:010d}_replay_{key}_32x16.raw"
-                    (replay / raw).write_bytes(tone if key == "t_a0" else bytes(32 * 16 * 4))
+                for att in keys:
+                    raw = f"f{number:010d}_replay_{att}_32x16.raw"
+                    (here / raw).write_bytes(tone if att == "t_a0" else bytes(32 * 16 * 4))
                     names.append(raw)
-                save(replay / name, {"frame": number, "files": names, "fence_ok": True})
+                save(here / name, {"frame": number, "files": names, "fence_ok": True})
+                if staged:   # what the capture checked against the phone, as it writes it into the report
+                    records[i][key] = {n: {"bytes": (here / n).stat().st_size, "sha256": hashlib.sha256((here / n).read_bytes()).hexdigest()}
+                                       for n in names}
+        save(replay.parent / "report.json", {"pkg": "com.miHoYo.Yuanshen", "heights": "16",
+                                             "props": {"debug.knobs.framedump_beauty_read": read},
+                                             "batch": {"scene": "s", "frames": records, **({"segment_pairs": True} if pairs else {}),
+                                                       **({"staged": True} if staged else {})}})
         return root, replay
 
     def publish_pairs(self, root, include_rejected=False):
@@ -201,6 +209,94 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "capture digest mismatch"):
             self.capture_quietly(root)
 
+    def test_genshin_staged_captures_publish_committed_segments_only(self):
+        # gi_replay pulls each segment into staging/<segment> and renames the whole directory to replay/<segment> only once
+        # checked, marking it committed in the report; a failed one goes to broken/<segment>. The release takes committed
+        # segments only, never reads staging/ or broken/, and every published file is the replay/<segment>/ one with the
+        # digest checked at capture.
+        import hashlib
+        import shutil
+        for case in ("broken", "broken-corrupt", "stopped-in-staging"):
+            shutil.rmtree(self.work / "123456abcdef", ignore_errors=True)   # the sample capture is rebuilt for each case
+            root, replay = self.segment_pairs(staged=True)
+            report = read(replay.parent / "report.json")
+            b0 = report["batch"]["frames"][0]
+            b0.pop("committed")
+            if case.startswith("broken"):
+                b0.update(broken=True, previous=None, previous_error="收的那一帧没收成: 设备归档失败",
+                          set_aside=str(replay.parent / "broken" / "b0"))
+                where = replay.parent / "broken" / "b0"
+            else:   # the run stopped before b0 was checked
+                where = replay.parent / "staging" / "b0"
+            where.parent.mkdir()
+            (replay / "b0").rename(where)
+            raw = where / "f0000000041_replay_t_a0_32x16.raw"
+            raw.write_bytes(bytes([raw.read_bytes()[0] ^ 1]) + raw.read_bytes()[1:])   # not what the phone has
+            if case == "broken-corrupt":
+                (where / "b0_replay.json").write_text('{"frame": 41, "fil')
+            save(replay.parent / "report.json", report)
+            # a re-pull of some segment lies next to it (half written here): not read
+            (replay.parent / "repull").mkdir()
+            (replay.parent / "repull" / "b9_replay.json").write_text('{"frame": 51, "fi')
+            frames, *_ = self.capture_quietly(root)
+            self.assertEqual([f["frame"] for f in frames], [50, 51, 60, 61], case)
+            for frame in frames:
+                for tier in frame["tiers"].values():
+                    for member in tier.values():
+                        path = root / member["path"].split(":", 2)[2]
+                        self.assertEqual(path.parent, replay / f"b{frame['frame'] // 10 - 4}", case)
+                        self.assertEqual(member["sha256"], hashlib.sha256(path.read_bytes()).hexdigest(), case)
+
+    def test_genshin_staged_captures_read_each_committed_segment_by_its_label(self):
+        # a committed segment's record is replay/<label>/<label>_replay.json, nothing else: when it is gone, the same
+        # frame's record elsewhere (a re-pull, a loose copy in replay/) does not stand in for it; a read list with an
+        # empty item is refused, as at capture
+        import shutil
+        root, replay = self.segment_pairs(staged=True)
+        (replay.parent / "repull").mkdir()
+        shutil.copy(replay / "b0" / "b0_replay.json", replay.parent / "repull" / "b9_replay.json")
+        shutil.move(str(replay / "b0" / "b0_replay.json"), str(replay / "b0_replay.json"))
+        with self.assertRaisesRegex(ValueError, "b0/b0_replay.json: committed segment record missing"):
+            self.capture_quietly(root)
+        shutil.move(str(replay / "b0_replay.json"), str(replay / "b0" / "b0_replay.json"))
+        report = read(replay.parent / "report.json")
+        report["props"]["debug.knobs.framedump_beauty_read"] += ","
+        save(replay.parent / "report.json", report)
+        with self.assertRaisesRegex(ValueError, "空项或不认识的通道"):
+            self.capture_quietly(root)
+
+    def test_genshin_staged_captures_with_a_frame_in_two_segments_are_not_published(self):
+        # two committed segments that both took a frame number (as a kept frame or as a previous frame): nothing of the
+        # batch is published, even though each copy sits in its own directory
+        import shutil
+        root, replay = self.segment_pairs(staged=True)
+        self.capture_quietly(root)
+        report = read(replay.parent / "report.json")
+        shutil.copytree(replay / "b0", replay / "b3")
+        for path in (replay / "b3").glob("b0_*"):
+            path.rename(path.with_name(path.name.replace("b0_", "b3_")))
+        save(replay.parent / "report.json", {**report, "batch": {**report["batch"], "frames": [
+            *report["batch"]["frames"], {**report["batch"]["frames"][0], "label": "b3"}]}})
+        with self.assertRaisesRegex(ValueError, r"frames taken by more than one segment \{'0000000040': \['b0', 'b3'\], "
+                                                r"'0000000041': \['b0', 'b3'\]\}"):
+            self.capture_quietly(root)
+        report["batch"]["frames"][1]["previous"] = "0000000041"   # b1 says its previous frame is b0's kept 41
+        save(replay.parent / "report.json", report)
+        with self.assertRaisesRegex(ValueError, r"\{'0000000041': \['b0', 'b1'\]\}"):
+            self.capture_quietly(root)
+        # b0 committed 40/41 and b1, also 40/41, failed and was set aside: the batch is still refused, b1's broken record
+        # does not make b0's 41 drop out of an otherwise published release
+        shutil.copytree(replay / "b3", replay.parent / "broken" / "b1")
+        b1 = {**report["batch"]["frames"][0], "label": "b1", "broken": True, "previous": None,
+              "previous_error": "收的那一帧没收成: 设备归档失败", "set_aside": str(replay.parent / "broken" / "b1")}
+        b1.pop("committed")
+        shutil.rmtree(replay / "b1")
+        shutil.rmtree(replay / "b3")
+        save(replay.parent / "report.json", {**report, "batch": {**report["batch"], "frames": [
+            report["batch"]["frames"][0], b1, report["batch"]["frames"][2]]}})
+        with self.assertRaisesRegex(ValueError, r"\{'0000000041': \['b0', 'b1'\]\}"):
+            self.capture_quietly(root)
+
     def capture_quietly(self, root):
         with patch("release_manifest.beauty.qc_frame", side_effect=lambda *args: (True, {"reasons": []}, {})), \
                 patch("release_manifest.beauty.native_history", return_value=[]):
@@ -219,14 +315,105 @@ class ReleaseTests(unittest.TestCase):
 
     def test_node_qc_leaves_previous_frames_out(self):
         import json
+        import shutil
         import beauty_batch
-        _, replay = self.segment_pairs()
-        for path in replay.glob("*replay.json"):   # the layer writes the replay record on one line
-            path.write_text(json.dumps(read(path)) + "\n")
-        summary, *_ = beauty_batch.qc_and_manifest(str(replay), str(self.work / "qc"), "123456abcdef", "s", "rid", "ds", "v",
-                                                   expect_tiers=1, make_sheets=False)
-        self.assertEqual(summary["aggregate"]["frames_total"], 3)
-        self.assertEqual(sorted(f["frame"] for f in summary["per_frame"]), ["f0000000041", "f0000000051", "f0000000061"])
+        for staged in (False, True):
+            shutil.rmtree(self.work / "123456abcdef", ignore_errors=True)
+            _, replay = self.segment_pairs(staged=staged)
+            for path in replay.rglob("*replay.json"):   # the layer writes the replay record on one line
+                path.write_text(json.dumps(read(path)) + "\n")
+            with patch("beauty_batch.qc_frame", side_effect=lambda fr, *_: (True, {"frame": f"f{fr}", "reasons": []}, {})):
+                summary, _, dataset = beauty_batch.qc_and_manifest(str(replay), str(self.work / "qc"), "123456abcdef", "s", "rid",
+                                                                   "ds", "v", expect_tiers=1, make_sheets=False)
+            self.assertEqual(summary["aggregate"]["frames_total"], 3)
+            self.assertEqual(sorted(f["frame"] for f in summary["per_frame"]), ["f0000000041", "f0000000051", "f0000000061"])
+            paths = {m["path"] for f in dataset["frames"] for t in f["tiers"].values() for m in t.values()}
+            self.assertTrue(paths)
+            for path in paths:   # each file where it is, under its segment's directory in the batch layout
+                self.assertTrue((replay.parent.parent / path).is_file(), path)
+                self.assertEqual(path.split("/")[2].startswith("b"), staged, path)
+        # the run stopped after b1's directory was renamed into replay/ and before the report said committed: the node QC
+        # takes the segments the release takes, from the same report, and leaves b1 out
+        report = read(replay.parent / "report.json")
+        report["batch"]["frames"][1].pop("committed")
+        save(replay.parent / "report.json", report)
+        with patch("beauty_batch.qc_frame", side_effect=lambda fr, *_: (True, {"frame": f"f{fr}", "reasons": []}, {})):
+            summary, _, dataset = beauty_batch.qc_and_manifest(str(replay), str(self.work / "qc"), "123456abcdef", "s", "rid",
+                                                               "ds", "v", expect_tiers=1, make_sheets=False)
+        frames, *_ = self.capture_quietly(replay.parent.parent)
+        self.assertEqual([f["frame"] for f in summary["per_frame"]], [f"f{f['frame']:010d}" for f in frames if "previous_of" not in f])
+        self.assertEqual([f["frame"] for f in summary["per_frame"]], ["f0000000041", "f0000000061"])
+        self.assertFalse([m for f in dataset["frames"] for t in f["tiers"].values() for m in t.values() if "/b1/" in m["path"]])
+        # one frame in two committed segments: the node QC stops instead of picking one, as the release does; with no
+        # committed segment it has no frame and stops too, instead of a manifest of nothing
+        shutil.copytree(replay / "b0", replay / "b3")
+        for path in (replay / "b3").glob("b0_*"):
+            path.rename(path.with_name(path.name.replace("b0_", "b3_")))
+        save(replay.parent / "report.json", {**report, "batch": {**report["batch"], "frames": [
+            *report["batch"]["frames"], {**report["batch"]["frames"][0], "label": "b3"}]}})
+        with self.assertRaisesRegex(ValueError, "frames taken by more than one segment"):
+            beauty_batch.qc_and_manifest(str(replay), str(self.work / "qc"), "123456abcdef", "s", "rid", "ds", "v",
+                                         expect_tiers=1, make_sheets=False)
+        shutil.rmtree(replay / "b3")
+        qc = lambda where: beauty_batch.qc_and_manifest(str(where), str(self.work / "qc"), "123456abcdef", "s", "rid", "ds", "v",
+                                                         expect_tiers=1, make_sheets=False)
+        # one segment's directory given on its own (or through a link): read only if the run's report says it is
+        # committed, and registered where it is in the job
+        save(replay.parent / "report.json", report)
+        (self.work / "latest-b1").symlink_to(replay / "b1")
+        (self.work / "latest-b0").symlink_to(replay / "b0")
+        with patch("beauty_batch.qc_frame", side_effect=lambda fr, *_: (True, {"frame": f"f{fr}", "reasons": []}, {})):
+            for where in (replay / "b0", self.work / "latest-b0"):
+                summary, _, dataset = qc(where)
+                self.assertEqual([f["frame"] for f in summary["per_frame"]], ["f0000000041"])
+                for member in (m for f in dataset["frames"] for t in f["tiers"].values() for m in t.values()):
+                    self.assertTrue((replay.parent.parent / member["path"]).is_file(), member["path"])
+            for where in (replay / "b1", self.work / "latest-b1"):
+                with self.assertRaisesRegex(ValueError, "没有读回的帧"):
+                    qc(where)
+            # what the release refuses in a committed segment, the node QC refuses too, with the same check: its record
+            # gone, its frame number not the reported one, its readback fence failed, a channel left out of it, a
+            # readback not what was captured
+            record = replay / "b0" / "b0_replay.json"
+            kept = record.read_text()
+            raw = replay / "b0" / "f0000000041_replay_t_a0_32x16.raw"
+            flipped = bytes([raw.read_bytes()[0] ^ 1]) + raw.read_bytes()[1:]
+            for why, change, undo in (
+                    ("b0_replay.json: committed segment record missing", lambda: record.unlink(), lambda: record.write_text(kept)),
+                    ("b0_replay.json: frame 410 is not the reported 41", lambda: save(record, {**read(record), "frame": 410}),
+                     lambda: record.write_text(kept)),
+                    ("b0_replay.json: failed readback fence", lambda: save(record, {**read(record), "fence_ok": False}),
+                     lambda: record.write_text(kept)),
+                    ("b0_replay.json: expected heights", lambda: save(record, {**read(record), "files": [
+                        n for n in read(record)["files"] if "_t_" not in n]}), lambda: record.write_text(kept)),
+                    ("f0000000041_replay_t_a0_32x16.raw: raw size or capture digest mismatch",
+                     lambda: raw.write_bytes(flipped), lambda: raw.write_bytes(bytes([flipped[0] ^ 1]) + flipped[1:]))):
+                change()
+                with self.assertRaisesRegex(ValueError, why):
+                    qc(replay)
+                with self.assertRaisesRegex(ValueError, why):
+                    self.capture_quietly(replay.parent.parent)
+                undo()
+            # the report without the capture digests of a committed segment's readbacks (files / previous_files left out):
+            # nothing to say a flipped one is not what the phone had, so it is not taken either
+            good = bytes([flipped[0] ^ 1]) + flipped[1:]
+            for key, name, data in (("files", "f0000000041_replay_t_a0_32x16.raw", flipped),
+                                    ("previous_files", "f0000000040_replay_", good)):
+                raw.write_bytes(data)
+                save(replay.parent / "report.json", {**report, "batch": {**report["batch"], "frames": [
+                    {k: v for k, v in report["batch"]["frames"][0].items() if k != key}, *report["batch"]["frames"][1:]]}})
+                with self.assertRaisesRegex(ValueError, f"{name}.*raw size or capture digest mismatch"):
+                    qc(replay)
+                with self.assertRaisesRegex(ValueError, f"{name}.*raw size or capture digest mismatch"):
+                    self.capture_quietly(replay.parent.parent)
+            raw.write_bytes(good)
+            save(replay.parent / "report.json", report)
+            qc(replay)
+        for f in report["batch"]["frames"]:
+            f.pop("committed", None)
+        save(replay.parent / "report.json", report)
+        with self.assertRaisesRegex(ValueError, "没有读回的帧"):
+            qc(replay)
 
     def test_genshin_previous_frames_without_pairs_in_the_report_are_not_taken(self):
         root, _ = self.segment_pairs(pairs=False)
@@ -241,7 +428,7 @@ class ReleaseTests(unittest.TestCase):
         replay = root / "gi_replay_sample" / "replay"
         replay.mkdir(parents=True)
         save(replay.parent / "report.json", {"pkg": "com.miHoYo.Yuanshen", "heights": "16", "props": {},
-                                             "batch": {"scene": "s", "frames": [{"frame": f"00000000{n}"} for n in (40, 41, 42)]}})
+                                             "batch": {"scene": "s", "frames": [{"label": f"b{n - 40}", "frame": f"00000000{n}"} for n in (40, 41, 42)]}})
         left = bytes([200, 200, 200, 255] * 16 + [20, 20, 20, 255] * 16) * 16   # bright left half, dark right half
         pictures = {40: left, 41: bytes(min(b + 3, 255) for b in left), 42: left[::-1]}   # 41 is 40 a little brighter
         for number, tone in pictures.items():
@@ -292,7 +479,7 @@ class ReleaseTests(unittest.TestCase):
         replay.mkdir(parents=True)
         save(replay.parent / "report.json", {"pkg": "com.miHoYo.Yuanshen", "heights": "16",
                                              "props": {"debug.knobs.framedump_beauty_read": "albedo,depth,light,tone,ui"},
-                                             "batch": {"scene": "s", "frames": [{"frame": "0000000040"}, {"frame": "0000000041"}]}})
+                                             "batch": {"scene": "s", "frames": [{"label": "b0", "frame": "0000000040"}, {"label": "b1", "frame": "0000000041"}]}})
         for number, extra in ((40, True), (41, False)):
             names = []
             # A tone-check segment also redraws the game's own render size (24x12) next to the game's own T, and the
@@ -320,7 +507,7 @@ class ReleaseTests(unittest.TestCase):
         replay.mkdir(parents=True)
         layer_read = "debug.knobs.framedump_beauty_read"
         report = {"pkg": "com.miHoYo.Yuanshen", "heights": "16", "ui": True, "props": {layer_read: "albedo,depth,light,tone,mv,ui"},
-                  "batch": {"scene": "sample", "frames": [{"frame": "0000000040"}]}}
+                  "batch": {"scene": "sample", "frames": [{"label": "b0", "frame": "0000000040"}]}}
         save(replay.parent / "report.json", report)
         bottom_first = bytes(32 * 15 * 4) + bytes([8, 16, 32, 255]) * 32
         top_first = bytes([99, 44, 11, 255]) * 32 + bytes(32 * 15 * 4)
@@ -369,7 +556,7 @@ class ReleaseTests(unittest.TestCase):
         replay.mkdir(parents=True)
         save(replay.parent / "report.json", {"pkg": "com.miHoYo.Yuanshen", "heights": "16", "ui": True,
                                              "props": {"debug.knobs.framedump_beauty_read": "tone,ui,uimatte"},
-                                             "batch": {"scene": "sample", "frames": [{"frame": "0000000040"}]}})
+                                             "batch": {"scene": "sample", "frames": [{"label": "b0", "frame": "0000000040"}]}})
         scene = np.random.default_rng(3).integers(0, 256, (16, 32, 3), dtype=np.uint8)
         draws = [(0, 4, 0, 8, (0.9, 0.5, 0.1), 1.0, False), (8, 12, 4, 20, (0.2, 0.6, 0.9), 0.5, False)]
         opaque = lambda rgb: np.dstack([rgb, np.full(rgb.shape[:2], 255, np.uint8)])

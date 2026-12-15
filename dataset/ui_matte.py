@@ -9,13 +9,21 @@ A = 255 当且仅当 W - B 三个通道之和 ≤ 0。over 混合下白底不会
     python3 ui_matte.py <replay 目录> [--json out.json]
 
 逐帧逐档报 (check_tier), 最后一行是全部的汇总 (summarize)。成品 t 的 raw 从下往上存, u / h 从上往下。
+gi_replay 批量每段在 <轮>/replay/<段>/ 里 (<replay 目录> 是 replay/ 或其中一段): 只用报告记了 committed 的段的清单和
+清单列的读回 (capture_checks.committed_frames, 和发布同一份核对); 早先的采集是平铺的, 读目录里的。
+一档都没查到 (目录不对、没带 --ui-layer) 退出码 1。
 """
 import argparse
 import json
+import os
 import re
+import sys
 from pathlib import Path
 
 import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # python3 -I 不把脚本所在目录放进 sys.path
+from capture_checks import committed_frames  # noqa: E402
 
 RAW = re.compile(r"f(\d{10})_replay_([tuh])_a0_(\d+)x(\d+)\.raw\Z")
 TRANSLUCENT_MAX = 3   # 验收: 不透明处逐字节一样, 半透明处差不超过 3 (8 位)
@@ -81,8 +89,11 @@ def main():
     ap.add_argument("replay", type=Path, help="gi_replay 的 replay 目录 (f*_replay_{t,u,h}_a0_WxH.raw)")
     ap.add_argument("--json", type=Path)
     a = ap.parse_args()
+    staged = committed_frames(a.replay)
+    paths = (sorted(a.replay.glob("f*_replay_*_a0_*.raw")) if staged is None else
+             [p for item in staged[1] for p in (Path(item["path"]).parent / n for n in item["manifest"]["files"]) if p.is_file()])
     files = {}
-    for p in a.replay.glob("f*_replay_*_a0_*.raw"):
+    for p in paths:
         m = RAW.match(p.name)
         if m:
             frame, role, w, h = int(m.group(1)), m.group(2), int(m.group(3)), int(m.group(4))
@@ -100,6 +111,8 @@ def main():
     print(json.dumps({"summary": total}, ensure_ascii=False))
     if a.json:
         a.json.write_text(json.dumps({"tiers": rows, "summary": total}, ensure_ascii=False, indent=1))
+    if not rows:
+        sys.exit(f"{a.replay}: 没有可查的档 (t、u、h 三样齐的)")
 
 
 if __name__ == "__main__":

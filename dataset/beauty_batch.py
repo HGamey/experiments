@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """beauty_batch.py — 批量 beauty 数据集的逐帧 QC + 登记清单生成。
 
-输入 <replay_dir> 里是多帧 (多个 framedump_go 段) 的严格配对读回文件:
+输入 <replay_dir> 里是多帧 (多个 framedump_go 段) 的严格配对读回文件。gi_replay 批量每段在 <轮>/replay/<段>/ 里
+(<replay_dir> 是 replay/ 或其中一段): 只用报告记了 committed 的段, 按 capture_checks.committed_frames 读清单、核对读回,
+和发布同一份规则, 不对就报错。早先的采集是平铺的, 读目录本身。一帧都没有也报错:
   f<帧>_replay_t_a0_<W>x<H>.raw   原生 tonemapped 成片 (RGBA8; TAA 旁路/bloom 近似)   [主通道]
   f<帧>_replay_g_a3_<W>x<H>.raw   深度 (D24S8, reverse-Z)                               [主通道]
   f<帧>_replay_l_a0_<W>x<H>.raw   原生 lit-HDR 场景色 (B10G11R11_UFLOAT_PACK32)        [附带]
@@ -30,6 +32,9 @@ import json
 import os
 import re
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # python3 -I 不把脚本所在目录放进 sys.path
+from capture_checks import committed_frames  # noqa: E402
 
 try:                       # 节点作业环境可能没有 numpy/PIL: 没有就只出 sha256/尺寸/结构清单, 解码类 QC(对齐/深度/亮度/锐度/sheet)本地做
     import numpy as np
@@ -184,8 +189,13 @@ def _parse_replay_raw_name(path):
 
 def group_frames(replay_dir):
     """返回 {frame -> {chan -> {(w,h) -> path}}}; chan in tonemapped/depth/lit_hdr/albedo。"""
+    return group_files(sorted(glob.glob(os.path.join(replay_dir, "f*_replay_*_a*_*x*.raw"))))
+
+
+def group_files(paths):
+    """读回文件 → {frame -> {chan -> {(w,h) -> path}}}。"""
     frames = {}
-    for f in sorted(glob.glob(os.path.join(replay_dir, "f*_replay_*_a*_*x*.raw"))):
+    for f in paths:
         parsed = _parse_replay_raw_name(f)
         if not parsed:
             continue
@@ -405,14 +415,19 @@ def native_history(manifest):
     return sorted(found)
 
 
+def manifest_flag(manifest):
+    """一帧 replay.json 里质检要看的: unreplayed (没重放的光照 draw 数), native_history, tone_check (诊断段)。"""
+    return {"unreplayed": unreplayed_draws(manifest), "native_history": native_history(manifest),
+            "tone_check": bool((manifest.get("passes") or {}).get("tone_check"))}
+
+
 def manifest_flags(replay_dir):
-    """{帧 -> 这一帧 replay.json 里质检要看的: unreplayed (没重放的光照 draw 数), native_history, tone_check (诊断段)}"""
+    """{帧 -> manifest_flag}, 平铺目录里的每个清单。"""
     flags = {}
     for path in glob.glob(os.path.join(replay_dir, "*replay.json")):
         with open(path) as f:
             manifest = json.loads(f.readline())
-        flags[f"{manifest['frame']:010d}"] = {"unreplayed": unreplayed_draws(manifest), "native_history": native_history(manifest),
-                                             "tone_check": bool((manifest.get("passes") or {}).get("tone_check"))}
+        flags[f"{manifest['frame']:010d}"] = manifest_flag(manifest)
     return flags
 
 
@@ -506,7 +521,8 @@ def _resolve_manifest_run_dir(replay_dir, run_dir):
     candidates = []
     for base in (real_replay, abs_replay):
         parent = os.path.dirname(base)
-        for cand in (base, parent):
+        grandparent = os.path.dirname(parent)
+        for cand in (base, parent, grandparent):
             if cand and cand not in candidates:
                 candidates.append(cand)
     for cand in candidates:
@@ -570,20 +586,38 @@ def _infer_run_job_prefix(effective_run_dir, replay_dir, explicit_jobsub, job=No
 def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, version,
                     supersedes=None, expect_tiers=4, mindiff=1.5, make_sheets=True, jobsub=None, run_dir=None):
     effective_run_dir, report_doc = _resolve_manifest_run_dir(replay_dir, run_dir)
+    staged = committed_frames(replay_dir)
     rel_by_path = None
     verified_meta = None
+    root, digests = replay_dir, None
     # --segment-pairs 拉回的前一帧不是单独的样本 (成对只在 release_manifest 发版时收): 这里不质检、不登记、不参与去重
     previous = set()
     if effective_run_dir is not None:
         frames, flags, rel_by_path, verified_meta, previous = _load_verified_run_inputs(effective_run_dir, report=report_doc)
-    else:
+        if staged is not None:
+            root, items = staged
+            mains = [item for item in items if not item["previous"]]
+            staged_ids = {f"{item['manifest']['frame']:010d}" for item in mains}
+            frames = {fr: ch for fr, ch in frames.items() if fr in staged_ids}
+            flags = {fr: fl for fr, fl in flags.items() if fr in staged_ids}
+            digests = {path: sha for item in items for path, sha in item["sha256"].items()}
+    elif staged is not None:   # gi_replay 分段暂存的批量: 只用已提交段收的那一帧的清单和它列的读回, 和发布同一份核对 (前一帧不质检、不登记)
+        root, items = staged
+        mains = [item for item in items if not item["previous"]]
+        frames = group_files(path for item in mains for name in item["manifest"]["files"]
+                             if os.path.isfile(path := os.path.join(os.path.dirname(item["path"]), name)))
+        flags = {f"{item['manifest']['frame']:010d}": manifest_flag(item["manifest"]) for item in mains}
+        previous, digests = set(), {path: sha for item in items for path, sha in item["sha256"].items()}
+    else:   # 平铺的采集: 目录里的读回和清单
         frames = group_frames(replay_dir)
         flags = manifest_flags(replay_dir)
         for path in glob.glob(os.path.join(replay_dir, "*_prev_replay.json")):
             with open(path, encoding="utf-8") as f:
                 previous.add(f"{json.loads(f.readline())['frame']:010d}")
+    if not frames:
+        raise ValueError(f"{replay_dir}: 没有读回的帧")
     explicit_jobsub = jobsub
-    jobsub = jobsub or "/".join(replay_dir.rstrip("/").split("/")[-2:])   # gi_replay_<时间>/replay
+    jobsub = jobsub or "/".join(os.path.abspath(root).rstrip("/").split("/")[-2:])   # gi_replay_<时间>/replay
     if effective_run_dir is not None:
         run_job_prefix = _infer_run_job_prefix(effective_run_dir, replay_dir, explicit_jobsub, job=job)
     else:
@@ -652,6 +686,8 @@ def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, ve
                 if p:
                     if verified_meta is not None and p in verified_meta:
                         sz, digest = verified_meta[p]
+                    elif digests is not None and p in digests:
+                        sz, digest = os.path.getsize(p), digests[p]
                     else:
                         sz, digest = os.path.getsize(p), sha256_of(p)
                     size_bytes += sz
@@ -659,6 +695,8 @@ def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, ve
                         rel_in_run = rel_by_path[p]
                         used_subdirs.add(os.path.dirname(rel_in_run))
                         rel_path = f"{run_job_prefix}/{rel_in_run}"
+                    elif staged is not None:
+                        rel_path = f"{jobsub}/{os.path.relpath(p, root)}"
                     else:
                         rel_path = f"{jobsub}/{os.path.basename(p)}"
                     cell[chan] = {"path": rel_path, "size": [w, h],
@@ -667,9 +705,14 @@ def qc_and_manifest(replay_dir, out_dir, job, scene, result_id, dataset_name, ve
         ds_frames.append({"frame": f"f{fr}", "align_dx_dy": [0.0, 0.0], "tiers": ftiers})
 
     if rel_by_path is not None:
-        if len(used_subdirs) == 1:
+        if used_subdirs and all(d == "replay" or d.startswith("replay/") for d in used_subdirs):
+            loc_sub = f"{run_job_prefix}/replay"
+        elif len(used_subdirs) == 1:
             only_sub = next(iter(used_subdirs))
             loc_sub = f"{run_job_prefix}/{only_sub}" if only_sub else run_job_prefix
+        elif used_subdirs:
+            common = os.path.commonpath(list(used_subdirs))
+            loc_sub = f"{run_job_prefix}/{common}" if common and common != "." else run_job_prefix
         else:
             loc_sub = run_job_prefix
     else:

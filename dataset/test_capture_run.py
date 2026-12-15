@@ -1181,7 +1181,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             rep1_before = (run1_dir / "report.json").read_bytes()
             man1_before = (run1_dir / capture_run.MANIFEST_FILE).read_bytes()
             run1_id = json.loads(rep1_before)["run_id"]
-            f40_path = run1_dir / "replay" / "f0000000040_replay_t_a0_32x16.raw"
+            f40_path = run1_dir / "replay" / "b0" / "f0000000040_replay_t_a0_32x16.raw"
             f40_before = f40_path.read_bytes()
 
             # Resuming with duplicate frame 40 (with different pixel bytes) must fail WITHOUT overwriting f40 or manifest
@@ -1264,17 +1264,17 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             self.assertEqual((run1_dir / "report.json").read_bytes(), rep1_before)
             stray_f62.unlink(missing_ok=True)
 
-            # Round-4 Finding #2 (GI partial move I/O failure): if os.replace fails on the 2nd file
-            # inside _commit_staged_files, the 1st file (b2_index.csv) must be rolled back so retry succeeds.
-            real_replace = os.replace
+            # Round-4 Finding #2 (GI commit I/O failure): if os.rename fails when committing staging/<seg> -> replay/<seg>,
+            # the failed segment must be moved to broken/ without corrupting replay/ or manifest so retry succeeds.
+            real_rename = os.rename
             move_calls = [0]
-            def _flaky_replace(src, dst):
+            def _flaky_rename(src, dst):
                 if Path(dst).parent == (run1_dir / "replay"):
                     move_calls[0] += 1
-                    if move_calls[0] == 2:
-                        raise OSError("simulated I/O error on 2nd staged file")
-                return real_replace(src, dst)
-            with mock.patch.object(gi_replay.os, "replace", side_effect=_flaky_replace):
+                    if move_calls[0] == 1:
+                        raise OSError("simulated I/O error committing staged segment")
+                return real_rename(src, dst)
+            with mock.patch.object(gi_replay.os, "rename", side_effect=_flaky_rename):
                 rc_io, _, _, _ = self._run_gi_capture_via_main(
                     job_dir, fake_so,
                     heights=[16],
@@ -1286,8 +1286,8 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                     extra_args=("--scene", "原神场景A", "--resume", run1_id),
                 )
             self.assertEqual(rc_io, 1)
-            self.assertGreaterEqual(move_calls[0], 2)
-            self.assertFalse((run1_dir / "replay" / "b2_index.csv").exists())
+            self.assertGreaterEqual(move_calls[0], 1)
+            self.assertFalse((run1_dir / "replay" / "b2").exists())
             self.assertEqual((run1_dir / capture_run.MANIFEST_FILE).read_bytes(), man1_before)
             self.assertEqual((run1_dir / "report.json").read_bytes(), rep1_before)
 
@@ -2868,7 +2868,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             )
             self.assertEqual(rc_c1, 0)
             run_c_id = json.loads((run_c_dir / "report.json").read_text(encoding="utf-8"))["run_id"]
-            orig_f40 = (run_c_dir / "replay" / "f0000000040_replay_t_a0_32x16.raw").read_bytes()
+            orig_f40 = (run_c_dir / "replay" / "b0" / "f0000000040_replay_t_a0_32x16.raw").read_bytes()
 
             # Failed resume: b2=60 succeeds, b3=duplicate 40 fails -> writes report.resume_r1.failed.json
             rc_c2, _, _, _ = self._run_gi_capture_via_main(
@@ -2894,11 +2894,11 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             res1 = subprocess.run(real_shell_cmd, shell=True, capture_output=True, text=True)
             self.assertEqual(res1.returncode, 0, res1.stderr)
             # Original accepted file & manifest MUST remain 100% untouched and verifiable!
-            self.assertEqual((run_c_dir / "replay" / "f0000000040_replay_t_a0_32x16.raw").read_bytes(), orig_f40)
+            self.assertEqual((run_c_dir / "replay" / "b0" / "f0000000040_replay_t_a0_32x16.raw").read_bytes(), orig_f40)
             verified_after = capture_run.load_verified_run(run_c_dir)
             self.assertEqual([f["frame"] for f in verified_after["frames"]], [40, 41])
             # Repulled file landed in isolated repull_r1_* directory
-            repull_dir = Path(failed_rep["preserved_device_segments"][0]["repull_dir"])
+            repull_dir = Path(failed_rep["repull_dir"])
             self.assertEqual((repull_dir / "f0000000040_replay_t_a0_32x16.raw").read_bytes(), alt_f40)
 
             # Running the EXACT same repull command a second time MUST fail without overwriting anything!
@@ -2906,7 +2906,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             res2 = subprocess.run(real_shell_cmd, shell=True, capture_output=True, text=True)
             self.assertNotEqual(res2.returncode, 0)
             self.assertEqual((repull_dir / "f0000000040_replay_t_a0_32x16.raw").read_bytes(), alt_f40)
-            self.assertEqual((run_c_dir / "replay" / "f0000000040_replay_t_a0_32x16.raw").read_bytes(), orig_f40)
+            self.assertEqual((run_c_dir / "replay" / "b0" / "f0000000040_replay_t_a0_32x16.raw").read_bytes(), orig_f40)
 
     def test_gi_adb_probe_failure_single_frame_missing_meta_and_corrupt_probe_beauty(self):
         with tempfile.TemporaryDirectory() as td:
@@ -4220,7 +4220,8 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             salvage_manifest = json.loads(Path(failed_rep["salvaged_manifest"]).read_text(encoding="utf-8"))
             self.assertEqual([f["frame"] for f in salvage_manifest["frames"]], [60, 61])
             for raw_name, exp_sha in expected_raw_sha.items():
-                rel_key = f"replay/{raw_name}"
+                seg_lbl = "b2" if "0000000060" in raw_name else "b3"
+                rel_key = f"replay/{seg_lbl}/{raw_name}"
                 self.assertIn(rel_key, failed_rep["salvaged_files"])
                 info = failed_rep["salvaged_files"][rel_key]
                 salvaged_path = Path(info["path"])
@@ -4581,9 +4582,10 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             def _dev_path(p):
                 return dev_fs / str(p).lstrip("/")
 
-            def _run_gi_qc(frames_list, *, resume_id=None, seed_bias=0, eio_on_raw=None):
+            def _run_gi_qc(frames_list, *, resume_id=None, seed_bias=0, eio_on_raw=None, fail_restore_wm=False):
                 props = {}
                 idx = [0]
+                wm_calls = [0]
                 expected_sha = {}
 
                 class PersistentQcDev:
@@ -4595,6 +4597,9 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                         if "dumpsys package" in cmd:
                             return "versionName=5.0"
                         if cmd == "wm size":
+                            wm_calls[0] += 1
+                            if fail_restore_wm and wm_calls[0] > 1:
+                                raise subprocess.TimeoutExpired(["adb", "shell", "wm size"], 30)
                             return "Physical size: 1216x2688"
                         if "getprop |" in cmd:
                             return ""
@@ -4717,31 +4722,34 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             self.assertEqual(qc1_sum["aggregate"]["frames_kept"], 2)
             run_id = json.loads(rep1_before)["run_id"]
 
-            # Step 2: Failed resume [60, 40] with EIO on frame 60's tonemapped raw during rollback
+            # Step 2: Failed resume [60, 61] (wm size timeout during restore) with EIO on frame 60's tonemapped raw during rollback
             eio_raw = "f0000000060_replay_t_a0_32x16.raw"
-            rc2, sha2 = _run_gi_qc([60, 40], resume_id=run_id, seed_bias=2, eio_on_raw=eio_raw)
-            self.assertEqual(rc2, 1)
+            rc2, sha2 = _run_gi_qc([60, 61], resume_id=run_id, seed_bias=2, eio_on_raw=eio_raw, fail_restore_wm=True)
+            self.assertEqual(rc2, 2)
             self.assertEqual((run_dir / capture_run.MANIFEST_FILE).read_bytes(), man1_before)
             self.assertEqual((run_dir / "report.json").read_bytes(), rep1_before)
             # Prior completed batch_qc MUST remain 100% byte-for-byte untouched!
             self.assertEqual(_snapshot_dir(qc1_dir), qc1_snap)
             failed_rep = json.loads((run_dir / "report.resume_r1.failed.json").read_text(encoding="utf-8"))
             self.assertEqual(failed_rep["incomplete_salvage_frames"], [60])
-            err_info = failed_rep["salvage_errors"][f"replay/{eio_raw}"]
+            err_info = failed_rep["salvage_errors"][f"replay/b2/{eio_raw}"]
             stale_tone_path = Path(err_info["original_path"])
             self.assertTrue(stale_tone_path.is_file())
             self.assertEqual(hashlib.sha256(stale_tone_path.read_bytes()).hexdigest(), sha2[(60, eio_raw)])
 
-            # Step 3: Clear EIO and retry SAME run_id [60, 61] with DIFFERENT pixels for frame 60
-            rc3, sha3 = _run_gi_qc([60, 61], resume_id=run_id, seed_bias=7, eio_on_raw=None)
+            # Step 3: Clear EIO & wm failure and retry SAME run_id [60, 61] with DIFFERENT pixels for frame 60
+            # Since replay/b2/ holds the preserved stale file, prior_offset advances to replay/b4/ (or replay/b3/) cleanly!
+            rc3, sha3 = _run_gi_qc([60, 61], resume_id=run_id, seed_bias=7, eio_on_raw=None, fail_restore_wm=False)
             self.assertEqual(rc3, 0)
             self.assertNotEqual(sha3[(60, eio_raw)], sha2[(60, eio_raw)])
             verified = capture_run.load_verified_run(run_dir)
             self.assertEqual([f["frame"] for f in verified["frames"]], [40, 41, 60, 61])
             f60_vf = next(f for f in verified["frames"] if f["frame"] == 60)
-            self.assertTrue(all(rel.startswith("replay_r2_b2/") for rel in f60_vf["raw_rels"]), f60_vf["raw_rels"])
+            f60_seg_prefix = f"replay/{f60_vf['segment']}/"
+            self.assertNotEqual(f60_vf["segment"], "b2")
+            self.assertTrue(all(rel.startswith(f60_seg_prefix) for rel in f60_vf["raw_rels"]), f60_vf["raw_rels"])
 
-            # batch_qc MUST keep all 4 frames and point frame 60's 4 channels to replay_r2_b2/ with Step 3's SHA-256!
+            # batch_qc MUST keep all 4 frames and point frame 60's 4 channels to its new isolated segment dir with Step 3's SHA-256!
             qc3_sum = json.loads((qc1_dir / "qc_summary.json").read_text(encoding="utf-8"))
             self.assertEqual(qc3_sum["aggregate"]["frames_total"], 4)
             self.assertEqual(qc3_sum["aggregate"]["frames_kept"], 4)
@@ -4753,7 +4761,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             self.assertEqual(set(f60_tier), {"tonemapped", "lit_hdr", "depth", "albedo"})
             chan_to_tag = {"tonemapped": "t_a0", "lit_hdr": "l_a0", "depth": "g_a3", "albedo": "g_a1"}
             for chan, item in f60_tier.items():
-                self.assertIn("/replay_r2_b2/", item["path"])
+                self.assertIn(f"/{f60_seg_prefix}", item["path"])
                 fpath = job_dir / item["path"]
                 self.assertTrue(fpath.is_file(), item["path"])
                 expected = sha3[(60, f"f0000000060_replay_{chan_to_tag[chan]}_32x16.raw")]
@@ -4761,9 +4769,9 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                 self.assertEqual(hashlib.sha256(fpath.read_bytes()).hexdigest(), expected)
             res3 = json.loads((qc1_dir / "gi-qc-test-result.json").read_text(encoding="utf-8"))
             self.assertEqual(res3["dataset"]["frames"], 4)
-            self.assertEqual(res3["dataset"]["location"], f"job:SELF:{run_dir.name}/")
+            self.assertEqual(res3["dataset"]["location"], f"job:SELF:{run_dir.name}/replay/")
 
-            # Failed r1 report MUST STILL recover the untouched Step 2 tonemapped raw in replay/!
+            # Failed r1 report MUST STILL recover the untouched Step 2 tonemapped raw in replay/b2/!
             self.assertTrue(stale_tone_path.is_file())
             self.assertEqual(hashlib.sha256(stale_tone_path.read_bytes()).hexdigest(), sha2[(60, eio_raw)])
 
@@ -4777,9 +4785,9 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             self.assertEqual(sa_sum["aggregate"]["frames_kept"], 4)
             sa_f60 = next(f for f in sa_ds["frames"] if f["frame"] == "f0000000060")["tiers"]["32x16"]
             self.assertEqual(sa_f60["tonemapped"]["sha256"], sha3[(60, eio_raw)])
-            self.assertIn("/replay_r2_b2/", sa_f60["tonemapped"]["path"])
+            self.assertIn(f"/{f60_seg_prefix}", sa_f60["tonemapped"]["path"])
 
-            # release.py manifest MUST agree with QC on all 4 frames & exact replay_r2_b2 SHA-256s
+            # release.py manifest MUST agree with QC on all 4 frames & exact new segment dir SHA-256s
             tpl = root / "gi_qc_tpl.json"
             tpl.write_text(json.dumps({
                 "labels": {"game_id": "com.miHoYo.Yuanshen"},
@@ -4796,11 +4804,11 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             self.assertEqual([f["frame"] for f in pub_doc["frames"]], [40, 41, 60, 61])
             pub_f60 = next(f for f in pub_doc["frames"] if f["frame"] == 60)["tiers"]["32x16"]
             for chan in ("tonemapped", "lit_hdr", "depth", "albedo"):
-                self.assertIn("/replay_r2_b2/", pub_f60[chan]["path"])
+                self.assertIn(f"/{f60_seg_prefix}", pub_f60[chan]["path"])
                 self.assertEqual(pub_f60[chan]["sha256"], f60_tier[chan]["sha256"])
 
             # Finding 1 (standalone beauty_batch CLI fail-closed on managed run missing capture_manifest.json):
-            # Place unregistered frame 99 in replay/ alongside verified [40, 41, 60(in replay_r2_b2), 61].
+            # Place unregistered frame 99 in replay/ alongside verified [40, 41, 60, 61].
             raw99_names = []
             for ci, ch in enumerate(chans):
                 rn99 = f"f0000000099_replay_{ch}_32x16.raw"
@@ -4823,7 +4831,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             self.assertEqual([f["frame"] for f in cli_ok_ds["frames"]], ["f0000000040", "f0000000041", "f0000000060", "f0000000061"])
 
             # (a2) Entering the exact same replay/ via an external symlink MUST ALSO resolve the managed run,
-            #      keep ONLY [40, 41, 60(from replay_r2_b2), 61], and NEVER include unregistered frame 99!
+            #      keep ONLY [40, 41, 60, 61], and NEVER include unregistered frame 99!
             latest_link = root / "latest-replay"
             latest_link.symlink_to(run_dir / "replay")
             cli_sym_out = root / "cli_qc_symlink"
@@ -4836,7 +4844,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             cli_sym_ds = json.loads((cli_sym_out / "cli-sym-dataset.json").read_text(encoding="utf-8"))
             self.assertEqual([f["frame"] for f in cli_sym_ds["frames"]], ["f0000000040", "f0000000041", "f0000000060", "f0000000061"])
             sym_f60 = next(f for f in cli_sym_ds["frames"] if f["frame"] == "f0000000060")["tiers"]["32x16"]
-            self.assertIn("/replay_r2_b2/", sym_f60["tonemapped"]["path"])
+            self.assertIn(f"/{f60_seg_prefix}", sym_f60["tonemapped"]["path"])
             self.assertEqual(sym_f60["tonemapped"]["sha256"], sha3[(60, eio_raw)])
             self.assertTrue((job_dir / sym_f60["tonemapped"]["path"]).is_file())
 
@@ -4912,7 +4920,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                 if expected_frames == 4:
                     f60_live = next(f for f in live_ds["frames"] if f["frame"] == "f0000000060")["tiers"]["32x16"]
                     self.assertEqual(f60_live["tonemapped"]["sha256"], sha3[(60, eio_raw)])
-                    self.assertIn("/replay_r2_b2/", f60_live["tonemapped"]["path"])
+                    self.assertIn(f"/{f60_seg_prefix}", f60_live["tonemapped"]["path"])
 
     def test_nested_run_dir_qc_and_release_disambiguation_and_no_nesting_inside_run(self):
         import shutil
@@ -5527,11 +5535,13 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                     props.clear()
                     return 0
 
-            def fake_device_sums(_serial, seg, frame):
+            def fake_device_sums(_serial, seg, frame, manifest=None, extra=()):
                 seg_d = _dev_path(seg)
+                want_m = manifest or f"f{frame}.replay.json"
+                extra_set = set(extra)
                 out = {}
                 for p in sorted(seg_d.iterdir()):
-                    if p.name.startswith(f"f{frame}_replay_") or p.name == f"f{frame}.replay.json":
+                    if p.name.startswith(f"f{frame}_replay_") or p.name == want_m or p.name in extra_set:
                         out[p.name] = hashlib.sha256(p.read_bytes()).hexdigest()
                 return out
 
@@ -5755,11 +5765,13 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                     props_bad.clear()
                     return 0
 
-            def fake_device_sums_bad(_serial, seg, frame):
+            def fake_device_sums_bad(_serial, seg, frame, manifest=None, extra=()):
                 seg_d = _dev_path_bad(seg)
+                want_m = manifest or f"f{frame}.replay.json"
+                extra_set = set(extra)
                 out = {}
                 for p in sorted(seg_d.iterdir()):
-                    if p.name.startswith(f"f{frame}_replay_") or p.name == f"f{frame}.replay.json":
+                    if p.name.startswith(f"f{frame}_replay_") or p.name == want_m or p.name in extra_set:
                         out[p.name] = hashlib.sha256(p.read_bytes()).hexdigest()
                 return out
 
@@ -5944,11 +5956,13 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                         in_teardown[0] = True
                         return 0
 
-                def fake_device_sums_r(_serial, seg, frame):
+                def fake_device_sums_r(_serial, seg, frame, manifest=None, extra=()):
                     seg_d = _dp(seg)
+                    want_m = manifest or f"f{frame}.replay.json"
+                    extra_set = set(extra)
                     out = {}
                     for p in sorted(seg_d.iterdir()):
-                        if p.name.startswith(f"f{frame}_replay_") or p.name == f"f{frame}.replay.json":
+                        if p.name.startswith(f"f{frame}_replay_") or p.name == want_m or p.name in extra_set:
                             out[p.name] = hashlib.sha256(p.read_bytes()).hexdigest()
                     return out
 
@@ -6154,12 +6168,14 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                         props.clear()
                         return 0
 
-                def fake_device_sums_l(_serial, seg, frame):
+                def fake_device_sums_l(_serial, seg, frame, manifest=None, extra=()):
                     seg_d = _dp(seg)
+                    want_m = manifest or f"f{frame}.replay.json"
+                    extra_set = set(extra)
                     return {
                         p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                         for p in sorted(seg_d.iterdir())
-                        if p.name.startswith(f"f{frame}_replay_") or p.name == f"f{frame}.replay.json"
+                        if p.name.startswith(f"f{frame}_replay_") or p.name == want_m or p.name in extra_set
                     }
 
                 def fake_pull_tar_l(_serial, seg, members, directory, timeout):
@@ -6217,7 +6233,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             self.assertEqual(man2["status"], "failed")
             self.assertNotIn(40, [f["frame"] for f in man2["frames"]])
             by_seg2 = {s["segment"]: s for s in rep2["preserved_device_segments"]}
-            self.assertEqual(sorted(by_seg2), ["b0", "b1"])
+            self.assertEqual(sorted(by_seg2), ["b0"])
             self.assertIn("41", by_seg2["b0"]["reason"])
             self.assertIn("adb -s <SERIAL> exec-out", rep2["repull_command"])
             b0_dir2 = dp2(b0_2)
@@ -6612,12 +6628,14 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                         props.clear()
                         return 0
 
-                def _fake_sums(_serial, seg, frame):
+                def _fake_sums(_serial, seg, frame, manifest=None, extra=()):
                     seg_d = _dp(seg)
+                    want_m = manifest or f"f{frame}.replay.json"
+                    extra_set = set(extra)
                     return {
                         p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                         for p in sorted(seg_d.iterdir())
-                        if p.name.startswith(f"f{frame}_replay_") or p.name == f"f{frame}.replay.json"
+                        if p.name.startswith(f"f{frame}_replay_") or p.name == want_m or p.name in extra_set
                     }
 
                 def _fake_pull(_serial, seg, members, directory, timeout):
