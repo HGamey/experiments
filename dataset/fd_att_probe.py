@@ -47,6 +47,8 @@ from cruise import CAM_X, CAM_Y, STICK, lock_fds  # noqa: E402
 from framedump_probe import game_layer, layer_fps  # noqa: E402
 
 W, H = 2688, 1216
+MOVER_CMD_TIMEOUT_S = 60
+MOVER_UP_TIMEOUT_S = 15
 
 
 def pull_bytes(serial, path, timeout=300):
@@ -57,16 +59,49 @@ def pull_bytes(serial, path, timeout=300):
 
 class Mover:
     """后台按运动类型给输入, stop() 结束并松手。
-    size: 当前逻辑横屏尺寸 (宽, 高)。input 注入用的是 wm size 覆盖后的逻辑坐标, 不传就按物理 2688x1216 算。"""
-    def __init__(self, serial, motion, size=None, angle=0.0):
+    size: 当前逻辑横屏尺寸 (宽, 高)。input 注入用的是 wm size 覆盖后的逻辑坐标, 不传就按物理 2688x1216 算。
+    默认 (on_error=None) 保持宽容恢复行为: 单次非零退出不中止后续输入; 传 on_error 时进入严格模式, 遇错即停并回调通知。"""
+    def __init__(self, serial, motion, size=None, angle=0.0, on_error=None,
+                 cmd_timeout=MOVER_CMD_TIMEOUT_S, up_timeout=MOVER_UP_TIMEOUT_S):
         self.serial, self.motion, self.stop_ev = serial, motion, threading.Event()
         self.w, self.h = size or (W, H)
         self.angle = math.radians(angle)   # run 的摇杆方向: 0 正前, 180 正后, 90 向右
+        self.on_error = on_error
+        self.cmd_timeout = cmd_timeout
+        self.up_timeout = up_timeout
+        self.error = None
         self.t = threading.Thread(target=self.run, daemon=True)
 
-    def sh(self, cmd):
-        subprocess.run(["adb", "-s", self.serial, "shell", cmd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       timeout=60, pass_fds=lock_fds())
+    def _fail(self, msg):
+        if self.error is None:
+            self.error = msg
+        self.stop_ev.set()
+        if self.on_error:
+            self.on_error(msg)
+
+    def sh(self, cmd, timeout_s=None):
+        strict = self.on_error is not None
+        try:
+            res = subprocess.run(["adb", "-s", self.serial, "shell", cmd], stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, timeout=self.cmd_timeout if timeout_s is None else timeout_s,
+                                 pass_fds=lock_fds())
+        except OSError as exc:
+            if strict:
+                self._fail(f"adb `{cmd}` 异常: {type(exc).__name__}: {exc}")
+            return "launch_err"
+        except subprocess.SubprocessError as exc:
+            if strict:
+                self._fail(f"adb `{cmd}` 异常: {type(exc).__name__}: {exc}")
+            return "timeout"
+        if res.returncode < 0:
+            if strict:
+                self._fail(f"adb `{cmd}` 退出码 {res.returncode}")
+            return "signal"
+        if res.returncode != 0:
+            if strict:
+                self._fail(f"adb `{cmd}` 退出码 {res.returncode}")
+            return "nonzero"
+        return "ok"
 
     def run(self):
         """run: 只按住摇杆往前跑, 每 3 秒在正前、左前 30°、右前 30° 之间换方向 (别一直顶着墙);
@@ -76,24 +111,50 @@ class Mover:
         x0, y0 = int(STICK[0] * W_), int(STICK[1] * H_)
         cy, cx = int(sum(CAM_Y) / 2 * H_), int(sum(CAM_X) / 2 * W_)
         r = int(0.13 * H_)
-        if self.motion == "run":
-            self.sh(f"input motionevent DOWN {x0} {y0}")
-            k = 0
+        strict = self.on_error is not None
+        try:
+            if self.motion == "run":
+                maybe_pressed = False
+                try:
+                    down_status = self.sh(f"input motionevent DOWN {x0} {y0}")
+                    if down_status == "launch_err":
+                        return
+                    if strict:
+                        # DOWN 成功或因超时/被信号终止导致结果不确定时, 退出前都尝试发 UP 松手
+                        maybe_pressed = down_status in ("ok", "timeout", "signal")
+                        if down_status != "ok":
+                            return
+                    else:
+                        maybe_pressed = True
+                        if down_status == "timeout":
+                            return
+                    k = 0
+                    while not self.stop_ev.is_set():
+                        ang = self.angle + (0.0, -0.52, 0.0, 0.52)[k % 4]   # 弧度, 0 = 正前
+                        move_status = self.sh(f"input motionevent MOVE {x0 + int(r * math.sin(ang))} {y0 - int(r * math.cos(ang))}")
+                        if move_status in ("launch_err", "timeout") or (strict and move_status != "ok"):
+                            return
+                        k += 1
+                        self.stop_ev.wait(3)
+                finally:
+                    if maybe_pressed:
+                        self.sh(f"input motionevent UP {x0} {y0 - r}", timeout_s=self.up_timeout)
+                return
+            side = 1
             while not self.stop_ev.is_set():
-                ang = self.angle + (0.0, -0.52, 0.0, 0.52)[k % 4]   # 弧度, 0 = 正前
-                self.sh(f"input motionevent MOVE {x0 + int(r * math.sin(ang))} {y0 - int(r * math.cos(ang))}")
-                k += 1
-                self.stop_ev.wait(3)
-            self.sh(f"input motionevent UP {x0} {y0 - r}")
-            return
-        side = 1
-        while not self.stop_ev.is_set():
-            if self.motion == "turn":
-                self.sh(f"input swipe {cx} {cy} {cx + side * int(0.10 * W_)} {cy} 900")
-                side = -side
-            else:   # static: 不点游戏 30 帧左右; 点空白处 (摇杆和按键之外) 保持 60 帧
-                self.sh(f"input tap {int(0.55 * W_)} {int(0.25 * H_)}")
-                self.stop_ev.wait(2)
+                if self.motion == "turn":
+                    st = self.sh(f"input swipe {cx} {cy} {cx + side * int(0.10 * W_)} {cy} 900")
+                    if st in ("launch_err", "timeout") or (strict and st != "ok"):
+                        return
+                    side = -side
+                else:   # static: 不点游戏 30 帧左右; 点空白处 (摇杆和按键之外) 保持 60 帧
+                    st = self.sh(f"input tap {int(0.55 * W_)} {int(0.25 * H_)}")
+                    if st in ("launch_err", "timeout") or (strict and st != "ok"):
+                        return
+                    self.stop_ev.wait(2)
+        except Exception as exc:
+            if strict:
+                self._fail(f"Mover 异常: {type(exc).__name__}: {exc}")
 
     def __enter__(self):
         self.t.start()
@@ -101,7 +162,9 @@ class Mover:
 
     def __exit__(self, *a):
         self.stop_ev.set()
-        self.t.join(timeout=60)
+        self.t.join(timeout=self.cmd_timeout + self.up_timeout + 5)
+        if self.t.is_alive() and self.on_error is not None:
+            self._fail("Mover 线程停止超时")
 
 
 def main():
