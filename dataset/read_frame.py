@@ -54,8 +54,27 @@ except ImportError:
 # 每个通道的 raw 格式 (frame.json 的 format 以它开头), 每像素 4 字节
 FORMATS = {"tonemapped": "R8G8B8A8_", "albedo": "R8G8B8A8_", "normal": "R8G8B8A8_", "material": "R8G8B8A8_",
            "ui": "R8G8B8A8_", "ui_layer": "R8G8B8A8_", "lit_hdr": "B10G11R11_UFLOAT", "depth": "D24_UNORM_S8_UINT",
-           "motion_vectors": "A2R10G10B10_UNORM"}
+           "motion_vectors": ("A2R10G10B10_UNORM", "R16G16_UNORM")}
 RGBA8_KEEP_ALPHA = ("normal", "material", "ui_layer")
+
+
+def ue5_mv_pixels(raw, w, h):
+    """UE5 R16G16_UNORM SceneVelocity -> (h, w, 2) float32 屏幕坐标像素位移 (行从上往下, x 向右, y 向下):
+    上一帧位置 = 当前位置 − mv。
+
+    UE5 Mobile 速度 pass 仅向动态物体像素写入编码速度，静态背景保留哨兵值 (0, 0) -> (0.0, 0.0)。
+    非零像素实测零点众数为 32768 (0.5 * 65535)，在连续战斗连拍变形检验 (540p, 8 组符号/方向与尺度网格) 中，
+    dx = +(u - 32768) / 65535 * 2W, dy = -(v - 32768) / 65535 * 2H（前帧 warp）误差最小：
+    全动态像素 MAE 22.28 -> 12.13 (-45.6%)，快像素 (>=2px) 25.28 -> 10.80 (-57.3%)。"""
+    if len(raw) != w * h * 4:
+        raise ValueError(f"motion_vectors: {len(raw)} 字节, {w}x{h} 应是 {w * h * 4}")
+    words = np.frombuffer(raw, "<u2").reshape(h, w, 2)
+    nz = (words[..., 0] > 0) | (words[..., 1] > 0)
+    out = np.zeros((h, w, 2), dtype=np.float32)
+    if nz.any():
+        out[nz, 0] = ((words[nz, 0].astype(np.float64) - 32768.0) / 65535.0 * (2.0 * w)).astype(np.float32)
+        out[nz, 1] = (-(words[nz, 1].astype(np.float64) - 32768.0) / 65535.0 * (2.0 * h)).astype(np.float32)
+    return out
 
 
 def decode(channel, item, data):
@@ -76,8 +95,12 @@ def decode(channel, item, data):
         lit = decode_lit(data, w, h)
         return (lit if top_first else lit[::-1]).astype(np.float32).copy()
     if channel == "motion_vectors":
+        if fmt.startswith("R16G16_UNORM"):
+            if not top_first:
+                raise ValueError("motion_vectors R16G16_UNORM 需要 row_order=top_first")
+            return ue5_mv_pixels(data, w, h)
         if top_first:
-            raise ValueError("motion_vectors 暂不支持 row_order=top_first（当前解码仅适用于 Unity A2R10G10B10 编码）")
+            raise ValueError("motion_vectors 暂不支持 row_order=top_first（当前 A2R10G10B10 解码仅适用于 Unity 编码）")
         return mv_pixels(data, w, h).astype(np.float32)
     if channel in RGBA8_KEEP_ALPHA:
         arr = np.frombuffer(data, np.uint8).reshape(h, w, 4)
@@ -115,7 +138,8 @@ def read_file(channel, item, path):
 
 def read_dynamic_mask(item, path):
     """读运动矢量文件里的动态物体标记 (B 通道 > 0.5, bool (H, W), 屏幕坐标从上往下)。
-    精简 EXR 直接读 B 通道; raw A2R10G10B10_UNORM 读低 10 位 B 分量并上下翻转 (与 export_compact.motion_vectors 一致)。"""
+    精简 EXR 直接读 B 通道; raw A2R10G10B10_UNORM 读低 10 位 B 分量并上下翻转;
+    raw R16G16_UNORM (top_first, UE5 SceneVelocity) 以非零 (R>0|G>0) 判为动态物体像素。"""
     suffix = PurePosixPath(item["file"]).suffix
     if suffix == ".exr":
         if OpenEXR is None:
@@ -127,9 +151,18 @@ def read_dynamic_mask(item, path):
                 raise ValueError(f"{path}: motion_vectors EXR 缺少 B 通道（动态物体标记）")
             return channels["B"].pixels > 0.5
     w, h = item["size"]
+    fmt = item.get("format", "")
+    top_first = item.get("row_order") == "top_first"
     data = Path(path).read_bytes()
     if len(data) != w * h * 4:
         raise ValueError(f"motion_vectors: {len(data)} 字节, {w}x{h} 应是 {w * h * 4}")
+    if fmt.startswith("R16G16_UNORM"):
+        if not top_first:
+            raise ValueError("motion_vectors R16G16_UNORM 需要 row_order=top_first")
+        words = np.frombuffer(data, "<u2").reshape(h, w, 2)
+        return (words[..., 0] > 0) | (words[..., 1] > 0)
+    if top_first:
+        raise ValueError("motion_vectors 暂不支持 row_order=top_first（当前 A2R10G10B10 解码仅适用于 Unity 编码）")
     words = np.frombuffer(data, "<u4").reshape(h, w)[::-1]
     return (words & 1023) > 511
 

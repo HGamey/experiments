@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 from beauty_batch import decode_lit, decode_rgba8, tonemap_png
 from gi_mv_check import mv_pixels
+from read_frame import ue5_mv_pixels
 from PIL import Image, ImageDraw
 from release_manifest import CHANNELS, job_roots, read, save
 from ui_matte import composite
@@ -112,9 +113,15 @@ def display(tiers, read, hide=None):
                 if array:
                     mv = data.astype(np.float64)
                 else:
-                    if top_first:
-                        raise ValueError("motion_vectors 暂不支持 row_order=top_first（当前解码仅适用于 Unity A2R10G10B10 编码）")
-                    mv = mv_pixels(data, w, h)
+                    fmt = artifact.get("format", "")
+                    if fmt.startswith("R16G16_UNORM"):
+                        if not top_first:
+                            raise ValueError("motion_vectors R16G16_UNORM 需要 row_order=top_first")
+                        mv = ue5_mv_pixels(data, w, h).astype(np.float64)
+                    else:
+                        if top_first:
+                            raise ValueError("motion_vectors 暂不支持 row_order=top_first（当前 A2R10G10B10 解码仅适用于 Unity 编码）")
+                        mv = mv_pixels(data, w, h)
                 decoded[tier][channel] = Image.fromarray(motion_png(mv, h))
             elif channel == "ui_layer":
                 layer = data if array else np.frombuffer(data, np.uint8).reshape(h, w, 4)
