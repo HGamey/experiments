@@ -9,6 +9,7 @@ import mmap
 import os
 from pathlib import Path
 import shlex
+import shutil
 import signal
 import statistics
 import struct
@@ -26,6 +27,8 @@ GLES_STATE = "/data/local/tmp/gles_layer_state"
 DEFAULT_SIG = "gles_ue4_forward"
 DEFAULT_HEIGHTS = (540, 720, 1080, 1440)
 ATTACHMENT_ROLES = {"t0": "tonemapped", "l0": "lit_hdr", "g3": "depth"}
+REQUIRED_CHANNELS = ("tonemapped", "lit_hdr", "depth")
+REQUIRED_COMPARE_KEYS = ("p02_c0", "p02_c1", "p06_c0", "p22_c0")
 
 
 def adb(serial, *args, binary=False, timeout=90):
@@ -153,14 +156,93 @@ def best_grid_offset(ref, obs, depth=False):
 
 
 def phonefarm_supports_gles_api():
+    """Probe whether the installed phonefarm binary accepts --api on gray-layer session."""
     try:
         res = subprocess.run(
-            [replay.PF, "gray-layer", "session", "--help"],
+            [
+                replay.PF, "gray-layer", "session",
+                "--api", "invalid_probe_api",
+                "--mode", "probe",
+                "--package", "com.example.probe",
+                "--serial", "PROBE",
+                "--out", "/tmp/unused",
+            ],
             capture_output=True, text=True, timeout=15,
         )
-        return "--api" in (res.stdout + res.stderr)
+        combined = (res.stdout or "") + "\n" + (res.stderr or "")
+        return "unsupported --api" in combined
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+def validate_segment(segment, local, heights, compare_source):
+    """Validate replay.json, replay_summary.json, all requested tiers x channels, GL errors, and source compare."""
+    manifest = json.loads((local / "replay.json").read_text())
+    summary = json.loads((local / "replay_summary.json").read_text())
+    if not manifest.get("fence_ok"):
+        raise RuntimeError(f"{segment}: fence_ok is false: {manifest} / {summary}")
+    gl_errors = summary.get("gl_errors")
+    if gl_errors != 0:
+        raise RuntimeError(f"{segment}: replay_summary reported gl_errors={gl_errors!r}")
+
+    raw_files = [f for f in manifest.get("files", []) if f.endswith(".raw")]
+    if not raw_files:
+        raise RuntimeError(f"{segment}: replay.json listed no raw files")
+
+    grids = {}
+    checks = {}
+    file_digests = {}
+    seen_pairs = set()
+    for name in raw_files:
+        ch, rw, rh = parse_raw_meta(name)
+        p = local / name
+        if not p.is_file():
+            raise RuntimeError(f"{segment}: listed raw file missing on disk: {name}")
+        check_raw(p, rw, rh, ch)
+        sha = hashlib.sha256(p.read_bytes()).hexdigest()
+        sz = p.stat().st_size
+        checks[name] = {"channel": ch, "w": rw, "h": rh, "bytes": sz, "sha256": sha}
+        file_digests[name] = {"bytes": sz, "sha256": sha}
+        seen_pairs.add((rh, ch))
+        grids[(rh, ch)] = preview_grid(p, rw, rh, ch)
+
+    missing = [(h, ch) for h in heights for ch in REQUIRED_CHANNELS if (h, ch) not in seen_pairs]
+    if missing:
+        desc = ", ".join(f"{h}p/{ch}" for h, ch in missing)
+        raise RuntimeError(f"{segment}: missing requested tier/channel outputs: {desc}")
+
+    if compare_source:
+        cmp_obj = summary.get("compare")
+        if not isinstance(cmp_obj, dict):
+            raise RuntimeError(f"{segment}: --compare-source requested but summary.compare is missing")
+        invalid_cmp = [k for k in REQUIRED_COMPARE_KEYS if not (isinstance(cmp_obj.get(k), dict) and cmp_obj[k].get("valid") is True)]
+        if invalid_cmp:
+            raise RuntimeError(f"{segment}: --compare-source invalid/missing compare entries: {', '.join(invalid_cmp)}")
+
+    alignment = {}
+    offsets = {}
+    min_h = min(heights)
+    for (rh, ch), g in grids.items():
+        if rh != min_h and (min_h, ch) in grids:
+            ref = grids[(min_h, ch)]
+            peak = 1.0 if ch == "depth" else 255.0
+            rmse = math.sqrt(statistics.mean((a - b) ** 2 for a, b in zip(ref, g))) / peak
+            alignment[f"{rh}_{ch}_rmse"] = round(rmse, 6)
+            offsets[f"{rh}_{ch}"] = list(best_grid_offset(ref, g, depth=(ch == "depth")))
+
+    entry = {
+        "segment": segment,
+        "frame": int(manifest["frame"]),
+        "replay": manifest,
+        "summary": summary,
+        "checks": checks,
+        "files": file_digests,
+        "cross_tier_normalized_rmse": alignment,
+        "best_grid_offset_xy": offsets,
+    }
+    if compare_source and "compare" in summary:
+        entry["source_compare"] = summary["compare"]
+    return entry
 
 
 def capture(args, out):
@@ -189,8 +271,8 @@ def capture(args, out):
         "debug.knobs.gles_replay_trace": "0",
         "debug.knobs.gles_replay_ext_msaa": "1",
     }
-    originals = {k: shell("getprop " + k) for k in props}
-    orig_gles_layers = shell("getprop debug.gles.layers")
+    originals = {}
+    orig_gles_layers = None
 
     def apply(values):
         shell(" && ".join(f"setprop {k} {shlex.quote(v)}" for k, v in values.items()))
@@ -216,9 +298,13 @@ def capture(args, out):
         print(msg, flush=True)
 
     proc = None
-    created = False
-    direct_installed = None
-    direct_staging = None
+    session_info = None
+    owned_base = False
+    owned_installed = None
+    owned_staging = None
+    owned_props = False
+    owned_gles_layers = False
+    owned_app_launched = False
     marker_paths = (
         f"/storage/emulated/0/Android/data/{PACKAGE}/files/gles_layer_out.json",
         f"/data/data/{PACKAGE}/gles_layer_out.json",
@@ -235,19 +321,21 @@ def capture(args, out):
         return None
 
     try:
-        root("test ! -e " + shlex.quote(base))
-        created = True
         if use_session:
-            apply({k: v for k, v in props.items() if k != "debug.knobs.gles_target"})
             with (out / "control.log").open("w") as log:
                 sess_cmd = [
                     replay.PF, "gray-layer", "session",
                     "--api", "gles",
                     "--package", PACKAGE,
                     "--serial", serial,
-                    "--mode", "probe",
+                    "--mode", "replay",
                     "--out", ctrl,
                     "--max-seconds", str(args.session_seconds),
+                    "--knob", "gles_replay_heights=" + ",".join(map(str, heights)),
+                    "--knob", "gles_replay_compare=" + ("1" if args.compare_source else "0"),
+                    "--knob", "gles_replay_fmt=platform",
+                    "--knob", "gles_replay_trace=0",
+                    "--knob", "gles_replay_ext_msaa=1",
                 ]
                 if args.so:
                     sess_cmd.extend(["--so", args.so])
@@ -262,16 +350,22 @@ def capture(args, out):
             while time.monotonic() < deadline and proc.poll() is None:
                 code, state = replay.ab.pf_json(replay.PF, "gray-layer", "session-status", "--out", ctrl, "--json")
                 if code == 0 and state.get("phase") == "ready":
+                    session_info = state
                     break
                 time.sleep(1)
             else:
                 raise RuntimeError("GLES gray session failed to become ready")
-            step("session ready (phonefarm --api gles)")
+            owned_app_launched = True
+            step("session ready (phonefarm --api gles --mode replay)")
         else:
+            # Strict fail-closed preflight BEFORE mutating any device state.
             if not args.so or not Path(args.so).is_file():
                 raise RuntimeError("direct GLES mount requires --so pointing to libGLES_layer_refknobs.so")
+            orig_gles_layers = shell("getprop debug.gles.layers")
             if orig_gles_layers:
                 raise RuntimeError(f"debug.gles.layers already set to {orig_gles_layers!r}; refusing overwrite")
+            originals = {k: shell("getprop " + k) for k in props}
+
             dump = shell("dumpsys package " + PACKAGE)
             legacy_dirs = [
                 line.strip().split("legacyNativeLibraryDir=", 1)[1]
@@ -281,22 +375,40 @@ def capture(args, out):
             if len(legacy_dirs) != 1 or not legacy_dirs[0].startswith("/"):
                 raise RuntimeError("could not resolve legacyNativeLibraryDir for " + PACKAGE)
             ndir = legacy_dirs[0] + "/arm64"
-            direct_installed = ndir + "/" + GLES_SO_NAME
-            direct_staging = f"/data/local/tmp/roco-gles-{os.getpid()}"
-            comp = shell("cmd package resolve-activity --brief " + PACKAGE).splitlines()[-1].strip()
+            cand_installed = ndir + "/" + GLES_SO_NAME
+            cand_staging = f"/data/local/tmp/roco-gles-{os.getpid()}"
+            if root("test ! -e " + shlex.quote(cand_installed) + " && echo absent") != "absent":
+                raise RuntimeError(f"target already has {cand_installed}; refusing overwrite")
+            if root("test ! -e " + shlex.quote(cand_staging) + " && echo absent") != "absent":
+                raise RuntimeError(f"staging path already exists: {cand_staging}")
+            if root("test ! -e " + shlex.quote(base) + " && echo absent") != "absent":
+                raise RuntimeError(f"replay output directory already exists: {base}")
+
+            resolved = [line.strip() for line in shell("cmd package resolve-activity --brief " + PACKAGE).splitlines() if line.strip()]
+            if not resolved or "/" not in resolved[-1]:
+                raise RuntimeError("could not resolve launcher activity for " + PACKAGE)
+            comp = resolved[-1]
+
+            # Preflight passed; acquire and record each resource as it is created.
+            owned_base = True
+            owned_app_launched = True
             shell("am force-stop " + PACKAGE)
             for mp in marker_paths:
                 root("rm -f " + shlex.quote(mp))
-            shell("mkdir -p " + shlex.quote(direct_staging))
-            adb(serial, "push", args.so, f"{direct_staging}/{GLES_SO_NAME}")
+            shell("mkdir -p " + shlex.quote(cand_staging))
+            owned_staging = cand_staging
+            adb(serial, "push", args.so, f"{cand_staging}/{GLES_SO_NAME}")
             root(
-                f"cp {shlex.quote(direct_staging + '/' + GLES_SO_NAME)} {shlex.quote(direct_installed)} && "
-                f"chmod 755 {shlex.quote(direct_installed)} && "
-                f"chown system:system {shlex.quote(direct_installed)} && "
-                f"chcon u:object_r:apk_data_file:s0 {shlex.quote(direct_installed)}"
+                f"cp {shlex.quote(cand_staging + '/' + GLES_SO_NAME)} {shlex.quote(cand_installed)} && "
+                f"chmod 755 {shlex.quote(cand_installed)} && "
+                f"chown system:system {shlex.quote(cand_installed)} && "
+                f"chcon u:object_r:apk_data_file:s0 {shlex.quote(cand_installed)}"
             )
+            owned_installed = cand_installed
             apply(props)
+            owned_props = True
             shell(f"setprop debug.gles.layers {shlex.quote(GLES_SO_NAME)}")
+            owned_gles_layers = True
             launch_t0 = time.monotonic()
             shell("am start -n " + shlex.quote(comp))
             step(f"direct GLES mount launched {comp}")
@@ -351,10 +463,10 @@ def capture(args, out):
                 if not retapped and (time.monotonic() - t0) >= 12.0 and ld < 100:
                     shell(f"input tap {tx} {ty}")
                     retapped = True
-            if not in_world:
-                step("proceeding after ingame_wait (check ingame.png)")
             (out / "ingame.png").write_bytes(adb(serial, "exec-out", "screencap -p", binary=True))
             step("in-game screen captured")
+            if not in_world:
+                raise RuntimeError("failed to confirm 3D scene entry (last_frame_draws never reached 120); saved ingame.png for diagnostics")
 
         for i in range(args.frames):
             if i > 0:
@@ -381,119 +493,131 @@ def capture(args, out):
                 raise RuntimeError("game exited before capture segment")
 
             segment = f"seg_{i + 1}"
-            seg_dir = base + "/" + segment
-            shell("setprop debug.knobs.gles_replay_go " + segment)
-            step(f"triggered {segment}")
-
-            seg_deadline = time.monotonic() + 60
-            files = []
-            while time.monotonic() < seg_deadline:
-                files = root(f"ls {shlex.quote(seg_dir)} 2>/dev/null || true").split()
-                if "replay.json" in files and "replay_summary.json" in files:
-                    break
-                if shell("pidof " + PACKAGE) != pid:
-                    raise RuntimeError(f"game exited during {segment}")
-                time.sleep(1)
-            else:
-                raise RuntimeError(f"{segment} timed out; files={files}")
-
             local = out / segment
             local.mkdir(exist_ok=True)
-            pull_files(serial, seg_dir, local, files)
-            manifest = json.loads((local / "replay.json").read_text())
-            summary = json.loads((local / "replay_summary.json").read_text())
-            if not manifest.get("fence_ok"):
-                raise RuntimeError(f"{segment}: fence_ok is false: {manifest} / {summary}")
+            if use_session:
+                req_path = out / f"action_{segment}.json"
+                ctrl_meta = session_info.get("controller") or {}
+                req_doc = {
+                    "schema": "phonefarm/gray-control-action@1",
+                    "request_id": f"replay-{segment}",
+                    "session_id": session_info["session_id"],
+                    "actor_id": ctrl_meta.get("actor_id", "agent"),
+                    "control_epoch": int(ctrl_meta.get("epoch", 1)),
+                    "action": "replay",
+                    "params": {
+                        "label": segment,
+                        "heights": list(heights),
+                        "timeout_seconds": 60,
+                    },
+                }
+                req_path.write_text(json.dumps(req_doc))
+                step(f"triggered {segment} via managed session-action")
+                act_code, act_res = replay.ab.pf_json(
+                    replay.PF, "gray-layer", "session-action", "--out", ctrl, "--request", str(req_path)
+                )
+                if act_code != 0 or act_res.get("status") != "completed":
+                    raise RuntimeError(f"{segment}: managed replay action failed: code={act_code} res={act_res}")
+                art_dir = Path(ctrl) / "gray-control" / "artifacts" / f"replay-{segment}"
+                if not art_dir.is_dir():
+                    raise RuntimeError(f"{segment}: managed replay artifact directory missing: {art_dir}")
+                for item in art_dir.iterdir():
+                    if item.is_file():
+                        shutil.copy2(item, local / item.name)
+            else:
+                seg_dir = base + "/" + segment
+                shell("setprop debug.knobs.gles_replay_go " + segment)
+                step(f"triggered {segment}")
 
-            raw_files = [f for f in manifest.get("files", []) if f.endswith(".raw")]
-            if not raw_files:
-                raise RuntimeError(f"{segment}: replay.json listed no raw files")
+                seg_deadline = time.monotonic() + 60
+                files = []
+                while time.monotonic() < seg_deadline:
+                    files = root(f"ls {shlex.quote(seg_dir)} 2>/dev/null || true").split()
+                    if "replay.json" in files and "replay_summary.json" in files:
+                        break
+                    if shell("pidof " + PACKAGE) != pid:
+                        raise RuntimeError(f"game exited during {segment}")
+                    time.sleep(1)
+                else:
+                    raise RuntimeError(f"{segment} timed out; files={files}")
 
-            grids = {}
-            checks = {}
-            file_digests = {}
-            for name in raw_files:
-                ch, rw, rh = parse_raw_meta(name)
-                p = local / name
-                check_raw(p, rw, rh, ch)
-                sha = hashlib.sha256(p.read_bytes()).hexdigest()
-                sz = p.stat().st_size
-                checks[name] = {"channel": ch, "w": rw, "h": rh, "bytes": sz, "sha256": sha}
-                file_digests[name] = {"bytes": sz, "sha256": sha}
-                grids[(rh, ch)] = preview_grid(p, rw, rh, ch)
+                pull_files(serial, seg_dir, local, files)
+                root(f"rm -rf {shlex.quote(seg_dir)}")
 
-            alignment = {}
-            offsets = {}
-            min_h = min(heights)
-            for (rh, ch), g in grids.items():
-                if rh != min_h and (min_h, ch) in grids:
-                    ref = grids[(min_h, ch)]
-                    peak = 1.0 if ch == "depth" else 255.0
-                    rmse = math.sqrt(statistics.mean((a - b) ** 2 for a, b in zip(ref, g))) / peak
-                    alignment[f"{rh}_{ch}_rmse"] = round(rmse, 6)
-                    offsets[f"{rh}_{ch}"] = list(best_grid_offset(ref, g, depth=(ch == "depth")))
-
-            entry = {
-                "segment": segment,
-                "frame": int(manifest["frame"]),
-                "replay": manifest,
-                "summary": summary,
-                "checks": checks,
-                "files": file_digests,
-                "cross_tier_normalized_rmse": alignment,
-                "best_grid_offset_xy": offsets,
-            }
-            if args.compare_source and "compare" in summary:
-                entry["source_compare"] = summary["compare"]
+            entry = validate_segment(segment, local, heights, args.compare_source)
             report["frames"].append(entry)
-            step(f"{segment} done (frame={manifest['frame']} files={len(raw_files)})")
-            root(f"rm -rf {shlex.quote(seg_dir)}")
+            step(f"{segment} done (frame={entry['frame']} files={len(entry['checks'])})")
     except Exception as exc:
         report["error"] = str(exc)
         step(f"ERROR: {exc}")
     finally:
-        try:
-            m = read_marker()
-            if m is not None:
-                (out / "last-marker.json").write_text(json.dumps(m, indent=2))
-            pid = report.get("pid") or shell("pidof " + PACKAGE + " || true")
-            if pid and pid.isdigit():
-                (out / "replay.log").write_text(
-                    adb(serial, "logcat", "-d", "--pid=" + pid, "-s", "gles_refknobs:I", "gles_replay:I", "*:S")[-200000:]
-                )
-        except (OSError, subprocess.SubprocessError) as exc:
-            report["diagnostics_error"] = str(exc)
-        try:
-            if proc:
+        cleanup_errors = []
+
+        def run_cleanup(name, fn):
+            try:
+                return fn()
+            except Exception as exc:
+                cleanup_errors.append(f"{name}: {exc}")
+                return None
+
+        if owned_app_launched:
+            try:
+                m = read_marker()
+                if m is not None:
+                    (out / "last-marker.json").write_text(json.dumps(m, indent=2))
+                pid = report.get("pid") or shell("pidof " + PACKAGE + " || true")
+                if pid and pid.isdigit():
+                    (out / "replay.log").write_text(
+                        adb(serial, "logcat", "-d", "--pid=" + pid, "-s", "gles_refknobs:I", "gles_replay:I", "*:S")[-200000:]
+                    )
+            except (OSError, subprocess.SubprocessError) as exc:
+                report["diagnostics_error"] = str(exc)
+
+        if proc:
+            def stop_session():
                 if proc.poll() is None:
                     proc.send_signal(signal.SIGINT)
                 proc.wait(timeout=125)
                 control = Path(ctrl) / "session-control.json"
                 report["recovery"] = json.loads(control.read_text())["recovery"] if control.exists() else None
-            else:
-                shell(f"setprop debug.gles.layers {shlex.quote(orig_gles_layers)}")
-                shell("am force-stop " + PACKAGE)
-                if direct_installed:
-                    root("rm -f " + shlex.quote(direct_installed))
-                if direct_staging:
-                    root("rm -rf " + shlex.quote(direct_staging))
-        finally:
-            if created:
-                root("rm -rf " + shlex.quote(base))
-            apply(originals)
-            so_ok = (not direct_installed) or (
-                root("test ! -e " + shlex.quote(direct_installed) + " && echo absent") == "absent"
-            )
-            sess_ok = (not use_session) or ((report.get("recovery") or {}).get("status") == "reported_complete")
-            report["restored"] = (
-                shell("getprop debug.gles.layers") == orig_gles_layers
-                and all(shell("getprop " + k) == v for k, v in originals.items())
-                and root("test ! -e " + shlex.quote(base) + " && echo absent") == "absent"
-                and not shell("pidof " + PACKAGE + " || true")
-                and so_ok
-                and sess_ok
-            )
-            (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2))
+            run_cleanup("stop_session", stop_session)
+        else:
+            if owned_gles_layers:
+                run_cleanup("restore_gles_layers", lambda: shell(f"setprop debug.gles.layers {shlex.quote(orig_gles_layers or '')}"))
+            if owned_app_launched:
+                run_cleanup("force_stop", lambda: shell("am force-stop " + PACKAGE))
+            if owned_installed:
+                run_cleanup("remove_installed_so", lambda: root("rm -f " + shlex.quote(owned_installed)))
+            if owned_staging:
+                run_cleanup("remove_staging", lambda: root("rm -rf " + shlex.quote(owned_staging)))
+
+        if owned_base:
+            run_cleanup("remove_base", lambda: root("rm -rf " + shlex.quote(base)))
+        if owned_props:
+            run_cleanup("restore_props", lambda: apply(originals))
+
+        def verify_restored():
+            if cleanup_errors:
+                return False
+            if proc:
+                return (report.get("recovery") or {}).get("status") == "reported_complete"
+            if owned_gles_layers and shell("getprop debug.gles.layers") != (orig_gles_layers or ""):
+                return False
+            if owned_props and not all(shell("getprop " + k) == v for k, v in originals.items()):
+                return False
+            if owned_base and root("test ! -e " + shlex.quote(base) + " && echo absent") != "absent":
+                return False
+            if owned_app_launched and shell("pidof " + PACKAGE + " || true"):
+                return False
+            if owned_installed and root("test ! -e " + shlex.quote(owned_installed) + " && echo absent") != "absent":
+                return False
+            return True
+
+        verified = run_cleanup("verify_restored", verify_restored)
+        if cleanup_errors:
+            report["cleanup_errors"] = cleanup_errors
+        report["restored"] = bool(verified) and not cleanup_errors
+        (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2))
 
     print(json.dumps({k: v for k, v in report.items() if k not in ("recovery", "steps")}, ensure_ascii=False), flush=True)
     return 0 if report.get("restored") and not report.get("error") and len(report["frames"]) == args.frames else 1
