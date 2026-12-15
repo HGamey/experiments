@@ -48,7 +48,7 @@ if __name__ == "__main__" and not os.environ.get("PF_LOCK_FDS") and not {"-h", "
 sys.path[:0] = [HERE, os.path.join(os.path.dirname(HERE), "selfsr")]
 import selfsr_ab as ab  # noqa: E402
 import gi_enter  # noqa: E402
-from capture_checks import RAW, beauty_channels, burst_times, frame_channels, frame_problem, read_channels, repeated_frames, times_differ  # noqa: E402
+from capture_checks import GAME_OUTPUT, RAW, beauty_channels, burst_times, frame_channels, frame_problem, read_channels, repeated_frames, times_differ  # noqa: E402
 from cruise import BUTTON_POINTS, CAM_X, CAM_Y, RED_POINTS, REVIVE_TAP, STICK, lock_fds  # noqa: E402
 from framedump_probe import game_layer  # noqa: E402
 from fd_att_probe import MOVER_CMD_TIMEOUT_S, MOVER_UP_TIMEOUT_S, Mover, pull_bytes  # noqa: E402
@@ -470,13 +470,19 @@ def file_sums(directory, names):
 
 def check_pair_segment(serial, seg, frame, previous, directory, label, tries=3, manifest=None, present=False):
     """--segment-pairs 每段拉回之后, 和设备上的原件逐个核对 sha256: 收的那一帧 (已拉回, 清单已改名 <段>_replay.json) 的读回
-    就是它清单 files 里的那些、数据集通道的读回每个 宽×高×4 字节、清单本身也一样; 前一帧 (这里拉, 最多 tries 次) 同样核对。返回 dict:
+    就是它清单 files 里的那些、数据集通道和拿来对照的游戏成品 / 光照每个 宽×高×4 字节、清单本身也一样; 前一帧 (这里拉, 最多 tries
+    次) 同样核对。返回 dict:
     error 这一段不成对的原因; broken 收的那一帧没核对上 (采集算失败); verified 这一段可以从设备上删
     (收的那一帧核对上了, 前一帧成对、没有、或传输失败 tries 次按 TEAM.md 第 3 条的例外丢掉); files / previous_files 核对过的
     {读回: {bytes, sha256}} (写进报告, 发布再核一遍)。成对时前一帧的清单存成 <段>_prev_replay.json, 不成对时拉回的前一帧文件都删掉。"""
-    # 数据集通道的读回 (capture_checks.RAW) 每个像素 4 字节; tone-check 诊断段多读的缓冲 (B*、m*、E* 这些) 格式各异, 只核 sha256
-    sized = lambda names: all(os.path.getsize(os.path.join(directory, m[0])) == int(m[4]) * int(m[5]) * 4
-                              for m in map(RAW.fullmatch, names) if m)
+    # 数据集通道的读回 (capture_checks.RAW) 和 tone-check 段拿来逐像素对照的游戏成品 / 光照 (GAME_OUTPUT) 每个像素 4 字节;
+    # 诊断段别的缓冲 (B*、m*、E* 这些) 格式各异, 只核 sha256
+    def sized(names):
+        for name in names:
+            m = RAW.fullmatch(name) or GAME_OUTPUT.fullmatch(name)
+            if m and os.path.getsize(os.path.join(directory, name)) != int(m.groups()[-2]) * int(m.groups()[-1]) * 4:
+                return False
+        return True
     def listed(path):   # 清单 files 里列的读回
         with open(path) as f:
             return set(json.loads(f.readline())["files"])

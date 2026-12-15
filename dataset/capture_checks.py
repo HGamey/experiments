@@ -8,6 +8,8 @@ import re
 
 RAW = re.compile(r"f(\d+)_replay_(?:(g|l|t|u|v|h)_)?a(\d+)_(\d+)x(\d+)\.raw")
 GAME_TONE = re.compile(r"f\d+_replay_T_a0_\d+x\d+\.raw")   # tone-check: 游戏自己的成品, 在游戏渲染尺寸
+# tone-check 段里拿来和我们逐像素比的游戏自己的成品 (T, RGBA8) 和光照 (M, B10G11R11): 和数据集通道一样每个像素 4 字节
+GAME_OUTPUT = re.compile(r"f\d+_replay_[TM]_a0_(\d+)x(\d+)\.raw")
 ROLES = {"t0": "tonemapped", "l0": "lit_hdr", "g3": "depth", "g1": "albedo", "g0": "normal", "g2": "material",
          "u0": "ui", "h0": "ui_layer", "v0": "motion_vectors", "1": "lit_hdr", "0": "depth"}
 BEAUTY_CHANNELS = ("tonemapped", "lit_hdr", "depth", "albedo")
