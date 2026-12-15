@@ -38,24 +38,63 @@ def adb(serial, *args, binary=False, timeout=90):
     return result.stdout if binary else result.stdout.decode(errors="replace").strip()
 
 
+def _validate_pull_names(names):
+    clean = []
+    seen = set()
+    for name in names:
+        if not name or name in (".", "..") or "/" in name or "\\" in name:
+            raise ValueError(f"invalid pull filename: {name!r}")
+        if name not in seen:
+            seen.add(name)
+            clean.append(name)
+    return clean
+
+
 def pull_files(serial, directory, local, names, fast=False):
-    if not names:
+    clean = _validate_pull_names(names)
+    if not clean:
         return
-    # Always stream through fast gzip -1 so large multi-GB raw bursts transfer ~2.5-3x faster over USB.
-    command = shlex.join(["tar", "-cf", "-", "-C", directory, *names]) + " | gzip -1"
-    with subprocess.Popen(
-        ["adb", "-s", serial, "exec-out", "su -c " + shlex.quote(command)],
-        stdout=subprocess.PIPE,
-        pass_fds=replay.lock_fds(),
-    ) as source:
+    if not directory:
+        raise ValueError("empty device directory")
+    import tempfile
+
+    local_dir = Path(local)
+    local_dir.mkdir(parents=True, exist_ok=True)
+    # Stage into /data/local/tmp (fresh inodes with shell-readable SELinux context) and transfer via
+    # `adb pull` instead of `adb exec-out "su -c tar ..."` (~35 MB/s vs ~0.6-1.1 MB/s on HONOR).
+    stage = f"/data/local/tmp/yh_pull_{os.getpid()}_{time.time_ns()}"
+    src_paths = [f"{directory.rstrip('/')}/{name}" for name in clean]
+    dst_paths = [f"{stage}/{name}" for name in clean]
+    stage_cmd = (
+        f"mkdir -p {shlex.quote(stage)}"
+        f" && cp -f {shlex.join(src_paths)} {shlex.quote(stage)}/"
+        f" && chmod 755 {shlex.quote(stage)}"
+        f" && chmod 644 {shlex.join(dst_paths)}"
+    )
+    try:
+        adb(serial, "shell", "su -c " + shlex.quote(stage_cmd), timeout=180)
+        with tempfile.TemporaryDirectory(dir=local_dir, prefix=".yh_pull_") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            res = subprocess.run(
+                ["adb", "-s", serial, "pull", f"{stage}/.", str(tmp_path)],
+                capture_output=True,
+                text=True,
+                timeout=240,
+                pass_fds=replay.lock_fds(),
+            )
+            if res.returncode != 0:
+                detail = (res.stderr or res.stdout or "").strip()
+                raise RuntimeError(f"adb pull failed (rc={res.returncode}): {detail}")
+            missing = [name for name in clean if not (tmp_path / name).is_file()]
+            if missing:
+                raise RuntimeError(f"adb pull missing files: {', '.join(missing)}")
+            for name in clean:
+                os.replace(tmp_path / name, local_dir / name)
+    finally:
         try:
-            subprocess.run(["tar", "-C", str(local), "-xzf", "-"], stdin=source.stdout, check=True, timeout=240)
-            if source.wait(timeout=15):
-                raise RuntimeError("device archive failed")
-        finally:
-            source.stdout.close()
-            if source.poll() is None:
-                source.kill()
+            adb(serial, "shell", "su -c " + shlex.quote(f"rm -rf {shlex.quote(stage)}"), timeout=30)
+        except Exception:
+            pass
 
 
 def interval_stats(times_ns):
