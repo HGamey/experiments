@@ -578,9 +578,9 @@ class SegmentFrameTests(unittest.TestCase):
             self.assertEqual((removed, bur["finish_rc"]), ([], 1), kw)
         # --knob framedump_beauty_read= overrides --burst-read on the phone: the acceptance takes what was set there
         from gi_replay import apply_knobs
-        a = types.SimpleNamespace(knob=["framedump_beauty_read=tone"], burst=3, burst_read="tone,mv")
-        props = {"debug.knobs.framedump_beauty_read": "tone,mv"}
-        apply_knobs(a, props)
+        a = types.SimpleNamespace(knob=["framedump_beauty_read=tone"], burst=3, burst_read="tone,mv", heights="16")
+        props, rec = {"debug.knobs.framedump_beauty_read": "tone,mv", "debug.knobs.framedump_replay_heights": "16"}, {}
+        apply_knobs(a, props, rec)
         self.assertEqual((a.burst_read, props["debug.knobs.framedump_beauty_read"]), ("tone", "tone"))
         bur, removed, error, _ = run(burst(), read=a.burst_read)
         self.assertEqual((error, bur["finish_rc"]), (None, 0))
@@ -598,9 +598,9 @@ class SegmentFrameTests(unittest.TestCase):
         self.assertFalse([c for c in commands if c.startswith("rm -rf")])
         self.assertEqual(rec["burst"]["kept_on_device"]["state"], "已核实")
 
-    def batch(self, phone, pairs=False, unlisted=(), deliver=False):
+    def batch(self, phone, pairs=False, unlisted=(), deliver=False, heights="16"):
         """run_batch over the phone's segments (/data/run/b0, b1, ...: name -> bytes), everything off the phone stubbed;
-        the segments in unlisted never list (partial output, exit 1); deliver: a full beauty batch at 16 px reading what
+        the segments in unlisted never list (partial output, exit 1); deliver: a full beauty batch at heights reading what
         --segment-pairs asks for (albedo, depth, light, tone, mv). Returns the exit code, the batch report, what happened
         in order (("phone", command) and ("report", {label: committed}) each time the report is written) and the job dir."""
         import fnmatch
@@ -623,8 +623,8 @@ class SegmentFrameTests(unittest.TestCase):
         a = types.SimpleNamespace(serial="S", pkg="pkg", nav_seed=0, batch=len(phone), batch_gap=0, scene="s", n=16, roam=False,
                                   roam_far=False, segment_pairs=pairs, max_battery_c=99, seg_at=None, revive=False,
                                   tone_check=0, tone_check_at=None, segment_run=False, beauty=deliver, beauty_stage="full",
-                                  heights="16", probe=False)
-        rec, out = {"session_pid": "123", "heights": "16",
+                                  heights=heights, probe=False)
+        rec, out = {"session_pid": "123", "heights": heights,
                     "props": {"debug.knobs.framedump_beauty_read": "albedo,depth,light,tone,mv"}}, tempfile.mkdtemp()
         self.addCleanup(__import__("shutil").rmtree, out, True)
         step = lambda _m: events.append(("report", {r["label"]: r.get("committed") for r in rec["batch"]["frames"]}))
@@ -638,12 +638,12 @@ class SegmentFrameTests(unittest.TestCase):
         return rc, rec["batch"], events, Path(out)
 
     @staticmethod
-    def pair(prev, main, shade, width=32, keys=("t_a0", "v_a0", "g_a0", "l_a0", "d_a0"), unfenced=()):
+    def pair(prev, main, shade, width=32, keys=("t_a0", "v_a0", "g_a0", "l_a0", "d_a0"), unfenced=(), height=16):
         """A two-frame segment (--segment-frames 2) as the layer leaves it on the phone; the frames in unfenced failed the
         readback fence."""
         files = {}
         for n in (prev, main):
-            raws = {f"f{n:010d}_replay_{k}_{width}x16.raw": bytes([shade, i + 1]) * width * 32 for i, k in enumerate(keys)}
+            raws = {f"f{n:010d}_replay_{k}_{width}x{height}.raw": bytes([shade, i + 1]) * width * height * 2 for i, k in enumerate(keys)}
             files.update(raws)
             files[f"f{n:010d}.replay.json"] = json.dumps({"frame": n, "files": sorted(raws), "fence_ok": n not in unfenced}).encode() + b"\n"
         files["summary.json"] = f'{{"last_frame":{main}}}\n'.encode()
@@ -708,6 +708,22 @@ class SegmentFrameTests(unittest.TestCase):
         self.assertEqual((rc, b0.get("committed"), b0["previous"], removed(events)), (0, True, None, ["rm -rf /data/run/b1"]))
         self.assertIn("前一帧不能交付: failed readback fence", b0["previous_error"])
         self.assertEqual(sorted(p.name for p in (out / "replay" / "b0").iterdir() if "0000000040" in p.name or "prev" in p.name), [])
+
+    def test_tiers_set_by_knob_are_what_the_batch_takes_and_reports(self):
+        # --heights 16 --knob framedump_replay_heights=32: the phone draws 32, so the acceptance and the report say 32,
+        # and the batch delivers as --heights 32 does
+        from gi_replay import apply_knobs
+        for heights, knob in (("32", []), ("16", ["framedump_replay_heights=32"])):
+            a = types.SimpleNamespace(knob=knob, burst=0, heights=heights)
+            props, rec = {"debug.knobs.framedump_replay_heights": heights}, {"heights": heights}
+            apply_knobs(a, props, rec)
+            self.assertEqual((a.heights, rec["heights"], rec["props"]["debug.knobs.framedump_replay_heights"]), ("32", "32", "32"))
+        keys = ("t_a0", "l_a0", "g_a3", "g_a1", "v_a0")
+        phone = {"/data/run/b0": self.pair(40, 41, 1, keys=keys, height=32), "/data/run/b1": self.pair(50, 51, 2, keys=keys, height=32)}
+        rc, bat, events, out = self.batch(phone, pairs=True, deliver=True, heights=rec["heights"])
+        self.assertEqual((rc, [r.get("committed") for r in bat["frames"]]), (0, [True, True]))
+        rc, bat, events, out = self.batch(phone, pairs=True, deliver=True, heights="16")   # what the report said before
+        self.assertEqual((rc, bat["broken_frames"]), (1, ["b0", "b1"]))
 
     def test_a_segment_whose_listing_never_succeeds_fails_the_batch(self):
         def segment(n):

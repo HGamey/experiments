@@ -1373,14 +1373,16 @@ def segment_identity(directory, label, frame, multi):
     return [f"{n:010d}" for n in frames]
 
 
-def apply_knobs(a, props):
-    """--knob 另设的 debug.knobs.* 覆盖算好的属性。连拍验收和连拍清单按实际下发的读回通道 (--knob 能覆盖 --burst-read),
-    和发布读报告里的 props 一致。"""
+def apply_knobs(a, props, rec):
+    """--knob 另设的 debug.knobs.* 覆盖算好的属性。档位和连拍的读回通道从覆盖后实际下发的属性取 (--knob 能覆盖 --heights、
+    --burst-read), 写进报告 (heights、props): 采集验收、节点 QC 和发布都按这一份。"""
     for item in a.knob:
         name, value = item.split("=", 1)
         props[f"debug.knobs.{name}"] = value
+    a.heights = props["debug.knobs.framedump_replay_heights"]
     if a.burst:
         a.burst_read = props["debug.knobs.framedump_beauty_read"]
+    rec.update(props=props, heights=a.heights)
 
 
 def save_report(out, rec):
@@ -1926,11 +1928,10 @@ def main():
             props["debug.knobs.framedump_replay_atts"] = a.atts
         if a.att_rule:
             props["debug.knobs.framedump_att"] = a.att_rule
-        apply_knobs(a, props)
+        apply_knobs(a, props, rec)
         if a.batch > 1 or a.burst:
             props["debug.knobs.framedump_dir"] = base
         dev.shell("; ".join(f"setprop {k} {shlex.quote(v)}" for k, v in props.items()))
-        rec["props"] = props
         # 多会话 (--sessions) 每次冷启动进世界 ~2-3 分钟, 灰层会话上限要够长; 否则默认 1800s
         sess_max = max(1800, a.sessions * 240 + 600) if a.sessions > 0 else 1800
         if a.human_play:
