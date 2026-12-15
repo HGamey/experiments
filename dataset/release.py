@@ -286,13 +286,15 @@ def compact_manifest(args):
         # dataset and name come from the platform download, export from export_compact: not manifest entry fields.
         entry = {k: v for k, v in meta.items() if k not in ("dataset", "name", "export", "tiers")}
         frames.append({**entry, "tiers": tiers})
-    # 成对的前一帧和它那一帧要一起在这一版里 (追加时漏了一边就不发)
-    present = {(f["job"], f["frame"]) for f in frames}
+    # 成对的前一帧和它那一帧要一起在这一版里, 同一作业、正好差一帧、两边互相记 (追加时漏了一边或对不上就不发)
+    by = {(f["job"], f["frame"]): f for f in frames}
     lone = [f"{f['job'][:8]}-{f['frame']}" for f in frames
-            if ("previous_of" in f and (f["job"], f["previous_of"]) not in present)
-            or ("previous" in f and (f["job"], f["previous"]) not in present)]
+            if ("previous_of" in f and (f["previous_of"] != f["frame"] + 1 or (f["job"], f["previous_of"]) not in by
+                                         or by[f["job"], f["previous_of"]].get("previous") != f["frame"]))
+            or ("previous" in f and (f["previous"] != f["frame"] - 1 or (f["job"], f["previous"]) not in by
+                                      or by[f["job"], f["previous"]].get("previous_of") != f["frame"]))]
     if lone:
-        raise ValueError(f"{', '.join(lone)}: the other frame of the pair is not in this version; add both")
+        raise ValueError(f"{', '.join(lone)}: not a pair with the frame right before or after it in this version; add both")
     twice = [name for name, n in Counter(frame_name(f, i) for i, f in enumerate(frames, 1)).items() if n > 1]
     if twice:
         raise ValueError(f"two frames would be named {', '.join(twice)}")

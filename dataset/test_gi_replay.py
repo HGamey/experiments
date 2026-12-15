@@ -62,6 +62,34 @@ class BatchFrameMeansTests(unittest.TestCase):
 
 
 class SegmentFrameTests(unittest.TestCase):
+    def test_a_previous_frame_that_does_not_come_back_whole_leaves_the_segment_unpaired(self):
+        from gi_replay import pull_previous
+        with tempfile.TemporaryDirectory() as work:
+            for key in ("t_a0", "v_a0"):   # the segment's kept frame, already pulled
+                Path(work, f"f0000000041_replay_{key}_32x16.raw").write_bytes(bytes(2048))
+
+            def device(raw_bytes, manifest=True):
+                def pull(serial, seg, members, directory, timeout):
+                    for key in ("t_a0", "v_a0"):
+                        Path(directory, f"f0000000040_replay_{key}_32x16.raw").write_bytes(bytes(raw_bytes if key == "v_a0" else 2048))
+                    if manifest:
+                        Path(directory, "f0000000040.replay.json").write_text("{}")
+                return pull
+
+            def failing(*args):
+                raise RuntimeError("设备归档失败")
+
+            for pull, error in ((failing, "设备归档失败"), (device(12), "对不上"), (device(2048, manifest=False), "对不上")):
+                with patch("gi_replay.pull_tar", side_effect=pull):
+                    got = pull_previous("SERIAL", "/data/seg/b0", "0000000041", "0000000040", work, "b0")
+                self.assertIn(error, got)
+                self.assertIn("/data/seg/b0/f0000000040_*", got)
+                self.assertEqual(sorted(p.name for p in Path(work).iterdir()),
+                                 ["f0000000041_replay_t_a0_32x16.raw", "f0000000041_replay_v_a0_32x16.raw"])
+            with patch("gi_replay.pull_tar", side_effect=device(2048)):
+                self.assertIsNone(pull_previous("SERIAL", "/data/seg/b0", "0000000041", "0000000040", work, "b0"))
+            self.assertTrue(Path(work, "b0_prev_replay.json").exists())
+
     def test_segment_previous_is_the_frame_right_before_or_none(self):
         from gi_replay import segment_previous
         self.assertEqual(segment_previous({"frame": "0000000051", "segment": ["0000000049", "0000000050", "0000000051"]}), "0000000050")

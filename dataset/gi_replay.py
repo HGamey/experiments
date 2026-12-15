@@ -413,11 +413,31 @@ def run_sessions(a, dev, out, base, step, rec):
     return 0 if captured else 1
 
 
-def pull_replay_segment(serial, seg, frame, directory, timeout=1800, present=False, manifest="replay.json", previous=None):
+def pull_replay_segment(serial, seg, frame, directory, timeout=1800, present=False, manifest="replay.json"):
     extra = f" f{frame}.raw" if present else ""
-    if previous:   # --segment-pairs: 段里收的那一帧的前一帧, 读回和它的清单
-        extra += f" f{previous}_replay_*.raw f{previous}.replay.json"
-    archive = f"cd {shlex.quote(seg)} && tar -cf - f{frame}_replay_*.raw{extra} {manifest} summary.json index.csv"
+    pull_tar(serial, seg, f"f{frame}_replay_*.raw{extra} {manifest} summary.json index.csv", directory, timeout)
+
+
+def pull_previous(serial, seg, frame, previous, directory, label, timeout=1800):
+    """--segment-pairs: 一段收的那一帧 (已拉回) 的前一帧, 读回和清单 (存成 <段>_prev_replay.json)。读回要和这一帧的一一对应、
+    一样长。拉不回或对不上时删掉拉回的前一帧文件、返回原因 (这一段不成对, 收的那一帧照常), 成了返回 None。"""
+    prev_files = lambda: [n for n in os.listdir(directory) if n.startswith(f"f{previous}_replay_") or n == f"f{previous}.replay.json"]
+    try:
+        pull_tar(serial, seg, f"f{previous}_replay_*.raw f{previous}.replay.json", directory, timeout)
+        sizes = lambda f: {n.replace(f"f{f}_", "", 1): os.path.getsize(os.path.join(directory, n))
+                           for n in os.listdir(directory) if n.startswith(f"f{f}_replay_") and n.endswith(".raw")}
+        if not os.path.exists(os.path.join(directory, f"f{previous}.replay.json")) or sizes(previous) != sizes(frame):
+            raise RuntimeError(f"前一帧的读回和这一帧的对不上: {sorted(sizes(previous).items())}")
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        for name in prev_files():
+            os.remove(os.path.join(directory, name))
+        return f"{exc} (设备上 {seg}/f{previous}_*)"
+    os.rename(os.path.join(directory, f"f{previous}.replay.json"), os.path.join(directory, f"{label}_prev_replay.json"))
+    return None
+
+
+def pull_tar(serial, seg, members, directory, timeout):
+    archive = f"cd {shlex.quote(seg)} && tar -cf - {members}"
     with subprocess.Popen(["adb", "-s", serial, "exec-out", f"su -c {shlex.quote(archive)}"],
                           stdout=subprocess.PIPE, pass_fds=lock_fds()) as proc:
         try:
@@ -1263,12 +1283,15 @@ def run_batch(a, dev, out, base, step, rec):
         previous = segment_previous(record) if a.segment_pairs else None
         if a.segment_pairs:   # 发布按这里核对: 这一段该有哪一帧前一帧, 它是不是段首 (段首读游戏原生的上一帧)
             record.update(previous=previous, previous_is_segment_first=previous is not None and previous == record["segment"][0])
-        pull_replay_segment(serial, seg, frame, sdir_out, present=bool(checked), manifest=manifest, previous=previous)
+        pull_replay_segment(serial, seg, frame, sdir_out, present=bool(checked), manifest=manifest)
         names = [(manifest, "replay.json"), ("summary.json", "summary.json"), ("index.csv", "index.csv")]
-        if previous:
-            names.append((f"f{previous}.replay.json", "prev_replay.json"))
         for name, kept in names:
             os.rename(os.path.join(sdir_out, name), os.path.join(sdir_out, f"{label}_{kept}"))
+        if previous:   # 前一帧拉不回或对不上: 这一段不成对 (报告记原因和设备上的位置), 收的那一帧和后面的段照常
+            error = pull_previous(serial, seg, frame, previous, sdir_out, label)
+            if error:
+                record.update(previous=None, previous_error=error)
+                step(f"{label}: 前一帧 {previous} 没拉成, 这一段不成对: {error}")
     pulled = [f for f in os.listdir(sdir_out) if "_replay_" in f and f.endswith(".raw")]
     bytes_total = sum(os.path.getsize(os.path.join(sdir_out, f)) for f in pulled)
     bat.update({"captured": len(captured), "pulled_raw": len(pulled), "bytes": bytes_total, "replay_dir": sdir_out})

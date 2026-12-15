@@ -568,8 +568,25 @@ class CompactReleaseTests(unittest.TestCase):
         save(self.work / "download" / f"{JOB[:8]}-40" / "frame.json", {**meta, "previous_of": 41})
         for frame in (39, 40):
             self.convert(frame)
-        with self.assertRaisesRegex(ValueError, f"{JOB[:8]}-40: the other frame of the pair is not in this version"):
+        with self.assertRaisesRegex(ValueError, f"{JOB[:8]}-40: not a pair with the frame right before or after it"):
             self.compact(self.root / "frames" / f"{JOB[:8]}-40")
+        # frames 11 apart do not make a pair even when both point at each other; 40/41 do
+        import shutil
+        for frame, refs in ((40, {"previous_of": 51}), (51, {"previous": 40}), (41, {"previous": 40})):
+            if frame != 40:
+                self.download(frame)
+            meta = read(self.work / "download" / f"{JOB[:8]}-{frame}" / "frame.json")
+            save(self.work / "download" / f"{JOB[:8]}-{frame}" / "frame.json", {**meta, **refs})
+            shutil.rmtree(self.root / "frames" / f"{JOB[:8]}-{frame}", ignore_errors=True)
+            self.convert(frame)
+        with self.assertRaisesRegex(ValueError, f"{JOB[:8]}-40, {JOB[:8]}-51: not a pair"):
+            self.compact(*(self.root / "frames" / f"{JOB[:8]}-{n}" for n in (40, 51)))
+        meta = read(self.work / "download" / f"{JOB[:8]}-40" / "frame.json")
+        save(self.work / "download" / f"{JOB[:8]}-40" / "frame.json", {**meta, "previous_of": 41})
+        shutil.rmtree(self.root / "frames" / f"{JOB[:8]}-40")
+        self.convert(40)
+        doc = self.compact(*(self.root / "frames" / f"{JOB[:8]}-{n}" for n in (40, 41)))
+        self.assertEqual(doc["previous_frames"]["pairs"], 1)
 
     def test_every_file_points_at_its_compact_copy_in_the_archive(self):
         entries = [self.download(40), self.download(41)]
