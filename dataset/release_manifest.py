@@ -74,7 +74,7 @@ def job_roots(paths):
     return roots
 
 
-def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_id=None, roles=None, top_first=False, samples=None, channel_formats=None):
+def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_id=None, roles=None, top_first=False, samples=None, channel_formats=None, explicit_row_order=False):
     job = job_id or root.name
     tiers, paths = {}, {}
     # 原神 tone-check 诊断段在游戏渲染尺寸多画一档, 和游戏的成品 T 比字节 (带 ui 时界面按送显尺寸画, 和送显比);
@@ -135,8 +135,9 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_
             members[channel]["encoding"] = CHANNEL_ENCODINGS[channel]
         elif channel == "motion_vectors" and fmt.startswith("R16G16_UNORM"):
             members[channel]["encoding"] = UE5_MV_ENCODING
-        if display_color or top_first:
-            # Top-first offscreen renderers (e.g. UE5) and final presentation passes do not need vertical flip.
+        if (channel in ("ui", "ui_layer")) or (display_color and not explicit_row_order) or top_first:
+            # Top-first offscreen renderers (e.g. UE5) and final presentation passes do not need vertical flip;
+            # an explicit report row_order (e.g. bottom_first) is respected for offscreen tonemapped channels.
             members[channel]["row_order"] = "top_first"
         paths.setdefault(channel, {})[w, h] = source
     sizes = sorted((tuple(next(iter(t.values()))["size"]) for t in tiers.values()), key=lambda s: s[1])
@@ -232,7 +233,7 @@ def with_ui_layer_note(limitations, note):
     return [*kept, note["limitation"]] if note else kept
 
 
-def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst, scene, times, first, job_id=None, roles=None, top_first=False, samples=None, channel_formats=None):
+def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst, scene, times, first, job_id=None, roles=None, top_first=False, samples=None, channel_formats=None, explicit_row_order=False):
     """One replay record: inventory (sizes and digests) and, for beauty, the per-frame QC decision."""
     job, number = job_id or root.name, replay["frame"]
     if replay.get("fence_ok") is not True:
@@ -249,6 +250,7 @@ def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst
     tiers, paths = inventory(
         root, path, replay, channels, heights, is_beauty, evidence if isinstance(evidence, dict) else None,
         job_id=job, roles=roles, top_first=top_first, samples=samples, channel_formats=channel_formats,
+        explicit_row_order=explicit_row_order,
     )
     segment = path.name.removesuffix("_replay.json") if path.name.endswith("_replay.json") else path.parent.name
     frame = {"job": job, "frame": number, "scene": scene, "segment": segment, "tiers": tiers}
@@ -324,6 +326,7 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
     render = None
     roles = None
     top_first = False
+    explicit_row_order = False
     samples = None
     channel_formats = None
     if is_beauty:
@@ -355,8 +358,10 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
         raw_row_order = report.get("row_order")
         if raw_row_order is None:
             top_first = (package == YH_PACKAGE)
+            explicit_row_order = False
         elif raw_row_order in ("top_first", "bottom_first"):
             top_first = (raw_row_order == "top_first")
+            explicit_row_order = True
         else:
             raise ValueError(f"{report_file}: unsupported row_order {raw_row_order!r}")
         samples = report.get("samples", 1 if package == YH_PACKAGE else None)
@@ -446,7 +451,7 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None)
     if not records or len(set(ids)) != len(ids) or (captured and set(ids) != set(reported)):
         raise ValueError(f"{base}: replay records missing, duplicated or inconsistent with report")
     work = [
-        (root, path, replay, reported.get(replay["frame"], {}), channels, heights, is_beauty, burst, scene, times, first, job, roles, top_first, samples, channel_formats)
+        (root, path, replay, reported.get(replay["frame"], {}), channels, heights, is_beauty, burst, scene, times, first, job, roles, top_first, samples, channel_formats, explicit_row_order)
         for replay, path in records
     ]
     if workers > 1:   # 长连拍上千帧: 逐帧核对 sha 和 QC 分到多个进程, 结果按帧号顺序
@@ -492,7 +497,8 @@ def near_duplicates(frames, roots, threshold):
         w, h = art["size"]
         raw = (roots[job] / rel).read_bytes()
         if ch == "tonemapped":
-            rgb = np.frombuffer(raw, np.uint8).reshape(h, w, 4)
+            arr = np.frombuffer(raw, np.uint8).reshape(h, w, 4)
+            rgb = arr if art.get("row_order") == "top_first" else arr[::-1]
         else:
             lit = beauty.decode_lit(raw, w, h)
             rgb = beauty.tonemap_png(lit[::-1] if art.get("row_order") == "top_first" else lit)

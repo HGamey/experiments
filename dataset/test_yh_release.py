@@ -988,6 +988,35 @@ class YhReleasePipelineTests(unittest.TestCase):
             leg_doc = json.loads((root / "pub" / "m_leg.json").read_text(encoding="utf-8"))
             self.assertEqual(leg_doc["frames"][0]["tiers"]["64x32"]["motion_vectors"]["row_order"], "top_first")
 
+        # 8. --chain-tone without MV + explicit row_order=bottom_first honors bottom_first on t_a0 (no forced top_first)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rc, out, _, _ = self._run_fake_burst_capture(root, burst=1, chain_tone="2a13d474")
+            self.assertEqual(rc, 0)
+            rep_path = out / "report.json"
+            rep = json.loads(rep_path.read_text(encoding="utf-8"))
+            # Flip all raw files vertically so their actual byte layout is bottom-first (bright on bottom rows -> top after decode)
+            for name, info in rep["frames"][0]["files"].items():
+                p = out / "burst" / name
+                _, _, _, rw, rh = __import__("yh_replay").parse_raw_meta(name)
+                flipped = np.frombuffer(p.read_bytes(), dtype="<u4").reshape(rh, rw)[::-1].tobytes()
+                p.write_bytes(flipped)
+                info["sha256"] = hashlib.sha256(flipped).hexdigest()
+            rep["row_order"] = "bottom_first"
+            rep_path.write_text(json.dumps(rep), encoding="utf-8")
+            tpl = self._template(root)
+            manifest = root / "pub" / "m_tone_bf.json"
+            subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(out.parent), "--out", str(manifest),
+            ], check=True)
+            doc = json.loads(manifest.read_text(encoding="utf-8"))
+            tone_item = doc["frames"][0]["tiers"]["64x32"]["tonemapped"]
+            self.assertNotIn("row_order", tone_item)
+            tone_rel = tone_item["path"].split(":", 2)[2]
+            arr_tone = read_frame.decode("tonemapped", tone_item, (out.parent / tone_rel).read_bytes())
+            self.assertGreater(arr_tone[:16].mean(), arr_tone[16:].mean() + 80.0)
+
     def test_yh_4channel_non_burst_and_compare_source(self):
         import argparse
         import shlex
