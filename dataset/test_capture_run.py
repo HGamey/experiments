@@ -7608,6 +7608,9 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             rdc_sha = hashlib.sha256(rdc_bytes).hexdigest()
             info_bytes = json.dumps({"frame": 1}).encode("utf-8")
             info_sha = hashlib.sha256(info_bytes).hexdigest()
+            passes_bytes = b'[{"pass":0}]\n'
+            passes_sha = hashlib.sha256(passes_bytes).hexdigest()
+            preserved_rd_dir_from_fail = None
 
             for rdc_fail in (True, False):
                 rd_out = root / f"rd_out_{int(rdc_fail)}"
@@ -7638,12 +7641,12 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                     def su(self, cmd, timeout=30, **_kw):
                         if "grep -c " in cmd:
                             return "0" if "ls /data/app/pkg/lib/arm64" in cmd else "2"
-                        if "sha256sum /data/local/tmp/rd/cap0.rdc" in cmd:
-                            return f"{rdc_sha}  /data/local/tmp/rd/cap0.rdc"
+                        if "sha256sum " in cmd and "/cap0.rdc" in cmd:
+                            return f"{rdc_sha}  {cmd.split()[-1]}"
                         if "stat -c %s" in cmd:
                             return str(len(rdc_bytes))
                         if "find . -type f -exec sha256sum" in cmd:
-                            return f"{info_sha}  ./info.json\n"
+                            return f"{info_sha}  ./info.json\n{passes_sha}  ./passes/passes.json\n"
                         if cmd.startswith("rm -rf /data/local/tmp/rd") or cmd.startswith("rm -f /data/user/"):
                             rd_rm.append(cmd)
                             return ""
@@ -7663,7 +7666,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                 def _fake_rd_popen(cmd, **_kw):
                     joined = " ".join(str(x) for x in cmd)
                     if "tar -C" in joined:
-                        return FakeSenderTarProc({"info.json": info_bytes}, 0)
+                        return FakeSenderTarProc({"info.json": info_bytes, "passes/passes.json": passes_bytes}, 0)
                     if "cat " in joined:
                         return FakeCatProc(b"ABCD", 1) if rdc_fail else FakeCatProc(rdc_bytes, 0)
                     return FakeCatProc(b"", 0)
@@ -7682,19 +7685,24 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                     rc_rd = rd_capture.main()
                 rd_run_dir = next(rd_out.iterdir())
                 rd_rep = json.loads((rd_run_dir / "report.json").read_text(encoding="utf-8"))
+                rd_dir_used = rd_rep["device_rd_dir"]
+                self.assertTrue(rd_dir_used.startswith("/data/local/tmp/rd_"), rd_dir_used)
                 self.assertTrue(rd_rep["captures"][0]["pulled"], rd_rep["captures"][0].get("pull_error"))
                 if rdc_fail:
+                    preserved_rd_dir_from_fail = rd_dir_used
                     self.assertEqual(rc_rd, 1)
                     self.assertFalse(any("rm -rf /data/local/tmp/rd" in c for c in rd_rm), f"deleted RD on fail: {rd_rm}")
                     self.assertFalse(any("/data/user/0/pkg/cap0.rdc" in c for c in rd_rm), f"deleted game rdc on fail: {rd_rm}")
-                    self.assertEqual(rd_rep.get("preserved_device_dir"), "/data/local/tmp/rd")
+                    self.assertEqual(rd_rep.get("preserved_device_dir"), rd_dir_used)
                     self.assertFalse(rd_rep["captures"][0]["rdc_pulled"]["ok"])
-                    self.assertEqual(rd_rep["captures"][0]["preserved_rdc"], "/data/local/tmp/rd/cap0.rdc")
+                    self.assertEqual(rd_rep["captures"][0]["preserved_rdc"], f"{rd_dir_used}/cap0.rdc")
                     self.assertIn("rdc_repull_command", rd_rep["captures"][0])
                     self.assertFalse((rd_run_dir / "cap0.rdc").exists())
                 else:
                     self.assertEqual(rc_rd, 0)
-                    self.assertTrue(any(c == "rm -rf /data/local/tmp/rd" for c in rd_rm))
+                    self.assertNotEqual(rd_dir_used, preserved_rd_dir_from_fail)
+                    self.assertTrue(any(c == f"rm -rf {rd_dir_used}" for c in rd_rm), rd_rm)
+                    self.assertFalse(any(preserved_rd_dir_from_fail in c for c in rd_rm), f"clobbered previous failed RD dir: {rd_rm}")
                     self.assertTrue(any("/data/user/0/pkg/cap0.rdc" in c for c in rd_rm))
                     self.assertEqual((rd_run_dir / "cap0.rdc").read_bytes(), rdc_bytes)
 
@@ -8782,6 +8790,207 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             self.assertEqual(len(doc_kn["frames"]), 1)
             rel_kn = doc_kn["frames"][0]["tiers"]["32x16"]["tonemapped"]["path"].split(":", 2)[2]
             self.assertTrue((job_kn / rel_kn).is_file())
+
+    def test_rd_capture_early_disconnect_timeout_and_partial_frames(self):
+        """Findings #1 & #2 (cc73cbbd): rd_capture MUST persist game-dir RDC path & repull command
+        before motionevent UP / on rdtool cap TimeoutExpired, and MUST fail & preserve originals when
+        rdtool cap returns nonzero / fewer than --frames captures."""
+        import rd_capture
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rd_tool = root / "rdtool"
+            rd_lib = root / "libVkLayer_GLES_RenderDoc.so"
+            rd_tool.write_bytes(b"TOOL")
+            rd_lib.write_bytes(b"LIB")
+            game_rdc_path = "/data/user/0/com.miHoYo.Yuanshen/files/rd_frame41.rdc"
+            rdc_bytes = b"RDC_FRAME_41_PAYLOAD_BYTES_0123456789"
+            rdc_sha = hashlib.sha256(rdc_bytes).hexdigest()
+            info_bytes = json.dumps({"frame": 41}).encode("utf-8")
+            info_sha = hashlib.sha256(info_bytes).hexdigest()
+            passes_bytes = b'[{"pass":0}]\n'
+            passes_sha = hashlib.sha256(passes_bytes).hexdigest()
+            cap_json_line = json.dumps({"capture_id": 0, "frame": 41, "path": game_rdc_path}) + "\n"
+
+            class FakeTarP:
+                def __init__(self, payload_dict, rc=0):
+                    tf = tempfile.TemporaryFile()
+                    tf.write(_make_tar_bytes(payload_dict))
+                    tf.seek(0)
+                    self.stdout = tf
+                    self._rc = rc
+                    self.returncode = None
+                def poll(self):
+                    return self.returncode
+                def wait(self, timeout=None):
+                    self.returncode = self._rc
+                    return self._rc
+                def kill(self):
+                    self.returncode = -9
+
+            class FakeCatP:
+                def __init__(self, data, rc=0):
+                    self.stdout = io.BytesIO(data)
+                    self._rc = rc
+                    self.returncode = None
+                def poll(self):
+                    return self.returncode
+                def wait(self, timeout=None):
+                    self.returncode = self._rc
+                    return self._rc
+                def kill(self):
+                    self.returncode = -9
+
+            for scenario in ("up_timeout_offline", "cap_timeout_with_stdout", "partial_frames_exit5", "rdtool_passes_fails"):
+                rd_out = root / f"rd_{scenario}"
+                rd_out.mkdir()
+                rd_rm = []
+                st = {"game_up": False, "offline": False, "rd_copied": False, "pre_teardown_rep": None}
+
+                def _snapshot_disk_report():
+                    dirs = list(rd_out.iterdir())
+                    if dirs and (dirs[0] / "report.json").exists():
+                        return json.loads((dirs[0] / "report.json").read_text(encoding="utf-8"))
+                    return None
+
+                class FakeRdCaseDev:
+                    def __init__(self, _s):
+                        pass
+                    def prop(self, name):
+                        if st["offline"]:
+                            raise subprocess.TimeoutExpired(["adb", "shell", f"getprop {name}"], 30)
+                        return ""
+                    def shell(self, cmd, timeout=30, **_kw):
+                        if "input motionevent UP" in cmd and st["pre_teardown_rep"] is None:
+                            st["pre_teardown_rep"] = _snapshot_disk_report()
+                        if st["offline"]:
+                            raise subprocess.TimeoutExpired(["adb", "shell", cmd], 30)
+                        if scenario == "up_timeout_offline" and "input motionevent UP" in cmd:
+                            st["offline"] = True
+                            raise subprocess.TimeoutExpired(["adb", "shell", cmd], 30)
+                        if "am force-stop" in cmd:
+                            st["game_up"] = False
+                            return ""
+                        if "dumpsys package" in cmd and "legacyNativeLibraryDir" in cmd:
+                            return "/data/app/pkg/lib"
+                        if "dumpsys package" in cmd:
+                            return "versionName=5.0"
+                        if "dumpsys power" in cmd:
+                            return "mWakefulness=Awake"
+                        if "getprop" in cmd:
+                            return ""
+                        if cmd.startswith("pidof "):
+                            return "4321" if st["game_up"] else ""
+                        return ""
+                    def su(self, cmd, timeout=30, **_kw):
+                        if st["offline"]:
+                            raise subprocess.TimeoutExpired(["adb", "shell", "su", "-c", cmd], 30)
+                        if "./rdtool passes " in cmd:
+                            assert "| tail" not in cmd, f"tail pipeline hides rdtool passes exit code: {cmd}"
+                            if scenario == "rdtool_passes_fails":
+                                raise RuntimeError("rdtool passes exited 1")
+                            return "pass 0\n"
+                        if "./rdtool info " in cmd:
+                            assert "| tail" not in cmd, f"tail pipeline hides rdtool info exit code: {cmd}"
+                            return "textures=1\n"
+                        if cmd.startswith("cp ") and "/cap0.rdc" in cmd:
+                            st["rd_copied"] = True
+                            return ""
+                        if "grep -c " in cmd:
+                            return "0" if "ls /data/app/pkg/lib/arm64" in cmd else "2"
+                        if "sha256sum " in cmd and "/cap0.rdc" in cmd:
+                            return f"{rdc_sha}  {cmd.split()[-1]}"
+                        if "stat -c %s" in cmd:
+                            return str(len(rdc_bytes))
+                        if "find . -type f -exec sha256sum" in cmd:
+                            return f"{info_sha}  ./info.json\n{passes_sha}  ./passes/passes.json\n"
+                        if cmd.startswith("rm -rf /data/local/tmp/rd") or cmd.startswith("rm -f /data/user/"):
+                            rd_rm.append(cmd)
+                            return ""
+                        return ""
+
+                def _run_side(cmd, *args, **kwargs):
+                    if isinstance(cmd, list) and cmd[:1] == ["tar"]:
+                        dest_dir = cmd[cmd.index("-C") + 1]
+                        with tarfile.open(fileobj=kwargs["stdin"], mode="r:") as tf:
+                            tf.extractall(dest_dir)
+                        return subprocess.CompletedProcess(cmd, 0)
+                    if isinstance(cmd, list) and len(cmd) >= 4 and "rdtool cap" in str(cmd[-1]):
+                        if scenario == "cap_timeout_with_stdout":
+                            st["offline"] = True
+                            # Real CPython subprocess.run(..., text=True) sets TimeoutExpired.stdout to bytes
+                            raise subprocess.TimeoutExpired(cmd, 1200, output=cap_json_line.encode("utf-8"), stderr=b"")
+                        if scenario == "partial_frames_exit5":
+                            return subprocess.CompletedProcess(cmd, 5, stdout=cap_json_line, stderr="partial")
+                        return subprocess.CompletedProcess(cmd, 0, stdout=cap_json_line, stderr="")
+                    return subprocess.CompletedProcess(cmd, 0, stdout=b"\x89PNG", stderr=b"")
+
+                def _popen_side(cmd, **_kw):
+                    joined = " ".join(str(x) for x in cmd)
+                    if "tar -C" in joined:
+                        return FakeTarP({"info.json": info_bytes, "passes/passes.json": passes_bytes}, 0)
+                    if "cat " in joined:
+                        return FakeCatP(rdc_bytes, 0)
+                    return FakeCatP(b"", 0)
+
+                frames_arg = "2" if scenario == "partial_frames_exit5" else "1"
+                with mock.patch.object(sys, "argv", [
+                    "rd_capture.py", "TESTSER", "--rdtool", str(rd_tool), "--rdlib", str(rd_lib),
+                    "--frames", frames_arg, "--settle", "0", "--clean",
+                ]), \
+                     mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3", "PF_JOB_OUT": str(rd_out)}, clear=False), \
+                     mock.patch.object(rd_capture.ab, "Dev", FakeRdCaseDev), \
+                     mock.patch.object(rd_capture.subprocess, "run", side_effect=_run_side), \
+                     mock.patch.object(rd_capture.subprocess, "Popen", side_effect=_popen_side), \
+                     mock.patch.object(rd_capture.gi_enter, "enter_world", side_effect=lambda *_a, **_kw: (st.__setitem__("game_up", True) or (True, 1.0, 0))), \
+                     mock.patch.object(rd_capture.gi_enter, "focus", side_effect=lambda *_a, **_kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(["adb"], 30)) if st["offline"] else "com.miHoYo.Yuanshen"), \
+                     mock.patch.object(rd_capture.time, "sleep", return_value=None):
+                    rc_rd = rd_capture.main()
+                run_dir = next(rd_out.iterdir())
+                rep = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
+                rd_dir_used = rep["device_rd_dir"]
+                self.assertEqual(len(rep["captures"]), 1, scenario)
+                cap0 = rep["captures"][0]
+                if scenario in ("up_timeout_offline", "cap_timeout_with_stdout"):
+                    # Must already be persisted on disk BEFORE motionevent UP / teardown!
+                    pre = st["pre_teardown_rep"]
+                    self.assertIsNotNone(pre, scenario)
+                    self.assertEqual(len(pre["captures"]), 1, scenario)
+                    self.assertEqual(pre["captures"][0]["preserved_rdc"], game_rdc_path, scenario)
+                    self.assertIn(game_rdc_path, pre["captures"][0].get("rdc_repull_command", ""), scenario)
+                    self.assertEqual(rc_rd, 2, scenario)
+                    self.assertFalse(rep["restore"]["ok"], scenario)
+                    self.assertFalse(st["rd_copied"], scenario)
+                    self.assertEqual(rd_rm, [], scenario)
+                    self.assertEqual(cap0["path"], game_rdc_path)
+                    self.assertEqual(cap0["preserved_game_path"], game_rdc_path)
+                    self.assertEqual(cap0["preserved_rdc"], game_rdc_path)
+                    self.assertIn(game_rdc_path, cap0.get("rdc_repull_command", ""))
+                    self.assertIn(game_rdc_path, rep.get("rdc_repull_command", ""))
+                    self.assertEqual(rep["preserved_rdcs"][0]["device_path"], game_rdc_path)
+                    self.assertNotIn("preserved_device_dir", rep)
+                    self.assertIn("TimeoutExpired", rep.get("error", ""))
+                elif scenario == "partial_frames_exit5":
+                    # partial_frames_exit5: cap0 pulled & verified locally, BUT rc=1 & NO --clean deletion!
+                    self.assertEqual(rc_rd, 1)
+                    self.assertTrue(rep["restore"]["ok"])
+                    self.assertEqual(rep["cap_exit"], 5)
+                    self.assertIn("1/2", rep.get("error", ""))
+                    self.assertTrue(cap0["pulled"])
+                    self.assertTrue(cap0["rdc_pulled"]["ok"])
+                    self.assertEqual((run_dir / "cap0.rdc").read_bytes(), rdc_bytes)
+                    self.assertEqual(rd_rm, [], f"--clean deleted originals on cap_exit=5 partial frames: {rd_rm}")
+                    self.assertEqual(rep.get("preserved_device_dir"), rd_dir_used)
+                    self.assertEqual(cap0.get("preserved_game_path"), game_rdc_path)
+                else:
+                    # rdtool_passes_fails: non-zero exit not masked by tail; rc=1 & originals preserved
+                    self.assertEqual(rc_rd, 1)
+                    self.assertTrue(rep["restore"]["ok"])
+                    self.assertFalse(cap0["pulled"])
+                    self.assertIn("rdtool passes exited 1", cap0.get("pull_error", ""))
+                    self.assertEqual(rd_rm, [], f"--clean deleted originals on rdtool passes failure: {rd_rm}")
+                    self.assertEqual(rep.get("preserved_device_dir"), rd_dir_used)
+                    self.assertEqual(cap0.get("preserved_game_path"), game_rdc_path)
 
 
 if __name__ == "__main__":

@@ -13,7 +13,7 @@ plugins/android/org.renderdoc.renderdoccmd.arm64.apk 里取)。手机要 root。
 setprop debug.vulkan.layers VK_LAYER_RENDERDOC_Capture → gi_enter 冷启动进世界 (看血条, 不靠 OCR) → 核对 /proc/<pid>/maps 里有层,
 马上清空属性 → 推着摇杆走、转视角, rdtool cap 连续抓 --frames 帧 → 停游戏、摘层 →
 手机上 rdtool info (纹理、动作、render pass、创建参数) 和 rdtool passes (每个 pass 的输出与深度预览) → 拉回节点。
-.rdc 拉回节点一份 (--no-pull-rdc 不拉), 手机上留在 /data/local/tmp/rd/ 给后续 rdtool export 用 (--clean 删掉)。
+.rdc 拉回节点一份 (--no-pull-rdc 不拉), 手机上留在 /data/local/tmp/rd_<run_tag>/ 给后续 rdtool export 用 (--clean 删掉)。
 产物 ($PF_JOB_OUT/rd_<时间>/): report.json, shot_*.png, cap<k>.rdc, cap<k>/info.json, cap<k>/passes/{passes.json,*.jpg}
 收尾 (含出错): 强停游戏、删库目录里的层、清 debug.vulkan.layers 和 debug.rdoc.*, 逐项回读写进 report.json 的 restore。
 退出码: 0 抓到并导出, 1 没抓到或导出失败, 2 收尾没通过。
@@ -146,6 +146,31 @@ def pull_file(serial, remote, local, *, expected_sha256=None, expected_size=None
             p.wait(timeout=10)
 
 
+def _parse_rdtool_caps(stdout_data):
+    """Parse completed {"capture_id": ...} JSON lines emitted by rdtool cap (including partial stdout on timeout)."""
+    if isinstance(stdout_data, bytes):
+        text = stdout_data.decode("utf-8", "replace")
+    else:
+        text = stdout_data or ""
+    caps = []
+    for ln in text.splitlines():
+        if ln.startswith('{"capture_id"'):
+            try:
+                obj = json.loads(ln)
+            except ValueError:
+                continue
+            if isinstance(obj, dict) and isinstance(obj.get("path"), str) and obj["path"]:
+                caps.append(obj)
+    return caps, text
+
+
+def _format_cat_repull(remote_path, local_path):
+    return (
+        f"adb -s <SERIAL> exec-out 'su -c '\"'\"'cat {shlex.quote(remote_path)}'\"'\"''"
+        f" > {shlex.quote(local_path)}"
+    )
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("serial")
@@ -156,20 +181,29 @@ def main():
     ap.add_argument("--minw", type=int, default=256, help="passes 只给宽度不小于这个的目标出预览")
     ap.add_argument("--screen", default=f"{W}x{H}")
     ap.add_argument("--no-pull-rdc", action="store_true")
-    ap.add_argument("--clean", action="store_true", help="结束时删掉手机上的 /data/local/tmp/rd")
+    ap.add_argument("--clean", action="store_true", help="结束时删掉手机上本轮的 /data/local/tmp/rd_<run_tag>")
     ap.add_argument("--settle", type=int, default=20, help="进世界后等多少秒再抓")
     ap.add_argument("--enter-timeout", type=int, default=900, help="冷启动到进世界最多等多少秒 (含资源下载)")
     a = ap.parse_args()
+    if a.frames <= 0:
+        ap.error("--frames must be >= 1")
     sw, sh = (int(x) for x in a.screen.split("x"))
-    out = os.path.join(os.environ.get("PF_JOB_OUT") or os.path.join(ROOT, "_runs"), f"rd_{time.strftime('%Y%m%d-%H%M%S')}")
+    run_tag = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.urandom(4).hex()}"
+    out = os.path.join(os.environ.get("PF_JOB_OUT") or os.path.join(ROOT, "_runs"), f"rd_{run_tag}")
     os.makedirs(out)
+    rd_dir = f"{RD}_{run_tag}"
     dev = ab.Dev(a.serial)
-    rec = {"pkg": a.pkg, "frames": a.frames, "steps": [], "captures": [], "experiment_commit": os.environ.get("PF_EXPERIMENT_COMMIT")}
+    rec = {"pkg": a.pkg, "frames": a.frames, "device_rd_dir": rd_dir, "steps": [], "captures": [],
+           "experiment_commit": os.environ.get("PF_EXPERIMENT_COMMIT")}
+
+    def _write_report():
+        with open(os.path.join(out, "report.json"), "w", encoding="utf-8") as _rf:
+            json.dump(rec, _rf, ensure_ascii=False, indent=1)
 
     def step(msg):
         rec["steps"].append({"t": round(time.time(), 1), "msg": msg})
         print(msg, flush=True)
-        json.dump(rec, open(os.path.join(out, "report.json"), "w"), ensure_ascii=False, indent=1)
+        _write_report()
 
     def shot(name):
         png = adb(a.serial, "exec-out", "screencap -p", capture_output=True, timeout=60).stdout
@@ -199,16 +233,18 @@ def main():
             cleanup_errors.append(f"{name}: {type(exc).__name__}: {exc}")
             return default
 
+    turn = None
     try:
         dev.shell("input keyevent KEYCODE_WAKEUP; am kill-all")
         dev.shell(f"am force-stop {a.pkg}")
-        dev.su(f"mkdir -p {RD}/out && rm -rf {RD}/out/*")
+        dev.su(f"mkdir -p {shlex.quote(rd_dir)}/out")
         for f, name in ((a.rdtool, "rdtool"), (a.rdlib, LAYER)):
-            adb(a.serial, "push", f, f"/data/local/tmp/{name}", capture_output=True)
-            dev.su(f"mv /data/local/tmp/{name} {RD}/{name} && chmod 755 {RD}/{name}")
-        dev.su(f"cp {RD}/{LAYER} {libdir}/ && chmod 755 {libdir}/{LAYER} && chown system:system {libdir}/{LAYER} && "
-               f"chcon u:object_r:apk_data_file:s0 {libdir}/{LAYER}")
-        rec["layer_ls"] = dev.su(f"ls -lZ {libdir}/{LAYER}").strip()
+            tmp_push = f"/data/local/tmp/rd_{run_tag}_{name}"
+            adb(a.serial, "push", f, tmp_push, capture_output=True)
+            dev.su(f"mv {shlex.quote(tmp_push)} {shlex.quote(rd_dir)}/{name} && chmod 755 {shlex.quote(rd_dir)}/{name}")
+        dev.su(f"cp {shlex.quote(rd_dir)}/{LAYER} {shlex.quote(libdir)}/ && chmod 755 {shlex.quote(libdir)}/{LAYER} && "
+               f"chown system:system {shlex.quote(libdir)}/{LAYER} && chcon u:object_r:apk_data_file:s0 {shlex.quote(libdir)}/{LAYER}")
+        rec["layer_ls"] = dev.su(f"ls -lZ {shlex.quote(libdir)}/{LAYER}").strip()
         dev.su("setprop debug.vulkan.layers VK_LAYER_RENDERDOC_Capture; setprop debug.rdoc.IGNORE_LAYERS 0")
         step(f"层已放好: {rec['layer_ls']}")
         okw, secs, taps = gi_enter.enter_world(a.serial, a.pkg, cold=True, timeout=a.enter_timeout, log=step,
@@ -235,51 +271,111 @@ def main():
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=lock_fds())
         time.sleep(1.5)
         t0 = time.time()
-        r = subprocess.run(["adb", "-s", a.serial, "shell", f"su -c {shlex.quote(f'cd {RD} && ./rdtool cap {a.frames} 900 {a.pkg}')}"],
-                           capture_output=True, text=True, timeout=1200, pass_fds=lock_fds())
+        cap_exc = None
+        try:
+            r = subprocess.run(
+                ["adb", "-s", a.serial, "shell", f"su -c {shlex.quote(f'cd {shlex.quote(rd_dir)} && ./rdtool cap {a.frames} 900 {a.pkg}')}"],
+                capture_output=True, text=True, timeout=1200, pass_fds=lock_fds(),
+            )
+            cap_out, cap_err, cap_rc = r.stdout or "", r.stderr or "", r.returncode
+        except subprocess.TimeoutExpired as exc:
+            cap_exc = exc
+            cap_out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            cap_err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            cap_rc = None
         rec["cap_seconds"] = round(time.time() - t0, 1)
+        rec["cap_stdout"], rec["cap_stderr"], rec["cap_exit"] = cap_out[-4000:], cap_err[-2000:], cap_rc
+        caps, _ = _parse_rdtool_caps(cap_out)
+        # 在下一次设备调用 (如 motionevent UP / cp) 之前，先将已收到的游戏目录原件路径与重拉命令落盘
+        for k, c in enumerate(caps):
+            local_rdc = os.path.join(out, f"cap{k}.rdc")
+            c["preserved_game_path"] = c["path"]
+            c["preserved_rdc"] = c["path"]
+            c["rdc_repull_command"] = _format_cat_repull(c["path"], local_rdc)
+            rec["captures"].append(c)
+        if caps:
+            rec["preserved_rdcs"] = [
+                {"index": k, "device_path": c["path"], "repull_command": c["rdc_repull_command"]}
+                for k, c in enumerate(caps)
+            ]
+            rec["rdc_repull_command"] = caps[0]["rdc_repull_command"]
+            _write_report()
+        if cap_exc is not None:
+            run_cleanup("motionevent_up", lambda: dev.shell(f"input motionevent UP {x0} {y0 - int(0.13 * sh)}"))
+            raise cap_exc
         dev.shell(f"input motionevent UP {x0} {y0 - int(0.13 * sh)}")
         turn.wait(timeout=60)
-        rec["cap_stdout"], rec["cap_stderr"], rec["cap_exit"] = r.stdout[-4000:], r.stderr[-2000:], r.returncode
-        caps = [json.loads(ln) for ln in r.stdout.splitlines() if ln.startswith("{\"capture_id\"")]
         shot("shot_after.png")
-        step(f"rdtool cap 退出 {r.returncode}, 抓到 {len(caps)} 帧, 用时 {rec['cap_seconds']} 秒")
-        for k, c in enumerate(caps):
-            dst = f"{RD}/cap{k}.rdc"
-            dev.su(f"cp {shlex.quote(c['path'])} {dst}")
+        step(f"rdtool cap 退出 {cap_rc}, 抓到 {len(caps)} 帧, 用时 {rec['cap_seconds']} 秒")
+        for k, c in enumerate(rec["captures"]):
+            dst = f"{rd_dir}/cap{k}.rdc"
+            src_sz = int(dev.su(f"stat -c %s {shlex.quote(c['path'])}").strip() or 0)
+            dev.su(f"cp {shlex.quote(c['path'])} {shlex.quote(dst)}")
+            sha_parts = dev.su(f"sha256sum {shlex.quote(dst)}", timeout=600).split()
+            sha = sha_parts[0].lower() if sha_parts else ""
+            sz = int(dev.su(f"stat -c %s {shlex.quote(dst)}").strip() or 0)
+            if len(sha) != 64 or any(ch not in "0123456789abcdef" for ch in sha) or src_sz <= 0 or sz != src_sz:
+                raise RuntimeError(f"staged RDC invalid for cap{k}: sha={sha!r} size={sz} src_size={src_sz}")
             c["phone_path"] = dst
-            c["sha256"] = dev.su(f"sha256sum {dst}", timeout=600).split()[0]
-            c["size"] = int(dev.su(f"stat -c %s {dst}").strip() or 0)
-            rec["captures"].append(c)
+            c["sha256"] = sha
+            c["size"] = sz
+            c["preserved_rdc"] = dst
+            c["rdc_repull_command"] = _format_cat_repull(dst, os.path.join(out, f"cap{k}.rdc"))
+            rec["preserved_rdcs"][k] = {"index": k, "device_path": dst, "repull_command": c["rdc_repull_command"]}
+            if k == 0:
+                rec["rdc_repull_command"] = c["rdc_repull_command"]
+            _write_report()
         if not caps:
             raise RuntimeError("没抓到帧")
+        if cap_rc != 0 or len(caps) != a.frames:
+            rec["error"] = f"rdtool cap 未完成: exit={cap_rc}, captured={len(caps)}/{a.frames}"
+            step(rec["error"])
     except Exception as e:   # 走不通也要收尾, 写清卡在哪
         rec["error"] = f"{type(e).__name__}: {e}"
-        rec.setdefault("preserved_device_dir", RD)
+        if not rec["captures"]:
+            rec.setdefault("preserved_device_dir", rd_dir)
+        elif any(c.get("phone_path") for c in rec["captures"]):
+            rec.setdefault("preserved_device_dir", rd_dir)
+        _write_report()
         print(rec["error"], file=sys.stderr, flush=True)
     finally:
+        if turn is not None and turn.poll() is None:
+            try:
+                turn.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                turn.kill()
+                try:
+                    turn.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
         run_cleanup("force_stop", lambda: dev.shell(f"am force-stop {a.pkg}"))
-        run_cleanup("remove_layer", lambda: dev.su(f"rm -f {libdir}/{LAYER}"))
+        run_cleanup("remove_layer", lambda: dev.su(f"rm -f {shlex.quote(libdir)}/{LAYER}"))
         run_cleanup("clear_props", lambda: dev.su("setprop debug.vulkan.layers ''; setprop debug.rdoc.IGNORE_LAYERS ''"))
         step("游戏已停, 层已摘")
 
-    # 回放导出: 游戏已停, 手机内存够 (回放一帧约 1.2 GB)
+    # 回放导出: 游戏已停, 手机内存够 (回放一帧约 1.2 GB); 仅对已成功中转到 rd_dir 的帧执行导出与拉回
     for k, c in enumerate(rec["captures"]):
-        d = f"{RD}/out/cap{k}"
+        if not c.get("phone_path"):
+            c["pulled"] = False
+            if not a.no_pull_rdc:
+                c["rdc_pulled"] = {"ok": False, "sha_ok": False, "error": "RDC was not staged to RD; original preserved in game dir"}
+            continue
+        d = f"{rd_dir}/out/cap{k}"
         local_cap = os.path.join(out, f"cap{k}")
         try:
-            dev.su(f"mkdir -p {d}/passes")
+            dev.su(f"mkdir -p {shlex.quote(d)}/passes")
             t = time.time()
-            r = dev.su(f"cd {RD} && ./rdtool info cap{k}.rdc {d}/info.json 2>&1 | tail -5", timeout=1800)
-            c["info"] = {"seconds": round(time.time() - t, 1), "out": r.strip()[-500:]}
+            r = dev.su(f"cd {shlex.quote(rd_dir)} && ./rdtool info cap{k}.rdc {shlex.quote(d)}/info.json 2>&1", timeout=1800)
+            c["info"] = {"seconds": round(time.time() - t, 1), "out": "\n".join(r.strip().splitlines()[-5:])[-500:]}
             if k == 0:
                 t = time.time()
-                r = dev.su(f"cd {RD} && ./rdtool passes cap{k}.rdc {d}/passes {a.minw} 2>&1 | tail -3", timeout=3600)
-                c["passes"] = {"seconds": round(time.time() - t, 1), "out": r.strip()[-500:]}
+                r = dev.su(f"cd {shlex.quote(rd_dir)} && ./rdtool passes cap{k}.rdc {shlex.quote(d)}/passes {a.minw} 2>&1", timeout=3600)
+                c["passes"] = {"seconds": round(time.time() - t, 1), "out": "\n".join(r.strip().splitlines()[-3:])[-500:]}
             tar_ok = pull_tar(a.serial, d, local_cap)
             if tar_ok:
                 try:
-                    _verify_pulled_tree(dev, d, local_cap, required_files=("info.json",))
+                    req_files = ("info.json", "passes/passes.json") if k == 0 else ("info.json",)
+                    _verify_pulled_tree(dev, d, local_cap, required_files=req_files)
                 except Exception as exc:
                     tar_ok = False
                     c["pull_error"] = str(exc)
@@ -316,38 +412,40 @@ def main():
                     "seconds": round(time.time() - t, 1),
                 }
                 c["preserved_rdc"] = c["phone_path"]
-                c["rdc_repull_command"] = (
-                    f"adb -s <SERIAL> exec-out 'su -c '\"'\"'cat {shlex.quote(c['phone_path'])}'\"'\"''"
-                    f" > {shlex.quote(local_rdc)}"
-                )
+                c["rdc_repull_command"] = _format_cat_repull(c["phone_path"], local_rdc)
         step(f"cap{k} 导出完成: pulled={c['pulled']} rdc_ok={(c.get('rdc_pulled') or {}).get('ok')} {c.get('info')} {c.get('passes', '')}")
+    cap_complete = rec.get("cap_exit") == 0 and len(rec["captures"]) == a.frames and len(rec["captures"]) > 0
     all_tar_ok = bool(rec["captures"]) and all(c.get("pulled") for c in rec["captures"])
     all_rdc_ok = a.no_pull_rdc or (bool(rec["captures"]) and all((c.get("rdc_pulled") or {}).get("ok") for c in rec["captures"]))
-    ok = ("error" not in rec) and all_tar_ok and all_rdc_ok
-    if not ok:
-        rec["preserved_device_dir"] = RD if (a.clean or not all_rdc_ok or "error" in rec) else f"{RD}/out"
-    for c in rec["captures"]:
-        cap_rdc_ok = a.no_pull_rdc or bool((c.get("rdc_pulled") or {}).get("ok"))
-        if not (c.get("pulled") and cap_rdc_ok):
-            c.setdefault("preserved_game_path", c["path"])
-    if a.clean:
-        if ok:
-            run_cleanup("clean_rd", lambda: dev.su(f"rm -rf {RD}"))
-    else:
-        if all_tar_ok:
-            run_cleanup("clean_rd_out", lambda: dev.su(f"rm -rf {RD}/out"))
-    for c in rec["captures"]:   # 仅在本地完整核验通过后删游戏目录原件
-        cap_rdc_ok = a.no_pull_rdc or bool((c.get("rdc_pulled") or {}).get("ok"))
-        if c.get("pulled") and cap_rdc_ok:
+    ok = ("error" not in rec) and cap_complete and all_tar_ok and all_rdc_ok
+    if ok:
+        if a.clean:
+            run_cleanup("clean_rd", lambda: dev.su(f"rm -rf {shlex.quote(rd_dir)}"))
+        else:
+            run_cleanup("clean_rd_out", lambda: dev.su(f"rm -rf {shlex.quote(rd_dir)}/out"))
+        for c in rec["captures"]:   # 仅在整次作业与本帧全部核验通过后删游戏目录原件
             run_cleanup(f"rm_game_rdc:{c['path']}", lambda p=c["path"]: dev.su(f"rm -f {shlex.quote(p)}"))
+        if not cleanup_errors:
+            rec.pop("preserved_device_dir", None)
+            rec.pop("preserved_rdcs", None)
+            rec.pop("rdc_repull_command", None)
+            for c in rec["captures"]:
+                c.pop("preserved_game_path", None)
+                c.pop("preserved_rdc", None)
+                c.pop("rdc_repull_command", None)
+    else:
+        if any(c.get("phone_path") for c in rec["captures"]) or not rec["captures"]:
+            rec.setdefault("preserved_device_dir", rd_dir if (a.clean or not all_rdc_ok or "error" in rec or not cap_complete) else f"{rd_dir}/out")
+        for c in rec["captures"]:
+            c.setdefault("preserved_game_path", c["path"])
     run_cleanup("keyevent_home", lambda: dev.shell("input keyevent KEYCODE_HOME"))   # 清掉游戏空间、弹窗等残留界面
     if rec["before"]["wakefulness"] != "Awake":
         run_cleanup("restore_sleep", lambda: dev.shell("input keyevent KEYCODE_SLEEP"))
-    left = (run_cleanup("layer_check", lambda: dev.su(f"ls {libdir} | grep -c {LAYER}", ok=(0, 1)), default="") or "").strip()
+    left = (run_cleanup("layer_check", lambda: dev.su(f"ls {shlex.quote(libdir)} | grep -c {LAYER}", ok=(0, 1)), default="") or "").strip()
     focus_out = run_cleanup("focus", lambda: gi_enter.focus(a.serial), default="") or ""
     dv_after = run_cleanup("prop_layers", lambda: dev.prop("debug.vulkan.layers"), default=None)
     pid_after = (run_cleanup("pidof_after", lambda: dev.shell(f"pidof {a.pkg}", ok=(0, 1)), default="") or "").strip()
-    rd_left = (run_cleanup("ls_rd_after", lambda: dev.su(f"ls {RD} 2>/dev/null", check=False), default="") or "").split()
+    rd_left = (run_cleanup("ls_rd_after", lambda: dev.su(f"ls {shlex.quote(rd_dir)} 2>/dev/null", check=False), default="") or "").split()
     rec["restore"] = {"focus": focus_out[-160:], "layer_in_libdir": left, "debug.vulkan.layers": dv_after,
                       "game_running": bool(pid_after), "rd_dir_left": rd_left}
     rec["restore"]["ok"] = bool(not cleanup_errors and left in ("0", "") and dv_after == "" and not rec["restore"]["game_running"])
