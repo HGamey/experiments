@@ -4492,6 +4492,240 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             self.assertEqual((existing_dir / capture_run.OWNERSHIP_FILE).read_bytes(), owner_before)
             self.assertEqual(list(existing_dir.glob("report.resume_*.failed.json")), [])
 
+    def test_gi_qc_preserves_prior_qc_on_failed_resume_and_uses_verified_manifest_on_retry(self):
+        import errno
+        import shutil
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            job_dir = root / "aa11bb22dd01"
+            job_dir.mkdir()
+            dev_fs = root / "dev_fs"
+            dev_fs.mkdir()
+            fake_so = root / "libVkLayer_refknobs.so"
+            fake_so.write_bytes(b"\x7fELF" + b"\x00" * 64)
+            chans = ("t_a0", "l_a0", "g_a3", "g_a1")
+
+            def _dev_path(p):
+                return dev_fs / str(p).lstrip("/")
+
+            def _run_gi_qc(frames_list, *, resume_id=None, seed_bias=0, eio_on_raw=None):
+                props = {}
+                idx = [0]
+                expected_sha = {}
+
+                class PersistentQcDev:
+                    def __init__(self, _s):
+                        pass
+                    def prop(self, name):
+                        return props.get(name, "")
+                    def shell(self, cmd):
+                        if "dumpsys package" in cmd:
+                            return "versionName=5.0"
+                        if cmd == "wm size":
+                            return "Physical size: 1216x2688"
+                        if "getprop |" in cmd:
+                            return ""
+                        if cmd == "getprop":
+                            return "\n".join(f"[{k}]: [{v}]" for k, v in props.items() if v)
+                        if "dumpsys power" in cmd:
+                            return "mWakefulness=Awake"
+                        if cmd.startswith("pidof "):
+                            return "7777" if props.get("debug.knobs.framedump") == "1" else ""
+                        if "setprop " in cmd:
+                            for part in cmd.split(";"):
+                                toks = part.strip().split(None, 2)
+                                if len(toks) >= 2 and toks[0] == "setprop":
+                                    k, v = toks[1], (toks[2].strip("'\"") if len(toks) >= 3 else "")
+                                    props[k] = v
+                                    if k == "debug.knobs.framedump_go" and v:
+                                        fnum = frames_list[idx[0]]
+                                        idx[0] += 1
+                                        seg_d = _dev_path(f"{props['debug.knobs.framedump_dir']}/{v}")
+                                        seg_d.mkdir(parents=True, exist_ok=True)
+                                        raw_names = []
+                                        for ci, ch in enumerate(chans):
+                                            rn = f"f{fnum:010d}_replay_{ch}_32x16.raw"
+                                            # Ensure distinct valid pixels per frame/channel/attempt
+                                            raw_bytes = _make_gi_raw(32, 16, (fnum + ci + seed_bias) % 15 + 1)
+                                            (seg_d / rn).write_bytes(raw_bytes)
+                                            expected_sha[(fnum, rn)] = hashlib.sha256(raw_bytes).hexdigest()
+                                            raw_names.append(rn)
+                                        (seg_d / "replay.json").write_text(json.dumps({
+                                            "frame": fnum, "fence_ok": True, "files": raw_names,
+                                            "passes": {"gbuf": True, "light": True, "tone": True},
+                                        }), encoding="utf-8")
+                                        (seg_d / "summary.json").write_text(json.dumps({
+                                            "label": v, "err": "", "first_frame": fnum, "last_frame": fnum,
+                                        }), encoding="utf-8")
+                                        (seg_d / "index.csv").write_text(
+                                            f"frame,t_ns,dt_ns,gap_before\n{fnum},1000,16,0\n",
+                                            encoding="utf-8",
+                                        )
+                        return ""
+                    def su(self, cmd, timeout=30):
+                        if capture_run._SEG_OK_TOKEN in cmd:
+                            return _fake_probe_seg(
+                                cmd,
+                                lambda d: [x.name for x in _dev_path(d).iterdir()] if _dev_path(d).is_dir() else None,
+                            )
+                        if "&& sha256sum " in cmd:
+                            return _fake_sha256sum(cmd, lambda d, n: (_dev_path(d) / n).read_bytes())
+                        if "test ! -e " in cmd and "echo absent" in cmd:
+                            target = shlex.split(cmd.split("test ! -e ", 1)[1].split("&&", 1)[0])[0]
+                            return "" if _dev_path(target).exists() else "absent"
+                        if cmd.startswith("rm -rf "):
+                            for t in shlex.split(cmd)[2:]:
+                                shutil.rmtree(_dev_path(t), ignore_errors=True)
+                            return ""
+                        if cmd.startswith("ls -d "):
+                            t = shlex.split(cmd)[2]
+                            return t if _dev_path(t).exists() else ""
+                        if cmd.startswith("ls "):
+                            t = shlex.split(cmd)[1]
+                            p = _dev_path(t)
+                            return "\n".join(sorted(x.name for x in p.iterdir())) if p.is_dir() else ""
+                        return ""
+
+                class FakeProcQ:
+                    def poll(self):
+                        return None
+                    def wait(self, timeout=None):
+                        props.clear()
+                        return 0
+
+                real_replace = os.replace
+                def maybe_eio(src, dst):
+                    if eio_on_raw and Path(src).name == eio_on_raw and "salvage" in str(dst):
+                        raise OSError(errno.EIO, "Simulated I/O error moving tonemapped raw")
+                    return real_replace(src, dst)
+
+                argv = [
+                    "gi_replay.py", "TESTSER", "--so", str(fake_so), "--beauty",
+                    "--heights", "16", "--batch", str(len(frames_list)), "--batch-gap", "0", "--settle", "0",
+                    "--move", "none", "--scene", "QC一致性", "--out", str(job_dir),
+                    "--qc", "--expect-tiers", "1", "--mindiff", "0", "--result-id", "gi-qc-test",
+                    *(["--resume", resume_id] if resume_id else []),
+                ]
+                with mock.patch.object(sys, "argv", argv), \
+                     mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
+                     mock.patch.object(gi_replay.ab, "Dev", PersistentQcDev), \
+                     mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                     mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
+                     mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
+                     mock.patch.object(gi_replay.ab, "batt_temp_c", return_value=30.0), \
+                     mock.patch.object(gi_replay.subprocess, "Popen", return_value=FakeProcQ()), \
+                     mock.patch.object(gi_replay.gi_enter, "enter_world", return_value=(True, 1.0, 0)), \
+                     mock.patch.object(gi_replay.gi_enter, "save_png", return_value=None), \
+                     mock.patch.object(gi_replay.gi_enter, "focus", return_value="com.miHoYo.Yuanshen"), \
+                     mock.patch.object(gi_replay, "lenient_in_world", return_value=(True, 4, 80.0)), \
+                     mock.patch.object(gi_replay, "navigate_between", return_value=None), \
+                     mock.patch.object(gi_replay, "pull_replay_segment", side_effect=lambda _s, seg, _fr, d, **_kw: [
+                         (Path(d) / p.name).write_bytes(p.read_bytes()) for p in _dev_path(seg).iterdir()
+                     ]), \
+                     mock.patch("capture_run.os.replace", side_effect=maybe_eio), \
+                     mock.patch.object(gi_replay.time, "sleep", return_value=None):
+                    rc = gi_replay.main()
+                return rc, expected_sha
+
+            def _snapshot_dir(d):
+                return {p.relative_to(d).as_posix(): p.read_bytes() for p in sorted(d.rglob("*")) if p.is_file()}
+
+            # Step 1: Complete [40, 41] with --qc
+            rc1, _ = _run_gi_qc([40, 41], seed_bias=0)
+            self.assertEqual(rc1, 0)
+            run_dir = next(job_dir.iterdir())
+            man1_before = (run_dir / capture_run.MANIFEST_FILE).read_bytes()
+            rep1_before = (run_dir / "report.json").read_bytes()
+            qc1_dir = run_dir / "batch_qc"
+            self.assertTrue(qc1_dir.is_dir())
+            qc1_snap = _snapshot_dir(qc1_dir)
+            qc1_sum = json.loads((qc1_dir / "qc_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(qc1_sum["aggregate"]["frames_total"], 2)
+            self.assertEqual(qc1_sum["aggregate"]["frames_kept"], 2)
+            run_id = json.loads(rep1_before)["run_id"]
+
+            # Step 2: Failed resume [60, 40] with EIO on frame 60's tonemapped raw during rollback
+            eio_raw = "f0000000060_replay_t_a0_32x16.raw"
+            rc2, sha2 = _run_gi_qc([60, 40], resume_id=run_id, seed_bias=2, eio_on_raw=eio_raw)
+            self.assertEqual(rc2, 1)
+            self.assertEqual((run_dir / capture_run.MANIFEST_FILE).read_bytes(), man1_before)
+            self.assertEqual((run_dir / "report.json").read_bytes(), rep1_before)
+            # Prior completed batch_qc MUST remain 100% byte-for-byte untouched!
+            self.assertEqual(_snapshot_dir(qc1_dir), qc1_snap)
+            failed_rep = json.loads((run_dir / "report.resume_r1.failed.json").read_text(encoding="utf-8"))
+            self.assertEqual(failed_rep["incomplete_salvage_frames"], [60])
+            err_info = failed_rep["salvage_errors"][f"replay/{eio_raw}"]
+            stale_tone_path = Path(err_info["original_path"])
+            self.assertTrue(stale_tone_path.is_file())
+            self.assertEqual(hashlib.sha256(stale_tone_path.read_bytes()).hexdigest(), sha2[(60, eio_raw)])
+
+            # Step 3: Clear EIO and retry SAME run_id [60, 61] with DIFFERENT pixels for frame 60
+            rc3, sha3 = _run_gi_qc([60, 61], resume_id=run_id, seed_bias=7, eio_on_raw=None)
+            self.assertEqual(rc3, 0)
+            self.assertNotEqual(sha3[(60, eio_raw)], sha2[(60, eio_raw)])
+            verified = capture_run.load_verified_run(run_dir)
+            self.assertEqual([f["frame"] for f in verified["frames"]], [40, 41, 60, 61])
+            f60_vf = next(f for f in verified["frames"] if f["frame"] == 60)
+            self.assertTrue(all(rel.startswith("replay_r2_b2/") for rel in f60_vf["raw_rels"]), f60_vf["raw_rels"])
+
+            # batch_qc MUST keep all 4 frames and point frame 60's 4 channels to replay_r2_b2/ with Step 3's SHA-256!
+            qc3_sum = json.loads((qc1_dir / "qc_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(qc3_sum["aggregate"]["frames_total"], 4)
+            self.assertEqual(qc3_sum["aggregate"]["frames_kept"], 4)
+            self.assertEqual(qc3_sum["aggregate"]["frames_dropped"], 0)
+            ds3 = json.loads((qc1_dir / "gi-qc-test-dataset.json").read_text(encoding="utf-8"))
+            self.assertEqual([f["frame"] for f in ds3["frames"]], ["f0000000040", "f0000000041", "f0000000060", "f0000000061"])
+            f60_ds = next(f for f in ds3["frames"] if f["frame"] == "f0000000060")
+            f60_tier = f60_ds["tiers"]["32x16"]
+            self.assertEqual(set(f60_tier), {"tonemapped", "lit_hdr", "depth", "albedo"})
+            chan_to_tag = {"tonemapped": "t_a0", "lit_hdr": "l_a0", "depth": "g_a3", "albedo": "g_a1"}
+            for chan, item in f60_tier.items():
+                self.assertIn("/replay_r2_b2/", item["path"])
+                fpath = job_dir / item["path"]
+                self.assertTrue(fpath.is_file(), item["path"])
+                expected = sha3[(60, f"f0000000060_replay_{chan_to_tag[chan]}_32x16.raw")]
+                self.assertEqual(item["sha256"], expected)
+                self.assertEqual(hashlib.sha256(fpath.read_bytes()).hexdigest(), expected)
+            res3 = json.loads((qc1_dir / "gi-qc-test-result.json").read_text(encoding="utf-8"))
+            self.assertEqual(res3["dataset"]["frames"], 4)
+            self.assertEqual(res3["dataset"]["location"], f"job:SELF:{run_dir.name}/")
+
+            # Failed r1 report MUST STILL recover the untouched Step 2 tonemapped raw in replay/!
+            self.assertTrue(stale_tone_path.is_file())
+            self.assertEqual(hashlib.sha256(stale_tone_path.read_bytes()).hexdigest(), sha2[(60, eio_raw)])
+
+            # Standalone beauty_batch.qc_and_manifest(run_dir/replay) MUST auto-detect capture_manifest.json too!
+            import beauty_batch
+            standalone_qc = root / "standalone_qc"
+            sa_sum, _, sa_ds = beauty_batch.qc_and_manifest(
+                str(run_dir / "replay"), str(standalone_qc), "SELF", "QC一致性",
+                "gi-qc-sa", "原神QC", "20261215", expect_tiers=1, mindiff=0,
+            )
+            self.assertEqual(sa_sum["aggregate"]["frames_kept"], 4)
+            sa_f60 = next(f for f in sa_ds["frames"] if f["frame"] == "f0000000060")["tiers"]["32x16"]
+            self.assertEqual(sa_f60["tonemapped"]["sha256"], sha3[(60, eio_raw)])
+            self.assertIn("/replay_r2_b2/", sa_f60["tonemapped"]["path"])
+
+            # release.py manifest MUST agree with QC on all 4 frames & exact replay_r2_b2 SHA-256s
+            tpl = root / "gi_qc_tpl.json"
+            tpl.write_text(json.dumps({
+                "labels": {"game_id": "com.miHoYo.Yuanshen"},
+                "dataset": {"name": "原神QC发布", "version": "20261215", "purpose": "QC一致回归"},
+                "limitations": ["test"],
+            }), encoding="utf-8")
+            man_out = root / "pub_gi_qc" / "dataset-manifest.json"
+            subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(job_dir), "--run", run_id,
+                "--out", str(man_out),
+            ], check=True)
+            pub_doc = json.loads(man_out.read_text(encoding="utf-8"))
+            self.assertEqual([f["frame"] for f in pub_doc["frames"]], [40, 41, 60, 61])
+            pub_f60 = next(f for f in pub_doc["frames"] if f["frame"] == 60)["tiers"]["32x16"]
+            for chan in ("tonemapped", "lit_hdr", "depth", "albedo"):
+                self.assertIn("/replay_r2_b2/", pub_f60[chan]["path"])
+                self.assertEqual(pub_f60[chan]["sha256"], f60_tier[chan]["sha256"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1928,16 +1928,23 @@ def main():
            "so_sha256": so_sha256, "steps": []}
     run_finalized = False
 
-    def _finish_run(ok):
+    def _finish_run(ok, post_commit=None):
         nonlocal run_finalized
         if run_finalized:
             return
         run_finalized = True
-        if run.has_deferred_unwritten_segments:
-            run.reconcile_deferred_unwritten_segments(lambda _c: "", writer_stopped=False)
-        run.finalize(ok=ok)
-        run.write_report(rec)
-        run.close()
+        try:
+            if run.has_deferred_unwritten_segments:
+                run.reconcile_deferred_unwritten_segments(lambda _c: "", writer_stopped=False)
+            run.finalize(ok=ok)
+            run.write_report(rec)
+            if ok and post_commit is not None:
+                try:
+                    post_commit()
+                finally:
+                    run.write_report(rec)
+        finally:
+            run.close()
 
     try:
         return _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run)
@@ -2384,35 +2391,66 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
         rec["burst_check"] = {"stride": a.burst_check, "seconds": round(time.monotonic() - started, 1), "exit": done.returncode,
                               "summary": done.stdout.splitlines()[0] if done.stdout else done.stderr[-400:]}
         step(f"连拍检验 (每 {a.burst_check} 对查一对, {rec['burst_check']['seconds']} 秒): {rec['burst_check']['summary']}")
-    # 批量/多会话/单帧: 设备已还原后, 在节点上逐帧 QC + 生成登记清单 (仅本地文件, 不碰设备)
-    _rdir = rec.get("sessions", {}).get("replay_dir") or rec.get("batch", {}).get("replay_dir")
-    if not _rdir:
-        _single = os.path.join(out, "replay")   # 单帧路径 label="replay"
-        if os.path.isdir(_single):
-            _rdir = _single
-    if a.qc and _rdir and os.path.isdir(_rdir) and any("_replay_" in f for f in os.listdir(_rdir)):
+    if run.should_preserve_device_base and result == 0:
+        result = 1
+    run_ok = bool(result == 0 and bool(rec["restore"]["ok"]))
+
+    def _post_commit_qc():
+        # 批量/多会话/单帧: 仅在本次采集/续采已最终提交后, 按 capture_manifest.json 逐帧 QC 并原子替换 batch_qc
+        if not a.qc or not run.frames:
+            return
+        if not any(info.get("kind") == "raw" for info in run.files.values()):
+            return
+        _rdir = rec.get("sessions", {}).get("replay_dir") or rec.get("batch", {}).get("replay_dir") or os.path.join(out, "replay")
+        qc_stage = None
+        qc_backup = None
         try:
-            import beauty_batch, glob as _glob, shutil as _shutil
+            import beauty_batch, shutil as _shutil
             rdir = _rdir
             jobid = os.environ.get("PF_JOB_ID") or "SELF"
-            jobsub = "/".join(rdir.rstrip("/").split("/")[-2:])
+            jobsub = f"{os.path.basename(os.path.abspath(out))}/replay"
             # 写到 $PF_JOB_OUT/batch_qc (已知顶层路径, 便于 `pf-node out <job> batch_qc` 只下这一小块)
             qc_out = os.path.join(out, "batch_qc")
+            qc_stage = tempfile.mkdtemp(prefix=".batch_qc_stage_", dir=out)
             summary, _res_m, _ds_m = beauty_batch.qc_and_manifest(
-                rdir, qc_out, jobid, a.scene, a.result_id, a.dataset_name, a.version,
-                supersedes=(a.supersedes or None), expect_tiers=a.expect_tiers, mindiff=a.mindiff, jobsub=jobsub)
-            # 把最小档 tonemapped 拷进 batch_qc (跨帧覆盖去重用, 聚合时只下 batch_qc)
-            for sm in _glob.glob(os.path.join(rdir, "f*_replay_t_a0_*x540.raw"))[:1]:
-                _shutil.copy(sm, qc_out)
+                rdir, qc_stage, jobid, a.scene, a.result_id, a.dataset_name, a.version,
+                supersedes=(a.supersedes or None), expect_tiers=a.expect_tiers, mindiff=a.mindiff,
+                jobsub=jobsub, run_dir=out,
+            )
+            # 把最小档 tonemapped 拷进 batch_qc (仅从本轮已核验清单取文件, 跨帧覆盖去重用)
+            for rel in sorted(run.files):
+                if run.files[rel].get("kind") == "raw" and re.fullmatch(r"f\d+_replay_t_a0_\d+x540\.raw", os.path.basename(rel)):
+                    _shutil.copy(os.path.join(out, rel), qc_stage)
+                    break
+            if os.path.exists(qc_out) or os.path.islink(qc_out):
+                qc_backup = os.path.join(out, f".batch_qc_old_{os.getpid()}_{int(time.time() * 1000)}")
+                os.replace(qc_out, qc_backup)
+            try:
+                os.replace(qc_stage, qc_out)
+                qc_stage = None
+            except BaseException:
+                if qc_backup and os.path.exists(qc_backup) and not os.path.exists(qc_out):
+                    try:
+                        os.replace(qc_backup, qc_out)
+                        qc_backup = None
+                    except OSError:
+                        pass
+                raise
+            if qc_backup and os.path.exists(qc_backup):
+                _shutil.rmtree(qc_backup, ignore_errors=True)
+                qc_backup = None
             rec["batch_qc"] = summary["aggregate"]
             step(f"批量 QC: 保留 {summary['aggregate']['frames_kept']}/{summary['aggregate']['frames_total']} 帧, "
                  f"档 {summary['aggregate']['tiers']}, 通道 {summary['aggregate']['channels']}")
         except Exception as e:
             rec["batch_qc_error"] = f"{type(e).__name__}: {e}"
             step(rec["batch_qc_error"])
-    if run.should_preserve_device_base and result == 0:
-        result = 1
-    _finish_run(ok=(result == 0 and bool(rec["restore"]["ok"])))
+        finally:
+            if qc_stage and os.path.exists(qc_stage):
+                import shutil as _shutil_cleanup
+                _shutil_cleanup.rmtree(qc_stage, ignore_errors=True)
+
+    _finish_run(ok=run_ok, post_commit=_post_commit_qc if (run_ok and a.qc) else None)
     if not rec["restore"]["ok"]:
         return 2
     return result
