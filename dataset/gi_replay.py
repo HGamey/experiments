@@ -48,7 +48,7 @@ if __name__ == "__main__" and not os.environ.get("PF_LOCK_FDS") and not {"-h", "
 sys.path[:0] = [HERE, os.path.join(os.path.dirname(HERE), "selfsr")]
 import selfsr_ab as ab  # noqa: E402
 import gi_enter  # noqa: E402
-from capture_checks import beauty_channels, burst_times, frame_channels, frame_problem, read_channels, repeated_frames, times_differ  # noqa: E402
+from capture_checks import GAME_OUTPUT, RAW, beauty_channels, burst_times, frame_channels, frame_problem, read_channels, repeated_frames, times_differ  # noqa: E402
 from capture_run import (  # noqa: E402
     CaptureRun,
     CaptureRunError,
@@ -777,11 +777,19 @@ def file_sums(directory, names):
 
 def check_pair_segment(serial, seg, frame, previous, directory, label, tries=3, manifest=None, present=False):
     """--segment-pairs 每段拉回之后, 和设备上的原件逐个核对 sha256: 收的那一帧 (已拉回, 清单已改名 <段>_replay.json) 的读回
-    就是它清单 files 里的那些、每个 宽×高×4 字节、清单本身也一样; 前一帧 (这里拉, 最多 tries 次) 同样核对。返回 dict:
+    就是它清单 files 里的那些、数据集通道和拿来对照的游戏成品 / 光照每个 宽×高×4 字节、清单本身也一样; 前一帧 (这里拉, 最多 tries
+    次) 同样核对。返回 dict:
     error 这一段不成对的原因; broken 收的那一帧没核对上 (采集算失败); verified 这一段可以从设备上删
     (收的那一帧核对上了, 前一帧成对、没有、或传输失败 tries 次按 TEAM.md 第 3 条的例外丢掉); files / previous_files 核对过的
     {读回: {bytes, sha256}} (写进报告, 发布再核一遍)。成对时前一帧的清单存成 <段>_prev_replay.json, 不成对时拉回的前一帧文件都删掉。"""
-    expected = lambda name: (lambda w, h: int(w) * int(h) * 4)(*re.search(r"_(\d+)x(\d+)\.raw$", name).groups())
+    # 数据集通道的读回 (capture_checks.RAW) 和 tone-check 段拿来逐像素对照的游戏成品 / 光照 (GAME_OUTPUT) 每个像素 4 字节;
+    # 诊断段别的缓冲 (B*、m*、E* 这些) 格式各异, 只核 sha256
+    def sized(names):
+        for name in names:
+            m = RAW.fullmatch(name) or GAME_OUTPUT.fullmatch(name)
+            if m and os.path.getsize(os.path.join(directory, name)) != int(m.groups()[-2]) * int(m.groups()[-1]) * 4:
+                return False
+        return True
     def read_record(path):
         with open(path, encoding="utf-8") as f:
             doc = json.load(f)
@@ -806,7 +814,7 @@ def check_pair_segment(serial, seg, frame, previous, directory, label, tries=3, 
             and file_sums(directory, raws) == raws
             and set(device) == set(raws) | set(local)
             and all(file_sums(directory, [mine]).get(mine) == device[name] for name, mine in local.items())
-            and all(os.path.getsize(os.path.join(directory, n)) == expected(n) for n in raws)
+            and sized(raws)
         )
     except (RuntimeError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         ok, raws = False, {}
@@ -861,8 +869,7 @@ def check_pair_segment(serial, seg, frame, previous, directory, label, tries=3, 
                 f"主帧 {int(frame)} - 1) (设备上的就是这样)"
             ),
         }
-    if prev_listed != set(prev_raws) or not all(
-            os.path.getsize(os.path.join(directory, n)) == expected(n) for n in prev_raws):
+    if prev_listed != set(prev_raws) or not sized(prev_raws):
         clear()
         return {**result, "error": "前一帧的清单和读回对不上、清单里的帧号不对, 或者长度不对 (设备上的就是这样)"}
     result["previous_files"] = evidence(prev_raws)
@@ -1535,9 +1542,11 @@ def burst_climb(a, dev, bur, stop, label, out):
 
 
 def burst_pull(a, dev, out, bur, step, *, run=None):
-    """灰层会话结束、游戏关掉之后, 把手机上的连拍段打包拉回 out/burst, 和手机上的原件逐个核对,
-    再做逐帧验收 (burst_finish) 和发布用的索引时钟核对 (capture_checks), 全都过了才删手机上的 (TEAM.md 合并规则第 3 条)。
-    哪一步不成就抛异常、不删 (finish_rc 是 1, 采集算失败)。"""
+    """灰层会话结束、游戏关掉之后, 把手机上的连拍段打包拉回 out/burst, 和手机上的原件逐个核对 (文件一个不多一个不少、sha256
+    相同, 长度随 sha256 一起), 再做逐帧验收 (burst_finish: 字节数、档位和通道、帧号连续、送显时间) 和发布用的索引时钟核对
+    (capture_checks: 索引连续, 每帧送显时间和索引一致), 拉回的这些帧都过了就删手机上的 (TEAM.md 合并规则第 3 条)。
+    采满、没出错才记 finish_rc=0; 提前收尾 (电池到上限等) 的段帧数不够, finish_rc 是 1, 但拉回的帧核对过照样删。
+    哪一步不成就抛异常、不删 (finish_rc 是 1, 采集算失败); 手机上的原件收尾时挪到 KEEP_ROOT, 报告记位置。"""
     bur["finish_rc"] = 1
     local = os.path.join(out, "burst")
     if os.path.exists(local) or os.path.islink(local):
@@ -1567,7 +1576,7 @@ def burst_pull(a, dev, out, bur, step, *, run=None):
     bur["pull_s"] = round(time.monotonic() - started, 1)
     bur["pull_bytes"] = sum(os.path.getsize(os.path.join(local, n)) for n in device)
     bur["pull_verified_files"] = len(device)
-    rc = burst_finish(a, out, bur, step)
+    rc = burst_finish(a, out, bur, step)   # 没采满也是 1; 拉回的帧有没有问题看 problems
     try:
         with open(os.path.join(local, "burst_manifest.json")) as f:
             frames = json.load(f)["frames"]
@@ -1577,10 +1586,9 @@ def burst_pull(a, dev, out, bur, step, *, run=None):
             raise ValueError(f"送显时间和索引对不上的帧 {late[:5]}")
     except (OSError, ValueError, KeyError, TypeError) as exc:
         bur["problems"] = [*bur.get("problems", []), f"索引时钟: {exc}"][:20]
-        rc = 1
-    if rc:
-        raise RuntimeError(f"连拍验收没过, 手机上的原件留着: {bur.get('problems', [])[:3]}")
-    bur["finish_rc"] = 0
+    if bur["problems"]:
+        raise RuntimeError(f"连拍验收没过, 手机上的原件留着: {bur['problems'][:3]}")
+    bur["finish_rc"] = rc
     dev.su(f"rm -rf {bur['seg']}")
     step(f"连拍拉回: {bur['pull_bytes'] / 1e9:.2f} GB, {len(device)} 个文件和手机上的核对过, {bur['pull_s']} 秒")
 
@@ -1707,7 +1715,7 @@ def burst_finish(a, out, bur, step, *, run=None, dev=None):
         problems.append("有帧没有送显时间")
     index_csv = os.path.join(local, "index.csv")
     try:
-        _, clock_times = verify_burst_clock(index_csv, numbers, a.burst)
+        _, clock_times = verify_burst_clock(index_csv, numbers, len(frames))
         for entry in frames:
             fnum = int(entry["frame"])
             if (entry.get("present_ns"), entry.get("interval_ns")) != clock_times.get(fnum):
@@ -3151,6 +3159,7 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
             writer_stopped=writer_stopped,
         )
         burst_finished = None
+        burst_verified_clean = False
         if rec.get("burst", {}).get("seg"):   # 连拍段在会话结束、游戏关掉之后才拉回并本地核验，核验通过才删设备原件
             try:
                 burst_pull(a, dev, out, rec["burst"], step, run=run)
@@ -3165,7 +3174,8 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
                     burst_finished = 1
                     rec["burst"]["verify_error"] = f"{type(e).__name__}: {e}"
                     step(f"连拍本地校验异常: {rec['burst']['verify_error']}")
-                if burst_finished == 0:
+                if not rec["burst"].get("problems") and not rec["burst"].get("verify_error") and rec["burst"].get("captured", 0) > 0:
+                    burst_verified_clean = True
                     run_cleanup(
                         "remove_burst_seg",
                         lambda: run.complete_device_segment("burst", lambda: dev.su(f"rm -rf {shlex.quote(rec['burst']['seg'])}")),
@@ -3259,7 +3269,13 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
         step(f"连拍检验 (每 {a.burst_check} 对查一对, {rec['burst_check']['seconds']} 秒): {rec['burst_check']['summary']}")
     if run.should_preserve_device_base and result == 0:
         result = 1
-    run_ok = bool(result == 0 and bool(rec["restore"]["ok"]))
+    burst_early_verified = bool(
+        burst_verified_clean
+        and not rec.get("burst", {}).get("pid_changed")
+        and not rec.get("burst", {}).get("input_error")
+        and rec.get("burst", {}).get("summary", {}).get("err") in (None, "", "stopped_by_request")
+    )
+    run_ok = bool((result == 0 or burst_early_verified) and bool(rec["restore"]["ok"]) and not run.should_preserve_device_base)
 
     def _post_commit_qc():
         # 批量/多会话/单帧: 仅在本次采集/续采已最终提交后, 按 capture_manifest.json 逐帧 QC 并原子替换 batch_qc

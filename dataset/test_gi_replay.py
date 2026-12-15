@@ -101,8 +101,12 @@ class SegmentFrameTests(unittest.TestCase):
                     result = check_pair_segment("SERIAL", "/data/seg/b0", "0000000041", "0000000040", work, "b0")
                 return result, sorted(p.name for p in Path(work).iterdir())
 
-        def frame(n, mv=2048, number=None):
-            raws = {f"f00000000{n}_replay_t_a0_32x16.raw": bytes([n]) * 2048, f"f00000000{n}_replay_v_a0_32x16.raw": bytes([n + 1]) * mv}
+        def frame(n, mv=2048, number=None, diag=False, lit=2048):
+            raws = {f"f00000000{n}_replay_t_a0_32x16.raw": bytes([n]) * 2048, f"f00000000{n}_replay_v_a0_32x16.raw": bytes([n + 1]) * mv,
+                    # tone-check segments also read the game's own buffers, in their own formats (8 and 1 bytes a pixel here),
+                    # and its lit image (M), compared pixel by pixel with ours: 4 bytes a pixel
+                    **({f"f00000000{n}_replay_B2_a0_16x16.raw": bytes([n]) * 2048, f"f00000000{n}_replay_m6_a1_8x4.raw": bytes([n]) * 32,
+                        f"f00000000{n}_replay_M_a0_32x16.raw": bytes([n]) * lit} if diag else {})}
             record = jsonlib.dumps({"frame": number or n, "files": sorted(raws)}).encode() + b"\n"
             return {**raws, f"f00000000{n}.replay.json": record}
         prev_files = lambda phone: {n: d for n, d in phone.items() if n.startswith("f0000000040")}
@@ -115,6 +119,12 @@ class SegmentFrameTests(unittest.TestCase):
         self.assertEqual(sorted(result["previous_files"]), ["f0000000040_replay_t_a0_32x16.raw", "f0000000040_replay_v_a0_32x16.raw"])
         self.assertEqual(result["files"]["f0000000041_replay_v_a0_32x16.raw"]["bytes"], 2048)
         self.assertIn("b0_prev_replay.json", files)
+        # a tone-check segment's extra buffers are not 4 bytes a pixel: checked by sha256, their sizes are what they are
+        diag = {**frame(40, diag=True), **frame(41, diag=True)}
+        result, files = run(diag, frame(41, diag=True), [prev_files(diag)])
+        self.assertEqual((result["error"], result["broken"], result["verified"]), (None, False, True))
+        self.assertEqual(result["files"]["f0000000041_replay_B2_a0_16x16.raw"]["bytes"], 2048)
+        self.assertEqual(len(result["previous_files"]), 5)
         # interrupted every time, or brought back different bytes: the optional previous frame is dropped, reported as such
         for pulls in ([None, None, None], [prev_files({**frame(40, 12)})] * 3):
             result, files = run(device, frame(41), pulls)
@@ -130,6 +140,9 @@ class SegmentFrameTests(unittest.TestCase):
         # the kept frame: a raw or its record differs from the phone, the phone has it short too, or sha256sum fails on it:
         # broken and kept, whatever happens to the previous frame's pull (which is not even tried)
         for phone, local, fail in ((device, frame(41, 12), ()),
+                                   ({**frame(40, diag=True), **frame(41, 12, diag=True)}, frame(41, 12, diag=True), ()),
+                                   # the game's lit image short on the phone too: half of it would be compared
+                                   ({**frame(40, diag=True), **frame(41, diag=True, lit=1024)}, frame(41, diag=True, lit=1024), ()),
                                    (device, frame(41, number=42), ()),
                                    ({**frame(40), **frame(41, 12)}, frame(41, 12), ()),
                                    (device, frame(41), ("0000000041",))):
@@ -547,6 +560,13 @@ class SegmentFrameTests(unittest.TestCase):
         phone = burst()
         bur, removed, error, sums = run(phone)   # everything matches and passes: deleted, the run counts as finished
         self.assertEqual((error, removed, bur["pull_verified_files"], bur["finish_rc"]), (None, ["rm -rf /data/seg/burst"], 8, 0))
+        # stopped early (battery at its limit): 2 of 3 frames, each pulled and checked, so the phone's copy goes; the run is
+        # still not a full one
+        early = {n: d for n, d in phone.items() if not n.startswith("f0000000502")}
+        early.update({"summary.json": b'{"first_frame":500,"last_frame":501,"err":"stopped_by_request"}\n',
+                      "index.csv": b"\n".join(phone["index.csv"].split(b"\n")[:3]) + b"\n"})
+        bur, removed, error, _ = run(early)
+        self.assertEqual((error, removed, bur["problems"], bur["finish_rc"]), (None, ["rm -rf /data/seg/burst"], [], 1))
         short = {n: d for n, d in phone.items() if not n.startswith("f0000000502")}
         bent = {**phone, "f0000000501_replay_t_a0_32x16.raw": bytes(2048)}
         cases = [(phone, None, None, "transfer breaks off"), (phone, short, None, "a file did not come back"),

@@ -19,6 +19,7 @@ import translucent_qc
 import ui_matte
 
 YH_PACKAGE = "com.hottagames.yh.laohu"
+ROCO_PACKAGE = "com.tencent.nrc"
 YH_DEFAULT_ATT_ROLES = {"0": "lit_hdr", "4": "depth"}
 YH_CHANNEL_FORMATS = {
     "lit_hdr": beauty.CHAN_FMT["lit_hdr"],
@@ -36,7 +37,9 @@ CHANNEL_ENCODINGS = {
     "material": "G-buffer g_a2 (R8G8B8A8_SRGB): RGB=specular F0 (terrain const 56~0.04 linear) / foliage tint / character lit toon color, A=discrete shading model ID (0=PBR terrain, 2=foliage, 4=character toon, 5=character outline)",
     "albedo": "G-buffer g_a1 (R8G8B8A8_SRGB): RGB=BaseColor/Albedo (sRGB), A=entity/material group tag (0=terrain, 1=foliage, 57..60=character)",
     "ui_layer": "UI only (R8G8B8A8_UNORM, top_first): RGB = UI colour premultiplied by alpha (the UI over transparent black), "
-                "A = UI opacity (measured against a redraw over opaque white); composite over tonemapped S: "
+                "A = UI opacity (measured against a redraw over opaque white); where the UI does not lie over what is under it "
+                "as a plain over blend (a glow clipped part way on white), RGB and A are fitted so the composite over this "
+                "tier's tonemapped equals ui (counted in limitations); composite over tonemapped S: "
                 "out = RGB + round(S*(255-A)/255)",
 }
 
@@ -280,10 +283,11 @@ def beauty_qc(path, replay, paths, heights, burst=False, warmup=False, segment_f
             load = lambda c: ui_matte.load(paths[c][w, h], w, h)
             layer[f"{w}x{h}"] = ui_matte.check_tier(load("tonemapped")[::-1], load("ui"), load("ui_layer"))
             # 层记下的 A 怎么测的 (replay.json 的 ui_matte, 新版层才有): 白底三个通道均达到 255 的 (被夹的上限, 纯白
-            # 半透明界面也算在内)、A 取自 ui 反推的
+            # 半透明界面也算在内)、A 取自 ui 反推的、按 ui 拟合的 (internal #11 第一版不拟合, 没记 fitted, 就是 0)
             measured = (replay.get("ui_matte") or {}).get(paths["ui_layer"][w, h].name)
             if measured:
-                layer[f"{w}x{h}"].update(white_clipped=measured["white_clipped"], from_ui=measured["from_ui"])
+                layer[f"{w}x{h}"].update(white_clipped=measured["white_clipped"], from_ui=measured["from_ui"],
+                                         fitted=measured.get("fitted", 0))
     out = {
         **stats,
         "keep": keep and not stats["reasons"],
@@ -333,9 +337,10 @@ def ui_layer_note(frames):
         whole = n["recorded_translucent"]
         text += (f"有记录的 {whole} 个半透明像素"
                  + ("" if m["from_ui_tiers"] == m["tiers"] else f"（{m['from_ui_tiers']}/{m['tiers']} 档有记录）")
-                 + f"里，白底三个通道均达到 255 的 {n['white_clipped']} 个（{share(n['white_clipped'], whole)}），"
+                 + f"里，白底三个通道均达到 255 的 {n['white_clipped']} 个（{share(n['white_clipped'], whole)}）；"
                  f"A 由 ui 反推（ui = RGB + tonemapped ×（255 − A）/ 255）的 {n['from_ui']} 个（{share(n['from_ui'], whole)}），"
-                 f"这些像素贴回和 ui 比不是独立的检查。")
+                 f"按 ui 拟合（界面在底上不是普通叠加，比如发光在白底上中途被夹；RGB 和 A 取成贴回本档成品正好是 ui）的 "
+                 f"{n['fitted']} 个（{share(n['fitted'], whole)}），这两类（可以重叠）像素上贴回和 ui 比不是独立的检查。")
     untrusted = []
     if n["opaque_exact"] < n["opaque"]:
         bad = n["opaque"] - n["opaque_exact"]
@@ -592,7 +597,7 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None,
     base = report_file.parent
     is_beauty = "pkg" in report
     package = report["pkg" if is_beauty else "package"]
-    if not is_beauty and package == YH_PACKAGE and report.get("burst"):
+    if not is_beauty and package in (YH_PACKAGE, ROCO_PACKAGE) and report.get("burst"):
         if report.get("error"):
             raise ValueError(f"{report_file}: refusing to publish failed capture: {report['error']}")
         if report.get("restored") is not True:
@@ -617,7 +622,7 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None,
         channels = beauty_channels(report["props"])   # 层按 framedump_beauty_read 读回的通道
     burst = is_beauty and isinstance(report.get("burst"), dict)   # 原神连拍: 每帧的文件和 sha 在 burst_manifest.json
     if not is_beauty:
-        if package == YH_PACKAGE:
+        if package in (YH_PACKAGE, ROCO_PACKAGE):
             if report.get("error"):
                 raise ValueError(f"{report_file}: refusing to publish failed capture: {report['error']}")
             if (report.get("burst") and report.get("restored") is not True) or report.get("restored") is False:
@@ -981,9 +986,14 @@ def make_manifest(args):
         doc["render"] = {**render, "raw_layout": raw_layout}
     if clocks:
         max_gap_s = getattr(args, "max_gap_s", translucent_qc.DEFAULT_MAX_GAP_S)
+        present_desc = (
+            "设备单调时钟上的 eglSwapBuffers 调用时间"
+            if packages == {ROCO_PACKAGE}
+            else "设备单调时钟上的 vkQueuePresentKHR 调用时间"
+        )
         timing = {
             "unit": "ns",
-            "present_ns": "设备单调时钟上的 vkQueuePresentKHR 调用时间",
+            "present_ns": present_desc,
             "interval_ns": "距上一次呈现的时间，首帧参照连拍前的最后一次呈现",
             "elapsed_ns": "从本段首帧开始的时间",
             "source": clocks[0] if len(clocks) == 1 else clocks,

@@ -8146,7 +8146,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                                         )
                                         (sd / "summary.json").write_text(
                                             json.dumps({"captured": 1, "first_frame": 40, "last_frame": 40,
-                                                        "replay_bytes_written": len(raw_b), "err": ""}),
+                                                        "replay_bytes_written": len(raw_b), "err": summary_err}),
                                             encoding="utf-8",
                                         )
                         return ""
@@ -8621,7 +8621,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                 "limitations": ["test"],
             }), encoding="utf-8")
 
-            def _run_burst_case(job_id, *, burst_read, extra_args, duplicate_entry):
+            def _run_burst_case(job_id, *, burst_read, extra_args, duplicate_entry, burst_count=1, summary_err=""):
                 job_bu = root / job_id
                 job_bu.mkdir()
                 dev_root = root / f"dev_{job_id}"
@@ -8679,7 +8679,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                                         )
                                         (sd / "summary.json").write_text(
                                             json.dumps({"captured": 1, "first_frame": 40, "last_frame": 40,
-                                                        "replay_bytes_written": len(raw_b), "err": ""}),
+                                                        "replay_bytes_written": len(raw_b), "err": summary_err}),
                                             encoding="utf-8",
                                         )
                         return ""
@@ -8754,7 +8754,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
 
                 argv = [
                     "gi_replay.py", "TESTSER", "--so", str(fake_so), "--beauty",
-                    "--heights", "16", "--burst", "1", "--burst-read", burst_read,
+                    "--heights", "16", "--burst", str(burst_count), "--burst-read", burst_read,
                     "--burst-pan-lead", "0", "--burst-pan-s", "0.01",
                     *extra_args,
                     "--scene", f"burst_{job_id}", "--out", str(job_bu),
@@ -8809,6 +8809,26 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             self.assertEqual(len(doc_kn["frames"]), 1)
             rel_kn = doc_kn["frames"][0]["tiers"]["32x16"]["tonemapped"]["path"].split(":", 2)[2]
             self.assertTrue((job_kn / rel_kn).is_file())
+
+            # (3) Early-stopped burst (#86: requested 3 frames, stopped_by_request at 1 verified frame):
+            #     CLI still returns 1 and finish_rc=1, ZERO problems, device segment IS removed,
+            #     capture_manifest is completed, and verified frame remains publishable!
+            rc_early, job_early, rep_early, man_early, _rm_early, dev_early, seg_early = _run_burst_case(
+                "334455667788", burst_read="tone", extra_args=[], duplicate_entry=False,
+                burst_count=3, summary_err="stopped_by_request",
+            )
+            self.assertEqual(rc_early, 1)
+            self.assertEqual(rep_early["burst"]["finish_rc"], 1)
+            self.assertEqual(rep_early["burst"]["problems"], [])
+            self.assertEqual(man_early["status"], "completed")
+            self.assertFalse((dev_early / seg_early.lstrip("/")).exists())
+            pub_early = root / "pub_early" / "dataset-manifest.json"
+            res_early = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(job_early), "--include-rejected", "--out", str(pub_early),
+            ], capture_output=True, text=True)
+            self.assertEqual(res_early.returncode, 0, res_early.stderr)
+            self.assertEqual(len(json.loads(pub_early.read_text(encoding="utf-8"))["frames"]), 1)
 
     def test_rd_capture_early_disconnect_timeout_and_partial_frames(self):
         """Findings #1 & #2 (cc73cbbd): rd_capture MUST persist game-dir RDC path & repull command
