@@ -2,6 +2,7 @@
 and by rebuilding the raw bytes from the PNG/EXR files), row order, alpha, tar inputs, resuming, and the failures that
 must stop the run instead of losing data."""
 
+import hashlib
 import io
 import json
 import subprocess
