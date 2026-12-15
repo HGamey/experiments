@@ -7325,6 +7325,33 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                             if p.exists():
                                 __import__("shutil").rmtree(p)
                             return ""
+                        if " && rm -f -- " in cmd:
+                            rm_bu.append(cmd)
+                            before_rm, after_rm = cmd.split(" && rm -f -- ", 1)
+                            seg_t = shlex.split(before_rm)[1]
+                            fnames = shlex.split(after_rm.split(" && echo ", 1)[0])
+                            for fn in fnames:
+                                (dev_root_bu / seg_t.lstrip("/") / fn).unlink(missing_ok=True)
+                            return gi_replay._RM_OK_TOKEN + "\n"
+                        if cmd.startswith("rmdir "):
+                            rm_bu.append(cmd)
+                            t = shlex.split(cmd.split(" && echo ", 1)[0])[1]
+                            p = dev_root_bu / t.lstrip("/")
+                            try:
+                                p.rmdir()
+                            except OSError as exc:
+                                return f"rmdir: {exc}\n"
+                            return gi_replay._RM_OK_TOKEN + "\n"
+                        if "|| rmdir " in cmd:
+                            rm_bu.append(cmd)
+                            t = shlex.split(cmd.split("|| rmdir ", 1)[1].split(")", 1)[0])[0]
+                            p = dev_root_bu / t.lstrip("/")
+                            if p.exists():
+                                try:
+                                    p.rmdir()
+                                except OSError as exc:
+                                    return f"rmdir: {exc}\n"
+                            return gi_replay._RM_OK_TOKEN + "\n"
                         return ""
 
                 class FakeBurstTarProc2:
