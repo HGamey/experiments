@@ -45,7 +45,13 @@ if __name__ == "__main__" and not os.environ.get("PF_LOCK_FDS") and not {"-h", "
 sys.path[:0] = [HERE, os.path.join(os.path.dirname(HERE), "selfsr")]
 import selfsr_ab as ab  # noqa: E402
 import gi_enter  # noqa: E402
-from capture_run import CaptureRun, CaptureRunError, verify_burst_clock  # noqa: E402
+from capture_run import (  # noqa: E402
+    CaptureRun,
+    CaptureRunError,
+    device_sha256_files,
+    verify_burst_clock,
+    verify_pulled_files,
+)
 from cruise import BUTTON_POINTS, CAM_X, CAM_Y, RED_POINTS, REVIVE_TAP, STICK, lock_fds  # noqa: E402
 from framedump_probe import game_layer  # noqa: E402
 from fd_att_probe import MOVER_CMD_TIMEOUT_S, MOVER_UP_TIMEOUT_S, Mover, pull_bytes  # noqa: E402
@@ -330,23 +336,22 @@ def navigate_between(serial, size, i):
     time.sleep(0.6)
 
 
-def _verify_staged_replay_files(stage, rep_doc, label):
-    """Verify every file listed in replay.json is present as a regular file inside stage."""
+def _verify_staged_replay_files(stage, rep_doc, label, *, expected_sha256=None):
+    """Verify every file listed in replay.json is present locally (file count, size, SHA-256) inside stage."""
     diagnostic = bool((rep_doc.get("passes") or {}).get("tone_check"))
     listed = rep_doc.get("files")
     if not isinstance(listed, list) or not all(isinstance(n, str) for n in listed):
         raise CaptureRunError(f"{label}: replay.json has invalid files list")
     if not diagnostic and not listed:
         raise CaptureRunError(f"{label}: replay.json listed no raw files")
-    missing = []
+    if not listed:
+        return []
+    expected_sizes = {}
     for name in listed:
-        if not name or os.path.basename(name) != name or name in (".", ".."):
-            raise CaptureRunError(f"{label}: invalid filename in replay.json: {name!r}")
-        p = os.path.join(stage, name)
-        if os.path.islink(p) or not os.path.isfile(p):
-            missing.append(name)
-    if missing:
-        raise CaptureRunError(f"{label}: missing replay file(s) in pulled archive: {missing}")
+        m = re.search(r"_(\d+)x(\d+)\.raw$", name)
+        if m:
+            expected_sizes[name] = int(m.group(1)) * int(m.group(2)) * 4
+    verify_pulled_files(stage, listed, expected_sizes=expected_sizes, expected_sha256=expected_sha256)
     return list(listed)
 
 
@@ -446,6 +451,8 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
             raise CaptureRunError(f"duplicate frame {frame} in capture run {run.run_id}")
         rec["_preserve_device_files"] = True
         ses["preserved_device_dir"] = seg
+        if run is not None:
+            run.mark_device_segment_pending(label, seg, local_dir=sdir_out)
         file_digests = {}
         with tempfile.TemporaryDirectory(prefix=f".stage_{label}_", dir=sdir_out) as stage:
             p = subprocess.Popen(["adb", "-s", serial, "exec-out",
@@ -454,6 +461,10 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
             try:
                 t = subprocess.run(["tar", "-C", stage, "-xf", "-"], stdin=p.stdout, timeout=1800)
                 p_rc = p.wait(timeout=120)
+            except Exception as exc:
+                if run is not None:
+                    run.fail_device_segment(label, str(exc))
+                raise
             finally:
                 if p.stdout is not None:
                     p.stdout.close()
@@ -461,17 +472,30 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
                     p.kill()
             rj = os.path.join(stage, "replay.json")
             if p_rc != 0 or t.returncode != 0 or not os.path.isfile(rj):
-                raise RuntimeError(
-                    f"{label}: session pull failed (device_rc={p_rc}, tar_rc={t.returncode}, has_replay={os.path.isfile(rj)})"
-                )
+                err_msg = f"{label}: session pull failed (device_rc={p_rc}, tar_rc={t.returncode}, has_replay={os.path.isfile(rj)})"
+                if run is not None:
+                    run.fail_device_segment(label, err_msg)
+                raise RuntimeError(err_msg)
             kept_rj_stage = os.path.join(stage, f"{label}_replay.json")
             os.replace(rj, kept_rj_stage)
             with open(kept_rj_stage, encoding="utf-8") as _rf:
                 rep_doc = json.load(_rf)
             rep_frame = int(rep_doc["frame"])
             if run is not None and run.has_frame(rep_frame):
+                run.fail_device_segment(label, f"duplicate frame {rep_frame}")
                 raise CaptureRunError(f"duplicate frame {rep_frame} in capture run {run.run_id}")
-            listed_raws = _verify_staged_replay_files(stage, rep_doc, label)
+            try:
+                listed_hint = rep_doc.get("files") if isinstance(rep_doc.get("files"), list) else []
+                dev_sha = (
+                    device_sha256_files(lambda c: dev.su(c, timeout=600), seg, listed_hint)
+                    if listed_hint
+                    else None
+                )
+                listed_raws = _verify_staged_replay_files(stage, rep_doc, label, expected_sha256=dev_sha)
+            except Exception as exc:
+                if run is not None:
+                    run.fail_device_segment(label, str(exc))
+                raise
             committed_paths = _commit_staged_files(stage, sdir_out)
             kept_rj = os.path.join(sdir_out, f"{label}_replay.json")
             if run is not None:
@@ -500,7 +524,10 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
             except Exception as e:
                 step(f"{label} 采后导航异常: {e}")
         dev.shell(f"am force-stop {a.pkg}")
-        dev.su(f"rm -rf {seg}")   # 已拉并核验登记, 删掉省设备空间
+        if run is not None:
+            run.complete_device_segment(label, lambda s=seg: dev.su(f"rm -rf {shlex.quote(s)}"))
+        else:
+            dev.su(f"rm -rf {seg}")   # 已拉并核验登记, 删掉省设备空间
         rec["_preserve_device_files"] = False
         ses.pop("preserved_device_dir", None)
     if run is not None:
@@ -562,12 +589,19 @@ def capture_play_segment(a, dev, out, base, label, deadline, cancelled, seen, *,
     from beauty_batch import group_frames, native_history
     dev_label = run.device_segment_label(label) if run is not None else label
     seg = f"{base}/{dev_label}"
+    dest = os.path.join(out, label)
+    if run is not None:
+        run.mark_device_segment_pending(label, seg, local_dir=dest)
     dev.shell(f"setprop debug.knobs.framedump_go {dev_label}")
     names = set()
     while not cancelled.is_set() and time.monotonic() < deadline:
         names = set(dev.su(f"ls {seg} 2>/dev/null").split())
         if "refused.json" in names:
-            raise ValueError(f"层拒绝采集：{pull_bytes(a.serial, seg + '/refused.json').decode().strip()}")
+            reason = pull_bytes(a.serial, seg + "/refused.json").decode().strip()
+            if run is not None:
+                run.discard_unwritten_device_segment(label)
+            dev.su(f"rm -rf {shlex.quote(seg)}")
+            raise ValueError(f"层拒绝采集：{reason}")
         if {"summary.json", "replay.json"} <= names:
             break
         cancelled.wait(0.25)
@@ -576,48 +610,48 @@ def capture_play_segment(a, dev, out, base, label, deadline, cancelled, seen, *,
     if not {"replay.json", "summary.json"} <= names:
         raise ValueError(f"采集窗口结束，缺少 {sorted({'replay.json', 'summary.json'} - names)}")
 
-    try:
-        manifest = json.loads(pull_bytes(a.serial, seg + "/replay.json"))
-        number = manifest["frame"]
-        if type(number) is not int or number < 0 or manifest.get("fence_ok") is not True:
-            raise ValueError("重画清单的帧号或 GPU 栅栏无效")
-        if number in seen:
-            raise ValueError(f"帧号 {number} 重复")
-        frame = f"{number:010d}"
-        dest = os.path.join(out, label)
-        with tempfile.TemporaryDirectory(dir=out) as staging:
-            pull_replay_segment(a.serial, seg, frame, staging, timeout=120)
-            with open(os.path.join(staging, "summary.json")) as f:
-                summary = json.load(f)
-            if (summary["label"] != dev_label or summary["err"] or
-                    not summary["first_frame"] <= number <= summary["last_frame"]):
-                raise ValueError("段摘要的标签、错误字段或帧号范围异常")
-            raw = sorted(name for name in os.listdir(staging) if name.endswith(".raw"))
-            heights = sorted(map(int, a.heights.split(",")))
-            if sorted(manifest["files"]) != raw or len(raw) != 4 * len(heights):
-                raise ValueError(f"重画清单或文件数异常（拉回 {len(raw)} 个）")
-            means = beauty_frame_means(group_frames(staging).get(frame, {}), heights)
-            byte_count = sum(os.path.getsize(os.path.join(staging, name)) for name in raw)
-            if run is not None and run.has_frame(number):
-                raise CaptureRunError(f"duplicate frame {number} in capture run {run.run_id}")
-            os.rename(staging, dest)
-        file_digests = None
-        if run is not None:
-            file_digests = run.record_frame(
-                number,
-                segment=label,
-                replay_path=os.path.join(dest, "replay.json"),
-                raw_paths=[os.path.join(dest, name) for name in raw],
-                summary_path=os.path.join(dest, "summary.json"),
-            )
-            run.write_manifest(status="in_progress")
-        seen.add(number)
-        return {"frame": number, "device_segment": dev_label, "files": file_digests if file_digests is not None else len(raw),
-                "nfiles": len(raw), "bytes": byte_count, "rgb_mean": means,
-                "native_history": native_history(manifest)}
-    finally:
-        # The segment has finalized. Keep phone storage bounded during long play sessions.
-        dev.su(f"rm -rf {seg}")
+    manifest = json.loads(pull_bytes(a.serial, seg + "/replay.json"))
+    number = manifest["frame"]
+    if type(number) is not int or number < 0 or manifest.get("fence_ok") is not True:
+        raise ValueError("重画清单的帧号或 GPU 栅栏无效")
+    if number in seen:
+        raise ValueError(f"帧号 {number} 重复")
+    frame = f"{number:010d}"
+    with tempfile.TemporaryDirectory(dir=out) as staging:
+        pull_replay_segment(a.serial, seg, frame, staging, timeout=120)
+        with open(os.path.join(staging, "summary.json")) as f:
+            summary = json.load(f)
+        if (summary["label"] != dev_label or summary["err"] or
+                not summary["first_frame"] <= number <= summary["last_frame"]):
+            raise ValueError("段摘要的标签、错误字段或帧号范围异常")
+        raw = sorted(name for name in os.listdir(staging) if name.endswith(".raw"))
+        heights = sorted(map(int, a.heights.split(",")))
+        if sorted(manifest["files"]) != raw or len(raw) != 4 * len(heights):
+            raise ValueError(f"重画清单或文件数异常（拉回 {len(raw)} 个）")
+        dev_sha = device_sha256_files(lambda c: dev.su(c, timeout=600), seg, raw)
+        _verify_staged_replay_files(staging, manifest, label, expected_sha256=dev_sha)
+        means = beauty_frame_means(group_frames(staging).get(frame, {}), heights)
+        byte_count = sum(os.path.getsize(os.path.join(staging, name)) for name in raw)
+        if run is not None and run.has_frame(number):
+            raise CaptureRunError(f"duplicate frame {number} in capture run {run.run_id}")
+        os.rename(staging, dest)
+    file_digests = None
+    if run is not None:
+        file_digests = run.record_frame(
+            number,
+            segment=label,
+            replay_path=os.path.join(dest, "replay.json"),
+            raw_paths=[os.path.join(dest, name) for name in raw],
+            summary_path=os.path.join(dest, "summary.json"),
+        )
+        run.write_manifest(status="in_progress")
+        run.complete_device_segment(label, lambda s=seg: dev.su(f"rm -rf {shlex.quote(s)}"))
+    else:
+        dev.su(f"rm -rf {shlex.quote(seg)}")
+    seen.add(number)
+    return {"frame": number, "device_segment": dev_label, "files": file_digests if file_digests is not None else len(raw),
+            "nfiles": len(raw), "bytes": byte_count, "rgb_mean": means,
+            "native_history": native_history(manifest)}
 
 
 def run_burst(a, dev, out, base, step, rec, *, run=None):
@@ -699,6 +733,8 @@ def run_burst(a, dev, out, base, step, rec, *, run=None):
         step(f"连拍输入启动失败，未开拍: {bur['input_error']}")
         return 1
     rec["_preserve_device_files"] = True
+    if run is not None:
+        run.mark_device_segment_pending("burst", seg, local_dir=os.path.join(out, "burst"))
     dev.shell(f"setprop debug.knobs.framedump_go {label}")
     started = time.monotonic()
     names, samples = [], []
@@ -729,6 +765,8 @@ def run_burst(a, dev, out, base, step, rec, *, run=None):
         step("连拍中人物死了 (复苏页), 截图 stopped_burst.png, 层已提前收尾")
     if "refused.json" in names:
         rec["_preserve_device_files"] = False
+        if run is not None:
+            run.discard_unwritten_device_segment("burst")
         bur["refused"] = pull_bytes(a.serial, f"{seg}/refused.json").decode("utf-8", "replace")
         step(f"层拒绝连拍: {bur['refused']}")
         return 1
@@ -979,10 +1017,16 @@ def burst_pull(a, dev, out, bur, step, *, run=None):
     with tempfile.TemporaryDirectory(prefix=".stage_burst_", dir=out) as stage:
         with subprocess.Popen(["adb", "-s", a.serial, "exec-out", f"su -c {shlex.quote(archive)}"],
                               stdout=subprocess.PIPE, pass_fds=lock_fds()) as proc:
-            written = bur["summary"].get("replay_bytes_written") or 0
-            subprocess.run(["tar", "-C", stage, "-xf", "-"], stdin=proc.stdout, check=True, timeout=max(3600, written / 5e6))
-            if proc.wait(timeout=120):
-                raise RuntimeError("设备归档失败")
+            try:
+                written = bur["summary"].get("replay_bytes_written") or 0
+                subprocess.run(["tar", "-C", stage, "-xf", "-"], stdin=proc.stdout, check=True, timeout=max(3600, written / 5e6))
+                if proc.wait(timeout=120):
+                    raise RuntimeError("设备归档失败")
+            finally:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.poll() is None:
+                    proc.kill()
         if run is not None:
             run.assert_owned()
         if os.path.exists(dest) or os.path.islink(dest):
@@ -1011,8 +1055,8 @@ def native_checks(local, manifest, files):
     return out
 
 
-def burst_finish(a, out, bur, step, *, run=None):
-    """拉回的连拍段: 逐帧核对字节数, 写连拍清单 burst_manifest.json: 每帧的文件 (sha256)、present 时间、
+def burst_finish(a, out, bur, step, *, run=None, dev=None):
+    """拉回的连拍段: 逐帧核对文件数、字节数与设备 sha256, 写连拍清单 burst_manifest.json: 每帧的文件 (sha256)、present 时间、
     native_history (光照读到上一帧原生历史的帧照收、标出来)。"""
     from beauty_batch import native_history, unreplayed_draws
     local = os.path.join(out, "burst")
@@ -1020,20 +1064,44 @@ def burst_finish(a, out, bur, step, *, run=None):
     started = time.monotonic()
     frames, problems = [], []
     recorded_specs = []
+    manifest_docs = []
+    all_raw_names = []
     for path in sorted(glob.glob(os.path.join(local, "f*.replay.json"))):
         with open(path) as f:
             manifest = json.loads(f.readline())
+        manifest_docs.append((path, manifest))
+        for name in manifest.get("files", []):
+            if isinstance(name, str) and name and os.path.basename(name) == name and name not in (".", ".."):
+                all_raw_names.append(name)
+    dev_sha = None
+    if dev is not None and bur.get("seg") and all_raw_names:
+        try:
+            dev_sha = device_sha256_files(
+                lambda c: dev.su(c, timeout=1800),
+                bur["seg"],
+                list(dict.fromkeys(all_raw_names)),
+            )
+        except Exception as exc:
+            problems.append(f"device sha256sum failed: {exc}")
+    for path, manifest in manifest_docs:
         entry = {"frame": manifest["frame"], "present_ns": manifest.get("present_ns"), "interval_ns": manifest.get("interval_ns"),
                  "fence_ok": manifest.get("fence_ok"), "err": manifest.get("err"), "files": {},
                  "native_history": native_history(manifest), "unreplayed": unreplayed_draws(manifest)}
         for name in manifest.get("files", []):
+            if not isinstance(name, str) or not name or os.path.basename(name) != name or name in (".", ".."):
+                problems.append(f"{name!r} 文件名非法")
+                continue
             m = re.search(r"_(\d+)x(\d+)\.raw$", name)
             p = os.path.join(local, name)
-            size = os.path.getsize(p) if os.path.exists(p) else -1
+            size = os.path.getsize(p) if (not os.path.islink(p) and os.path.isfile(p)) else -1
             if not m or size != int(m.group(1)) * int(m.group(2)) * 4:
                 problems.append(f"{name} 字节数 {size}")
                 continue
-            entry["files"][name] = {"bytes": size, "sha256": ab_sha256(p)}
+            digest = ab_sha256(p)
+            if dev_sha is not None and dev_sha.get(name) != digest:
+                problems.append(f"{name} sha256 不一致 (device={dev_sha.get(name)}, local={digest})")
+                continue
+            entry["files"][name] = {"bytes": size, "sha256": digest}
         entry.update(native_checks(local, manifest, entry["files"]))
         if not entry["fence_ok"] or entry["err"] or entry["unreplayed"]:
             problems.append(f"f{entry['frame']}: fence_ok={entry['fence_ok']} err={entry['err']} unreplayed={entry['unreplayed']}")
@@ -1366,6 +1434,8 @@ def run_batch(a, dev, out, base, step, rec, *, run=None):
         with Mover(serial, "run", LAND, angle) if a.segment_run else contextlib.nullcontext() as running:
             if running:
                 time.sleep(1.0)
+            if run is not None:
+                run.mark_device_segment_pending(label, seg, local_dir=os.path.join(out, "replay"))
             dev.shell(f"setprop debug.knobs.framedump_go {dev_label}")
             triggered = time.monotonic()
             names = []
@@ -1377,6 +1447,8 @@ def run_batch(a, dev, out, base, step, rec, *, run=None):
         ready_s = round(time.monotonic() - triggered, 3)
         picked = segment_frame(names)
         if picked is None:
+            if run is not None:
+                run.discard_unwritten_device_segment(label)
             # 诊断: 拉本段同步写的小文件 (session.json=段已开, summary.json=已 finalize, refused.json=拒抓) —— 不信 marker
             diag = {}
             for fn in ("session.json", "summary.json", "refused.json"):
@@ -1418,23 +1490,38 @@ def run_batch(a, dev, out, base, step, rec, *, run=None):
         sdir_out = os.path.join(out, "replay")
         os.makedirs(sdir_out, exist_ok=True)
     for label, dev_label, frame, manifest in captured:
+        if run is not None:
+            run.mark_device_segment_pending(label, f"{base}/{dev_label}", local_dir=sdir_out)
+    for label, dev_label, frame, manifest in captured:
         if run is not None and run.has_frame(int(frame)):
+            run.fail_device_segment(label, f"duplicate frame {frame}")
             raise CaptureRunError(f"duplicate frame {frame} in capture run {run.run_id}")
         seg = f"{base}/{dev_label}"
         checked = next((r for r in bat["frames"] if r["label"] == label and r.get("ui_present", {}).get("ui")), None)
         with tempfile.TemporaryDirectory(prefix=f".stage_{label}_", dir=sdir_out) as stage:
             # 每段连拍时前面的帧只给本档攒时域历史, 不拉回 (帧号记在 report 的 segment 里)
-            pull_replay_segment(serial, seg, frame, stage, present=bool(checked), manifest=manifest)
-            names = [(manifest, "replay.json"), ("summary.json", "summary.json"), ("index.csv", "index.csv")]
-            for name, kept in names:
-                os.rename(os.path.join(stage, name), os.path.join(stage, f"{label}_{kept}"))
-            kept_rj_stage = os.path.join(stage, f"{label}_replay.json")
-            with open(kept_rj_stage, encoding="utf-8") as _rf:
-                rep_doc = json.load(_rf)
-            rep_frame = int(rep_doc["frame"])
-            if run is not None and run.has_frame(rep_frame):
-                raise CaptureRunError(f"duplicate frame {rep_frame} in capture run {run.run_id}")
-            listed_raws = _verify_staged_replay_files(stage, rep_doc, label)
+            try:
+                pull_replay_segment(serial, seg, frame, stage, present=bool(checked), manifest=manifest)
+                names = [(manifest, "replay.json"), ("summary.json", "summary.json"), ("index.csv", "index.csv")]
+                for name, kept in names:
+                    os.rename(os.path.join(stage, name), os.path.join(stage, f"{label}_{kept}"))
+                kept_rj_stage = os.path.join(stage, f"{label}_replay.json")
+                with open(kept_rj_stage, encoding="utf-8") as _rf:
+                    rep_doc = json.load(_rf)
+                rep_frame = int(rep_doc["frame"])
+                if run is not None and run.has_frame(rep_frame):
+                    raise CaptureRunError(f"duplicate frame {rep_frame} in capture run {run.run_id}")
+                listed_hint = rep_doc.get("files") if isinstance(rep_doc.get("files"), list) else []
+                dev_sha = (
+                    device_sha256_files(lambda c: dev.su(c, timeout=600), seg, listed_hint)
+                    if listed_hint
+                    else None
+                )
+                listed_raws = _verify_staged_replay_files(stage, rep_doc, label, expected_sha256=dev_sha)
+            except Exception as exc:
+                if run is not None:
+                    run.fail_device_segment(label, str(exc))
+                raise
             committed_paths = _commit_staged_files(stage, sdir_out)
         if run is not None:
             for cp in committed_paths:
@@ -1450,6 +1537,7 @@ def run_batch(a, dev, out, base, step, rec, *, run=None):
                 diagnostic=bool((rep_doc.get("passes") or {}).get("tone_check")),
             )
             run.write_manifest(status="in_progress")
+            run.complete_device_segment(label)
             for f_rec in bat["frames"]:
                 if f_rec.get("label") == label:
                     f_rec["files"] = file_digests
@@ -1825,6 +1913,7 @@ def main():
         label = "replay_probe" if a.probe else "replay"
         dev_label = run.device_segment_label(label)
         seg = f"{base}/{dev_label}"
+        run.mark_device_segment_pending(label, seg, local_dir=os.path.join(out, label))
         mover = Mover(a.serial, a.move) if a.move != "none" else None
         if mover:
             mover.__enter__()
@@ -1892,7 +1981,13 @@ def main():
                     rec[jf] = f"parse_error: {e}"
         if not a.probe and isinstance(rec.get("replay"), dict) and "frame" in rec["replay"]:
             rep_doc = rec["replay"]
-            listed_raws = _verify_staged_replay_files(sdir_out, rep_doc, label)
+            listed_hint = rep_doc.get("files") if isinstance(rep_doc.get("files"), list) else []
+            dev_sha = (
+                device_sha256_files(lambda c: dev.su(c, timeout=600), seg, listed_hint)
+                if listed_hint
+                else None
+            )
+            listed_raws = _verify_staged_replay_files(sdir_out, rep_doc, label, expected_sha256=dev_sha)
             sum_p = os.path.join(sdir_out, "summary.json")
             file_digests = run.record_frame(
                 int(rep_doc["frame"]),
@@ -1903,6 +1998,7 @@ def main():
                 diagnostic=bool((rep_doc.get("passes") or {}).get("tone_check")),
             )
             run.write_manifest(status="in_progress")
+            run.complete_device_segment(label)
             rec["frames"] = [{
                 "segment": label,
                 "device_segment": dev_label,
@@ -1910,6 +2006,8 @@ def main():
                 "replay": rep_doc,
                 "files": file_digests,
             }]
+        elif a.probe or not done:
+            run.discard_unwritten_device_segment(label)
         # 从灰层 marker 读 replay 段 (recorded_cmds/done) —— 红魔 logcat 是空的, 不能靠它
         marker = ""
         for mf in sorted(__import__("glob").glob(os.path.join(sdir, "**", "output-*.raw"), recursive=True)):
@@ -1965,21 +2063,25 @@ def main():
                 burst_pull(a, dev, out, rec["burst"], step, run=run)
             except Exception as e:
                 rec["burst"]["pull_error"] = f"{type(e).__name__}: {e}"
+                run.fail_device_segment("burst", rec["burst"]["pull_error"])
                 step(f"连拍拉回失败: {rec['burst']['pull_error']}")
             else:
                 try:
-                    burst_finished = burst_finish(a, out, rec["burst"], step, run=run)
+                    burst_finished = burst_finish(a, out, rec["burst"], step, run=run, dev=dev)
                 except Exception as e:
                     burst_finished = 1
                     rec["burst"]["verify_error"] = f"{type(e).__name__}: {e}"
                     step(f"连拍本地校验异常: {rec['burst']['verify_error']}")
                 if burst_finished == 0:
-                    dev.su(f"rm -rf {shlex.quote(rec['burst']['seg'])}")
+                    run.complete_device_segment("burst", lambda: dev.su(f"rm -rf {shlex.quote(rec['burst']['seg'])}"))
                     rec["_preserve_device_files"] = False
                 elif "verify_error" not in rec["burst"]:
                     rec["burst"]["verify_error"] = "burst validation failed; device originals preserved"
+                    run.fail_device_segment("burst", rec["burst"]["verify_error"])
                     step(rec["burst"]["verify_error"])
-        preserve_device = bool(rec.pop("_preserve_device_files", False))
+                else:
+                    run.fail_device_segment("burst", rec["burst"]["verify_error"])
+        preserve_device = bool(rec.pop("_preserve_device_files", False)) or run.should_preserve_device_base
         if created_base:
             if preserve_device:
                 rec["preserved_device_dir"] = base

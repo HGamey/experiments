@@ -19,7 +19,13 @@ import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from capture_run import CaptureRun, CaptureRunError, sha256_file as _capture_sha256
+from capture_run import (
+    CaptureRun,
+    CaptureRunError,
+    device_sha256_files,
+    sha256_file as _capture_sha256,
+    verify_pulled_files,
+)
 import gi_replay as replay
 
 PACKAGE = "com.tencent.nrc"
@@ -334,11 +340,11 @@ def capture(args, out):
 
     serial = args.serial
 
-    def shell(cmd):
-        return adb(serial, "shell", cmd)
+    def shell(cmd, timeout=90):
+        return adb(serial, "shell", cmd, timeout=timeout)
 
-    def root(cmd):
-        return shell("su -c " + shlex.quote(cmd))
+    def root(cmd, timeout=90):
+        return shell("su -c " + shlex.quote(cmd), timeout=timeout)
 
     base = run.device_base
     heights = (720,) if args.compare_source else args.heights
@@ -630,6 +636,7 @@ def capture(args, out):
                         acquired_files.add(item.name)
             else:
                 seg_dir = run.device_segment_dir(segment)
+                run.mark_device_segment_pending(segment, seg_dir, local_dir=local)
                 shell("setprop debug.knobs.gles_replay_go " + dev_label)
                 step(f"triggered {segment} ({dev_label})")
 
@@ -646,22 +653,34 @@ def capture(args, out):
                     raise RuntimeError(f"{segment} timed out; files={files}")
 
                 acquired_files = pull_files(serial, seg_dir, local, files)
-                root(f"rm -rf {shlex.quote(seg_dir)}")
 
             entry = validate_segment(segment, local, heights, args.compare_source, acquired_files=acquired_files)
+            raw_names = sorted(entry["files"])
+            expected_sizes = {n: entry["checks"][n]["w"] * entry["checks"][n]["h"] * 4 for n in raw_names}
+            if not use_session:
+                verify_names = list(dict.fromkeys(
+                    raw_names + [n for n in ("replay.json", "replay_summary.json") if (local / n).is_file()]
+                ))
+                seg_sha = device_sha256_files(lambda c: root(c, timeout=300), seg_dir, verify_names)
+                verify_pulled_files(local, verify_names, expected_sizes=expected_sizes, expected_sha256=seg_sha)
+            else:
+                verify_pulled_files(local, raw_names, expected_sizes=expected_sizes)
             entry["device_segment"] = dev_label
             entry["files"] = run.record_frame(
                 entry["frame"],
                 segment=segment,
                 replay_path=local / "replay.json",
-                raw_paths=[local / name for name in sorted(entry["files"])],
+                raw_paths=[local / name for name in raw_names],
                 summary_path=local / "replay_summary.json",
             )
             run.write_manifest(status="in_progress")
+            if not use_session:
+                run.complete_device_segment(segment, lambda s=seg_dir: root(f"rm -rf {shlex.quote(s)}"))
             report["frames"].append(entry)
             step(f"{segment} done (frame={entry['frame']} files={len(entry['checks'])})")
     except Exception as exc:
         report["error"] = str(exc)
+        run.fail_pending_device_segments(str(exc))
         step(f"ERROR: {exc}")
     finally:
         cleanup_errors = []
@@ -704,8 +723,11 @@ def capture(args, out):
             if owned_staging:
                 run_cleanup("remove_staging", lambda: root("rm -rf " + shlex.quote(owned_staging)))
 
-        if owned_base:
+        preserve_base = run.should_preserve_device_base
+        if owned_base and not preserve_base:
             run_cleanup("remove_base", lambda: root("rm -rf " + shlex.quote(base)))
+        elif owned_base and preserve_base:
+            report["preserved_device_dir"] = base
         if owned_markers:
             for idx, mp in enumerate(marker_paths):
                 run_cleanup(f"remove_marker_{idx}", lambda p=mp: root("rm -f " + shlex.quote(p)))
@@ -722,7 +744,7 @@ def capture(args, out):
                 return False
             if owned_props and not all(shell("getprop " + k) == v for k, v in originals.items()):
                 return False
-            if owned_base and root("test ! -e " + shlex.quote(base) + " && echo absent") != "absent":
+            if owned_base and not preserve_base and root("test ! -e " + shlex.quote(base) + " && echo absent") != "absent":
                 return False
             if owned_app_launched and shell("pidof " + PACKAGE + " || true"):
                 return False

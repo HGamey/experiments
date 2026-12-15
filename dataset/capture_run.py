@@ -11,6 +11,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import tempfile
 import time
@@ -99,6 +100,115 @@ def _read_json(path):
     if not isinstance(data, dict):
         raise CaptureRunError(f"{path}: expected JSON object")
     return data
+
+
+def format_repull_command(device_dir, *, local_dir=None):
+    """Build a copy-pasteable host repull command for preserved device capture files (no real serial embedded)."""
+    dst = str(local_dir) if local_dir is not None else "./repull"
+    remote = f"cd {shlex.quote(str(device_dir))} && tar -cf - ."
+    return (
+        f"mkdir -p {shlex.quote(dst)} && "
+        f"adb -s <SERIAL> exec-out {shlex.quote('su -c ' + shlex.quote(remote))} | "
+        f"tar -C {shlex.quote(dst)} -xf -"
+    )
+
+
+def parse_sha256sum_output(text):
+    """Parse standard sha256sum output ('<64-hex>  <filename>') into {filename: sha256_hex}."""
+    digests = {}
+    for raw_line in (text or "").replace("\r", "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = re.match(r"^([0-9a-fA-F]{64})\s+\*?(.+)$", line)
+        if not m:
+            raise CaptureRunError(f"unexpected sha256sum output line: {raw_line!r}")
+        digest = m.group(1).lower()
+        name = m.group(2).strip()
+        if name.startswith("./"):
+            name = name[2:]
+        if not name or Path(name).name != name or name in (".", ".."):
+            raise CaptureRunError(f"invalid filename in sha256sum output: {name!r}")
+        if name in digests:
+            raise CaptureRunError(f"duplicate filename in sha256sum output: {name!r}")
+        digests[name] = digest
+    return digests
+
+
+def device_sha256_files(run_root_fn, device_dir, filenames, *, chunk_size=128):
+    """Compute SHA-256 digests for expected filenames on device in safe chunks before deleting originals."""
+    if not isinstance(filenames, (list, tuple, set)) or not filenames:
+        raise CaptureRunError(f"{device_dir}: expected non-empty filename list for device sha256")
+    ordered = list(dict.fromkeys(filenames))
+    if len(ordered) != len(filenames):
+        raise CaptureRunError(f"{device_dir}: duplicate filenames for device sha256")
+    for name in ordered:
+        if not isinstance(name, str) or not name or Path(name).name != name or name in (".", "..") or name.startswith("-"):
+            raise CaptureRunError(f"{device_dir}: invalid device filename {name!r}")
+    digests = {}
+    step = max(1, int(chunk_size))
+    for i in range(0, len(ordered), step):
+        chunk = ordered[i:i + step]
+        cmd = f"cd {shlex.quote(str(device_dir))} && sha256sum {shlex.join(chunk)}"
+        out = run_root_fn(cmd)
+        parsed = parse_sha256sum_output(out)
+        missing = [n for n in chunk if n not in parsed]
+        extra = [n for n in parsed if n not in chunk]
+        if missing or extra:
+            raise CaptureRunError(
+                f"{device_dir}: device sha256sum mismatch (missing={missing[:5]}, extra={extra[:5]})"
+            )
+        for n in chunk:
+            digests[n] = parsed[n]
+    return digests
+
+
+def verify_pulled_files(local_dir, expected_files, *, expected_sizes=None, expected_sha256=None):
+    """Verify pulled files locally (file count, regular non-symlink files, byte sizes, and SHA-256) before device delete."""
+    root = Path(local_dir).resolve()
+    if not isinstance(expected_files, (list, tuple, set)) or not expected_files:
+        raise CaptureRunError(f"{root}: expected non-empty file list for pull verification")
+    ordered = list(dict.fromkeys(expected_files))
+    if len(ordered) != len(expected_files):
+        raise CaptureRunError(f"{root}: duplicate filenames in expected pull list")
+    sizes_map = dict(expected_sizes or {})
+    sha_map = None if expected_sha256 is None else dict(expected_sha256)
+    verified = {}
+    missing = []
+    for name in ordered:
+        if not isinstance(name, str) or not name or Path(name).name != name or name in (".", ".."):
+            raise CaptureRunError(f"{root}: invalid pulled filename {name!r}")
+        p = root / name
+        if p.is_symlink() or not p.is_file():
+            missing.append(name)
+            continue
+        resolved = p.resolve()
+        if not resolved.is_relative_to(root):
+            raise CaptureRunError(f"{root}: pulled file escapes local directory: {name!r}")
+        actual_bytes, actual_sha = sha256_file(resolved)
+        if name in sizes_map:
+            if actual_bytes != int(sizes_map[name]):
+                raise CaptureRunError(
+                    f"{root}/{name}: size mismatch (expected {sizes_map[name]} bytes, got {actual_bytes})"
+                )
+        elif actual_bytes <= 0:
+            raise CaptureRunError(f"{root}/{name}: pulled file is empty (0 bytes)")
+        if not SHA256_RE.fullmatch(actual_sha):
+            raise CaptureRunError(f"{root}/{name}: invalid sha256 digest")
+        if sha_map is not None:
+            exp_sha = sha_map.get(name)
+            if not isinstance(exp_sha, str) or not SHA256_RE.fullmatch(exp_sha.lower()):
+                raise CaptureRunError(f"{root}/{name}: missing or invalid expected sha256 digest")
+            if actual_sha != exp_sha.lower():
+                raise CaptureRunError(
+                    f"{root}/{name}: sha256 mismatch (expected {exp_sha.lower()}, got {actual_sha})"
+                )
+        verified[name] = {"bytes": actual_bytes, "sha256": actual_sha}
+    if missing:
+        raise CaptureRunError(f"{root}: missing pulled file(s) ({len(missing)}/{len(ordered)}): {missing}")
+    if len(verified) != len(ordered):
+        raise CaptureRunError(f"{root}: verified file count {len(verified)} differs from expected {len(ordered)}")
+    return verified
 
 
 def verify_burst_clock(csv_path, expected_frames, count):
@@ -260,6 +370,8 @@ class CaptureRun:
         self._prior_files = set(self.files)
         self._new_files = []
         self._new_dirs = []
+        self._preserved_device_segments = {}
+        self._recorded_segments = {str(f.get("segment")) for f in self.frames if f.get("segment") is not None}
         self._recorded_frames = {int(f["frame"]) for f in self.frames if isinstance(f.get("frame"), int)}
 
     def has_frame(self, frame_num):
@@ -605,6 +717,64 @@ class CaptureRun:
             raise CaptureRunError("device_base is not configured for this capture run")
         return f"{self.device_base}/{self.device_segment_label(segment)}"
 
+    def mark_device_segment_pending(self, segment, device_dir, *, local_dir=None):
+        """Mark a device-side segment as holding unverified originals; device base cannot be deleted until released."""
+        key = str(segment)
+        entry = {
+            "segment": key,
+            "device_dir": str(device_dir),
+            "local_dir": str(local_dir) if local_dir is not None else None,
+            "repull_command": format_repull_command(device_dir, local_dir=local_dir),
+        }
+        self._preserved_device_segments[key] = entry
+        return entry
+
+    def fail_device_segment(self, segment, reason):
+        """Attach a failure reason to a preserved device segment without releasing it."""
+        key = str(segment)
+        if key in self._preserved_device_segments:
+            self._preserved_device_segments[key]["reason"] = str(reason)
+
+    def fail_pending_device_segments(self, reason):
+        """Attach a fallback failure reason to any still-preserved device segments."""
+        for entry in self._preserved_device_segments.values():
+            entry.setdefault("reason", str(reason))
+
+    def discard_unwritten_device_segment(self, segment):
+        """Release a pending segment that never produced capture outputs (e.g. refused.json or empty miss)."""
+        self._preserved_device_segments.pop(str(segment), None)
+
+    def complete_device_segment(self, segment, delete_fn=None, *, allow_unrecorded=False):
+        """Delete a device segment ONLY after local verification & recording succeeded, then release preservation."""
+        key = str(segment)
+        if not allow_unrecorded and key not in self._recorded_segments:
+            raise CaptureRunError(
+                f"refusing to delete device segment {key!r} before its files are verified and recorded"
+            )
+        if delete_fn is not None:
+            delete_fn()
+        self._preserved_device_segments.pop(key, None)
+
+    @property
+    def should_preserve_device_base(self):
+        return bool(self._preserved_device_segments)
+
+    def preserved_device_info(self):
+        if not self._preserved_device_segments:
+            return None
+        segs = [dict(v) for v in self._preserved_device_segments.values()]
+        primary_dir = segs[0]["device_dir"] if len(segs) == 1 else (self.device_base or segs[0]["device_dir"])
+        primary_local = segs[0].get("local_dir") if len(segs) == 1 else str(self.run_dir)
+        return {
+            "preserved_device_dir": self.device_base or primary_dir,
+            "preserved_device_segments": segs,
+            "repull_command": (
+                segs[0]["repull_command"]
+                if len(segs) == 1
+                else format_repull_command(primary_dir, local_dir=primary_local)
+            ),
+        }
+
     def track_attempt_file(self, path):
         """Record a non-manifest file created during this attempt so a failed resume can roll it back."""
         rel, _ = _rel_inside(self.run_dir, path)
@@ -667,6 +837,7 @@ class CaptureRun:
         if warmup_of is not None:
             entry["warmup_of"] = str(warmup_of)
         self.frames.append(entry)
+        self._recorded_segments.add(str(segment))
         self._recorded_frames.add(frame_num)
         return by_basename
 
@@ -764,11 +935,17 @@ class CaptureRun:
     def write_report(self, report, *, filename="report.json", force=False):
         self.assert_owned()
         target = self.run_dir / filename
+        preserved = self.preserved_device_info()
         if not force and self._prior_status == "completed" and (
             getattr(self, "_preserved_prior", False)
             or (not self._dirty and target.is_file())
             or (self.manifest_path.is_file() and _read_json(self.manifest_path).get("files") != self.files)
         ):
+            if preserved and getattr(self, "_preserved_prior", False):
+                sidecar = dict(report)
+                sidecar["run_id"] = self.run_id
+                sidecar.update(preserved)
+                _save_json_atomic(self.run_dir / f"report.resume_r{self.resumed_count}.failed.json", sidecar)
             if target.is_file():
                 return _read_json(target)
         doc = dict(report)
@@ -777,6 +954,10 @@ class CaptureRun:
         doc["capture_manifest"] = MANIFEST_FILE
         if self.device_base is not None:
             doc["device_base"] = self.device_base
+        if preserved:
+            doc.setdefault("preserved_device_dir", preserved["preserved_device_dir"])
+            doc["preserved_device_segments"] = preserved["preserved_device_segments"]
+            doc["repull_command"] = preserved["repull_command"]
         doc["run_files"] = {
             rel: {"bytes": info["bytes"], "sha256": info["sha256"]}
             for rel, info in self.files.items()

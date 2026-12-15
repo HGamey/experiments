@@ -458,6 +458,14 @@ class YhReleasePipelineTests(unittest.TestCase):
                         target = shlex.split(inner)[1]
                         p = map_dev(target)
                         return "\n".join(sorted(x.name for x in p.iterdir())) if p.is_dir() else ""
+                    if "&& sha256sum " in inner:
+                        head, tail = inner.split("&& sha256sum ", 1)
+                        dev_dir = map_dev(shlex.split(head)[1])
+                        lines = []
+                        for name in shlex.split(tail):
+                            fp = dev_dir / name
+                            lines.append(f"{hashlib.sha256(fp.read_bytes()).hexdigest()}  {name}")
+                        return "\n".join(lines)
                     if inner.startswith("rm -rf "):
                         for target in shlex.split(inner)[2:]:
                             shutil.rmtree(map_dev(target), ignore_errors=True)

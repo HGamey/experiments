@@ -21,7 +21,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from capture_run import CaptureRun, CaptureRunError
+from capture_run import CaptureRun, CaptureRunError, device_sha256_files, verify_pulled_files
 import gi_replay as replay
 
 PACKAGE = "com.hottagames.yh.laohu"
@@ -470,6 +470,7 @@ def capture(args, out):
                         raise RuntimeError(f"burst motion '{args.burst_motion}' failed to initialize")
                 # Preserve device burst outputs from the moment the trigger can start writing them.
                 preserve_device_files = True
+                run.mark_device_segment_pending("burst", bdir, local_dir=local)
                 shell("setprop debug.knobs.framedump_go " + dev_label)
                 # Only release motion AFTER setprop has returned, so every input starts causally after device trigger.
                 setprop_done_t = time.monotonic()
@@ -533,6 +534,8 @@ def capture(args, out):
             all_names = root(f"ls {shlex.quote(bdir)}").split()
             meta_names = [n for n in all_names if n.endswith((".json", ".csv"))]
             pull_files(serial, bdir, local, meta_names)
+            meta_sha = device_sha256_files(lambda c: root(c, timeout=300), bdir, meta_names)
+            verify_pulled_files(local, meta_names, expected_sha256=meta_sha)
             run.set_clock(local / "index.csv")
             if (local / "summary.json").is_file():
                 run.record_file(local / "summary.json", kind="summary")
@@ -592,6 +595,9 @@ def capture(args, out):
                     raise RuntimeError(f"frame {fnum}: missing expected attachments {missing}")
 
                 pull_files(serial, bdir, local, raw_files)
+                expected_sizes = {name: parsed_meta[name][1] * parsed_meta[name][2] * 4 for name in raw_files}
+                raw_sha = device_sha256_files(lambda c: root(c, timeout=300), bdir, raw_files)
+                verify_pulled_files(local, raw_files, expected_sizes=expected_sizes, expected_sha256=raw_sha)
                 grids = {}
                 for name in raw_files:
                     ratt, rw, rh = parsed_meta[name]
@@ -647,7 +653,7 @@ def capture(args, out):
                 raise RuntimeError(
                     f"burst writer totals differ from verified raw files: summary={summary}, verified={raw_bytes}"
                 )
-            root(f"rm -rf {shlex.quote(bdir)}")
+            run.complete_device_segment("burst", lambda: root(f"rm -rf {shlex.quote(bdir)}"))
             preserve_device_files = False
         else:
             existing_seg_nums = [
@@ -684,6 +690,7 @@ def capture(args, out):
                 segment = f"seg_{seg_base_idx + i + 1}"
                 dev_label = run.device_segment_label(segment)
                 seg_dir = run.device_segment_dir(segment)
+                run.mark_device_segment_pending(segment, seg_dir, local_dir=out / segment)
                 shell("setprop debug.knobs.framedump_go " + dev_label)
                 step(f"triggered {segment} ({dev_label})")
 
@@ -692,6 +699,7 @@ def capture(args, out):
                 while time.monotonic() < seg_deadline:
                     files = root(f"ls {shlex.quote(seg_dir)} 2>/dev/null || true").split()
                     if "refused.json" in files:
+                        run.discard_unwritten_device_segment(segment)
                         raise RuntimeError(f"{segment} refused: " + root(f"cat {shlex.quote(seg_dir)}/refused.json"))
                     if "summary.json" in files:
                         if args.probe or "replay.json" in files:
@@ -724,6 +732,9 @@ def capture(args, out):
                 }
 
                 if args.probe:
+                    if want_pull:
+                        probe_sha = device_sha256_files(lambda c: root(c, timeout=300), seg_dir, want_pull)
+                        verify_pulled_files(local, want_pull, expected_sha256=probe_sha)
                     for name in sorted(want_pull):
                         p = local / name
                         if p.is_file():
@@ -741,6 +752,10 @@ def capture(args, out):
                     if not raw_files:
                         raise RuntimeError(f"{segment}: replay.json listed no raw files: {manifest}")
 
+                    expected_sizes = {name: parse_raw_dims(name)[0] * parse_raw_dims(name)[1] * 4 for name in raw_files}
+                    verify_names = list(dict.fromkeys(raw_files + [n for n in ("replay.json", "summary.json") if n in want_pull]))
+                    seg_sha = device_sha256_files(lambda c: root(c, timeout=300), seg_dir, verify_names)
+                    verify_pulled_files(local, verify_names, expected_sizes=expected_sizes, expected_sha256=seg_sha)
                     grids = {}
                     checks = {}
                     for name in raw_files:
@@ -798,9 +813,14 @@ def capture(args, out):
 
                 report["frames"].append(entry)
                 step(f"{segment} done (files={len(files)})")
-                root(f"rm -rf {shlex.quote(seg_dir)}")
+                run.complete_device_segment(
+                    segment,
+                    lambda s=seg_dir: root(f"rm -rf {shlex.quote(s)}"),
+                    allow_unrecorded=bool(args.probe),
+                )
     except Exception as exc:
         report["error"] = str(exc)
+        run.fail_pending_device_segments(str(exc))
         step(f"ERROR: {exc}")
     finally:
         recovery_errors = []
@@ -816,9 +836,10 @@ def capture(args, out):
                 recovery_errors.append(f"read_recovery: {exc}")
                 report["recovery"] = None
         finally:
-            if created and preserve_device_files:
+            preserve_base = preserve_device_files or run.should_preserve_device_base
+            if created and preserve_base:
                 report["preserved_device_dir"] = base
-            elif created and not preserve_device_files:
+            elif created and not preserve_base:
                 try:
                     root("rm -rf " + shlex.quote(base))
                 except Exception as exc:
@@ -828,7 +849,7 @@ def capture(args, out):
             except Exception as exc:
                 recovery_errors.append(f"restore_props: {exc}")
             try:
-                base_ok = True if preserve_device_files else (root("test ! -e " + shlex.quote(base) + " && echo absent") == "absent")
+                base_ok = True if preserve_base else (root("test ! -e " + shlex.quote(base) + " && echo absent") == "absent")
                 report["restored"] = (
                     not recovery_errors
                     and all(shell("getprop " + k) == v for k, v in originals.items())

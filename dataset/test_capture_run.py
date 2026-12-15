@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tarfile
@@ -39,6 +40,17 @@ def _make_gi_raw(w, h, seed):
     arr[: h // 2, :, :] = (min(255, 80 + seed * 10), 140, 200, 255)
     arr[h // 2 :, :, :] = (30, 50, min(255, 90 + seed * 5), 255)
     return arr.tobytes()
+
+
+def _fake_sha256sum(cmd, get_bytes_fn):
+    """Answer `cd <dir> && sha256sum <f1> <f2> ...` in fake device mocks."""
+    head, tail = cmd.split("&& sha256sum ", 1)
+    dev_dir = shlex.split(head)[1]
+    lines = []
+    for name in shlex.split(tail):
+        data = get_bytes_fn(dev_dir, name)
+        lines.append(f"{hashlib.sha256(data).hexdigest()}  {name}")
+    return "\n".join(lines)
 
 
 class CaptureRunUnitTests(unittest.TestCase):
@@ -272,6 +284,93 @@ class CaptureRunUnitTests(unittest.TestCase):
             verified = capture_run.load_verified_run(run_dir)
             self.assertEqual([f["frame"] for f in verified["frames"]], [1, 2, 3])
 
+    def test_verify_pulled_files_and_device_segment_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run = capture_run.CaptureRun.open(
+                root,
+                prefix="guard_cap",
+                script="yh_replay.py",
+                package=yh_replay.PACKAGE,
+                device_parent=f"/data/data/{yh_replay.PACKAGE}/files",
+                device_prefix="yh_replay",
+            )
+            seg_dir = run.reserve_segment_dir("seg_1")
+            dev_seg = run.device_segment_dir("seg_1")
+            run.mark_device_segment_pending("seg_1", dev_seg, local_dir=seg_dir)
+            self.assertTrue(run.should_preserve_device_base)
+
+            # Cannot delete a device segment before its files are verified & recorded
+            deleted = []
+            with self.assertRaises(capture_run.CaptureRunError):
+                run.complete_device_segment("seg_1", lambda: deleted.append(dev_seg))
+            self.assertEqual(deleted, [])
+            self.assertTrue(run.should_preserve_device_base)
+
+            # verify_pulled_files rejects missing files, wrong byte size, empty file, and symlinks
+            raw_a = seg_dir / "f0000000001_replay_a0_4x2.raw"
+            raw_a.write_bytes(b"\x11" * 32)
+            with self.assertRaises(capture_run.CaptureRunError):
+                capture_run.verify_pulled_files(seg_dir, [raw_a.name, "missing.raw"])
+            with self.assertRaises(capture_run.CaptureRunError):
+                capture_run.verify_pulled_files(seg_dir, [raw_a.name], expected_sizes={raw_a.name: 64})
+            empty_f = seg_dir / "empty.raw"
+            empty_f.write_bytes(b"")
+            with self.assertRaises(capture_run.CaptureRunError):
+                capture_run.verify_pulled_files(seg_dir, [empty_f.name])
+            empty_f.unlink()
+            link_f = seg_dir / "link.raw"
+            link_f.symlink_to(raw_a)
+            with self.assertRaises(capture_run.CaptureRunError):
+                capture_run.verify_pulled_files(seg_dir, [link_f.name])
+            link_f.unlink()
+
+            # Valid verification returns exact bytes & sha256, and checks expected_sha256 strictly
+            expected_hex = hashlib.sha256(b"\x11" * 32).hexdigest()
+            checked = capture_run.verify_pulled_files(
+                seg_dir,
+                [raw_a.name],
+                expected_sizes={raw_a.name: 32},
+                expected_sha256={raw_a.name: expected_hex},
+            )
+            self.assertEqual(checked[raw_a.name]["bytes"], 32)
+            self.assertEqual(checked[raw_a.name]["sha256"], expected_hex)
+            with self.assertRaisesRegex(capture_run.CaptureRunError, "sha256 mismatch"):
+                capture_run.verify_pulled_files(
+                    seg_dir,
+                    [raw_a.name],
+                    expected_sizes={raw_a.name: 32},
+                    expected_sha256={raw_a.name: "0" * 64},
+                )
+            # device_sha256_files chunks requests and rejects incomplete responses
+            chunk_calls = []
+            payloads = {f"f{i}.raw": bytes([i + 1]) * 16 for i in range(5)}
+            def _fake_root(cmd):
+                chunk_calls.append(cmd)
+                return _fake_sha256sum(cmd, lambda _d, n: payloads[n])
+            got = capture_run.device_sha256_files(_fake_root, dev_seg, list(payloads), chunk_size=2)
+            self.assertEqual(len(chunk_calls), 3)
+            self.assertEqual(got["f0.raw"], hashlib.sha256(payloads["f0.raw"]).hexdigest())
+            with self.assertRaisesRegex(capture_run.CaptureRunError, "sha256sum mismatch"):
+                capture_run.device_sha256_files(lambda _c: "", dev_seg, ["f0.raw"])
+
+            # Preserved info includes repull_command and path before completion
+            info = run.preserved_device_info()
+            self.assertEqual(info["preserved_device_dir"], run.device_base)
+            self.assertEqual(info["preserved_device_segments"][0]["device_dir"], dev_seg)
+            self.assertIn("adb -s <SERIAL> exec-out", info["repull_command"])
+            self.assertIn(dev_seg, info["repull_command"])
+
+            # Recording the frame allows complete_device_segment to run delete_fn and clear preservation
+            rep = seg_dir / "replay.json"
+            rep.write_text(json.dumps({"frame": 1, "fence_ok": True, "files": [raw_a.name]}), encoding="utf-8")
+            run.record_frame(1, segment="seg_1", replay_path=rep, raw_paths=[raw_a])
+            run.complete_device_segment("seg_1", lambda: deleted.append(dev_seg))
+            self.assertEqual(deleted, [dev_seg])
+            self.assertFalse(run.should_preserve_device_base)
+            run.finalize(ok=True)
+            run.close()
+
 
 class ConsecutiveCaptureIsolationTests(unittest.TestCase):
     def _run_gi_capture_via_main(self, job_dir, fake_so, *, heights, frames_spec, ui=False, extra_args=(), omit_pulled=()):
@@ -344,7 +443,9 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                                 seg_payloads[f"{base}/{val}"] = files_map
                 return ""
 
-            def su(self, cmd):
+            def su(self, cmd, timeout=30):
+                if "&& sha256sum " in cmd:
+                    return _fake_sha256sum(cmd, lambda d, n: seg_payloads[d][n])
                 if "test ! -e " in cmd:
                     return "absent"
                 if cmd.startswith("rm -rf "):
@@ -606,6 +707,9 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                                     _write_roco_seg(tmp_seg, tiers, frame=fnum)
                                     seg_files[seg_path] = tmp_seg
                         return ""
+                    if "&& sha256sum " in cmd:
+                        inner = shlex.split(cmd)[2] if cmd.startswith("su -c ") else cmd
+                        return _fake_sha256sum(inner, lambda d, n: (seg_files[d] / n).read_bytes())
                     if "ls " in cmd and "2>/dev/null" in cmd:
                         for sp, local_src in seg_files.items():
                             if sp in cmd:
@@ -816,6 +920,8 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                             if inner.startswith("ls "):
                                 p = map_dev(shlex.split(inner)[1])
                                 return "\n".join(sorted(x.name for x in p.iterdir())) if p.is_dir() else ""
+                            if "&& sha256sum " in inner:
+                                return _fake_sha256sum(inner, lambda d, n: (map_dev(d) / n).read_bytes())
                             if inner.startswith("rm -rf "):
                                 for t in shlex.split(inner)[2:]:
                                     shutil.rmtree(map_dev(t), ignore_errors=True)
@@ -1212,6 +1318,8 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                 def prop(self, name):
                     return device_props.get(name, "")
                 def su(self, cmd, timeout=30):
+                    if "&& sha256sum " in cmd:
+                        return _fake_sha256sum(cmd, lambda d, n: (dev_root / d.lstrip("/") / n).read_bytes())
                     if "test ! -e " in cmd and "echo absent" in cmd:
                         target = cmd.split("test ! -e ", 1)[1].split("&&", 1)[0].strip().strip("'\"")
                         p = dev_root / target.lstrip("/")
@@ -1480,6 +1588,8 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                             if inner.startswith("ls "):
                                 p = map_dev(shlex.split(inner)[1])
                                 return "\n".join(sorted(x.name for x in p.iterdir())) if p.is_dir() else ""
+                            if "&& sha256sum " in inner:
+                                return _fake_sha256sum(inner, lambda d, n: (map_dev(d) / n).read_bytes())
                             if inner.startswith("rm -rf "):
                                 for t in shlex.split(inner)[2:]:
                                     shutil.rmtree(map_dev(t), ignore_errors=True)
@@ -1707,7 +1817,7 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                         "f0000000060_replay_l_a0_32x16.raw",
                     ]}
                     (Path(stage_check) / "f0000000060_replay_l_a0_32x16.raw").write_bytes(_make_gi_raw(32, 16, 60))
-                    with self.assertRaisesRegex(capture_run.CaptureRunError, "missing replay file"):
+                    with self.assertRaisesRegex(capture_run.CaptureRunError, "missing pulled file"):
                         gi_replay._verify_staged_replay_files(stage_check, rep_doc, "b2")
                 finally:
                     import shutil
@@ -1908,6 +2018,8 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                         def prop(self, name):
                             return props_c.get(name, "")
                         def su(self, cmd, timeout=30):
+                            if "&& sha256sum " in cmd:
+                                return _fake_sha256sum(cmd, lambda d, n: (dev_root_c / d.lstrip("/") / n).read_bytes())
                             if "test ! -e " in cmd and "echo absent" in cmd:
                                 t = cmd.split("test ! -e ", 1)[1].split("&&", 1)[0].strip().strip("'\"")
                                 return "" if (dev_root_c / t.lstrip("/")).exists() else "absent"
@@ -1988,6 +2100,361 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                     self.assertIn("verify_error", rep_c["burst"])
                     preserved_c = dev_root_c / rep_c["burst"]["preserved_device_dir"].lstrip("/")
                     self.assertTrue((preserved_c / "f0000000010_replay_t_a0_2x2.raw").is_file())
+
+    def test_device_originals_preserved_on_transfer_interrupted_and_unpack_timeout(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_so = root / "libVkLayer_refknobs.so"
+            fake_so.write_bytes(b"\x7fELF" + b"\x00" * 64)
+
+            # (a) & (b) GI batch: b0 succeeds, b1 hits (i) transfer interrupted and (ii) tar unpack timeout.
+            #     In both cases device base/b1 must NOT be deleted and report.json must include repull_command.
+            for mode_name, err_exc in (
+                ("transfer_interrupted", RuntimeError("设备归档失败")),
+                ("unpack_timeout", subprocess.TimeoutExpired(["tar"], 1800)),
+            ):
+                with self.subTest(gi_batch_case=mode_name):
+                    job_dir = root / (f"a1b2c3d4e5f0" if mode_name == "transfer_interrupted" else "a1b2c3d4e5f1")
+                    job_dir.mkdir()
+                    rm_cmds = []
+                    pull_calls = [0]
+
+                    real_pull_wrap = gi_replay.pull_replay_segment
+                    # Drive via _run_gi_capture_via_main? Patch pull_replay_segment via custom wrapper after inspecting dev.
+                    dev_props = {}
+                    dev_bases = []
+                    seg_payloads = {}
+                    seg_idx = [0]
+                    frames_spec = [
+                        (200, [16], ("t_a0", "l_a0", "g_a3", "g_a1")),
+                        (201, [16], ("t_a0", "l_a0", "g_a3", "g_a1")),
+                    ]
+
+                    class FakeBatchDev:
+                        def __init__(self, _s):
+                            pass
+                        def prop(self, name):
+                            return dev_props.get(name, "")
+                        def shell(self, cmd):
+                            if "dumpsys package" in cmd:
+                                return "versionName=5.0"
+                            if cmd == "wm size":
+                                return "Physical size: 1216x2688"
+                            if "getprop |" in cmd:
+                                return ""
+                            if cmd == "getprop":
+                                return "\n".join(f"[{k}]: [{v}]" for k, v in dev_props.items() if v)
+                            if "dumpsys power" in cmd:
+                                return "mWakefulness=Awake"
+                            if cmd.startswith("pidof "):
+                                return "7777" if dev_props.get("debug.knobs.framedump") == "1" else ""
+                            if "setprop " in cmd:
+                                for part in cmd.split(";"):
+                                    toks = part.strip().split(None, 2)
+                                    if len(toks) >= 2 and toks[0] == "setprop":
+                                        k, v = toks[1], (toks[2].strip("'\"") if len(toks) >= 3 else "")
+                                        dev_props[k] = v
+                                        if k == "debug.knobs.framedump_dir" and v:
+                                            dev_bases.append(v)
+                                        if k == "debug.knobs.framedump_go" and v:
+                                            idx = seg_idx[0]
+                                            seg_idx[0] += 1
+                                            fnum, f_heights, f_keys = frames_spec[idx]
+                                            fmap = {}
+                                            rnames = []
+                                            for h in f_heights:
+                                                w = h * 2
+                                                for ck in f_keys:
+                                                    rn = f"f{fnum:010d}_replay_{ck}_{w}x{h}.raw"
+                                                    fmap[rn] = _make_gi_raw(w, h, fnum + h)
+                                                    rnames.append(rn)
+                                            fmap["replay.json"] = json.dumps({"frame": fnum, "fence_ok": True, "files": rnames}).encode()
+                                            fmap["summary.json"] = json.dumps({"frame": fnum}).encode()
+                                            fmap["index.csv"] = f"seq,frame,t_ns,dt_ns,gap_before,file,write_us\n0,{fnum},1000,16,0,replay.json,0\n".encode()
+                                            seg_payloads[f"{dev_props['debug.knobs.framedump_dir']}/{v}"] = fmap
+                            return ""
+                        def su(self, cmd, timeout=30):
+                            if "&& sha256sum " in cmd:
+                                return _fake_sha256sum(cmd, lambda d, n: seg_payloads[d][n])
+                            if "test ! -e " in cmd and "echo absent" in cmd:
+                                return "absent"
+                            if cmd.startswith("rm -rf "):
+                                rm_cmds.append(cmd)
+                                return ""
+                            if cmd.startswith("ls -d "):
+                                return dev_bases[-1] if (dev_bases and not rm_cmds) else ""
+                            if cmd.startswith("ls "):
+                                target = cmd.split()[1].strip("'\"")
+                                return "\n".join(sorted(seg_payloads.get(target, {})))
+                            return ""
+
+                    class FakeProc:
+                        def poll(self):
+                            return None
+                        def wait(self, timeout=None):
+                            dev_props.clear()
+                            return 0
+
+                    def flaky_pull(_serial, seg, frame, directory, timeout=1800, present=False, manifest="replay.json"):
+                        pull_calls[0] += 1
+                        if pull_calls[0] == 2:
+                            raise err_exc
+                        for name, data in seg_payloads[seg].items():
+                            (Path(directory) / name).write_bytes(data)
+
+                    argv = [
+                        "gi_replay.py", "TESTSER", "--so", str(fake_so), "--beauty",
+                        "--heights", "16", "--batch", "2", "--batch-gap", "0",
+                        "--settle", "0", "--move", "none", "--scene", f"保源_{mode_name}",
+                        "--out", str(job_dir),
+                    ]
+                    with mock.patch.object(sys, "argv", argv), \
+                         mock.patch.dict(os.environ, {"PF_LOCK_FDS": "3"}, clear=False), \
+                         mock.patch.object(gi_replay.ab, "Dev", FakeBatchDev), \
+                         mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                         mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
+                         mock.patch.object(gi_replay.ab, "layer_absent", return_value=(True, {})), \
+                         mock.patch.object(gi_replay.ab, "batt_temp_c", return_value=30.0), \
+                         mock.patch.object(gi_replay.subprocess, "Popen", return_value=FakeProc()), \
+                         mock.patch.object(gi_replay.gi_enter, "enter_world", return_value=(True, 1.0, 0)), \
+                         mock.patch.object(gi_replay.gi_enter, "save_png", return_value=None), \
+                         mock.patch.object(gi_replay.gi_enter, "focus", return_value="com.miHoYo.Yuanshen"), \
+                         mock.patch.object(gi_replay, "lenient_in_world", return_value=(True, 4, 80.0)), \
+                         mock.patch.object(gi_replay, "navigate_between", return_value=None), \
+                         mock.patch.object(gi_replay, "pull_replay_segment", side_effect=flaky_pull), \
+                         mock.patch.object(gi_replay.time, "sleep", return_value=None):
+                        rc = gi_replay.main()
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(rm_cmds, [])
+                    run_dir = next(job_dir.iterdir())
+                    rep = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
+                    self.assertEqual(rep["preserved_device_dir"], dev_bases[0])
+                    self.assertEqual([s["segment"] for s in rep["preserved_device_segments"]], ["b1"])
+                    self.assertIn("adb -s <SERIAL> exec-out", rep["repull_command"])
+                    self.assertIn(rep["preserved_device_segments"][0]["device_dir"], rep["repull_command"])
+
+            # (c) YH non-burst segment transfer interrupted -> preserves seg_1 and base, writes repull_command
+            yh_job = root / "b1b2b3b4b5b6"
+            yh_job.mkdir()
+            yh_dev = root / "yh_dev_guard"
+            yh_dev.mkdir()
+            yh_state = {"base": None, "props": {}, "stopped": False, "rm_cmds": []}
+
+            def yh_adb(_serial, *cmd_args, binary=False, timeout=90):
+                if cmd_args[:2] == ("exec-out", "screencap -p"):
+                    return b"\x89PNG\r\n\x1a\n"
+                if cmd_args[0] == "logcat":
+                    return ""
+                if cmd_args[0] == "shell":
+                    cmd = cmd_args[1]
+                    if cmd.startswith("getprop "):
+                        return yh_state["props"].get(cmd.split()[1], "")
+                    if "setprop " in cmd:
+                        for part in cmd.split(" && "):
+                            toks = part.strip().split(None, 2)
+                            if len(toks) >= 2 and toks[0] == "setprop":
+                                k, v = toks[1], (toks[2].strip("'\"") if len(toks) > 2 else "")
+                                yh_state["props"][k] = v
+                                if k == "debug.knobs.framedump_dir" and v:
+                                    yh_state["base"] = v
+                                if k == "debug.knobs.framedump_go" and v:
+                                    sd = yh_dev / f"{yh_state['base'].lstrip('/')}/{v}"
+                                    sd.mkdir(parents=True, exist_ok=True)
+                                    rn = "f0000000300_replay_a0_128x64.raw"
+                                    (sd / rn).write_bytes(_make_top_bright_hdr(128, 64))
+                                    (sd / "replay.json").write_text(json.dumps({"frame": 300, "fence_ok": True, "files": [rn]}))
+                                    (sd / "summary.json").write_text(json.dumps({"frame": 300, "err": ""}))
+                        return ""
+                    if cmd == "wm size":
+                        return "Physical size: 2800x1272"
+                    if cmd.startswith("pidof "):
+                        return "" if yh_state["stopped"] else "54321"
+                    if cmd.startswith("su -c "):
+                        import shlex
+                        inner = shlex.split(cmd)[2]
+                        if inner.startswith("test ! -e "):
+                            p = yh_dev / shlex.split(inner)[3].lstrip("/")
+                            return ("" if p.exists() else "absent") if "&& echo absent" in inner else ""
+                        if inner.startswith("ls "):
+                            p = yh_dev / shlex.split(inner)[1].lstrip("/")
+                            return "\n".join(sorted(x.name for x in p.iterdir())) if p.is_dir() else ""
+                        if inner.startswith("rm -rf "):
+                            yh_state["rm_cmds"].append(inner)
+                            return ""
+                return ""
+
+            class FakeYhProc:
+                def __init__(self, ctrl_dir):
+                    self._ctrl = Path(ctrl_dir)
+                    self._done = False
+                def poll(self):
+                    return 0 if self._done else None
+                def send_signal(self, _sig):
+                    self._done = True
+                    yh_state["stopped"] = True
+                    self._ctrl.mkdir(parents=True, exist_ok=True)
+                    (self._ctrl / "session-control.json").write_text(json.dumps({"recovery": {"status": "reported_complete"}}))
+                def wait(self, timeout=None):
+                    self._done = True
+                    yh_state["stopped"] = True
+                    return 0
+
+            with mock.patch.object(sys, "argv", [
+                "yh_replay.py", "TESTSER", "--stay-title", "--enter-wait", "0", "--ingame-wait", "0",
+                "--interval", "0", "--heights", "64", "--atts", "0", "--frames", "1",
+                "--scene", "异环保源", "--out", str(yh_job),
+            ]), \
+                 mock.patch.object(yh_replay.replay, "lock_fds", return_value=[3]), \
+                 mock.patch.object(yh_replay, "adb", side_effect=yh_adb), \
+                 mock.patch.object(yh_replay, "pull_files", side_effect=RuntimeError("device archive failed")), \
+                 mock.patch.object(yh_replay.subprocess, "Popen", side_effect=lambda cmd, **kw: FakeYhProc(cmd[cmd.index("--out") + 1])), \
+                 mock.patch.object(yh_replay.replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                 mock.patch.object(yh_replay.time, "sleep", return_value=None):
+                self.assertEqual(yh_replay.main(), 1)
+            self.assertEqual(yh_state["rm_cmds"], [])
+            yh_run_dir = next(yh_job.iterdir())
+            yh_rep = json.loads((yh_run_dir / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(yh_rep["preserved_device_dir"], yh_state["base"])
+            self.assertEqual([s["segment"] for s in yh_rep["preserved_device_segments"]], ["seg_1"])
+            self.assertIn("adb -s <SERIAL> exec-out", yh_rep["repull_command"])
+
+            # (d) Roco direct-mount unpack timeout -> preserves seg_1 and base, writes repull_command
+            roco_job = root / "c1c2c3c4c5c6"
+            roco_job.mkdir()
+            roco_so = root / "libGLES_guard.so"
+            roco_so.write_bytes(b"\x7fELF" + b"\x44" * 32)
+            roco_props = {}
+            roco_rm = []
+            roco_base = []
+
+            def roco_adb(_serial, *args, binary=False, timeout=90):
+                if binary:
+                    return b"\x89PNGFAKE"
+                cmd = args[1] if len(args) > 1 and args[0] == "shell" else " ".join(args)
+                if cmd.startswith("getprop "):
+                    return roco_props.get(cmd.split()[1], "")
+                if "dumpsys package" in cmd:
+                    return "legacyNativeLibraryDir=/data/app/pkg/lib"
+                if "test ! -e" in cmd:
+                    return "absent"
+                if "resolve-activity" in cmd:
+                    return "com.tencent.nrc/com.example.Main"
+                if "wm size" in cmd:
+                    return "Physical size: 1080x2376"
+                if "cat " in cmd and "gles_layer_out.json" in cmd:
+                    return json.dumps({"frames": 60, "last_frame_draws": 150})
+                if cmd.startswith("pidof "):
+                    return "4242" if roco_props.get("debug.knobs.gles_replay") == "1" else ""
+                if "setprop " in cmd:
+                    for part in cmd.split("&&"):
+                        toks = part.strip().split(None, 2)
+                        if len(toks) >= 2 and toks[0] == "setprop":
+                            k, v = toks[1], (toks[2].strip("'\"") if len(toks) >= 3 else "")
+                            roco_props[k] = v
+                            if k == "debug.knobs.gles_replay_base" and v:
+                                roco_base.append(v)
+                    return ""
+                if "ls " in cmd and "2>/dev/null" in cmd:
+                    return "replay.json\nreplay_summary.json\nf0000000700_replay_t_a0_132x64.raw"
+                if "rm -rf " in cmd and roco_base and roco_base[0] in cmd:
+                    roco_rm.append(cmd)
+                return ""
+
+            with mock.patch.object(sys, "argv", [
+                "roco_replay.py", "TESTSER", "--direct-mount", "--so", str(roco_so), "--stay-title",
+                "--heights", "64", "--frames", "1", "--interval", "0", "--enter-wait", "0",
+                "--scene", "洛克超时保源", "--out", str(roco_job),
+            ]), \
+                 mock.patch.object(roco_replay.replay, "lock_fds", return_value=[3]), \
+                 mock.patch.object(roco_replay, "adb", side_effect=roco_adb), \
+                 mock.patch.object(roco_replay, "pull_files", side_effect=subprocess.TimeoutExpired(["tar"], 240)), \
+                 mock.patch.object(roco_replay.time, "sleep", return_value=None):
+                self.assertEqual(roco_replay.main(), 1)
+            self.assertEqual(roco_rm, [])
+            roco_run_dir = next(roco_job.iterdir())
+            roco_rep = json.loads((roco_run_dir / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(roco_rep["preserved_device_dir"], roco_base[0])
+            self.assertEqual([s["segment"] for s in roco_rep["preserved_device_segments"]], ["seg_1"])
+            self.assertIn("adb -s <SERIAL> exec-out", roco_rep["repull_command"])
+
+            # (e) Bit-flip SHA-256 mismatch (same file count, same exact byte size, valid pixels)
+            #     must fail verification, preserve device originals, and record repull_command.
+            yh_sha_job = root / "d1d2d3d4d5d6"
+            yh_sha_job.mkdir()
+            yh_sha_dev = root / "yh_sha_dev"
+            yh_sha_dev.mkdir()
+            yh_sha_state = {"props": {}, "base": None, "stopped": False, "rm_cmds": []}
+
+            def yh_sha_adb(_serial, *cmd_args, binary=False, timeout=90):
+                if cmd_args[:2] == ("exec-out", "screencap -p"):
+                    return b"\x89PNG\r\n\x1a\n"
+                if cmd_args[0] == "shell":
+                    cmd = cmd_args[1]
+                    if cmd.startswith("getprop "):
+                        return yh_sha_state["props"].get(cmd.split()[1], "")
+                    if "setprop " in cmd:
+                        for part in cmd.split(" && "):
+                            toks = part.strip().split(None, 2)
+                            if len(toks) >= 2 and toks[0] == "setprop":
+                                k, v = toks[1], (toks[2].strip("'\"") if len(toks) > 2 else "")
+                                yh_sha_state["props"][k] = v
+                                if k == "debug.knobs.framedump_dir" and v:
+                                    yh_sha_state["base"] = v
+                                if k == "debug.knobs.framedump_go" and v:
+                                    sd = yh_sha_dev / f"{yh_sha_state['base'].lstrip('/')}/{v}"
+                                    sd.mkdir(parents=True, exist_ok=True)
+                                    rn = "f0000000301_replay_a0_128x64.raw"
+                                    (sd / rn).write_bytes(_make_top_bright_hdr(128, 64))
+                                    (sd / "replay.json").write_text(json.dumps({"frame": 301, "fence_ok": True, "files": [rn]}))
+                                    (sd / "summary.json").write_text(json.dumps({"frame": 301, "err": ""}))
+                        return ""
+                    if cmd == "wm size":
+                        return "Physical size: 2800x1272"
+                    if cmd.startswith("pidof "):
+                        return "" if yh_sha_state["stopped"] else "54321"
+                    if cmd.startswith("su -c "):
+                        inner = shlex.split(cmd)[2]
+                        if inner.startswith("test ! -e "):
+                            p = yh_sha_dev / shlex.split(inner)[3].lstrip("/")
+                            return ("" if p.exists() else "absent") if "&& echo absent" in inner else ""
+                        if inner.startswith("ls "):
+                            p = yh_sha_dev / shlex.split(inner)[1].lstrip("/")
+                            return "\n".join(sorted(x.name for x in p.iterdir())) if p.is_dir() else ""
+                        if "&& sha256sum " in inner:
+                            return _fake_sha256sum(inner, lambda d, n: (yh_sha_dev / d.lstrip("/") / n).read_bytes())
+                        if inner.startswith("rm -rf "):
+                            yh_sha_state["rm_cmds"].append(inner)
+                            return ""
+                return ""
+
+            def corrupt_pull(_serial, directory, local, names, fast=False):
+                src = yh_sha_dev / directory.lstrip("/")
+                for name in names:
+                    data = bytearray((src / name).read_bytes())
+                    if name.endswith(".raw"):
+                        data[0] ^= 0x01  # same exact byte size, single-bit corruption in transit
+                    (Path(local) / name).write_bytes(bytes(data))
+
+            with mock.patch.object(sys, "argv", [
+                "yh_replay.py", "TESTSER", "--stay-title", "--enter-wait", "0", "--ingame-wait", "0",
+                "--interval", "0", "--heights", "64", "--atts", "0", "--frames", "1",
+                "--scene", "异环校验失败保源", "--out", str(yh_sha_job),
+            ]), \
+                 mock.patch.object(yh_replay.replay, "lock_fds", return_value=[3]), \
+                 mock.patch.object(yh_replay, "adb", side_effect=yh_sha_adb), \
+                 mock.patch.object(yh_replay, "pull_files", side_effect=corrupt_pull), \
+                 mock.patch.object(yh_replay.subprocess, "Popen", side_effect=lambda cmd, **kw: FakeYhProc(cmd[cmd.index("--out") + 1])), \
+                 mock.patch.object(yh_replay.replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                 mock.patch.object(yh_replay.time, "sleep", return_value=None):
+                self.assertEqual(yh_replay.main(), 1)
+            self.assertEqual(yh_sha_state["rm_cmds"], [])
+            yh_sha_run_dir = next(yh_sha_job.iterdir())
+            yh_sha_rep = json.loads((yh_sha_run_dir / "report.json").read_text(encoding="utf-8"))
+            self.assertIn("sha256 mismatch", yh_sha_rep["error"])
+            self.assertEqual(yh_sha_rep["preserved_device_dir"], yh_sha_state["base"])
+            self.assertEqual([s["segment"] for s in yh_sha_rep["preserved_device_segments"]], ["seg_1"])
+            self.assertIn("sha256 mismatch", yh_sha_rep["preserved_device_segments"][0]["reason"])
+            self.assertIn("adb -s <SERIAL> exec-out", yh_sha_rep["repull_command"])
 
 
 if __name__ == "__main__":
