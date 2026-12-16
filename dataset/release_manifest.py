@@ -105,6 +105,8 @@ def _validate_yh_tone_draws(replay, report_entry, *, label, require_present=Fals
     td = _parse_yh_tone_draws(from_replay, label=label)
     if require_present and from_report is _MISSING and from_nested is _MISSING:
         raise ValueError(f"{label}: report.json entry is missing tone_draws recorded in replay.json")
+    if require_present and isinstance(nested_replay, dict) and (from_report is _MISSING or from_nested is _MISSING):
+        raise ValueError(f"{label}: report.json entry/replay is missing tone_draws recorded in replay.json")
     if from_report is not _MISSING:
         rep_td = _parse_yh_tone_draws(from_report, label=f"{label} (report)")
         if rep_td != td:

@@ -381,6 +381,106 @@ def validate_tone_draws(manifest, *, chain_tone, allow_ui, manual_tone_cap=False
     return out
 
 
+_MISSING = object()
+
+
+def _validate_resumed_tone_draws(run, out, prior_frames, *, chain_tone, allow_ui, manual_tone_cap):
+    """Cross-check accepted prior frames' on-disk replay.json against prior report.json on resume.
+
+    Returns True if accepted prior frames carry tone_draws, False if none do (legacy run),
+    or None if there are no prior accepted frames. Raises RuntimeError on any mismatch,
+    partial coverage, or invalid/unstripped tone_draws before touching the device.
+    """
+    if not chain_tone or not run.frames:
+        return None
+    prior_by_frame = {}
+    for fr in prior_frames:
+        if not isinstance(fr, dict):
+            continue
+        fnum = fr.get("frame")
+        if fnum is None and isinstance(fr.get("replay"), dict):
+            fnum = fr["replay"].get("frame")
+        if fnum is not None:
+            fi = int(fnum)
+            if fi in prior_by_frame:
+                raise RuntimeError(f"resumed frame {fi}: duplicate frame entry in prior report.json")
+            prior_by_frame[fi] = fr
+
+    manifest_frames = {int(mf["frame"]) for mf in run.frames}
+    extra_rep = sorted(set(prior_by_frame) - manifest_frames)
+    if extra_rep:
+        raise RuntimeError(
+            f"prior report.json contains frame(s) {extra_rep[:5]} not present in capture_manifest.json"
+        )
+
+    checked = []
+    any_td = False
+    for mf in run.frames:
+        fnum = int(mf["frame"])
+        rrel = mf.get("replay_json")
+        if not rrel:
+            raise RuntimeError(f"resumed frame {fnum}: capture_manifest entry missing replay_json")
+        rpath = out / rrel
+        if not rpath.is_file():
+            raise RuntimeError(f"resumed frame {fnum}: accepted replay manifest missing on disk: {rpath}")
+        rdoc = json.loads(rpath.read_text(encoding="utf-8"))
+        rep_entry = prior_by_frame.get(fnum)
+        nested = rep_entry.get("replay") if isinstance(rep_entry, dict) else None
+        has_disk = "tone_draws" in rdoc
+        has_rep = isinstance(rep_entry, dict) and "tone_draws" in rep_entry
+        has_nested = isinstance(nested, dict) and "tone_draws" in nested
+        if has_disk or has_rep or has_nested:
+            any_td = True
+        checked.append((fnum, rpath, rdoc, rep_entry, nested))
+
+    if not any_td:
+        return False
+
+    for fnum, rpath, rdoc, rep_entry, nested in checked:
+        label = f"resumed frame {fnum} ({rpath.name})"
+        td = validate_tone_draws(
+            rdoc,
+            chain_tone=True,
+            allow_ui=allow_ui,
+            manual_tone_cap=manual_tone_cap,
+            label=label,
+        )
+        if td is None:
+            raise RuntimeError(f"{label}: missing tone_draws on disk while other accepted frames record tone_draws")
+        if not isinstance(rep_entry, dict):
+            raise RuntimeError(f"{label}: accepted frame missing from prior report.json")
+        from_rep = rep_entry.get("tone_draws", _MISSING)
+        from_nested = nested.get("tone_draws", _MISSING) if isinstance(nested, dict) else _MISSING
+        if from_rep is _MISSING and from_nested is _MISSING:
+            raise RuntimeError(f"{label}: prior report.json is missing tone_draws recorded in {rpath.name}")
+        if from_rep is _MISSING:
+            raise RuntimeError(f"{label}: prior report.json frame entry missing top-level tone_draws")
+        rep_td = validate_tone_draws(
+            {"tone_draws": from_rep},
+            chain_tone=True,
+            allow_ui=allow_ui,
+            manual_tone_cap=manual_tone_cap,
+            label=f"{label} (prior report)",
+        )
+        if rep_td != td:
+            raise RuntimeError(f"{label}: prior report.json tone_draws {from_rep!r} differs from disk {td!r}")
+        if isinstance(nested, dict):
+            if from_nested is _MISSING:
+                raise RuntimeError(f"{label}: prior report.json replay entry missing tone_draws")
+            nested_td = validate_tone_draws(
+                {"tone_draws": from_nested},
+                chain_tone=True,
+                allow_ui=allow_ui,
+                manual_tone_cap=manual_tone_cap,
+                label=f"{label} (prior report.replay)",
+            )
+            if nested_td != td:
+                raise RuntimeError(
+                    f"{label}: prior report.json replay.tone_draws {from_nested!r} differs from disk {td!r}"
+                )
+    return True
+
+
 def _parse_extra_knobs(items):
     parsed = {}
     for item in items:
@@ -702,9 +802,11 @@ def capture(args, out):
 
     proc = None
     created = False
+    props_applied = False
     preserve_device_files = False
     diagnostics_collected = False
     stage_cleanup_errors = []
+    prior_has_tone_draws = None
 
     def stop_rendering():
         nonlocal diagnostics_collected
@@ -733,8 +835,18 @@ def capture(args, out):
         proc.wait(timeout=125)
 
     try:
+        if run.resumed_count > 0 and not args.probe:
+            prior_has_tone_draws = _validate_resumed_tone_draws(
+                run,
+                out,
+                prior_frames,
+                chain_tone=bool(chain_tone),
+                allow_ui=allow_tone_ui,
+                manual_tone_cap=manual_tone_cap,
+            )
         root("test ! -e " + shlex.quote(base))
         created = True
+        props_applied = True
         apply(props)
         with (out / "control.log").open("w") as log:
             sess_cmd = [
@@ -1205,17 +1317,13 @@ def capture(args, out):
                         manual_tone_cap=manual_tone_cap,
                         label=f"{segment} frame {entry['frame']}",
                     )
-                    if chain_tone and report["frames"]:
-                        prior_has_td = any(
-                            "tone_draws" in fr
-                            or (isinstance(fr.get("replay"), dict) and "tone_draws" in fr["replay"])
-                            for fr in report["frames"]
-                        )
-                        if prior_has_td != (tone_draws is not None):
+                    if chain_tone:
+                        if prior_has_tone_draws is not None and prior_has_tone_draws != (tone_draws is not None):
                             raise RuntimeError(
                                 f"{segment} frame {entry['frame']}: inconsistent tone_draws coverage across segments "
-                                f"(prior_has_tone_draws={prior_has_td}, current_has_tone_draws={tone_draws is not None})"
+                                f"(prior_has_tone_draws={prior_has_tone_draws}, current_has_tone_draws={tone_draws is not None})"
                             )
+                        prior_has_tone_draws = tone_draws is not None
                     if tone_draws is not None:
                         entry["tone_draws"] = tone_draws
                     raw_files = [f for f in manifest.get("files", []) if f.endswith(".raw")]
@@ -1401,10 +1509,11 @@ def capture(args, out):
                     root("rm -rf " + shlex.quote(base))
                 except Exception as exc:
                     recovery_errors.append(f"cleanup_base: {exc}")
-            try:
-                apply(originals)
-            except Exception as exc:
-                recovery_errors.append(f"restore_props: {exc}")
+            if props_applied:
+                try:
+                    apply(originals)
+                except Exception as exc:
+                    recovery_errors.append(f"restore_props: {exc}")
             if stage_cleanup_errors:
                 report["stage_cleanup_errors"] = stage_cleanup_errors
                 recovery_errors.append(f"stage_cleanup: {len(stage_cleanup_errors)} dir(s) uncleaned")

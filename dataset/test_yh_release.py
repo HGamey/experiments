@@ -1825,6 +1825,236 @@ class YhReleasePipelineTests(unittest.TestCase):
             self.assertNotEqual(done_both_drop.returncode, 0)
             self.assertIn("missing tone_draws in batch", done_both_drop.stderr)
 
+    def test_yh_resume_tone_draws_consistency(self):
+        """Resume must cross-check accepted on-disk replay.json tone_draws against prior report.json."""
+        import argparse
+        import shlex
+        import shutil
+        import unittest.mock as mock
+        import yh_replay
+
+        def make_raw(ch, w, h):
+            return {
+                "lit_hdr": _make_top_bright_hdr,
+                "depth": _make_top_near_depth,
+                "tonemapped": _make_top_bright_tone,
+                "motion_vectors": _make_top_dynamic_mv,
+            }[ch](w, h)
+
+        def run_seg(root, out, *, fnum, td_doc, resume=False, so_path=None):
+            dev = root / "dev"
+            dev.mkdir(exist_ok=True)
+            state = {"base": None, "props": {}, "stopped": False, "popen_calls": 0, "seg_dir": None}
+
+            def map_dev(p):
+                return dev / p.lstrip("/")
+
+            def populate_seg(sdir):
+                sdir.mkdir(parents=True, exist_ok=True)
+                state["seg_dir"] = sdir
+                rfiles = []
+                for h in (16, 32):
+                    w = h * 2
+                    for prefix, att, ch in (("", "0", "lit_hdr"), ("", "4", "depth"), ("v_", "0", "motion_vectors"), ("t_", "0", "tonemapped")):
+                        name = f"f{fnum:010d}_replay_{prefix}a{att}_{w}x{h}.raw"
+                        (sdir / name).write_bytes(make_raw(ch, w, h))
+                        rfiles.append(name)
+                m = {"frame": fnum, "fence_ok": True, "files": rfiles}
+                if td_doc is not None:
+                    m["tone_draws"] = td_doc
+                (sdir / "replay.json").write_text(json.dumps(m), encoding="utf-8")
+                (sdir / "summary.json").write_text(
+                    json.dumps({"label": sdir.name, "first_frame": fnum, "last_frame": fnum, "captured": 1}),
+                    encoding="utf-8",
+                )
+
+            def fake_adb(_serial, *cmd_args, binary=False, timeout=90):
+                if cmd_args[:2] == ("exec-out", "screencap -p"):
+                    return b"\x89PNG\r\n\x1a\n"
+                if cmd_args[0] == "logcat":
+                    return ""
+                cmd = cmd_args[1]
+                if cmd.startswith("getprop "):
+                    return state["props"].get(cmd.split()[1], "")
+                if cmd.startswith("pidof "):
+                    return "" if state["stopped"] else "12345"
+                if cmd.startswith("setprop "):
+                    for part in cmd.split("&&"):
+                        toks = shlex.split(part.strip())
+                        state["props"][toks[1]] = toks[2] if len(toks) > 2 else ""
+                        if toks[1] == "debug.knobs.framedump_dir" and state["props"][toks[1]]:
+                            state["base"] = state["props"][toks[1]]
+                        if toks[1] == "debug.knobs.framedump_go" and len(toks) > 2 and toks[2]:
+                            populate_seg(map_dev(state["base"]) / toks[2])
+                    return ""
+                if cmd.startswith("su -c "):
+                    inner = shlex.split(cmd)[2]
+                    if inner.startswith("test ! -e "):
+                        exists = map_dev(shlex.split(inner)[3]).exists()
+                        if "&& echo absent" in inner:
+                            return "" if exists else "absent"
+                        if exists:
+                            raise subprocess.CalledProcessError(1, ["adb", *cmd_args])
+                        return ""
+                    if inner.startswith("ls "):
+                        mark_suf = "; echo __hgamey_done__$?"
+                        has_mark = inner.endswith(mark_suf)
+                        ls_cmd = inner[:-len(mark_suf)] if has_mark else inner
+                        p = map_dev(shlex.split(ls_cmd)[1])
+                        if not p.exists():
+                            return "\n__hgamey_done__1" if has_mark else ""
+                        out_ls = "\n".join(sorted(x.name for x in p.iterdir()))
+                        return f"{out_ls}\n__hgamey_done__0" if has_mark else out_ls
+                    if "&& sha256sum " in inner:
+                        head, tail = inner.split("&& sha256sum ", 1)
+                        dev_dir = map_dev(shlex.split(head)[1])
+                        return "\n".join(
+                            f"{hashlib.sha256((dev_dir / name).read_bytes()).hexdigest()}  {name}"
+                            for name in shlex.split(tail)
+                        )
+                    if inner.startswith("rm -rf "):
+                        shutil.rmtree(map_dev(shlex.split(inner)[2]), ignore_errors=True)
+                        return ""
+                    if inner.startswith("cat "):
+                        p = map_dev(shlex.split(inner)[1])
+                        return p.read_text(encoding="utf-8") if p.exists() else ""
+                return ""
+
+            def fake_pull(_serial, dev_dir, local, names, **_kwargs):
+                for n in names:
+                    shutil.copy2(map_dev(dev_dir) / n, local / n)
+
+            class FakeProc:
+                def __init__(self, ctrl_dir):
+                    self._done = False
+                    self.ctrl = Path(ctrl_dir)
+                    state["popen_calls"] += 1
+                def poll(self):
+                    return 0 if self._done else None
+                def send_signal(self, _sig):
+                    self._done = True
+                    state["stopped"] = True
+                    self.ctrl.mkdir(parents=True, exist_ok=True)
+                    (self.ctrl / "session-control.json").write_text(
+                        json.dumps({"recovery": {"status": "reported_complete"}}), encoding="utf-8"
+                    )
+                def wait(self, timeout=None):
+                    self._done = True
+                    state["stopped"] = True
+                    return 0
+
+            args = argparse.Namespace(
+                serial="FAKE", so=str(so_path) if so_path else None, scene="海特洛续采", sig=yh_replay.DEFAULT_SIG,
+                heights=(16, 32), atts="0,4", ue5_chain=True, chain_mv="", chain_taa="", chain_tone="",
+                knob=[], probe=False, compare_source=False, keep_presents=False, stay_title=True,
+                enter_wait=0.0, enter_tap=(0.5, 0.9), ingame_wait=0.0, frames=1, burst=0,
+                burst_motion="static", pre_walk=0, interval=0.0, walk=False, n=6, session_seconds=120,
+                resume=str(out) if resume else None,
+            )
+            with (
+                mock.patch.object(yh_replay, "adb", side_effect=fake_adb),
+                mock.patch.object(yh_replay, "pull_files", side_effect=fake_pull),
+                mock.patch.object(yh_replay.subprocess, "Popen", side_effect=lambda cmd, **kw: FakeProc(cmd[cmd.index("--out") + 1])),
+                mock.patch.object(yh_replay.replay.ab, "pf_json", return_value=(0, {"phase": "ready"})),
+                mock.patch.object(yh_replay.time, "sleep", return_value=None),
+            ):
+                rc = yh_replay.capture(args, out)
+            return rc, state
+
+        # 1. Normal resume: frame 910 (1/60) -> publish OK -> resume frame 911 (1/60) -> publish 2 frames OK.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            so_file = root / "layer.so"
+            so_file.write_bytes(b"FAKE_SO_BYTES")
+            out = root / "fedcba987654" / "yh_replay"
+            out.mkdir(parents=True)
+            rc1, _ = run_seg(root, out, fnum=910, td_doc={"kept": 1, "total": 60}, resume=False, so_path=so_file)
+            self.assertEqual(rc1, 0)
+            tpl = self._template(root)
+            done1 = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(out.parent), "--out", str(root / "pub1" / "m.json"),
+            ], capture_output=True, text=True)
+            self.assertEqual(done1.returncode, 0, done1.stderr)
+
+            rc2, st2 = run_seg(root, out, fnum=911, td_doc={"kept": 1, "total": 60}, resume=True, so_path=so_file)
+            self.assertEqual(rc2, 0)
+            self.assertEqual(st2["popen_calls"], 1)
+            done2 = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(out.parent), "--out", str(root / "pub2" / "m.json"),
+            ], capture_output=True, text=True)
+            self.assertEqual(done2.returncode, 0, done2.stderr)
+            m2 = json.loads((root / "pub2" / "m.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(m2["frames"]), 2)
+
+        # 2. Tampered prior report.json count (2/60 vs disk 1/60): resume MUST fail before launching game
+        #    and preserve prior report.json + capture_manifest.json byte-for-byte.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            so_file = root / "layer.so"
+            so_file.write_bytes(b"FAKE_SO_BYTES")
+            out = root / "fedcba987654" / "yh_replay"
+            out.mkdir(parents=True)
+            rc1, _ = run_seg(root, out, fnum=910, td_doc={"kept": 1, "total": 60}, resume=False, so_path=so_file)
+            self.assertEqual(rc1, 0)
+            rep_doc = json.loads((out / "report.json").read_text(encoding="utf-8"))
+            rep_doc["frames"][0]["tone_draws"] = {"kept": 2, "total": 60}
+            rep_doc["frames"][0]["replay"]["tone_draws"] = {"kept": 2, "total": 60}
+            (out / "report.json").write_text(json.dumps(rep_doc), encoding="utf-8")
+            prior_rep_bytes = (out / "report.json").read_bytes()
+            prior_mf_bytes = (out / "capture_manifest.json").read_bytes()
+
+            rc2, st2 = run_seg(root, out, fnum=911, td_doc={"kept": 1, "total": 60}, resume=True, so_path=so_file)
+            self.assertNotEqual(rc2, 0)
+            self.assertEqual(st2["popen_calls"], 0)
+            self.assertEqual((out / "report.json").read_bytes(), prior_rep_bytes)
+            self.assertEqual((out / "capture_manifest.json").read_bytes(), prior_mf_bytes)
+
+        # 3. Prior report.json stripped both tone_draws fields while disk replay.json has 1/60, then resumed
+        #    with a frame missing tone_draws: MUST fail before launching game and preserve prior files byte-for-byte.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            so_file = root / "layer.so"
+            so_file.write_bytes(b"FAKE_SO_BYTES")
+            out = root / "fedcba987654" / "yh_replay"
+            out.mkdir(parents=True)
+            rc1, _ = run_seg(root, out, fnum=910, td_doc={"kept": 1, "total": 60}, resume=False, so_path=so_file)
+            self.assertEqual(rc1, 0)
+            rep_doc = json.loads((out / "report.json").read_text(encoding="utf-8"))
+            rep_doc["frames"][0].pop("tone_draws", None)
+            rep_doc["frames"][0]["replay"].pop("tone_draws", None)
+            (out / "report.json").write_text(json.dumps(rep_doc), encoding="utf-8")
+            prior_rep_bytes = (out / "report.json").read_bytes()
+            prior_mf_bytes = (out / "capture_manifest.json").read_bytes()
+
+            rc2, st2 = run_seg(root, out, fnum=911, td_doc=None, resume=True, so_path=so_file)
+            self.assertNotEqual(rc2, 0)
+            self.assertEqual(st2["popen_calls"], 0)
+            self.assertEqual((out / "report.json").read_bytes(), prior_rep_bytes)
+            self.assertEqual((out / "capture_manifest.json").read_bytes(), prior_mf_bytes)
+
+        # 4. Intact prior frame (1/60) resumed with new frame missing tone_draws: MUST fail, preserve all 8 new
+        #    device raw files, and keep prior report.json + capture_manifest.json byte-for-byte intact.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            so_file = root / "layer.so"
+            so_file.write_bytes(b"FAKE_SO_BYTES")
+            out = root / "fedcba987654" / "yh_replay"
+            out.mkdir(parents=True)
+            rc1, _ = run_seg(root, out, fnum=910, td_doc={"kept": 1, "total": 60}, resume=False, so_path=so_file)
+            self.assertEqual(rc1, 0)
+            prior_rep_bytes = (out / "report.json").read_bytes()
+            prior_mf_bytes = (out / "capture_manifest.json").read_bytes()
+
+            rc2, st2 = run_seg(root, out, fnum=911, td_doc=None, resume=True, so_path=so_file)
+            self.assertNotEqual(rc2, 0)
+            self.assertIsNotNone(st2["seg_dir"])
+            self.assertTrue(st2["seg_dir"].exists())
+            self.assertEqual(len(list(st2["seg_dir"].glob("*.raw"))), 8)
+            self.assertEqual((out / "report.json").read_bytes(), prior_rep_bytes)
+            self.assertEqual((out / "capture_manifest.json").read_bytes(), prior_mf_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()
