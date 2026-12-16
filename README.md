@@ -13,6 +13,19 @@
 
 历史来自 HGamey/hgamey 的 `phonefarm/loop_v1/` 与 `phonefarm/feat/selfsr` 分支，作者和时间保留。
 
+## 依赖
+
+大部分脚本只用标准库。`dataset/` 下的读帧、配对、导出、质检脚本（`read_frame.py`、`make_pairs.py`、`export_compact.py`、`release.py` 等）还需要第三方包，装好之前连 `--help` 都会报 `ModuleNotFoundError: No module named 'numpy'`：
+
+```sh
+python3 -m pip install -r dataset/requirements-ci.txt   # numpy、pillow、OpenEXR（导出 EXR 用）、pytest
+```
+
+- Python 3.10 或更新。Debian/Ubuntu 上建议先建虚拟环境（`apt install python3-venv`）。
+- 在平台节点上跑这些脚本时，依赖要装进节点执行作业用的那个 `python3`（节点只保证标准库）。
+- 没有 OpenEXR 时，`export_compact.py` 的 EXR 输出和对应测试不可用，其余不受影响。
+- 本地验证：`python3 -m pytest -q dataset`，以及 `python3 dataset/ci_cli_help.py`（对每个 CLI 入口跑一次 `--help`）。
+
 ## 在平台上跑
 
 ```sh
