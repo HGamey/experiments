@@ -367,7 +367,7 @@ def center_publish(args):
         manifest=manifest_path,
         job=args.job,
         whole_format=args.whole_format,
-        legacy_previews=args.legacy_previews,
+        legacy_previews=getattr(args, "legacy_previews", True),
         workers=args.workers,
     )
     make_previews(p_args)
@@ -493,9 +493,23 @@ def main():
     cp.add_argument("--exclude", type=Path, help="排除帧 JSON")
     cp.add_argument("--dedupe", type=float, help="亮度归一化去重阈值")
     cp.add_argument("--whole-format", choices=["png", "jpeg"], default="jpeg", help="缩略整图格式，默认 JPEG")
-    cp.add_argument("--legacy-previews", action="store_true", help="省略原尺寸 PNG，只出整图与细节图（长连拍推荐）")
+    cp_orig = cp.add_mutually_exclusive_group()
+    cp_orig.add_argument(
+        "--legacy-previews",
+        dest="legacy_previews",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="省略原尺寸 PNG，只出整图与细节图（center-publish 默认行为，保留此参数兼容旧调用）",
+    )
+    cp_orig.add_argument(
+        "--include-original",
+        dest="legacy_previews",
+        action="store_false",
+        default=argparse.SUPPRESS,
+        help="额外输出每帧每档每通道的原尺寸无损 PNG（默认不输出，避免中心预览作业重复膨胀）",
+    )
     cp.add_argument("--out-dir", type=Path, required=True, help="输出目录（中心作业传 @out）")
-    cp.set_defaults(run=center_publish)
+    cp.set_defaults(run=center_publish, legacy_previews=True)
     args = parser.parse_args()
     try:
         args.run(args)

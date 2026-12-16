@@ -1025,6 +1025,82 @@ class CompactReleaseTests(unittest.TestCase):
         self.assertEqual(len(previews["frames"]), 1)
         self.assertTrue(all((out_dir / p).is_file() for p in previews["files"]))
 
+    def test_center_publish_cli_omits_original_png_by_default(self):
+        import os
+        import subprocess
+        jobs_dir = self.work / "_jobs_cli"
+        job_out = jobs_dir / JOB / "out"
+        base = job_out / "megacity"
+        seg = base / "flight_1"
+        seg.mkdir(parents=True)
+        save(base / "report.json", {
+            "package": "com.unity.megacity.metro", "height_tiers": [16],
+            "channels": ["tone"], "pass_signature": "main", "samples": 4,
+            "source_size": [32, 16], "frames": [{"frame": 42}],
+        })
+        name = "f0000000042_replay_t_a1_32x16.raw"
+        (seg / name).write_bytes(bytes([40, 80, 120, 255]) * (32 * 16))
+        save(seg / "replay.json", {"frame": 42, "files": [name], "fence_ok": True})
+        template = self.work / "center_cli_tpl.json"
+        save(template, {
+            "result_id": "center-cli-test", "title": "center cli",
+            "labels": {"game_id": "com.unity.megacity.metro"},
+            "dataset": {"name": "center-cli-ds", "version": "20261216"},
+            "limitations": ["synthetic"],
+        })
+        release_py = str(Path(__file__).resolve().parent / "release.py")
+        env = {**os.environ, "HG_JOBS_DIR": str(jobs_dir)}
+
+        # 1) Default center-publish omits full-resolution .original.png (only .jpg + .detail.png)
+        out_default = self.work / "cli_default"
+        subprocess.run(
+            [sys.executable, release_py, "center-publish", "--template", str(template),
+             "--job", JOB, "--scene", "flight", "--workers", "1", "--out-dir", str(out_default)],
+            check=True, env=env, capture_output=True, text=True,
+        )
+        pv_default = read(out_default / "previews.json")
+        self.assertEqual(pv_default["full"]["format"], "jpeg")
+        self.assertFalse(any(p.endswith(".original.png") for p in pv_default["files"]), pv_default["files"])
+        self.assertEqual(
+            sorted(Path(p).name for p in pv_default["files"]),
+            ["32x16.tonemapped.detail.png", "32x16.tonemapped.jpg"],
+        )
+        self.assertFalse((out_default / f"frames/{JOB[:8]}-42/32x16.tonemapped.original.png").exists())
+
+        # 2) Passing --legacy-previews remains accepted for backwards compatibility
+        out_legacy = self.work / "cli_legacy"
+        subprocess.run(
+            [sys.executable, release_py, "center-publish", "--template", str(template),
+             "--job", JOB, "--scene", "flight", "--workers", "1", "--legacy-previews",
+             "--out-dir", str(out_legacy)],
+            check=True, env=env, capture_output=True, text=True,
+        )
+        pv_legacy = read(out_legacy / "previews.json")
+        self.assertFalse(any(p.endswith(".original.png") for p in pv_legacy["files"]))
+
+        # 3) Explicit --include-original opts back into .original.png
+        out_orig = self.work / "cli_with_original"
+        subprocess.run(
+            [sys.executable, release_py, "center-publish", "--template", str(template),
+             "--job", JOB, "--scene", "flight", "--workers", "1", "--include-original",
+             "--out-dir", str(out_orig)],
+            check=True, env=env, capture_output=True, text=True,
+        )
+        pv_orig = read(out_orig / "previews.json")
+        self.assertTrue(any(p.endswith(".original.png") for p in pv_orig["files"]), pv_orig["files"])
+        self.assertTrue((out_orig / f"frames/{JOB[:8]}-42/32x16.tonemapped.original.png").is_file())
+
+        # 4) Passing both --legacy-previews and --include-original is rejected cleanly
+        out_both = self.work / "cli_both"
+        both = subprocess.run(
+            [sys.executable, release_py, "center-publish", "--template", str(template),
+             "--job", JOB, "--scene", "flight", "--legacy-previews", "--include-original",
+             "--out-dir", str(out_both)],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(both.returncode, 2, both.stderr)
+        self.assertFalse(out_both.exists())
+
     def test_cli_entrypoints_import_cleanly_in_fresh_subprocess(self):
         import subprocess
         dataset_dir = Path(__file__).resolve().parent
