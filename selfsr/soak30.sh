@@ -5,7 +5,7 @@
 # PHASES/KEEPCHG 可外部覆盖；KEEPCHG=1 保持充电，用于尽早制造 43°C 穿越。
 #   sh selfsr/soak30.sh [serial] [PHASES=...] [KEEPCHG=1]
 set -eu
-S="${1:-91253241019A}"
+S="${1:?需要设备串号作为第一个参数（HarmonyOS 写成 hdc:<串号>）}"
 PKG="com.miHoYo.Yuanshen"
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT="${PF_JOB_OUT:-.}"

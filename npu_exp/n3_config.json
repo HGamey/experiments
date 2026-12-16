@@ -1,6 +1,6 @@
 {
   "_说明": "原神 CN + 红魔 NX809J 三臂实验配置。坐标为 adb screencap 像素 (= input tap 坐标)。null 的坐标由 ui-probe 标定后填; 能用 OCR 找到的不需要坐标。",
-  "serial": "91253241019A",
+  "serial": "TESTSERIAL01",
   "pkg": "com.miHoYo.Yuanshen",
   "arms": {
     "C": {

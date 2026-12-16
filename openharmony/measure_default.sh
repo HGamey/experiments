@@ -1,7 +1,7 @@
 #!/bin/sh
 # Collect raw game FPS/temperature CSV in bounded SmartPerf batches.
 set -eu
-S="${1:-hdc:88X9K26901026869}"
+S="${1:?需要设备串号作为第一个参数（HarmonyOS 写成 hdc:<串号>）}"
 PKG="${2:-com.miHoYo.Yuanshen}"
 COUNT="${3:-10}"
 SETTLE="${4:-60}"

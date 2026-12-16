@@ -848,7 +848,7 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def common(p, need_out=True, cap=True):
-        p.add_argument("--serial", default=os.environ.get("SERIAL", "91253241019A"))
+        p.add_argument("--serial", default=os.environ.get("SERIAL", "TESTSERIAL01"))
         p.add_argument("--dry-run", action="store_true")
         if need_out:
             p.add_argument("--out", required=True)

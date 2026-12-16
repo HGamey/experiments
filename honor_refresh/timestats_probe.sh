@@ -1,7 +1,7 @@
 #!/bin/sh
 # Probe actual game-layer frames through SurfaceFlinger timestats (no settings changes).
 set -eu
-S="${1:-AVXB6R5C19000481}"
+S="${1:?需要设备串号作为第一个参数（HarmonyOS 写成 hdc:<串号>）}"
 PKG="${2:-com.miHoYo.Yuanshen}"
 OUT="${PF_JOB_OUT:-.}"
 mkdir -p "$OUT"

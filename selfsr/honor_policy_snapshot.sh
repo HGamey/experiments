@@ -3,7 +3,7 @@
 # Usage: sh selfsr/honor_policy_snapshot.sh [serial]
 # No refresh-rate, resolution, thermal, or other settings are changed.
 set -eu
-S="${1:-AVXB6R5C19000481}"
+S="${1:?需要设备串号作为第一个参数（HarmonyOS 写成 hdc:<串号>）}"
 OUT="${PF_JOB_OUT:-.}"
 UI_REMOTE="/sdcard/honor_policy_ui.xml"
 mkdir -p "$OUT"
