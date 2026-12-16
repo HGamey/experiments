@@ -1421,3 +1421,39 @@ class BurstClimbTests(unittest.TestCase):
             res = subprocess.run([sys.executable, script, *argv], capture_output=True, text=True, env=env)
             self.assertNotEqual(res.returncode, 0, f"expected failure for {argv}")
             self.assertIn(expected_err, res.stderr, f"argv={argv} stderr={res.stderr!r}")
+
+    def test_verify_staged_replay_files_allows_variable_bpp_diag_buffers(self):
+        import hashlib
+        import tempfile
+        from capture_run import CaptureRunError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            # 16x16: 4bpp dataset channel (t_a0) + 4bpp game outputs (T_a0, M_a0) + 1bpp & 8bpp diagnostic buffers
+            files = {
+                "f0000002362_replay_t_a0_16x16.raw": b"\x01" * (16 * 16 * 4),
+                "f0000002362_replay_T_a0_16x16.raw": b"\x02" * (16 * 16 * 4),
+                "f0000002362_replay_M_a0_16x16.raw": b"\x03" * (16 * 16 * 4),
+                "f0000002362_replay_m6_a0_16x16.raw": b"\x04" * (16 * 16 * 1),
+                "f0000002362_replay_N8_a0_16x16.raw": b"\x05" * (16 * 16 * 8),
+            }
+            shas = {}
+            for name, data in files.items():
+                (stage / name).write_bytes(data)
+                shas[name] = hashlib.sha256(data).hexdigest()
+            rep = {"frame": 2362, "passes": {"tone_check": True}, "files": list(files)}
+
+            got = gi_replay._verify_staged_replay_files(str(stage), rep, "b0", expected_sha256=shas)
+            self.assertEqual(got, list(files))
+
+            # Variable-bpp diagnostic buffer with corrupted SHA-256 is still rejected
+            bad_shas = {**shas, "f0000002362_replay_m6_a0_16x16.raw": "0" * 64}
+            with self.assertRaises(CaptureRunError):
+                gi_replay._verify_staged_replay_files(str(stage), rep, "b0", expected_sha256=bad_shas)
+
+            # Truncated 4bpp game output (M_a0) is rejected even if SHA-256 matches the truncated file
+            trunc = b"\x03" * (16 * 16 * 2)
+            (stage / "f0000002362_replay_M_a0_16x16.raw").write_bytes(trunc)
+            trunc_shas = {**shas, "f0000002362_replay_M_a0_16x16.raw": hashlib.sha256(trunc).hexdigest()}
+            with self.assertRaises(CaptureRunError):
+                gi_replay._verify_staged_replay_files(str(stage), rep, "b0", expected_sha256=trunc_shas)
