@@ -2,7 +2,7 @@
 
 An entry point is a non-test dataset/*.py that has a `__main__` block. Passing means: exit 0, or a
 usage text with a non-zero exit (many device scripts print their docstring when the serial is
-missing). Failing means: a traceback, a hang, or no output at all. adb is removed from PATH so that
+missing). Failing means: a traceback or syntax error, a hang, or no output at all. adb is removed from PATH so that
 a script that ignores `--help` cannot reach a device.
 """
 import os
@@ -12,6 +12,8 @@ import sys
 import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
+# A syntax error prints no "Traceback" line, so list those markers explicitly.
+CRASH_MARKERS = ("Traceback", "SyntaxError", "IndentationError", "TabError")
 
 
 def entries():
@@ -35,7 +37,7 @@ def main():
             bad.append((p.name, "timeout"))
             continue
         out = (r.stdout or "") + (r.stderr or "")
-        if "Traceback" in out:
+        if any(m in out for m in CRASH_MARKERS):
             bad.append((p.name, out.strip().splitlines()[-1][:160]))
         elif r.returncode != 0 and not out.strip():
             bad.append((p.name, f"exit {r.returncode} with no output"))
