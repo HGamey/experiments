@@ -320,6 +320,47 @@ def landscape_size(serial):
     return (2800, 1272)
 
 
+def _is_truthy_knob(value):
+    text = str(value or "").strip().lower()
+    return bool(text) and text[0] in ("1", "t", "y")
+
+
+def validate_tone_draws(manifest, *, chain_tone, allow_ui, label):
+    """Validate optional per-frame tone_draws metadata emitted by multi-draw Tonemap replay.
+
+    Refuses unstripped multi-draw Tonemap passes (potential merged Slate UI / UID leak)
+    unless UI retention was explicitly permitted (compare_source or framedump_replay_tone_ui=1).
+    """
+    if "tone_draws" not in manifest:
+        return None
+    td = manifest["tone_draws"]
+    if not isinstance(td, dict):
+        raise RuntimeError(f"{label}: invalid tone_draws metadata (expected object): {td!r}")
+    kept = td.get("kept")
+    total = td.get("total")
+    if isinstance(kept, bool) or not isinstance(kept, int) or isinstance(total, bool) or not isinstance(total, int):
+        raise RuntimeError(f"{label}: invalid tone_draws counts: {td!r}")
+    if kept < 0 or total < 0 or kept > total:
+        raise RuntimeError(f"{label}: out-of-range tone_draws counts: {td!r}")
+    if chain_tone and (total < 1 or kept < 1):
+        raise RuntimeError(f"{label}: tone_draws has zero draws with chain_tone enabled: {td!r}")
+    reason = td.get("reason", "")
+    if not isinstance(reason, str):
+        raise RuntimeError(f"{label}: invalid tone_draws reason (expected string): {td!r}")
+    if total > 1 and kept >= total and not reason:
+        raise RuntimeError(f"{label}: unstripped multi-draw tone_draws missing reason: {td!r}")
+    if chain_tone and not allow_ui:
+        if reason or (total > 1 and kept >= total):
+            raise RuntimeError(
+                f"{label}: unstripped tone pass detected (tone_draws={td}); "
+                "refusing potentially UI/UID-contaminated tonemapped capture"
+            )
+    out = {"kept": kept, "total": total}
+    if reason:
+        out["reason"] = reason
+    return out
+
+
 def _parse_extra_knobs(items):
     parsed = {}
     for item in items:
@@ -585,6 +626,9 @@ def capture(args, out):
         "framedump_att": "",
     }
     props.update(extra_knobs)
+    props.setdefault("framedump_replay_tone_ui", "")
+    props.setdefault("framedump_replay_tone_max_draws", "")
+    allow_tone_ui = bool(args.compare_source) or _is_truthy_knob(extra_knobs.get("framedump_replay_tone_ui"))
     props = {"debug.knobs." + k: v for k, v in props.items()}
     originals = {k: shell("getprop " + k) for k in props}
 
@@ -878,10 +922,10 @@ def capture(args, out):
             report["timing"] = interval_stats(times)
             want_keys = set(att_roles.keys())
             want_pairs = {(k, h) for k in want_keys for h in heights}
-            previous = {}
-            raw_bytes = 0
-            min_h = min(heights)
-            pull_t0 = time.monotonic()
+
+            # Pre-validate ALL per-frame replay manifests (including tone_draws UI-strip check)
+            # BEFORE pulling or deleting any raw files on device.
+            prepared_frames = []
             for idx, row in enumerate(rows):
                 fnum = int(row["frame"])
                 ts, dt = int(row["t_ns"]), int(row["dt_ns"])
@@ -902,6 +946,12 @@ def capture(args, out):
                     or manifest.get("interval_ns") != dt
                 ):
                     raise RuntimeError(f"invalid burst replay manifest for frame {fnum}: {manifest}")
+                tone_draws = validate_tone_draws(
+                    manifest,
+                    chain_tone=bool(chain_tone),
+                    allow_ui=allow_tone_ui,
+                    label=f"burst frame {fnum}",
+                )
                 raw_files = [n for n in manifest.get("files", []) if n.endswith(".raw")]
                 if not raw_files:
                     raise RuntimeError(f"frame {fnum}: replay manifest listed no raw files")
@@ -929,6 +979,13 @@ def capture(args, out):
                     raise CaptureRunError(
                         f"frame {fnum}: replay manifest lists raw files missing from device directory listing: {missing_in_dir[:8]}"
                     )
+                prepared_frames.append((fnum, ts, dt, mpath, raw_files, parsed_meta, tone_draws))
+
+            previous = {}
+            raw_bytes = 0
+            min_h = min(heights)
+            pull_t0 = time.monotonic()
+            for idx, (fnum, ts, dt, mpath, raw_files, parsed_meta, tone_draws) in enumerate(prepared_frames):
                 pulled_raw = pull_files(serial, bdir, local, raw_files)
                 expected_sizes = {name: parsed_meta[name][1] * parsed_meta[name][2] * 4 for name in raw_files}
                 raw_sha = (
@@ -984,6 +1041,8 @@ def capture(args, out):
                 }
                 if mv_dyn:
                     fentry["mv_dynamic_frac"] = mv_dyn
+                if tone_draws is not None:
+                    fentry["tone_draws"] = tone_draws
                 report["frames"].append(fentry)
                 if idx == 0 or (idx + 1) % 5 == 0 or idx + 1 == len(rows):
                     dt_pull = max(0.001, time.monotonic() - pull_t0)
@@ -1099,6 +1158,14 @@ def capture(args, out):
                     entry["replay"] = manifest
                     if not manifest.get("fence_ok"):
                         raise RuntimeError(f"{segment}: fence_ok is false: {manifest}")
+                    tone_draws = validate_tone_draws(
+                        manifest,
+                        chain_tone=bool(chain_tone),
+                        allow_ui=allow_tone_ui,
+                        label=f"{segment} frame {entry['frame']}",
+                    )
+                    if tone_draws is not None:
+                        entry["tone_draws"] = tone_draws
                     raw_files = [f for f in manifest.get("files", []) if f.endswith(".raw")]
                     if not raw_files:
                         raise RuntimeError(f"{segment}: replay.json listed no raw files: {manifest}")

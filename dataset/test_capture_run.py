@@ -9397,6 +9397,94 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
                     "ds-staged-qc-fail2", "ds-staged-qc", "v1", expect_tiers=1, make_sheets=False,
                 )
 
+    def test_verify_segment_metadata_sorts_index_by_seq_and_rejects_bad_seq(self):
+        """Async DROP_SLOT_BUSY rows can appear out of file-line order in index.csv, but seq order is monotonic."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            seg = root / "seg_1"
+            seg.mkdir()
+            (seg / "summary.json").write_text(
+                json.dumps({"label": "r1_seg_1", "first_frame": 3320, "last_frame": 3324}),
+                encoding="utf-8",
+            )
+            (seg / "f0000003321_replay_a0_32x16.raw").write_bytes(b"\x00" * 16)
+            (seg / "replay.json").write_text(
+                json.dumps({"frame": 3321, "fence_ok": True, "files": ["f0000003321_replay_a0_32x16.raw"]}),
+                encoding="utf-8",
+            )
+            # Present thread wrote seq=3 (DROP_SLOT_BUSY) before async writer flushed seq=1,2.
+            (seg / "index.csv").write_text(
+                "seq,frame,t_ns,dt_ns,gap_before,file,write_us\n"
+                "0,3320,1000,33,0,f0000003320.raw,4000\n"
+                "3,3323,1100,33,0,DROP_SLOT_BUSY,0\n"
+                "1,3321,1033,33,0,f0000003321.raw,3500\n"
+                "2,3322,1066,33,0,f0000003322.raw,2000\n"
+                "4,3324,1133,33,1,f0000003324.raw,2500\n",
+                encoding="utf-8",
+            )
+            capture_run.verify_segment_metadata(
+                seg, "seg_1", 3321, dev_label="r1_seg_1", require_last_frame=False, require_index=True,
+                expected_files=["f0000003321_replay_a0_32x16.raw"],
+            )
+
+            # Duplicate seq must be rejected.
+            (seg / "index.csv").write_text(
+                "seq,frame,t_ns,dt_ns,gap_before,file,write_us\n"
+                "0,3320,1000,33,0,f0000003320.raw,4000\n"
+                "1,3321,1033,33,0,f0000003321.raw,3500\n"
+                "1,3322,1066,33,0,f0000003322.raw,2000\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(capture_run.CaptureRunError) as ctx:
+                capture_run.verify_segment_metadata(seg, "seg_1", 3321, dev_label="r1_seg_1", require_last_frame=False, require_index=True)
+            self.assertIn("duplicate seq", str(ctx.exception))
+
+            # Negative seq must be rejected.
+            (seg / "index.csv").write_text(
+                "seq,frame,t_ns,dt_ns,gap_before,file,write_us\n"
+                "-1,3320,1000,33,0,f0000003320.raw,4000\n"
+                "0,3321,1033,33,0,f0000003321.raw,3500\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(capture_run.CaptureRunError) as ctx:
+                capture_run.verify_segment_metadata(seg, "seg_1", 3321, dev_label="r1_seg_1", require_last_frame=False, require_index=True)
+            self.assertIn("negative seq", str(ctx.exception))
+
+            # Missing seq on a valid frame row must be rejected.
+            (seg / "index.csv").write_text(
+                "seq,frame,t_ns,dt_ns,gap_before,file,write_us\n"
+                "0,3320,1000,33,0,f0000003320.raw,4000\n"
+                ",3321,1033,33,0,f0000003321.raw,3500\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(capture_run.CaptureRunError) as ctx:
+                capture_run.verify_segment_metadata(seg, "seg_1", 3321, dev_label="r1_seg_1", require_last_frame=False, require_index=True)
+            self.assertIn("missing seq", str(ctx.exception))
+
+            # Non-monotonic frames even after sorting by seq must be rejected.
+            (seg / "index.csv").write_text(
+                "seq,frame,t_ns,dt_ns,gap_before,file,write_us\n"
+                "0,3320,1000,33,0,f0000003320.raw,4000\n"
+                "1,3322,1033,33,0,f0000003322.raw,3500\n"
+                "2,3321,1066,33,0,f0000003321.raw,2000\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(capture_run.CaptureRunError) as ctx:
+                capture_run.verify_segment_metadata(seg, "seg_1", 3321, dev_label="r1_seg_1", require_last_frame=False, require_index=True)
+            self.assertIn("not strictly increasing", str(ctx.exception))
+
+            # Without a seq column, out-of-order file rows must still be rejected.
+            (seg / "index.csv").write_text(
+                "frame,t_ns,dt_ns\n"
+                "3320,1000,33\n"
+                "3322,1066,33\n"
+                "3321,1033,33\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(capture_run.CaptureRunError) as ctx:
+                capture_run.verify_segment_metadata(seg, "seg_1", 3321, dev_label="r1_seg_1", require_last_frame=False, require_index=True)
+            self.assertIn("not strictly increasing", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

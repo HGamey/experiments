@@ -1122,6 +1122,9 @@ class YhReleasePipelineTests(unittest.TestCase):
                         if exists:
                             raise subprocess.CalledProcessError(1, ["adb", *cmd_args])
                         return ""
+                    if inner.startswith("test -e "):
+                        target = shlex.split(inner)[2]
+                        return "yes" if map_dev(target).exists() else ""
                     if inner.startswith("ls "):
                         mark_suf = "; echo __hgamey_done__$?"
                         has_mark = inner.endswith(mark_suf)
@@ -1262,6 +1265,451 @@ class YhReleasePipelineTests(unittest.TestCase):
                 res = subprocess.run([sys.executable, "-I", script, *extra], capture_output=True, text=True)
                 self.assertNotEqual(res.returncode, 0)
                 self.assertIn(expect, res.stderr)
+
+    def test_yh_tone_draws_guard_capture_and_release(self):
+        """Per-frame tone_draws metadata: pass clean stripped/single-draw, reject unstripped UI in capture & release."""
+        import argparse
+        import shlex
+        import shutil
+        import unittest.mock as mock
+        import yh_replay
+
+        # 1. Unit tests on yh_replay.validate_tone_draws
+        self.assertIsNone(yh_replay.validate_tone_draws({"frame": 1}, chain_tone=True, allow_ui=False, label="f1"))
+        self.assertEqual(
+            yh_replay.validate_tone_draws({"tone_draws": {"kept": 1, "total": 60}}, chain_tone=True, allow_ui=False, label="f1"),
+            {"kept": 1, "total": 60},
+        )
+        self.assertEqual(
+            yh_replay.validate_tone_draws({"tone_draws": {"kept": 1, "total": 1}}, chain_tone=True, allow_ui=False, label="f1"),
+            {"kept": 1, "total": 1},
+        )
+        # compare_source / tone_ui=1 allows unstripped tone pass during capture
+        self.assertEqual(
+            yh_replay.validate_tone_draws(
+                {"tone_draws": {"kept": 60, "total": 60, "reason": "compare_source"}},
+                chain_tone=True, allow_ui=True, label="f1",
+            ),
+            {"kept": 60, "total": 60, "reason": "compare_source"},
+        )
+        for bad_td in (
+            None,
+            "bad",
+            {"kept": True, "total": 1},
+            {"kept": 0, "total": 1},
+            {"kept": 3, "total": 2},
+            {"kept": 60, "total": 60},  # missing reason
+            {"kept": 60, "total": 60, "reason": 123},
+            {"kept": 60, "total": 60, "reason": "no_scene_draw"},
+            {"kept": 60, "total": 60, "reason": "next_subpass"},
+            {"kept": 60, "total": 60, "reason": "all_draws_read_scene"},
+        ):
+            with self.subTest(bad_td=bad_td), self.assertRaises(RuntimeError):
+                yh_replay.validate_tone_draws({"tone_draws": bad_td}, chain_tone=True, allow_ui=False, label="f1")
+
+        # 2. End-to-end burst capture -> release with tone_draws={kept:1,total:60} succeeds;
+        #    if frame 2 has unstripped tone_draws, capture fails BEFORE deleting frame 1 raw files on device!
+        def make_raw(ch, w, h):
+            return {
+                "lit_hdr": _make_top_bright_hdr,
+                "depth": _make_top_near_depth,
+                "tonemapped": _make_top_bright_tone,
+                "motion_vectors": _make_top_dynamic_mv,
+            }[ch](w, h)
+
+        def run_burst_td(root, *, td_by_frame, extra_knobs=()):
+            dev = root / "dev"
+            dev.mkdir(exist_ok=True)
+            job = root / "fedcba987654"
+            out = job / "yh_replay"
+            out.mkdir(parents=True, exist_ok=True)
+            state = {"base": None, "props": {}, "stopped": False}
+            dev_base_holder = {}
+            removed_cmds = []
+
+            def map_dev(p):
+                return dev / p.lstrip("/")
+
+            def populate_burst(bdir, label):
+                dev_base_holder["dir"] = bdir
+                bdir.mkdir(parents=True, exist_ok=True)
+                rows = ["seq,frame,t_ns,dt_ns,gap_before,file,write_us"]
+                total_bytes = 0
+                for idx, fnum in enumerate((600, 601)):
+                    files = []
+                    for rkey, ch in (("0", "lit_hdr"), ("4", "depth"), ("t0", "tonemapped"), ("v0", "motion_vectors")):
+                        for w, h in ((32, 16), (64, 32)):
+                            prefix = {"0": "", "4": "", "t0": "t_", "v0": "v_"}[rkey]
+                            att = "0" if rkey in ("0", "t0", "v0") else "4"
+                            name = f"f{fnum:010d}_replay_{prefix}a{att}_{w}x{h}.raw"
+                            raw = make_raw(ch, w, h)
+                            (bdir / name).write_bytes(raw)
+                            total_bytes += len(raw)
+                            files.append(name)
+                    m = {
+                        "frame": fnum, "present_ns": 1000000000 + idx * 33000000,
+                        "interval_ns": 33000000, "fence_ok": True, "files": files,
+                    }
+                    if fnum in td_by_frame:
+                        m["tone_draws"] = td_by_frame[fnum]
+                    (bdir / f"f{fnum:010d}.replay.json").write_text(json.dumps(m), encoding="utf-8")
+                    rows.append(f"{idx},{fnum},{1000000000 + idx * 33000000},33000000,0,f{fnum:010d}.replay.json,0")
+                (bdir / "index.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+                (bdir / "summary.json").write_text(json.dumps({
+                    "label": label, "first_frame": 600, "last_frame": 601,
+                    "replay_frames_written": 2, "replay_bytes_written": total_bytes,
+                    "dropped_slot_busy": 0, "skipped_other": 0, "err": "",
+                }), encoding="utf-8")
+
+            def fake_adb(_serial, *cmd_args, binary=False, timeout=90):
+                if cmd_args[:2] == ("exec-out", "screencap -p"):
+                    return b"\x89PNG\r\n\x1a\n"
+                if cmd_args[0] == "logcat":
+                    return ""
+                cmd = cmd_args[1]
+                if cmd.startswith("getprop "):
+                    return state["props"].get(cmd.split()[1], "")
+                if cmd.startswith("pidof "):
+                    return "" if state["stopped"] else "12345"
+                if cmd.startswith("wm size"):
+                    return "Physical size: 2800x1272"
+                if cmd.startswith("setprop "):
+                    for part in cmd.split("&&"):
+                        toks = shlex.split(part.strip())
+                        state["props"][toks[1]] = toks[2] if len(toks) > 2 else ""
+                        if toks[1] == "debug.knobs.framedump_dir" and state["props"][toks[1]]:
+                            state["base"] = state["props"][toks[1]]
+                        if toks[1] == "debug.knobs.framedump_go" and len(toks) > 2 and toks[2]:
+                            populate_burst(map_dev(state["base"]) / toks[2], toks[2])
+                    return ""
+                if cmd.startswith("su -c "):
+                    inner = shlex.split(cmd)[2]
+                    if inner.startswith("test ! -e "):
+                        toks = shlex.split(inner)
+                        exists = map_dev(toks[3]).exists()
+                        if "&& echo absent" in inner:
+                            return "" if exists else "absent"
+                        if exists:
+                            raise subprocess.CalledProcessError(1, ["adb", *cmd_args])
+                        return ""
+                    if inner.startswith("test -e "):
+                        target = shlex.split(inner)[2]
+                        return "yes" if map_dev(target).exists() else ""
+                    if inner.startswith("ls "):
+                        mark_suf = "; echo __hgamey_done__$?"
+                        has_mark = inner.endswith(mark_suf)
+                        ls_cmd = inner[:-len(mark_suf)] if has_mark else inner
+                        p = map_dev(shlex.split(ls_cmd)[1])
+                        if not p.exists():
+                            if has_mark:
+                                return "\n__hgamey_done__1"
+                            if "|| true" in inner:
+                                return ""
+                            raise subprocess.CalledProcessError(1, ["adb", *cmd_args])
+                        out_ls = "\n".join(sorted(x.name for x in p.iterdir()))
+                        return f"{out_ls}\n__hgamey_done__0" if has_mark else out_ls
+                    if "&& sha256sum " in inner:
+                        head, tail = inner.split("&& sha256sum ", 1)
+                        dev_dir = map_dev(shlex.split(head)[1])
+                        return "\n".join(
+                            f"{hashlib.sha256((dev_dir / name).read_bytes()).hexdigest()}  {name}"
+                            for name in shlex.split(tail)
+                        )
+                    if inner.startswith("rm "):
+                        removed_cmds.append(inner)
+                        toks = shlex.split(inner)
+                        if toks[1] == "-rf":
+                            shutil.rmtree(map_dev(toks[2]), ignore_errors=True)
+                        else:
+                            for tp in toks[2:]:
+                                map_dev(tp).unlink(missing_ok=True)
+                        return ""
+                    if inner.startswith("cat "):
+                        p = map_dev(shlex.split(inner)[1])
+                        return p.read_text(encoding="utf-8") if p.exists() else ""
+                return ""
+
+            def fake_pull_files(_serial, dev_dir, local_dir, names, **_kwargs):
+                src = map_dev(dev_dir)
+                shas = {}
+                for n in names:
+                    data = (src / n).read_bytes()
+                    (Path(local_dir) / n).write_bytes(data)
+                    shas[n] = hashlib.sha256(data).hexdigest()
+                return shas
+
+            class FakeProc:
+                def __init__(self, ctrl_dir):
+                    self._done = False
+                    self.ctrl = Path(ctrl_dir)
+                def poll(self):
+                    return 0 if self._done else None
+                def send_signal(self, _sig):
+                    self._done = True
+                    state["stopped"] = True
+                    self.ctrl.mkdir(parents=True, exist_ok=True)
+                    (self.ctrl / "session-control.json").write_text(
+                        json.dumps({"recovery": {"status": "reported_complete"}}), encoding="utf-8"
+                    )
+                def wait(self, timeout=None):
+                    self._done = True
+                    state["stopped"] = True
+                    return 0
+
+            args = argparse.Namespace(
+                serial="FAKE", so=None, scene="白昼樱花街", sig=yh_replay.DEFAULT_SIG,
+                heights=(16, 32), atts="0,4", ue5_chain=True, chain_mv="", chain_taa="", chain_tone="",
+                knob=list(extra_knobs), probe=False, compare_source=False, keep_presents=False, stay_title=True,
+                enter_wait=0.0, enter_tap=(0.5, 0.5), ingame_wait=0.0, frames=1, burst=2,
+                burst_motion="static", pre_walk=0, interval=0.0, walk=False, n=1, session_seconds=30,
+            )
+            with (
+                mock.patch.object(yh_replay, "adb", side_effect=fake_adb),
+                mock.patch.object(yh_replay, "pull_files", side_effect=fake_pull_files),
+                mock.patch.object(yh_replay.subprocess, "Popen", side_effect=lambda cmd, **kw: FakeProc(cmd[cmd.index("--out") + 1])),
+                mock.patch.object(yh_replay.replay.ab, "pf_json", return_value=(0, {"phase": "ready"})),
+                mock.patch.object(yh_replay.time, "sleep", return_value=None),
+            ):
+                rc = yh_replay.capture(args, out)
+            return rc, out, dev_base_holder.get("dir"), removed_cmds
+
+        # 2a. Clean stripped tone_draws={kept:1,total:60}: capture + release succeed!
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rc, out, _, _ = run_burst_td(root, td_by_frame={600: {"kept": 1, "total": 60}, 601: {"kept": 1, "total": 60}})
+            self.assertEqual(rc, 0)
+            rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual([fr["tone_draws"] for fr in rep["frames"]], [{"kept": 1, "total": 60}, {"kept": 1, "total": 60}])
+            tpl = self._template(root)
+            pub = root / "pub_ok" / "dataset-manifest.json"
+            done = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(out.parent), "--out", str(pub),
+            ], capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertTrue(pub.is_file())
+
+            # Tampering report.json tone_draws to differ from f0000000600.replay.json MUST be rejected by release.py!
+            bad_rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
+            bad_rep["frames"][0]["tone_draws"] = {"kept": 2, "total": 60}
+            (out / "report.json").write_text(json.dumps(bad_rep), encoding="utf-8")
+            done_bad = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(out.parent), "--out", str(root / "pub_tamper" / "m.json"),
+            ], capture_output=True, text=True)
+            self.assertNotEqual(done_bad.returncode, 0)
+            self.assertIn("tone_draws", done_bad.stderr)
+
+        # 2b. Unstripped frame 601 fails pre-validation BEFORE deleting ANY raw files from device!
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rc, out, bdir, removed = run_burst_td(
+                root,
+                td_by_frame={
+                    600: {"kept": 1, "total": 60},
+                    601: {"kept": 60, "total": 60, "reason": "no_scene_draw"},
+                },
+            )
+            self.assertNotEqual(rc, 0)
+            self.assertTrue(bdir.exists())
+            # Zero device raw files removed because pre-pass rejected frame 601 before pulling frame 600!
+            self.assertEqual([c for c in removed if "_replay_" in c or str(bdir.name) in c], [])
+            self.assertEqual(len(list(bdir.glob("*.raw"))), 16)
+            rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
+            self.assertIn("unstripped tone pass detected", rep["error"])
+
+        # 2c. Explicit --knob framedump_replay_tone_ui=1 succeeds during capture, but release.py REFUSES to publish it!
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rc, out, _, _ = run_burst_td(
+                root,
+                td_by_frame={
+                    600: {"kept": 60, "total": 60, "reason": "tone_ui"},
+                    601: {"kept": 60, "total": 60, "reason": "tone_ui"},
+                },
+                extra_knobs=("framedump_replay_tone_ui=1",),
+            )
+            self.assertEqual(rc, 0)
+            tpl = self._template(root)
+            done = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(out.parent), "--out", str(root / "pub_ui" / "m.json"),
+            ], capture_output=True, text=True)
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("framedump_replay_tone_ui", done.stderr)
+
+            # Even if extra_knobs were stripped from a legacy report (without CaptureRun markers),
+            # release_manifest STILL rejects unstripped tone_draws directly from f*.replay.json!
+            for fname in ("capture_run.json", "capture_manifest.json"):
+                (out / fname).unlink()
+            legacy_rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
+            legacy_rep.pop("extra_knobs", None)
+            legacy_rep.pop("capture_run", None)
+            legacy_rep.pop("capture_manifest", None)
+            legacy_rep.pop("run_id", None)
+            (out / "report.json").write_text(json.dumps(legacy_rep), encoding="utf-8")
+            done_legacy = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(out.parent), "--out", str(root / "pub_ui_legacy" / "m.json"),
+            ], capture_output=True, text=True)
+            self.assertNotEqual(done_legacy.returncode, 0)
+            self.assertIn("unstripped/UI-contaminated tonemapped frame", done_legacy.stderr)
+
+        # 3. Non-burst segment mode:
+        #    (3a) --compare-source with open-world tone_draws={kept:60,total:60,reason:"compare_source"} passes
+        #         capture (so 792p byte-exact check works) AND is refused by release.py manifest;
+        #    (3b) normal capture with unstripped tone_draws fails BEFORE deleting device segment dir.
+        def run_seg_td(root, *, compare_source, td_doc):
+            dev = root / "dev"
+            dev.mkdir(exist_ok=True)
+            job = root / "fedcba987654"
+            out = job / "yh_replay"
+            out.mkdir(parents=True, exist_ok=True)
+            state = {"base": None, "props": {}, "stopped": False}
+
+            def map_dev(p):
+                return dev / p.lstrip("/")
+
+            def populate_seg(sdir):
+                sdir.mkdir(parents=True, exist_ok=True)
+                heights = (792,) if compare_source else (16, 32)
+                fnum = 910
+                rfiles = []
+                for h in heights:
+                    w = 1736 if h == 792 else h * 2
+                    for prefix, att, ch in (("", "0", "lit_hdr"), ("", "4", "depth"), ("v_", "0", "motion_vectors"), ("t_", "0", "tonemapped")):
+                        name = f"f{fnum:010d}_replay_{prefix}a{att}_{w}x{h}.raw"
+                        (sdir / name).write_bytes(make_raw(ch, w, h))
+                        rfiles.append(name)
+                    if compare_source:
+                        for prefix, ch in (("s_", "lit_hdr"), ("T_", "tonemapped"), ("V_", "motion_vectors")):
+                            name = f"f{fnum:010d}_replay_{prefix}a0_{w}x{h}.raw"
+                            (sdir / name).write_bytes(make_raw(ch, w, h))
+                            rfiles.append(name)
+                (sdir / "replay.json").write_text(
+                    json.dumps({"frame": fnum, "fence_ok": True, "files": rfiles, "tone_draws": td_doc}),
+                    encoding="utf-8",
+                )
+                (sdir / "summary.json").write_text(json.dumps({"label": sdir.name, "captured": 1}), encoding="utf-8")
+
+            def fake_adb(_serial, *cmd_args, binary=False, timeout=90):
+                if cmd_args[:2] == ("exec-out", "screencap -p"):
+                    return b"\x89PNG\r\n\x1a\n"
+                if cmd_args[0] == "logcat":
+                    return ""
+                cmd = cmd_args[1]
+                if cmd.startswith("getprop "):
+                    return state["props"].get(cmd.split()[1], "")
+                if cmd.startswith("pidof "):
+                    return "" if state["stopped"] else "12345"
+                if cmd.startswith("setprop "):
+                    for part in cmd.split("&&"):
+                        toks = shlex.split(part.strip())
+                        state["props"][toks[1]] = toks[2] if len(toks) > 2 else ""
+                        if toks[1] == "debug.knobs.framedump_dir" and state["props"][toks[1]]:
+                            state["base"] = state["props"][toks[1]]
+                        if toks[1] == "debug.knobs.framedump_go" and len(toks) > 2 and toks[2]:
+                            populate_seg(map_dev(state["base"]) / toks[2])
+                    return ""
+                if cmd.startswith("su -c "):
+                    inner = shlex.split(cmd)[2]
+                    if inner.startswith("test ! -e "):
+                        exists = map_dev(shlex.split(inner)[3]).exists()
+                        if "&& echo absent" in inner:
+                            return "" if exists else "absent"
+                        if exists:
+                            raise subprocess.CalledProcessError(1, ["adb", *cmd_args])
+                        return ""
+                    if inner.startswith("ls "):
+                        mark_suf = "; echo __hgamey_done__$?"
+                        has_mark = inner.endswith(mark_suf)
+                        ls_cmd = inner[:-len(mark_suf)] if has_mark else inner
+                        p = map_dev(shlex.split(ls_cmd)[1])
+                        if not p.exists():
+                            return "\n__hgamey_done__1" if has_mark else ""
+                        out_ls = "\n".join(sorted(x.name for x in p.iterdir()))
+                        return f"{out_ls}\n__hgamey_done__0" if has_mark else out_ls
+                    if "&& sha256sum " in inner:
+                        head, tail = inner.split("&& sha256sum ", 1)
+                        dev_dir = map_dev(shlex.split(head)[1])
+                        return "\n".join(
+                            f"{hashlib.sha256((dev_dir / name).read_bytes()).hexdigest()}  {name}"
+                            for name in shlex.split(tail)
+                        )
+                    if inner.startswith("rm -rf "):
+                        shutil.rmtree(map_dev(shlex.split(inner)[2]), ignore_errors=True)
+                        return ""
+                    if inner.startswith("cat "):
+                        p = map_dev(shlex.split(inner)[1])
+                        return p.read_text(encoding="utf-8") if p.exists() else ""
+                return ""
+
+            def fake_pull(_serial, dev_dir, local, names, **_kwargs):
+                for n in names:
+                    shutil.copy2(map_dev(dev_dir) / n, local / n)
+
+            class FakeProc:
+                def __init__(self, ctrl_dir):
+                    self._done = False
+                    self.ctrl = Path(ctrl_dir)
+                def poll(self):
+                    return 0 if self._done else None
+                def send_signal(self, _sig):
+                    self._done = True
+                    state["stopped"] = True
+                    self.ctrl.mkdir(parents=True, exist_ok=True)
+                    (self.ctrl / "session-control.json").write_text(
+                        json.dumps({"recovery": {"status": "reported_complete"}}), encoding="utf-8"
+                    )
+                def wait(self, timeout=None):
+                    self._done = True
+                    state["stopped"] = True
+                    return 0
+
+            args = argparse.Namespace(
+                serial="FAKE", so=None, scene="开放世界对照", sig=yh_replay.DEFAULT_SIG,
+                heights=(16, 32), atts="0,4", ue5_chain=True, chain_mv="", chain_taa="", chain_tone="",
+                knob=[], probe=False, compare_source=compare_source, keep_presents=False, stay_title=True,
+                enter_wait=0.0, enter_tap=(0.5, 0.9), ingame_wait=0.0, frames=1, burst=0,
+                burst_motion="static", pre_walk=0, interval=0.0, walk=False, n=6, session_seconds=120,
+            )
+            with (
+                mock.patch.object(yh_replay, "adb", side_effect=fake_adb),
+                mock.patch.object(yh_replay, "pull_files", side_effect=fake_pull),
+                mock.patch.object(yh_replay.subprocess, "Popen", side_effect=lambda cmd, **kw: FakeProc(cmd[cmd.index("--out") + 1])),
+                mock.patch.object(yh_replay.replay.ab, "pf_json", return_value=(0, {"phase": "ready"})),
+                mock.patch.object(yh_replay.time, "sleep", return_value=None),
+            ):
+                rc = yh_replay.capture(args, out)
+            return rc, out, map_dev(state["base"]) if state["base"] else None
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rc, out, dev_base = run_seg_td(
+                root, compare_source=True, td_doc={"kept": 60, "total": 60, "reason": "compare_source"}
+            )
+            self.assertEqual(rc, 0)
+            self.assertFalse(dev_base.exists())
+            rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep["frames"][0]["tone_draws"], {"kept": 60, "total": 60, "reason": "compare_source"})
+            self.assertTrue(rep["frames"][0]["source_compares"]["tonemapped"]["byte_identical"])
+            tpl = self._template(root)
+            done = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(out.parent), "--out", str(root / "pub_cmp" / "m.json"),
+            ], capture_output=True, text=True)
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("unstripped/UI-contaminated tonemapped frame", done.stderr)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rc, out, dev_base = run_seg_td(
+                root, compare_source=False, td_doc={"kept": 60, "total": 60, "reason": "all_draws_read_scene"}
+            )
+            self.assertNotEqual(rc, 0)
+            self.assertTrue(dev_base.exists())
+            rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
+            self.assertIn("unstripped tone pass detected", rep["error"])
 
 
 if __name__ == "__main__":
