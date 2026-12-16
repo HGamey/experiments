@@ -1,7 +1,7 @@
 #!/bin/sh
 # Read-only OpenHarmony game and measurement-capability inventory.
 set -eu
-S="${1:-hdc:88X9K26901026869}"
+S="${1:?需要设备串号作为第一个参数（HarmonyOS 写成 hdc:<串号>）}"
 OUT="${PF_JOB_OUT:-.}"
 PF="${PHONEFARM_BIN:-phonefarm}"
 mkdir -p "$OUT"

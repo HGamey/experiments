@@ -372,7 +372,7 @@ def restore_screen(serial, original):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--serial", default="AVXB6R5C19000481")
+    parser.add_argument("--serial", default="TESTSERIAL000002")
     parser.add_argument("--package", required=True)
     parser.add_argument("--layer", required=True)
     parser.add_argument("--seconds", type=int, default=1200)

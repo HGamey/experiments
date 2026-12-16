@@ -1,8 +1,8 @@
 #!/bin/sh
 # 红魔刷新率策略只读快照 (验收用): 用户设置 / SF 收到的策略 / 厂商控制器实时决策, 全部写进任务输出目录。
-#   sh selfsr/policy_snapshot.sh [serial]        # 缺省 91253241019A; 只读, 不改任何设备状态
+#   sh selfsr/policy_snapshot.sh [serial]        # 串号必填; 只读, 不改任何设备状态
 set -eu
-S="${1:-91253241019A}"
+S="${1:?需要设备串号作为第一个参数（HarmonyOS 写成 hdc:<串号>）}"
 OUT="${PF_JOB_OUT:-.}"
 mkdir -p "$OUT"
 {

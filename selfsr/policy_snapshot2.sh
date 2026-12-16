@@ -6,7 +6,7 @@
 #   (列表可滚动, dump 找不到就下滑重试) → 页面 UI XML + 截图 + 选中项 → 回桌面并恢复熄屏。
 #   sh selfsr/policy_snapshot2.sh [serial]      # 只读 + input 导航; 不改任何设置; 结束恢复屏幕原状态
 set -eu
-S="${1:-91253241019A}"
+S="${1:?需要设备串号作为第一个参数（HarmonyOS 写成 hdc:<串号>）}"
 OUT="${PF_JOB_OUT:-.}"
 mkdir -p "$OUT"
 
