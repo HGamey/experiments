@@ -389,6 +389,15 @@ def navigate_between(serial, size, i):
     time.sleep(0.6)
 
 
+def _fixed_4bpp_raw_size(name):
+    """Dataset channels (capture_checks.RAW) and tone-check game outputs (T/M) are 4 bytes/pixel;
+    other diagnostic buffers (m*, N*, B*, E*, etc.) have variable formats (1/2/8 bpp) and are verified by SHA-256."""
+    m = RAW.fullmatch(name) or GAME_OUTPUT.fullmatch(name)
+    if not m:
+        return None
+    return int(m.groups()[-2]) * int(m.groups()[-1]) * 4
+
+
 def _verify_staged_replay_files(stage, rep_doc, label, *, expected_sha256=None):
     """Verify every file listed in replay.json is present locally (file count, size, SHA-256) inside stage."""
     diagnostic = bool((rep_doc.get("passes") or {}).get("tone_check"))
@@ -403,9 +412,9 @@ def _verify_staged_replay_files(stage, rep_doc, label, *, expected_sha256=None):
         raise CaptureRunError(f"{label}: replay.json lists duplicate files")
     expected_sizes = {}
     for name in listed:
-        m = re.search(r"_(\d+)x(\d+)\.raw$", name)
-        if m:
-            expected_sizes[name] = int(m.group(1)) * int(m.group(2)) * 4
+        sz = _fixed_4bpp_raw_size(name)
+        if sz is not None:
+            expected_sizes[name] = sz
     verify_pulled_files(stage, listed, expected_sizes=expected_sizes, expected_sha256=expected_sha256)
     return list(listed)
 
@@ -3022,9 +3031,9 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
                 want_sha = device_sha256_files(lambda c: dev.su(c, timeout=600), seg, want_unique)
                 want_sizes = {}
                 for name in want_unique:
-                    m_sz = re.search(r"_(\d+)x(\d+)\.raw$", name)
-                    if m_sz:
-                        want_sizes[name] = int(m_sz.group(1)) * int(m_sz.group(2)) * 4
+                    sz = _fixed_4bpp_raw_size(name)
+                    if sz is not None:
+                        want_sizes[name] = sz
                 verify_pulled_files(sdir_out, want_unique, expected_sizes=want_sizes, expected_sha256=want_sha)
             except Exception as exc:
                 run.fail_device_segment(label, str(exc))
