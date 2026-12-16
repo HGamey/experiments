@@ -1538,8 +1538,7 @@ class YhReleasePipelineTests(unittest.TestCase):
             self.assertNotEqual(done.returncode, 0)
             self.assertIn("framedump_replay_tone_ui", done.stderr)
 
-            # Even if extra_knobs were stripped from a legacy report (without CaptureRun markers),
-            # release_manifest STILL rejects unstripped tone_draws directly from f*.replay.json!
+            # Even if extra_knobs were stripped from a legacy report, diagnostic_tone_override still blocks it...
             for fname in ("capture_run.json", "capture_manifest.json"):
                 (out / fname).unlink()
             legacy_rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
@@ -1547,6 +1546,16 @@ class YhReleasePipelineTests(unittest.TestCase):
             legacy_rep.pop("capture_run", None)
             legacy_rep.pop("capture_manifest", None)
             legacy_rep.pop("run_id", None)
+            (out / "report.json").write_text(json.dumps(legacy_rep), encoding="utf-8")
+            done_diag_flag = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(out.parent), "--out", str(root / "pub_ui_flag" / "m.json"),
+            ], capture_output=True, text=True)
+            self.assertNotEqual(done_diag_flag.returncode, 0)
+            self.assertIn("diagnostic tone override", done_diag_flag.stderr)
+
+            # ...and even if diagnostic_tone_override is also stripped, f*.replay.json tone_draws still blocks it!
+            legacy_rep.pop("diagnostic_tone_override", None)
             (out / "report.json").write_text(json.dumps(legacy_rep), encoding="utf-8")
             done_legacy = subprocess.run([
                 sys.executable, str(HERE / "release.py"), "manifest",
@@ -1710,6 +1719,111 @@ class YhReleasePipelineTests(unittest.TestCase):
             self.assertTrue(dev_base.exists())
             rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
             self.assertIn("unstripped tone pass detected", rep["error"])
+
+        # 4. Manual framedump_replay_tone_max_draws=59 (kept=59/60):
+        #    (4a) Normal capture MUST fail before pulling or deleting ANY device raw files;
+        #    (4b) Explicit diagnostic capture (with tone_ui=1) marks diagnostic_tone_override=True and
+        #         MUST be refused by release.py manifest;
+        #    (4c) Even a simulated completed capture with framedump_replay_tone_max_draws=59 and kept=59/60
+        #         (without tone_ui=1) MUST be refused by release.py manifest.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rc, out, bdir, removed = run_burst_td(
+                root,
+                td_by_frame={600: {"kept": 59, "total": 60}, 601: {"kept": 59, "total": 60}},
+                extra_knobs=("framedump_replay_tone_max_draws=59",),
+            )
+            self.assertNotEqual(rc, 0)
+            self.assertTrue(bdir.exists())
+            self.assertEqual([c for c in removed if "_replay_" in c or str(bdir.name) in c], [])
+            self.assertEqual(len(list(bdir.glob("*.raw"))), 16)
+            rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
+            self.assertTrue(rep.get("diagnostic_tone_override"))
+            self.assertIn("framedump_replay_tone_max_draws", rep["error"])
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rc, out, _, _ = run_burst_td(
+                root,
+                td_by_frame={600: {"kept": 59, "total": 60}, 601: {"kept": 59, "total": 60}},
+                extra_knobs=("framedump_replay_tone_max_draws=59", "framedump_replay_tone_ui=1"),
+            )
+            self.assertEqual(rc, 0)
+            rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
+            self.assertTrue(rep.get("diagnostic_tone_override"))
+            tpl = self._template(root)
+            done = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(out.parent), "--out", str(root / "pub_diag" / "m.json"),
+            ], capture_output=True, text=True)
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("framedump_replay_tone_ui", done.stderr)
+
+            # Simulate a completed capture that only had framedump_replay_tone_max_draws=59 (no tone_ui, no diagnostic flag)
+            for fname in ("capture_run.json", "capture_manifest.json"):
+                (out / fname).unlink()
+            sim_rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
+            sim_rep.pop("diagnostic_tone_override", None)
+            sim_rep["extra_knobs"] = {"framedump_replay_tone_max_draws": "59"}
+            for k in ("capture_run", "capture_manifest", "run_id"):
+                sim_rep.pop(k, None)
+            (out / "report.json").write_text(json.dumps(sim_rep), encoding="utf-8")
+            done_sim = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(out.parent), "--out", str(root / "pub_cap" / "m.json"),
+            ], capture_output=True, text=True)
+            self.assertNotEqual(done_sim.returncode, 0)
+            self.assertIn("framedump_replay_tone_max_draws", done_sim.stderr)
+
+        # 5. Mixed tone_draws coverage in the same batch (frame 600 has 1/60, frame 601 missing tone_draws):
+        #    (5a) Burst capture MUST fail BEFORE deleting ANY device raw files;
+        #    (5b) Release manifest MUST reject mixed batches whether missing in replay.json or in report.json.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rc, out, bdir, removed = run_burst_td(
+                root,
+                td_by_frame={600: {"kept": 1, "total": 60}},  # frame 601 missing tone_draws!
+            )
+            self.assertNotEqual(rc, 0)
+            self.assertTrue(bdir.exists())
+            self.assertEqual([c for c in removed if "_replay_" in c or str(bdir.name) in c], [])
+            self.assertEqual(len(list(bdir.glob("*.raw"))), 16)
+            rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
+            self.assertIn("inconsistent tone_draws coverage", rep["error"])
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rc, out, _, _ = run_burst_td(root, td_by_frame={600: {"kept": 1, "total": 60}, 601: {"kept": 1, "total": 60}})
+            self.assertEqual(rc, 0)
+            tpl = self._template(root)
+
+            # 5b-i: Drop tone_draws from frame 601 in report.json only -> release MUST reject.
+            rep_drop = json.loads((out / "report.json").read_text(encoding="utf-8"))
+            rep_drop["frames"][1].pop("tone_draws", None)
+            (out / "report.json").write_text(json.dumps(rep_drop), encoding="utf-8")
+            done_rep_drop = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(out.parent), "--out", str(root / "pub_mix1" / "m.json"),
+            ], capture_output=True, text=True)
+            self.assertNotEqual(done_rep_drop.returncode, 0)
+            self.assertIn("missing tone_draws", done_rep_drop.stderr)
+
+            # 5b-ii: Drop tone_draws from frame 601 in BOTH replay.json and report.json (legacy layout) -> release MUST reject.
+            for fname in ("capture_run.json", "capture_manifest.json"):
+                (out / fname).unlink()
+            for k in ("capture_run", "capture_manifest", "run_id"):
+                rep_drop.pop(k, None)
+            (out / "report.json").write_text(json.dumps(rep_drop), encoding="utf-8")
+            m601_path = out / "burst" / "f0000000601.replay.json"
+            m601 = json.loads(m601_path.read_text(encoding="utf-8"))
+            m601.pop("tone_draws", None)
+            m601_path.write_text(json.dumps(m601), encoding="utf-8")
+            done_both_drop = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(out.parent), "--out", str(root / "pub_mix2" / "m.json"),
+            ], capture_output=True, text=True)
+            self.assertNotEqual(done_both_drop.returncode, 0)
+            self.assertIn("missing tone_draws in batch", done_both_drop.stderr)
 
 
 if __name__ == "__main__":

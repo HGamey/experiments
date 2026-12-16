@@ -325,12 +325,32 @@ def _is_truthy_knob(value):
     return bool(text) and text[0] in ("1", "t", "y")
 
 
-def validate_tone_draws(manifest, *, chain_tone, allow_ui, label):
+def _has_manual_tone_max_draws(value):
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip()
+    if not text:
+        return False
+    try:
+        return int(text) != 0
+    except ValueError:
+        return True
+
+
+def validate_tone_draws(manifest, *, chain_tone, allow_ui, manual_tone_cap=False, label):
     """Validate optional per-frame tone_draws metadata emitted by multi-draw Tonemap replay.
 
     Refuses unstripped multi-draw Tonemap passes (potential merged Slate UI / UID leak)
-    unless UI retention was explicitly permitted (compare_source or framedump_replay_tone_ui=1).
+    and manual framedump_replay_tone_max_draws overrides unless UI retention was explicitly
+    permitted for diagnostic/compare_source capture.
     """
+    if chain_tone and manual_tone_cap and not allow_ui:
+        raise RuntimeError(
+            f"{label}: manual framedump_replay_tone_max_draws override is diagnostic-only and lacks UI-strip proof; "
+            "pass --knob framedump_replay_tone_ui=1 only for non-publishable diagnostic captures"
+        )
     if "tone_draws" not in manifest:
         return None
     td = manifest["tone_draws"]
@@ -628,7 +648,10 @@ def capture(args, out):
     props.update(extra_knobs)
     props.setdefault("framedump_replay_tone_ui", "")
     props.setdefault("framedump_replay_tone_max_draws", "")
-    allow_tone_ui = bool(args.compare_source) or _is_truthy_knob(extra_knobs.get("framedump_replay_tone_ui"))
+    tone_ui_override = _is_truthy_knob(extra_knobs.get("framedump_replay_tone_ui"))
+    manual_tone_cap = _has_manual_tone_max_draws(extra_knobs.get("framedump_replay_tone_max_draws"))
+    allow_tone_ui = bool(args.compare_source) or tone_ui_override
+    diagnostic_tone_override = bool(chain_tone) and (tone_ui_override or manual_tone_cap)
     props = {"debug.knobs." + k: v for k, v in props.items()}
     originals = {k: shell("getprop " + k) for k in props}
 
@@ -668,6 +691,8 @@ def capture(args, out):
         report["chain"] = {"mv": chain_mv, "taa": chain_taa, "tone": chain_tone}
     if extra_knobs:
         report["extra_knobs"] = dict(extra_knobs)
+    if diagnostic_tone_override:
+        report["diagnostic_tone_override"] = True
     if args.burst:
         report["burst"] = args.burst
 
@@ -950,6 +975,7 @@ def capture(args, out):
                     manifest,
                     chain_tone=bool(chain_tone),
                     allow_ui=allow_tone_ui,
+                    manual_tone_cap=manual_tone_cap,
                     label=f"burst frame {fnum}",
                 )
                 raw_files = [n for n in manifest.get("files", []) if n.endswith(".raw")]
@@ -980,6 +1006,15 @@ def capture(args, out):
                         f"frame {fnum}: replay manifest lists raw files missing from device directory listing: {missing_in_dir[:8]}"
                     )
                 prepared_frames.append((fnum, ts, dt, mpath, raw_files, parsed_meta, tone_draws))
+
+            if chain_tone:
+                frames_with_td = [item[0] for item in prepared_frames if item[6] is not None]
+                frames_without_td = [item[0] for item in prepared_frames if item[6] is None]
+                if frames_with_td and frames_without_td:
+                    raise RuntimeError(
+                        f"burst inconsistent tone_draws coverage: present on frames {frames_with_td[:5]} "
+                        f"but missing on frames {frames_without_td[:5]}"
+                    )
 
             previous = {}
             raw_bytes = 0
@@ -1128,6 +1163,11 @@ def capture(args, out):
                         f for f in files
                         if not (f.startswith("f") and f.endswith(".raw") and "_replay_" not in f)
                     ]
+                if not args.probe and chain_tone and manual_tone_cap and not allow_tone_ui:
+                    raise RuntimeError(
+                        f"{segment}: manual framedump_replay_tone_max_draws override is diagnostic-only and lacks UI-strip proof; "
+                        "pass --knob framedump_replay_tone_ui=1 only for non-publishable diagnostic captures"
+                    )
                 pulled_seg = pull_files(serial, seg_dir, local, want_pull)
                 summary = json.loads((local / "summary.json").read_text()) if (local / "summary.json").exists() else {}
                 entry = {
@@ -1162,8 +1202,20 @@ def capture(args, out):
                         manifest,
                         chain_tone=bool(chain_tone),
                         allow_ui=allow_tone_ui,
+                        manual_tone_cap=manual_tone_cap,
                         label=f"{segment} frame {entry['frame']}",
                     )
+                    if chain_tone and report["frames"]:
+                        prior_has_td = any(
+                            "tone_draws" in fr
+                            or (isinstance(fr.get("replay"), dict) and "tone_draws" in fr["replay"])
+                            for fr in report["frames"]
+                        )
+                        if prior_has_td != (tone_draws is not None):
+                            raise RuntimeError(
+                                f"{segment} frame {entry['frame']}: inconsistent tone_draws coverage across segments "
+                                f"(prior_has_tone_draws={prior_has_td}, current_has_tone_draws={tone_draws is not None})"
+                            )
                     if tone_draws is not None:
                         entry["tone_draws"] = tone_draws
                     raw_files = [f for f in manifest.get("files", []) if f.endswith(".raw")]
