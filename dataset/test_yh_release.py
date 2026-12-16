@@ -2055,6 +2055,61 @@ class YhReleasePipelineTests(unittest.TestCase):
             self.assertEqual((out / "report.json").read_bytes(), prior_rep_bytes)
             self.assertEqual((out / "capture_manifest.json").read_bytes(), prior_mf_bytes)
 
+        # 5. Legacy run (no tone_draws) whose prior report.json dropped frames=[]: resume MUST fail before
+        #    launching game so the intact prior frame 910 remains publishable and untouched.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            so_file = root / "layer.so"
+            so_file.write_bytes(b"FAKE_SO_BYTES")
+            out = root / "fedcba987654" / "yh_replay"
+            out.mkdir(parents=True)
+            rc1, _ = run_seg(root, out, fnum=910, td_doc=None, resume=False, so_path=so_file)
+            self.assertEqual(rc1, 0)
+            rep_doc = json.loads((out / "report.json").read_text(encoding="utf-8"))
+            rep_doc["frames"] = []
+            (out / "report.json").write_text(json.dumps(rep_doc), encoding="utf-8")
+            prior_rep_bytes = (out / "report.json").read_bytes()
+            prior_mf_bytes = (out / "capture_manifest.json").read_bytes()
+
+            tpl = self._template(root)
+            done_pre = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(out.parent), "--out", str(root / "pub_pre" / "m.json"),
+            ], capture_output=True, text=True)
+            self.assertEqual(done_pre.returncode, 0, done_pre.stderr)
+
+            rc2, st2 = run_seg(root, out, fnum=911, td_doc=None, resume=True, so_path=so_file)
+            self.assertNotEqual(rc2, 0)
+            self.assertEqual(st2["popen_calls"], 0)
+            self.assertEqual((out / "report.json").read_bytes(), prior_rep_bytes)
+            self.assertEqual((out / "capture_manifest.json").read_bytes(), prior_mf_bytes)
+            done_post = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(out.parent), "--out", str(root / "pub_post" / "m.json"),
+            ], capture_output=True, text=True)
+            self.assertEqual(done_post.returncode, 0, done_post.stderr)
+            self.assertEqual(len(json.loads((root / "pub_post" / "m.json").read_text(encoding="utf-8"))["frames"]), 1)
+
+        # 6. Legacy run control (no tone_draws) with intact prior report.json: resume succeeds and publishes 2 frames.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            so_file = root / "layer.so"
+            so_file.write_bytes(b"FAKE_SO_BYTES")
+            out = root / "fedcba987654" / "yh_replay"
+            out.mkdir(parents=True)
+            rc1, _ = run_seg(root, out, fnum=910, td_doc=None, resume=False, so_path=so_file)
+            self.assertEqual(rc1, 0)
+            rc2, st2 = run_seg(root, out, fnum=911, td_doc=None, resume=True, so_path=so_file)
+            self.assertEqual(rc2, 0)
+            self.assertEqual(st2["popen_calls"], 1)
+            tpl = self._template(root)
+            done2 = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(out.parent), "--out", str(root / "pub_leg2" / "m.json"),
+            ], capture_output=True, text=True)
+            self.assertEqual(done2.returncode, 0, done2.stderr)
+            self.assertEqual(len(json.loads((root / "pub_leg2" / "m.json").read_text(encoding="utf-8"))["frames"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

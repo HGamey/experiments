@@ -387,24 +387,30 @@ _MISSING = object()
 def _validate_resumed_tone_draws(run, out, prior_frames, *, chain_tone, allow_ui, manual_tone_cap):
     """Cross-check accepted prior frames' on-disk replay.json against prior report.json on resume.
 
-    Returns True if accepted prior frames carry tone_draws, False if none do (legacy run),
-    or None if there are no prior accepted frames. Raises RuntimeError on any mismatch,
-    partial coverage, or invalid/unstripped tone_draws before touching the device.
+    Verifies bidirectional frame-set equality between capture_manifest.json (run.frames) and
+    prior report.json before checking legacy/tone_draws coverage. Returns True if accepted prior
+    frames carry tone_draws, False if none do (legacy run), or None if there are no prior
+    accepted frames (or chain_tone is disabled). Raises RuntimeError on any mismatch, missing
+    report frame, partial coverage, or invalid/unstripped tone_draws before touching the device.
     """
-    if not chain_tone or not run.frames:
+    if not run.frames and not prior_frames:
         return None
     prior_by_frame = {}
     for fr in prior_frames:
         if not isinstance(fr, dict):
-            continue
+            raise RuntimeError(f"prior report.json contains invalid frame entry: {fr!r}")
         fnum = fr.get("frame")
         if fnum is None and isinstance(fr.get("replay"), dict):
             fnum = fr["replay"].get("frame")
-        if fnum is not None:
+        if fnum is None or isinstance(fnum, bool):
+            raise RuntimeError(f"prior report.json frame entry missing valid frame number: {fr!r}")
+        try:
             fi = int(fnum)
-            if fi in prior_by_frame:
-                raise RuntimeError(f"resumed frame {fi}: duplicate frame entry in prior report.json")
-            prior_by_frame[fi] = fr
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(f"prior report.json frame entry has non-integer frame {fnum!r}") from exc
+        if fi in prior_by_frame:
+            raise RuntimeError(f"resumed frame {fi}: duplicate frame entry in prior report.json")
+        prior_by_frame[fi] = fr
 
     manifest_frames = {int(mf["frame"]) for mf in run.frames}
     extra_rep = sorted(set(prior_by_frame) - manifest_frames)
@@ -412,6 +418,13 @@ def _validate_resumed_tone_draws(run, out, prior_frames, *, chain_tone, allow_ui
         raise RuntimeError(
             f"prior report.json contains frame(s) {extra_rep[:5]} not present in capture_manifest.json"
         )
+    missing_rep = sorted(manifest_frames - set(prior_by_frame))
+    if missing_rep:
+        raise RuntimeError(
+            f"prior report.json is missing accepted frame(s) {missing_rep[:5]} from capture_manifest.json"
+        )
+    if not chain_tone or not run.frames:
+        return None
 
     checked = []
     any_td = False
