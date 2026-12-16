@@ -288,11 +288,32 @@ def verify_segment_metadata(
                 reader = csv.DictReader(cf)
                 if not reader.fieldnames or "frame" not in reader.fieldnames:
                     raise CaptureRunError(f"{label}: index.csv missing 'frame' column")
+                has_seq = "seq" in reader.fieldnames
+                seq_rows = []
+                seen_seqs = set()
                 for row in reader:
                     raw_f = (row.get("frame") or "").strip()
+                    raw_s = (row.get("seq") or "").strip() if has_seq else ""
                     if not raw_f:
+                        if raw_s:
+                            raise CaptureRunError(f"{label}: index.csv row has seq {raw_s!r} without frame")
                         continue
-                    idx_frames.append(int(raw_f))
+                    f_val = int(raw_f)
+                    if has_seq:
+                        if not raw_s:
+                            raise CaptureRunError(f"{label}: index.csv row for frame {f_val} missing seq")
+                        s_val = int(raw_s)
+                        if s_val < 0:
+                            raise CaptureRunError(f"{label}: index.csv has negative seq {s_val}")
+                        if s_val in seen_seqs:
+                            raise CaptureRunError(f"{label}: index.csv has duplicate seq {s_val}")
+                        seen_seqs.add(s_val)
+                        seq_rows.append((s_val, f_val))
+                    else:
+                        idx_frames.append(f_val)
+                if has_seq:
+                    seq_rows.sort(key=lambda item: item[0])
+                    idx_frames = [f_val for _, f_val in seq_rows]
         except CaptureRunError:
             raise
         except (OSError, ValueError, TypeError) as exc:

@@ -320,6 +320,180 @@ def landscape_size(serial):
     return (2800, 1272)
 
 
+def _is_truthy_knob(value):
+    text = str(value or "").strip().lower()
+    return bool(text) and text[0] in ("1", "t", "y")
+
+
+def _has_manual_tone_max_draws(value):
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip()
+    if not text:
+        return False
+    try:
+        return int(text) != 0
+    except ValueError:
+        return True
+
+
+def validate_tone_draws(manifest, *, chain_tone, allow_ui, manual_tone_cap=False, label):
+    """Validate optional per-frame tone_draws metadata emitted by multi-draw Tonemap replay.
+
+    Refuses unstripped multi-draw Tonemap passes (potential merged Slate UI / UID leak)
+    and manual framedump_replay_tone_max_draws overrides unless UI retention was explicitly
+    permitted for diagnostic/compare_source capture.
+    """
+    if chain_tone and manual_tone_cap and not allow_ui:
+        raise RuntimeError(
+            f"{label}: manual framedump_replay_tone_max_draws override is diagnostic-only and lacks UI-strip proof; "
+            "pass --knob framedump_replay_tone_ui=1 only for non-publishable diagnostic captures"
+        )
+    if "tone_draws" not in manifest:
+        return None
+    td = manifest["tone_draws"]
+    if not isinstance(td, dict):
+        raise RuntimeError(f"{label}: invalid tone_draws metadata (expected object): {td!r}")
+    kept = td.get("kept")
+    total = td.get("total")
+    if isinstance(kept, bool) or not isinstance(kept, int) or isinstance(total, bool) or not isinstance(total, int):
+        raise RuntimeError(f"{label}: invalid tone_draws counts: {td!r}")
+    if kept < 0 or total < 0 or kept > total:
+        raise RuntimeError(f"{label}: out-of-range tone_draws counts: {td!r}")
+    if chain_tone and (total < 1 or kept < 1):
+        raise RuntimeError(f"{label}: tone_draws has zero draws with chain_tone enabled: {td!r}")
+    reason = td.get("reason", "")
+    if not isinstance(reason, str):
+        raise RuntimeError(f"{label}: invalid tone_draws reason (expected string): {td!r}")
+    if total > 1 and kept >= total and not reason:
+        raise RuntimeError(f"{label}: unstripped multi-draw tone_draws missing reason: {td!r}")
+    if chain_tone and not allow_ui:
+        if reason or (total > 1 and kept >= total):
+            raise RuntimeError(
+                f"{label}: unstripped tone pass detected (tone_draws={td}); "
+                "refusing potentially UI/UID-contaminated tonemapped capture"
+            )
+    out = {"kept": kept, "total": total}
+    if reason:
+        out["reason"] = reason
+    return out
+
+
+_MISSING = object()
+
+
+def _validate_resumed_tone_draws(run, out, prior_frames, *, chain_tone, allow_ui, manual_tone_cap):
+    """Cross-check accepted prior frames' on-disk replay.json against prior report.json on resume.
+
+    Verifies bidirectional frame-set equality between capture_manifest.json (run.frames) and
+    prior report.json before checking legacy/tone_draws coverage. Returns True if accepted prior
+    frames carry tone_draws, False if none do (legacy run), or None if there are no prior
+    accepted frames (or chain_tone is disabled). Raises RuntimeError on any mismatch, missing
+    report frame, partial coverage, or invalid/unstripped tone_draws before touching the device.
+    """
+    if not run.frames and not prior_frames:
+        return None
+    prior_by_frame = {}
+    for fr in prior_frames:
+        if not isinstance(fr, dict):
+            raise RuntimeError(f"prior report.json contains invalid frame entry: {fr!r}")
+        fnum = fr.get("frame")
+        if fnum is None and isinstance(fr.get("replay"), dict):
+            fnum = fr["replay"].get("frame")
+        if fnum is None or isinstance(fnum, bool):
+            raise RuntimeError(f"prior report.json frame entry missing valid frame number: {fr!r}")
+        try:
+            fi = int(fnum)
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(f"prior report.json frame entry has non-integer frame {fnum!r}") from exc
+        if fi in prior_by_frame:
+            raise RuntimeError(f"resumed frame {fi}: duplicate frame entry in prior report.json")
+        prior_by_frame[fi] = fr
+
+    manifest_frames = {int(mf["frame"]) for mf in run.frames}
+    extra_rep = sorted(set(prior_by_frame) - manifest_frames)
+    if extra_rep:
+        raise RuntimeError(
+            f"prior report.json contains frame(s) {extra_rep[:5]} not present in capture_manifest.json"
+        )
+    missing_rep = sorted(manifest_frames - set(prior_by_frame))
+    if missing_rep:
+        raise RuntimeError(
+            f"prior report.json is missing accepted frame(s) {missing_rep[:5]} from capture_manifest.json"
+        )
+    if not chain_tone or not run.frames:
+        return None
+
+    checked = []
+    any_td = False
+    for mf in run.frames:
+        fnum = int(mf["frame"])
+        rrel = mf.get("replay_json")
+        if not rrel:
+            raise RuntimeError(f"resumed frame {fnum}: capture_manifest entry missing replay_json")
+        rpath = out / rrel
+        if not rpath.is_file():
+            raise RuntimeError(f"resumed frame {fnum}: accepted replay manifest missing on disk: {rpath}")
+        rdoc = json.loads(rpath.read_text(encoding="utf-8"))
+        rep_entry = prior_by_frame.get(fnum)
+        nested = rep_entry.get("replay") if isinstance(rep_entry, dict) else None
+        has_disk = "tone_draws" in rdoc
+        has_rep = isinstance(rep_entry, dict) and "tone_draws" in rep_entry
+        has_nested = isinstance(nested, dict) and "tone_draws" in nested
+        if has_disk or has_rep or has_nested:
+            any_td = True
+        checked.append((fnum, rpath, rdoc, rep_entry, nested))
+
+    if not any_td:
+        return False
+
+    for fnum, rpath, rdoc, rep_entry, nested in checked:
+        label = f"resumed frame {fnum} ({rpath.name})"
+        td = validate_tone_draws(
+            rdoc,
+            chain_tone=True,
+            allow_ui=allow_ui,
+            manual_tone_cap=manual_tone_cap,
+            label=label,
+        )
+        if td is None:
+            raise RuntimeError(f"{label}: missing tone_draws on disk while other accepted frames record tone_draws")
+        if not isinstance(rep_entry, dict):
+            raise RuntimeError(f"{label}: accepted frame missing from prior report.json")
+        from_rep = rep_entry.get("tone_draws", _MISSING)
+        from_nested = nested.get("tone_draws", _MISSING) if isinstance(nested, dict) else _MISSING
+        if from_rep is _MISSING and from_nested is _MISSING:
+            raise RuntimeError(f"{label}: prior report.json is missing tone_draws recorded in {rpath.name}")
+        if from_rep is _MISSING:
+            raise RuntimeError(f"{label}: prior report.json frame entry missing top-level tone_draws")
+        rep_td = validate_tone_draws(
+            {"tone_draws": from_rep},
+            chain_tone=True,
+            allow_ui=allow_ui,
+            manual_tone_cap=manual_tone_cap,
+            label=f"{label} (prior report)",
+        )
+        if rep_td != td:
+            raise RuntimeError(f"{label}: prior report.json tone_draws {from_rep!r} differs from disk {td!r}")
+        if isinstance(nested, dict):
+            if from_nested is _MISSING:
+                raise RuntimeError(f"{label}: prior report.json replay entry missing tone_draws")
+            nested_td = validate_tone_draws(
+                {"tone_draws": from_nested},
+                chain_tone=True,
+                allow_ui=allow_ui,
+                manual_tone_cap=manual_tone_cap,
+                label=f"{label} (prior report.replay)",
+            )
+            if nested_td != td:
+                raise RuntimeError(
+                    f"{label}: prior report.json replay.tone_draws {from_nested!r} differs from disk {td!r}"
+                )
+    return True
+
+
 def _parse_extra_knobs(items):
     parsed = {}
     for item in items:
@@ -585,6 +759,12 @@ def capture(args, out):
         "framedump_att": "",
     }
     props.update(extra_knobs)
+    props.setdefault("framedump_replay_tone_ui", "")
+    props.setdefault("framedump_replay_tone_max_draws", "")
+    tone_ui_override = _is_truthy_knob(extra_knobs.get("framedump_replay_tone_ui"))
+    manual_tone_cap = _has_manual_tone_max_draws(extra_knobs.get("framedump_replay_tone_max_draws"))
+    allow_tone_ui = bool(args.compare_source) or tone_ui_override
+    diagnostic_tone_override = bool(chain_tone) and (tone_ui_override or manual_tone_cap)
     props = {"debug.knobs." + k: v for k, v in props.items()}
     originals = {k: shell("getprop " + k) for k in props}
 
@@ -624,6 +804,8 @@ def capture(args, out):
         report["chain"] = {"mv": chain_mv, "taa": chain_taa, "tone": chain_tone}
     if extra_knobs:
         report["extra_knobs"] = dict(extra_knobs)
+    if diagnostic_tone_override:
+        report["diagnostic_tone_override"] = True
     if args.burst:
         report["burst"] = args.burst
 
@@ -633,9 +815,11 @@ def capture(args, out):
 
     proc = None
     created = False
+    props_applied = False
     preserve_device_files = False
     diagnostics_collected = False
     stage_cleanup_errors = []
+    prior_has_tone_draws = None
 
     def stop_rendering():
         nonlocal diagnostics_collected
@@ -664,8 +848,18 @@ def capture(args, out):
         proc.wait(timeout=125)
 
     try:
+        if run.resumed_count > 0 and not args.probe:
+            prior_has_tone_draws = _validate_resumed_tone_draws(
+                run,
+                out,
+                prior_frames,
+                chain_tone=bool(chain_tone),
+                allow_ui=allow_tone_ui,
+                manual_tone_cap=manual_tone_cap,
+            )
         root("test ! -e " + shlex.quote(base))
         created = True
+        props_applied = True
         apply(props)
         with (out / "control.log").open("w") as log:
             sess_cmd = [
@@ -878,10 +1072,10 @@ def capture(args, out):
             report["timing"] = interval_stats(times)
             want_keys = set(att_roles.keys())
             want_pairs = {(k, h) for k in want_keys for h in heights}
-            previous = {}
-            raw_bytes = 0
-            min_h = min(heights)
-            pull_t0 = time.monotonic()
+
+            # Pre-validate ALL per-frame replay manifests (including tone_draws UI-strip check)
+            # BEFORE pulling or deleting any raw files on device.
+            prepared_frames = []
             for idx, row in enumerate(rows):
                 fnum = int(row["frame"])
                 ts, dt = int(row["t_ns"]), int(row["dt_ns"])
@@ -902,6 +1096,13 @@ def capture(args, out):
                     or manifest.get("interval_ns") != dt
                 ):
                     raise RuntimeError(f"invalid burst replay manifest for frame {fnum}: {manifest}")
+                tone_draws = validate_tone_draws(
+                    manifest,
+                    chain_tone=bool(chain_tone),
+                    allow_ui=allow_tone_ui,
+                    manual_tone_cap=manual_tone_cap,
+                    label=f"burst frame {fnum}",
+                )
                 raw_files = [n for n in manifest.get("files", []) if n.endswith(".raw")]
                 if not raw_files:
                     raise RuntimeError(f"frame {fnum}: replay manifest listed no raw files")
@@ -929,6 +1130,22 @@ def capture(args, out):
                     raise CaptureRunError(
                         f"frame {fnum}: replay manifest lists raw files missing from device directory listing: {missing_in_dir[:8]}"
                     )
+                prepared_frames.append((fnum, ts, dt, mpath, raw_files, parsed_meta, tone_draws))
+
+            if chain_tone:
+                frames_with_td = [item[0] for item in prepared_frames if item[6] is not None]
+                frames_without_td = [item[0] for item in prepared_frames if item[6] is None]
+                if frames_with_td and frames_without_td:
+                    raise RuntimeError(
+                        f"burst inconsistent tone_draws coverage: present on frames {frames_with_td[:5]} "
+                        f"but missing on frames {frames_without_td[:5]}"
+                    )
+
+            previous = {}
+            raw_bytes = 0
+            min_h = min(heights)
+            pull_t0 = time.monotonic()
+            for idx, (fnum, ts, dt, mpath, raw_files, parsed_meta, tone_draws) in enumerate(prepared_frames):
                 pulled_raw = pull_files(serial, bdir, local, raw_files)
                 expected_sizes = {name: parsed_meta[name][1] * parsed_meta[name][2] * 4 for name in raw_files}
                 raw_sha = (
@@ -984,6 +1201,8 @@ def capture(args, out):
                 }
                 if mv_dyn:
                     fentry["mv_dynamic_frac"] = mv_dyn
+                if tone_draws is not None:
+                    fentry["tone_draws"] = tone_draws
                 report["frames"].append(fentry)
                 if idx == 0 or (idx + 1) % 5 == 0 or idx + 1 == len(rows):
                     dt_pull = max(0.001, time.monotonic() - pull_t0)
@@ -1069,6 +1288,11 @@ def capture(args, out):
                         f for f in files
                         if not (f.startswith("f") and f.endswith(".raw") and "_replay_" not in f)
                     ]
+                if not args.probe and chain_tone and manual_tone_cap and not allow_tone_ui:
+                    raise RuntimeError(
+                        f"{segment}: manual framedump_replay_tone_max_draws override is diagnostic-only and lacks UI-strip proof; "
+                        "pass --knob framedump_replay_tone_ui=1 only for non-publishable diagnostic captures"
+                    )
                 pulled_seg = pull_files(serial, seg_dir, local, want_pull)
                 summary = json.loads((local / "summary.json").read_text()) if (local / "summary.json").exists() else {}
                 entry = {
@@ -1099,6 +1323,22 @@ def capture(args, out):
                     entry["replay"] = manifest
                     if not manifest.get("fence_ok"):
                         raise RuntimeError(f"{segment}: fence_ok is false: {manifest}")
+                    tone_draws = validate_tone_draws(
+                        manifest,
+                        chain_tone=bool(chain_tone),
+                        allow_ui=allow_tone_ui,
+                        manual_tone_cap=manual_tone_cap,
+                        label=f"{segment} frame {entry['frame']}",
+                    )
+                    if chain_tone:
+                        if prior_has_tone_draws is not None and prior_has_tone_draws != (tone_draws is not None):
+                            raise RuntimeError(
+                                f"{segment} frame {entry['frame']}: inconsistent tone_draws coverage across segments "
+                                f"(prior_has_tone_draws={prior_has_tone_draws}, current_has_tone_draws={tone_draws is not None})"
+                            )
+                        prior_has_tone_draws = tone_draws is not None
+                    if tone_draws is not None:
+                        entry["tone_draws"] = tone_draws
                     raw_files = [f for f in manifest.get("files", []) if f.endswith(".raw")]
                     if not raw_files:
                         raise RuntimeError(f"{segment}: replay.json listed no raw files: {manifest}")
@@ -1282,10 +1522,11 @@ def capture(args, out):
                     root("rm -rf " + shlex.quote(base))
                 except Exception as exc:
                     recovery_errors.append(f"cleanup_base: {exc}")
-            try:
-                apply(originals)
-            except Exception as exc:
-                recovery_errors.append(f"restore_props: {exc}")
+            if props_applied:
+                try:
+                    apply(originals)
+                except Exception as exc:
+                    recovery_errors.append(f"restore_props: {exc}")
             if stage_cleanup_errors:
                 report["stage_cleanup_errors"] = stage_cleanup_errors
                 recovery_errors.append(f"stage_cleanup: {len(stage_cleanup_errors)} dir(s) uncleaned")

@@ -44,6 +44,83 @@ CHANNEL_ENCODINGS = {
 }
 
 
+_MISSING = object()
+
+
+def _is_truthy_knob(value):
+    text = str(value or "").strip().lower()
+    return bool(text) and text[0] in ("1", "t", "y")
+
+
+def _has_manual_tone_max_draws(value):
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip()
+    if not text:
+        return False
+    try:
+        return int(text) != 0
+    except ValueError:
+        return True
+
+
+def _parse_yh_tone_draws(td, *, label):
+    if not isinstance(td, dict):
+        raise ValueError(f"{label}: invalid tone_draws metadata (expected object): {td!r}")
+    kept = td.get("kept")
+    total = td.get("total")
+    if isinstance(kept, bool) or not isinstance(kept, int) or isinstance(total, bool) or not isinstance(total, int):
+        raise ValueError(f"{label}: invalid tone_draws counts: {td!r}")
+    if kept < 1 or total < 1 or kept > total:
+        raise ValueError(f"{label}: out-of-range tone_draws counts: {td!r}")
+    reason = td.get("reason", "")
+    if not isinstance(reason, str):
+        raise ValueError(f"{label}: invalid tone_draws reason: {td!r}")
+    out = {"kept": kept, "total": total}
+    if reason:
+        out["reason"] = reason
+    return out
+
+
+def _validate_yh_tone_draws(replay, report_entry, *, label, require_present=False):
+    """Refuse publishing YH tonemapped frames whose replay manifest marks unstripped UI draws.
+
+    When require_present=True (i.e. at least one frame in the same batch carries tone_draws),
+    both replay.json on disk and the corresponding report.json entry must carry identical
+    valid stripped tone_draws metadata.
+    """
+    from_replay = replay.get("tone_draws", _MISSING) if isinstance(replay, dict) else _MISSING
+    from_report = report_entry.get("tone_draws", _MISSING) if isinstance(report_entry, dict) else _MISSING
+    nested_replay = report_entry.get("replay") if isinstance(report_entry, dict) else None
+    from_nested = nested_replay.get("tone_draws", _MISSING) if isinstance(nested_replay, dict) else _MISSING
+
+    if from_replay is _MISSING and (from_report is not _MISSING or from_nested is not _MISSING):
+        raise ValueError(f"{label}: report declares tone_draws but replay.json does not")
+    if from_replay is _MISSING:
+        if require_present:
+            raise ValueError(f"{label}: missing tone_draws in batch where other frames record tone_draws")
+        return
+    td = _parse_yh_tone_draws(from_replay, label=label)
+    if require_present and from_report is _MISSING and from_nested is _MISSING:
+        raise ValueError(f"{label}: report.json entry is missing tone_draws recorded in replay.json")
+    if require_present and isinstance(nested_replay, dict) and (from_report is _MISSING or from_nested is _MISSING):
+        raise ValueError(f"{label}: report.json entry/replay is missing tone_draws recorded in replay.json")
+    if from_report is not _MISSING:
+        rep_td = _parse_yh_tone_draws(from_report, label=f"{label} (report)")
+        if rep_td != td:
+            raise ValueError(f"{label}: report tone_draws {from_report!r} differs from replay.json {from_replay!r}")
+    if from_nested is not _MISSING:
+        nested_td = _parse_yh_tone_draws(from_nested, label=f"{label} (report.replay)")
+        if nested_td != td:
+            raise ValueError(f"{label}: report replay.tone_draws {from_nested!r} differs from replay.json {from_replay!r}")
+    if td.get("reason") or (td["total"] > 1 and td["kept"] >= td["total"]):
+        raise ValueError(
+            f"{label}: refusing to publish unstripped/UI-contaminated tonemapped frame (tone_draws={td!r})"
+        )
+
+
 def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -664,6 +741,21 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None,
                     expected = read_frame.FORMATS.get(ch)
                     if expected and not fmt.startswith(expected):
                         raise ValueError(f"{report_file}: unsupported format {fmt!r} for channel {ch}")
+        if package == YH_PACKAGE and "tonemapped" in channels:
+            owner_meta = (verified_run.get("owner") or {}).get("metadata") if verified_run is not None else None
+            knob_maps = []
+            if isinstance(report.get("extra_knobs"), dict):
+                knob_maps.append(report["extra_knobs"])
+            if isinstance(owner_meta, dict) and isinstance(owner_meta.get("extra_knobs"), dict):
+                knob_maps.append(owner_meta["extra_knobs"])
+            if any(_is_truthy_knob(km.get("framedump_replay_tone_ui")) for km in knob_maps):
+                raise ValueError(f"{report_file}: refusing to publish capture with framedump_replay_tone_ui enabled")
+            if any(_has_manual_tone_max_draws(km.get("framedump_replay_tone_max_draws")) for km in knob_maps):
+                raise ValueError(
+                    f"{report_file}: refusing to publish diagnostic capture with manual framedump_replay_tone_max_draws override"
+                )
+            if report.get("diagnostic_tone_override"):
+                raise ValueError(f"{report_file}: refusing to publish diagnostic tone override capture")
         render = {
             "signature": report.get("pass_signature") or report["sig"],
             "samples": samples if samples is not None else report.get("samples", 1),
@@ -796,6 +888,28 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None,
         ids = [r["frame"] for r, p in records]
         if not records or len(set(ids)) != len(ids) or (captured and set(ids) != set(reported)):
             raise ValueError(f"{base}: replay records missing, duplicated or inconsistent with report")
+    if not is_beauty and package == YH_PACKAGE and "tonemapped" in channels:
+        any_tone_draws = any(
+            (isinstance(replay, dict) and "tone_draws" in replay)
+            or (
+                isinstance(reported.get(int(replay["frame"])), dict)
+                and (
+                    "tone_draws" in reported[int(replay["frame"])]
+                    or (
+                        isinstance(reported[int(replay["frame"])].get("replay"), dict)
+                        and "tone_draws" in reported[int(replay["frame"])]["replay"]
+                    )
+                )
+            )
+            for replay, _ in records
+        )
+        for replay, replay_path in records:
+            _validate_yh_tone_draws(
+                replay,
+                reported.get(int(replay["frame"]), {}),
+                label=str(replay_path),
+                require_present=any_tone_draws,
+            )
     work = [
         (root, path, replay, reported.get(replay["frame"], {}), channels, heights, is_beauty, burst, scene, times, first, job, roles, top_first, samples, require_evidence, channel_formats, explicit_row_order)
         for replay, path in records
