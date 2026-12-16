@@ -587,9 +587,36 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("界面的不透明度", note["limitation"])
         self.assertNotIn("不可信", note["limitation"])
         self.assertEqual((row["white_clipped"], row["from_ui"], row["fitted"]), (16, 8, 4))
-        self.assertIn("有记录的 64 个半透明像素里，白底三个通道均达到 255 的 16 个（25%）；A 由 ui 反推", note["limitation"])
-        self.assertIn("的 8 个（12.500%），按 ui 拟合", note["limitation"])
-        self.assertIn("的 4 个（6.250%），这两类（可以重叠）像素上贴回和 ui 比不是独立的检查", note["limitation"])
+        self.assertIn("有记录的档（1/1）最后是半透明的像素共 64 个，其中白底三个通道均达到 255 的 16 个（25%）。A 由 ui 反推",
+                      note["limitation"])
+        self.assertIn("的像素 8 个，是半透明像素数的 12.500%；按 ui 拟合", note["limitation"])
+        self.assertIn("的像素 4 个，是半透明像素数的 6.250%；单帧单档最高：帧 40，32x16，拟合 4 个、半透明 64 个（6.250%）。"
+                      "这两项可以重叠", note["limitation"])
+        self.assertIn("只反推了 A、没有拟合的像素，颜色仍是叠黑底重画的结果，贴回要三个通道各自对上 ui；拟合的像素颜色和 A 都取自 "
+                      "ui，贴回本档成品等于 ui 是构造出来的，不是独立的检查", note["limitation"])
+        self.assertEqual(note["measured"]["fitted_max"], {"frame": 40, "tier": "32x16", "fitted": 4, "translucent": 64})
+        # fitted also counts pixels whose A was fitted down to 0 (not translucent): a ratio of counts, written as it is (2
+        # fitted to 1 translucent is 200%, not ">99.999%"). A tier with no translucent pixel left has no ratio: it does not
+        # push out the highest defined one (frame 41's 1/2 here), its counts are given apart
+        plain = {**row, "translucent": 2, "translucent_within": 2, "white_clipped": 0, "from_ui": 1, "fitted": 1}
+        for counts, said, top in (({"translucent": 1, "fitted": 2}, ["帧 40，32x16，拟合 2 个、半透明 1 个（200%）"], 40),
+                                  ({"translucent": 0, "fitted": 2}, ["帧 41，32x16，拟合 1 个、半透明 2 个（50%）",
+                                                                     "另有 1 档没有半透明像素，拟合了 2 个（A 都成了 0）"], 41)):
+            odd = {**row, **counts, "translucent_within": counts["translucent"], "white_clipped": 0, "from_ui": 2}
+            frames_ = [{"frame": 40, "qc": {"ui_layer": {"32x16": odd}}}, {"frame": 41, "qc": {"ui_layer": {"32x16": plain}}}]
+            said_note = ui_layer_note(frames_)
+            for line in said:
+                self.assertIn(line, said_note["limitation"])
+            self.assertEqual(said_note["measured"]["fitted_max"]["frame"], top)
+        self.assertEqual(said_note["measured"]["fitted_without_translucent"], {"tiers": 1, "fitted": 2})
+        # every recorded pixel fitted down to A = 0: no translucent pixel to divide by, the counts are still written, and
+        # not as if they were among translucent pixels
+        alone = ui_layer_note([{"frame": 40, "qc": {"ui_layer": {"32x16": {**row, "translucent": 0, "translucent_within": 0,
+                                                                             "white_clipped": 0, "from_ui": 3, "fitted": 3}}}}])
+        self.assertIn("有记录的档（1/1）最后是半透明的像素共 0 个", alone["limitation"])
+        self.assertIn("中途被夹）的像素 3 个；另有 1 档没有半透明像素，拟合了 3 个（A 都成了 0）。", alone["limitation"])
+        self.assertNotIn("个半透明像素里", alone["limitation"])
+        self.assertNotIn("fitted_max", alone["measured"])
         self.assertEqual((note["measured"]["white_clipped"], note["measured"]["from_ui"], note["measured"]["fitted"]),
                          (0.25, 0.125, 0.0625))
         # a layer that did not record it (an older layer): nothing said about it, rather than guessed from the pixels
@@ -608,8 +635,8 @@ class ReleaseTests(unittest.TestCase):
                            ([worse], ["A = 255 的像素有 1 个（3.125%）和 ui 不一样", "另有 2 个（3.125%）半透明像素差 >3（最大 79）"]),
                            ([rare], ["A = 255 的像素逐字节一样 >99.999%", "差 ≤3 的 >99.999%",
                                      "A = 255 的像素有 1 个（<0.001%）和 ui 不一样", "另有 1 个（<0.001%）半透明像素差 >3（最大 79）",
-                                     "白底三个通道均达到 255 的 1 个（<0.001%）", "反推（ui = RGB + tonemapped ×（255 − A）/ 255）的 1 个（<0.001%）",
-                                     "贴回本档成品正好是 ui）的 1 个（<0.001%）"])):
+                                     "白底三个通道均达到 255 的 1 个（<0.001%）", "反推（ui = RGB + tonemapped ×（255 − A）/ 255）的像素 1 个，是半透明像素数的 <0.001%",
+                                     "中途被夹）的像素 1 个，是半透明像素数的 <0.001%；单帧单档最高：帧 None，t0，拟合 1 个、半透明 2097152 个（<0.001%）"])):
             said_note = ui_layer_note([{"qc": {"ui_layer": {f"t{i}": r for i, r in enumerate(rows)}}}])
             text = said_note["limitation"]
             for said in says:
@@ -856,8 +883,9 @@ class CompactReleaseTests(unittest.TestCase):
         self.assertEqual((counts["recorded_translucent"], counts["white_clipped"], counts["from_ui"], counts["fitted"]),
                          (128, 16, 12, 4))
         (note,) = [x for x in doc["limitations"] if x.startswith(UI_LAYER_NOTE)]
-        self.assertIn("有记录的 128 个半透明像素里，白底三个通道均达到 255 的 16 个（12.500%）", note)
-        self.assertIn("贴回本档成品正好是 ui）的 4 个（3.125%）", note)
+        self.assertIn("有记录的档（2/2）最后是半透明的像素共 128 个，其中白底三个通道均达到 255 的 16 个（12.500%）", note)
+        self.assertIn("中途被夹）的像素 4 个，是半透明像素数的 3.125%；单帧单档最高：帧 41，16x8，拟合 4 个、半透明 64 个（6.250%）",
+                      note)
 
     def test_a_previous_frame_cannot_be_appended_without_its_frame(self):
         self.old_version([self.download(39)])
