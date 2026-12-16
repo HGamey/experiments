@@ -43,6 +43,25 @@ REQUIRED_CHANNELS = ("tonemapped", "lit_hdr", "depth")
 REQUIRED_COMPARE_KEYS = ("p02_c0", "p02_c1", "p06_c0", "p22_c0")
 RAW_RE = re.compile(r"^f(\d+)_replay_(t|l|g)_a(\d+)_(\d+)x(\d+)\.raw$")
 MAX_STAGE_CMD_BYTES = 28000
+# Safe right-half camera pan band: strictly > 0.50w so camera drag registers,
+# <= 0.69w so neither endpoint hits the right-edge 4-line quest tracker
+# (x >= 0.74w in minimap HUD mode, which triggers Quest Vision and zeroes depth),
+# and y = 0.42h to stay clear of top buttons and the interact pill (y >= 0.46h).
+PAN_X0_FRAC = 0.51
+PAN_X1_FRAC = 0.69
+PAN_Y_FRAC = 0.42
+
+
+def _camera_pan_band(width, height):
+    """Return (x0, x1, y) pixel coordinates for safe right-half camera pan swipes."""
+    x0 = int(width * PAN_X0_FRAC)
+    x1 = int(width * PAN_X1_FRAC)
+    y = int(height * PAN_Y_FRAC)
+    if x0 <= width // 2:
+        x0 = width // 2 + 1
+    if x1 <= x0:
+        x1 = min(width - 1, x0 + 1)
+    return x0, x1, y
 
 
 class StageCleanupError(RuntimeError):
@@ -1021,11 +1040,11 @@ def capture(args, out):
         if pre_walk > 0:
             w, h = landscape_size(serial)
             jx, jy = int(w * 0.207), int(h * 0.723)
+            px0, px1, py = _camera_pan_band(w, h)
             for k in range(pre_walk):
                 shell(f"input swipe {jx} {jy} {jx} {int(h * 0.42)} 900")
                 if k % 2 == 1:
-                    px, py = int(w * 0.60), int(h * 0.42)
-                    shell(f"input swipe {px} {py} {int(px + w * 0.14)} {py} 500")
+                    shell(f"input swipe {px0} {py} {px1} {py} 500")
                 time.sleep(0.5)
             step(f"pre-walk completed ({pre_walk} steps)")
 
@@ -1042,7 +1061,7 @@ def capture(args, out):
             def motion_worker():
                 try:
                     jx, jy = int(mw * 0.207), int(mh * 0.723)
-                    px0, px1, py = int(mw * 0.52), int(mw * 0.82), int(mh * 0.42)
+                    px0, px1, py = _camera_pan_band(mw, mh)
                     sprint_x, sprint_y = int(mw * 0.865), int(mh * 0.850)
                     motion_ready.set()
                     while not burst_triggered.wait(0.05):
@@ -1382,9 +1401,9 @@ def capture(args, out):
                         dx, dy = dirs[(i - 1) % len(dirs)]
                         shell(f"input swipe {jx} {jy} {int(jx + w * dx)} {int(jy + h * dy)} 700")
                         if i % 2 == 0:
-                            px, py = int(w * 0.68), int(h * 0.45)
-                            pan = 0.12 if (i // 2) % 2 == 1 else -0.12
-                            shell(f"input swipe {px} {py} {int(px + w * pan)} {py} 400")
+                            px0, px1, py = _camera_pan_band(w, h)
+                            a, b = (px0, px1) if (i // 2) % 2 == 1 else (px1, px0)
+                            shell(f"input swipe {a} {py} {b} {py} 400")
                     time.sleep(args.interval)
                 if shell("pidof " + PACKAGE) != pid:
                     raise RuntimeError("game exited before capture segment")
