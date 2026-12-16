@@ -588,8 +588,11 @@ class ReleaseTests(unittest.TestCase):
         self.assertNotIn("不可信", note["limitation"])
         self.assertEqual((row["white_clipped"], row["from_ui"], row["fitted"]), (16, 8, 4))
         self.assertIn("有记录的 64 个半透明像素里，白底三个通道均达到 255 的 16 个（25%）；A 由 ui 反推", note["limitation"])
-        self.assertIn("的 8 个（12.500%），按 ui 拟合", note["limitation"])
-        self.assertIn("的 4 个（6.250%），这两类（可以重叠）像素上贴回和 ui 比不是独立的检查", note["limitation"])
+        self.assertIn("的 8 个（12.500%），这些只有 A 取自 ui，颜色仍是叠黑底重画的结果，贴回要三个通道各自对上 ui；按 ui 拟合",
+                      note["limitation"])
+        self.assertIn("的 4 个（6.250%，单帧单档最高 6.250%：帧 40，32x16），这些颜色和 A 都取自 ui，贴回本档成品等于 ui 是构造"
+                      "出来的，不是独立的检查", note["limitation"])
+        self.assertEqual(note["measured"]["fitted_max"], {"frame": 40, "tier": "32x16", "fitted": 4, "translucent": 64})
         self.assertEqual((note["measured"]["white_clipped"], note["measured"]["from_ui"], note["measured"]["fitted"]),
                          (0.25, 0.125, 0.0625))
         # a layer that did not record it (an older layer): nothing said about it, rather than guessed from the pixels
@@ -609,7 +612,7 @@ class ReleaseTests(unittest.TestCase):
                            ([rare], ["A = 255 的像素逐字节一样 >99.999%", "差 ≤3 的 >99.999%",
                                      "A = 255 的像素有 1 个（<0.001%）和 ui 不一样", "另有 1 个（<0.001%）半透明像素差 >3（最大 79）",
                                      "白底三个通道均达到 255 的 1 个（<0.001%）", "反推（ui = RGB + tonemapped ×（255 − A）/ 255）的 1 个（<0.001%）",
-                                     "贴回本档成品正好是 ui）的 1 个（<0.001%）"])):
+                                     "中途被夹）的 1 个（<0.001%，单帧单档最高 <0.001%"])):
             said_note = ui_layer_note([{"qc": {"ui_layer": {f"t{i}": r for i, r in enumerate(rows)}}}])
             text = said_note["limitation"]
             for said in says:
@@ -857,7 +860,7 @@ class CompactReleaseTests(unittest.TestCase):
                          (128, 16, 12, 4))
         (note,) = [x for x in doc["limitations"] if x.startswith(UI_LAYER_NOTE)]
         self.assertIn("有记录的 128 个半透明像素里，白底三个通道均达到 255 的 16 个（12.500%）", note)
-        self.assertIn("贴回本档成品正好是 ui）的 4 个（3.125%）", note)
+        self.assertIn("中途被夹）的 4 个（3.125%，单帧单档最高 6.250%：帧 41，16x8）", note)
 
     def test_a_previous_frame_cannot_be_appended_without_its_frame(self):
         self.old_version([self.download(39)])

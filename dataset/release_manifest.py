@@ -412,12 +412,21 @@ def ui_layer_note(frames):
             f"全画面逐字节一样 {share(n['exact'], n['pixels'])}、差 ≤1 的 {share(n['within_1'], n['pixels'])}、最大差 {m['max_diff']}（8 位）。")
     if m["from_ui"] is not None:
         whole = n["recorded_translucent"]
+        # 按 ui 拟合的单帧单档最高占比 (12-16 lead: 闸只算 fitted 的整版汇总, 单帧最高照样报)
+        top = max(((r.get("fitted", 0) / r["translucent"], f.get("frame"), tier, r) for f in compared
+                   for tier, r in f["qc"]["ui_layer"].items() if "from_ui" in r and r["translucent"]),
+                  key=lambda x: x[0], default=None)
+        if top:
+            m["fitted_max"] = {"frame": top[1], "tier": top[2], "fitted": top[3].get("fitted", 0),
+                               "translucent": top[3]["translucent"]}
         text += (f"有记录的 {whole} 个半透明像素"
                  + ("" if m["from_ui_tiers"] == m["tiers"] else f"（{m['from_ui_tiers']}/{m['tiers']} 档有记录）")
                  + f"里，白底三个通道均达到 255 的 {n['white_clipped']} 个（{share(n['white_clipped'], whole)}）；"
                  f"A 由 ui 反推（ui = RGB + tonemapped ×（255 − A）/ 255）的 {n['from_ui']} 个（{share(n['from_ui'], whole)}），"
-                 f"按 ui 拟合（界面在底上不是普通叠加，比如发光在白底上中途被夹；RGB 和 A 取成贴回本档成品正好是 ui）的 "
-                 f"{n['fitted']} 个（{share(n['fitted'], whole)}），这两类（可以重叠）像素上贴回和 ui 比不是独立的检查。")
+                 f"这些只有 A 取自 ui，颜色仍是叠黑底重画的结果，贴回要三个通道各自对上 ui；"
+                 f"按 ui 拟合（界面在底上不是普通叠加，比如发光在白底上中途被夹）的 {n['fitted']} 个（{share(n['fitted'], whole)}"
+                 + (f"，单帧单档最高 {share(top[3].get('fitted', 0), top[3]['translucent'])}：帧 {top[1]}，{top[2]}" if top else "")
+                 + "），这些颜色和 A 都取自 ui，贴回本档成品等于 ui 是构造出来的，不是独立的检查。")
     untrusted = []
     if n["opaque_exact"] < n["opaque"]:
         bad = n["opaque"] - n["opaque_exact"]
