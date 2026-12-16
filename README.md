@@ -23,7 +23,7 @@ python3 -m pip install -r dataset/requirements-ci.txt   # numpy、pillow、OpenE
 
 - Python 3.10 或更新。Debian/Ubuntu 上建议先建虚拟环境（`apt install python3-venv`）。
 - 在平台节点上跑这些脚本时，依赖要装进节点执行作业用的那个 `python3`（节点只保证标准库）。
-- 没有 OpenEXR 时，`export_compact.py` 的 EXR 输出和对应测试不可用，其余不受影响。
+- 没有 OpenEXR 时，读写 `.exr` 的功能（`export_compact.py` 的 EXR 输出、`read_frame.py` 读 `.exr`、`mv_dt_qc.py` 读 EXR 通道）和对应测试不可用，其余不受影响。
 - 本地验证：`python3 -m pytest -q dataset`，以及 `python3 dataset/ci_cli_help.py`（对每个 CLI 入口跑一次 `--help`）。
 
 ## 在平台上跑
