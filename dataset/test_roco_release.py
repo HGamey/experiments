@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import subprocess
 import sys
 import tempfile
@@ -1529,6 +1530,178 @@ class RocoReleasePipelineTests(unittest.TestCase):
             )
             self.assertNotEqual(tamper_res.returncode, 0)
             self.assertIn("mismatch", (tamper_res.stderr + tamper_res.stdout).lower())
+
+    def test_camera_pan_band_clears_right_quest_tracker_and_left_joystick(self):
+        """All camera-pan coordinates must stay strictly in (0.50w, 0.70w] to avoid triggering
+        the right-edge 4-line quest tracker (x >= 0.74w in minimap HUD mode, job 0db5cb7c7334)."""
+        for w, h in ((2800, 1272), (2400, 1080), (1920, 1080), (1600, 720)):
+            x0, x1, y = roco_replay._camera_pan_band(w, h)
+            self.assertGreater(x0, w // 2)
+            self.assertLess(x0, x1)
+            self.assertLessEqual(x1, int(w * 0.70))
+            self.assertGreaterEqual(y, int(h * 0.35))
+            self.assertLessEqual(y, int(h * 0.45))
+
+    def test_burst_and_prewalk_pan_swipes_stay_in_safe_right_band(self):
+        """End-to-end check on capture() that emitted pan swipes (both forward and reverse)
+        stay strictly inside (0.50w, 0.70w] across pan/walk/run burst modes and pre-walk."""
+        w, h = 2800, 1272
+        swipe_re = re.compile(r"input swipe (\d+) (\d+) (\d+) (\d+) (\d+)")
+        for mode in ("pan", "walk", "run"):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                out = root / f"out_{mode}"
+                dev_root = root / "dev"
+                dev_root.mkdir()
+                swipes = []
+                base_wall = 1797380000_000_000_000
+                summary_after_swipes = 8 if mode == "run" else (6 if mode == "walk" else 2)
+
+                def _make_fake_burst_files(bdir):
+                    bdir.mkdir(parents=True, exist_ok=True)
+                    rows = []
+                    for idx, fid in enumerate((1000, 1001)):
+                        t_ns = 1000_000_000 + idx * 200_000_000
+                        w_ns = base_wall + idx * 200_000_000
+                        names = []
+                        for ch_k, role in (("t", "tonemapped"), ("l", "lit_hdr"), ("g", "depth")):
+                            fn = f"f{fid:010d}_replay_{ch_k}_a{3 if ch_k == 'g' else 0}_44x20.raw"
+                            names.append(fn)
+                            buf = bytearray(44 * 20 * 4)
+                            for p in range(44 * 20):
+                                if ch_k == "g":
+                                    v = ((p + idx * 17) % 1000) + 100
+                                    buf[p * 4 : p * 4 + 4] = v.to_bytes(4, "little")
+                                elif ch_k == "l":
+                                    v = _pack_b10g11r11(((p + idx * 13) % 100) / 100.0 + 0.05, 0.3, 0.6)
+                                    buf[p * 4 : p * 4 + 4] = v.to_bytes(4, "little")
+                                else:
+                                    buf[p * 4 : p * 4 + 4] = bytes([(p + idx * 31) % 256, 80, 140, 255])
+                            (bdir / fn).write_bytes(bytes(buf))
+                        (bdir / f"f{fid:010d}.replay.json").write_text(json.dumps({
+                            "frame": fid, "present_ns": t_ns, "interval_ns": 0 if idx == 0 else 200_000_000,
+                            "wall_ns": w_ns, "fence_ok": True, "native_size": [1584, 720],
+                            "row_order": "top_first", "gl_errors": 0, "preexisting_gl_errors": 0,
+                            "files": names,
+                        }), encoding="utf-8")
+                        rows.append(f"{idx},{fid},{t_ns},{0 if idx == 0 else 200_000_000},0,f{fid:010d}.replay.json,5000\n")
+                    (bdir / "index.csv").write_text("seq,frame,t_ns,dt_ns,gap_before,file,write_us\n" + "".join(rows), encoding="utf-8")
+                    (bdir / "summary.json").write_text(json.dumps({
+                        "schema": "gles_refknobs/burst_summary@1", "tag": "burst",
+                        "mode": "unified_rec_replay_p02_p06_p22", "burst_requested": 2,
+                        "first_frame": 1000, "last_frame": 1001, "replay_frames_written": 2,
+                        "replay_bytes_written": 2 * 3 * 44 * 20 * 4, "peak_frames_inflight": 1,
+                        "gl_errors": 0, "preexisting_gl_errors": 0, "native_size": [1584, 720], "err": "",
+                    }), encoding="utf-8")
+
+                class FakeProc:
+                    def __init__(self, cmd, **_kw):
+                        self.ctrl = Path(cmd[cmd.index("--out") + 1])
+                        self.base = next(c.split("=", 1)[1] for c in cmd if c.startswith("gles_replay_base="))
+                        self.rc = None
+                    def poll(self):
+                        return self.rc
+                    def send_signal(self, _sig):
+                        self.rc = 0
+                        (self.ctrl / "session-control.json").write_text(
+                            json.dumps({"recovery": {"status": "reported_complete", "restored": True}}),
+                            encoding="utf-8",
+                        )
+                    def wait(self, timeout=None):
+                        self.rc = 0
+                        return 0
+
+                state = {"base": None, "swipes_done": 0}
+
+                def fake_adb(_serial, *a, binary=False, timeout=90):
+                    if binary:
+                        return b"\x89PNG\r\n\x1a\n"
+                    cmd = a[1] if len(a) > 1 and a[0] == "shell" else " ".join(a)
+                    inner = roco_replay.shlex.split(cmd)[2] if cmd.startswith("su -c ") else cmd
+                    if "wm size" in inner:
+                        return f"Physical size: {h}x{w}"
+                    if "pidof" in inner:
+                        return "4242"
+                    if "gles_layer_out.json" in inner:
+                        return json.dumps({"frames": 400, "last_frame_draws": 300})
+                    if "test ! -e" in inner and "rb_" in inner:
+                        return "absent"
+                    if "setprop debug.knobs.gles_replay_go burst" in inner:
+                        return str(base_wall - 10_000_000)
+                    if "input swipe" in inner:
+                        m = swipe_re.search(inner)
+                        if m:
+                            swipes.append(tuple(int(m.group(i)) for i in range(1, 6)))
+                        if "date +%s%N" in inner:
+                            state["swipes_done"] += 1
+                            if state["swipes_done"] >= summary_after_swipes and state["base"] is not None:
+                                bdir = dev_root / Path(state["base"]).name / "burst"
+                                if not (bdir / "summary.json").exists():
+                                    _make_fake_burst_files(bdir)
+                            t0 = base_wall + 20_000_000 + state["swipes_done"] * 1_000_000
+                            return f"{t0} {t0 + 500_000}"
+                        return ""
+                    if "test -e" in inner and "summary.json" in inner:
+                        if state["base"] is not None:
+                            bdir = dev_root / Path(state["base"]).name / "burst"
+                            if (bdir / "summary.json").exists():
+                                return "yes"
+                        return ""
+                    if "refused.json" in inner:
+                        return ""
+                    if inner.startswith("ls -1A "):
+                        bdir = dev_root / Path(state["base"]).name / "burst"
+                        names = sorted(p.name for p in bdir.iterdir()) if bdir.exists() else []
+                        return "\n".join(names + ["__ROCO_LS_OK__"])
+                    if inner.startswith("rm -f "):
+                        bdir = dev_root / Path(state["base"]).name / "burst"
+                        for tok in roco_replay.shlex.split(inner)[2:]:
+                            (bdir / Path(tok).name).unlink(missing_ok=True)
+                        return ""
+                    if inner.startswith("rmdir ") or ("if [ -e " in inner and "rmdir " in inner):
+                        return ""
+                    if "sha256sum" in inner:
+                        bdir = dev_root / Path(state["base"]).name / "burst"
+                        lines = []
+                        for p in sorted(bdir.iterdir()):
+                            if p.is_file() and p.name in inner:
+                                lines.append(f"{roco_replay.sha256_file(p)}  {p.name}")
+                        return "\n".join(lines)
+                    return ""
+
+                def fake_pull(_serial, _directory, local, names, **_kw):
+                    bdir = dev_root / Path(state["base"]).name / "burst"
+                    for n in names:
+                        (Path(local) / n).write_bytes((bdir / n).read_bytes())
+                    return set(names)
+
+                def make_proc(cmd, **kw):
+                    p = FakeProc(cmd, **kw)
+                    state["base"] = p.base
+                    return p
+
+                args = _base_args(None, direct_mount=False, heights=(20,), burst=2, burst_motion=mode, scene="测")
+                args.pre_walk = 2 if mode == "pan" else 0
+                with mock.patch.object(roco_replay, "phonefarm_supports_gles_api", return_value=True), \
+                     mock.patch.object(roco_replay.subprocess, "Popen", side_effect=make_proc), \
+                     mock.patch.object(roco_replay.replay.ab, "pf_json", return_value=(0, {"phase": "ready", "session_id": "s1"})), \
+                     mock.patch.object(roco_replay, "adb", side_effect=fake_adb), \
+                     mock.patch.object(roco_replay, "pull_files_staged", side_effect=fake_pull), \
+                     mock.patch.object(roco_replay.time, "sleep", return_value=None):
+                    rc = roco_replay.capture(args, out)
+
+                self.assertEqual(rc, 0, f"mode={mode} failed")
+                pan_swipes = [s for s in swipes if s[0] > w // 2 or s[2] > w // 2]
+                self.assertGreaterEqual(len(pan_swipes), 2, f"expected >=2 pan swipes (both directions) for mode={mode}, got {swipes}")
+                # Must see both left-to-right and right-to-left pans and ALL endpoints strictly in (w/2, 0.70*w]
+                self.assertTrue(any(x0 < x1 for x0, _, x1, _, _ in pan_swipes), f"no CW pan for {mode}: {pan_swipes}")
+                self.assertTrue(any(x0 > x1 for x0, _, x1, _, _ in pan_swipes), f"no CCW pan for {mode}: {pan_swipes}")
+                for x0, y0, x1, y1, _dur in pan_swipes:
+                    self.assertGreater(x0, w // 2, f"mode={mode} x0={x0}")
+                    self.assertGreater(x1, w // 2, f"mode={mode} x1={x1}")
+                    self.assertLessEqual(x0, int(w * 0.70), f"mode={mode} x0={x0} overlaps quest tracker")
+                    self.assertLessEqual(x1, int(w * 0.70), f"mode={mode} x1={x1} overlaps quest tracker")
+                    self.assertEqual(y0, y1)
 
 
 if __name__ == "__main__":
