@@ -1,0 +1,38 @@
+# 每个 PR 跑 dataset/ 全套测试（含 OpenEXR，无「已知失败」），并对每个 CLI 入口跑一次 --help。
+# Python 版本对应两台生产机：中心机 3.10，rhodes1 3.12。
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dataset:
+    name: dataset (py${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10', '3.12']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: dataset/requirements-ci.txt
+      - name: Install dependencies
+        run: python3 -m pip install -r dataset/requirements-ci.txt
+      - name: pytest dataset
+        run: python3 -m pytest -q dataset
+      - name: CLI entry points start (--help)
+        run: python3 dataset/ci_cli_help.py

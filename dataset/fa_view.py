@@ -19,6 +19,9 @@ def fmt(f):
 
 
 def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__.strip())
+        sys.exit(0 if len(sys.argv) > 1 else 2)
     d = json.load(open(sys.argv[1]))
     fi = int(sys.argv[2]) if len(sys.argv) > 2 else 0
     imgs = {int(k): v for k, v in d.get("images", {}).items()} if isinstance(d.get("images"), dict) else \
