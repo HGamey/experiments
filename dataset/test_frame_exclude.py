@@ -95,6 +95,11 @@ class FrameExcludeTest(unittest.TestCase):
                                capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(json.loads((d / "o" / "filter-summary.json").read_text())["kept_frames"], 9)
+            r = subprocess.run([sys.executable, str(Path(frame_exclude.__file__)), "--manifest", str(d / "dm.json"),
+                                "--exclude", '{"aaaaaaaa-2": "x", "aaaaaaaa-3": "y"}', "--filter-version", "v3",
+                                "--out", str(d / "o2")], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(json.loads((d / "o2" / "filter-summary.json").read_text())["kept_frames"], 8)
 
 
 if __name__ == "__main__":

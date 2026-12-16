@@ -181,7 +181,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--result", help="已登记数据集 result_id（在中心机经 HG_DATA_ROOT / HG_JOBS_DIR 定位清单）")
     ap.add_argument("--manifest", type=Path, help="dataset-manifest.json 路径（与 --result 二选一；不处理预览和 release-qc）")
-    ap.add_argument("--exclude", type=Path, required=True, help='剔除清单 JSON：{"<作业前8位>-<帧号>": "原因"}')
+    ap.add_argument("--exclude", required=True,
+                    help='剔除清单：JSON 文件路径，或直接写 JSON 文本（以 { 开头；平台实验作业不带输入文件时用）：'
+                         '{"<作业前8位>-<帧号>": "原因"}')
     ap.add_argument("--filter-version", required=True, help="新版本名")
     ap.add_argument("--method", default=None, help="写进 visual_exclusion.method 的一句话说明判定依据")
     ap.add_argument("--max-gap-s", type=float, default=DEFAULT_MAX_GAP_S,
@@ -193,7 +195,7 @@ def main(argv=None):
 
     out_dir = Path(args.out or os.environ.get("PF_JOB_OUT") or ".")
     out_dir.mkdir(parents=True, exist_ok=True)
-    exclude = json.loads(args.exclude.read_text(encoding="utf-8"))
+    exclude = json.loads(args.exclude if args.exclude.lstrip().startswith("{") else Path(args.exclude).read_text(encoding="utf-8"))
     if not isinstance(exclude, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in exclude.items()):
         ap.error("--exclude 必须是 {帧名: 原因} 的 JSON 对象")
 
