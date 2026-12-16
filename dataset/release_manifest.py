@@ -398,11 +398,11 @@ def ui_layer_note(frames):
     n = m["counts"]
     pct = lambda x: "无" if x is None else f"{x * 100:.3f}%".replace(".000%", "%")
 
-    def share(part, whole):   # 不是正好 0 或全部的, 不显示成 0% 或 100%
+    def share(part, whole):   # 不是正好 0 或全部的, 不显示成 0% 或 100%; 计数之比超过 1 的照实写
         if not whole:
             return "无"
         x = part / whole
-        return ("100%" if part == whole else "0%" if not part else ">99.999%" if x > 0.99999 else "<0.001%" if x < 0.00001
+        return ("100%" if part == whole else "0%" if not part else ">99.999%" if 0.99999 < x < 1 else "<0.001%" if x < 0.00001
                 else pct(x))
     text = (f"{UI_LAYER_NOTE}RGBA8，从上往下。RGB = 预乘过 α 的界面颜色（界面叠在透明黑底上的结果），A = 界面的不透明度"
             f"（和叠在不透明白底上的那次重画对比测得）；贴回：out = RGB + round(tonemapped ×（255 − A）/ 255)。"
@@ -410,23 +410,27 @@ def ui_layer_note(frames):
             f"A = 255 的像素逐字节一样 {share(n['opaque_exact'], n['opaque'])}，半透明像素（占界面 {share(n['translucent'], n['ui_pixels'])}）"
             f"差 ≤{ui_matte.TRANSLUCENT_MAX} 的 {share(n['translucent_within'], n['translucent'])}、最大差 {n['translucent_max_diff']}；"
             f"全画面逐字节一样 {share(n['exact'], n['pixels'])}、差 ≤1 的 {share(n['within_1'], n['pixels'])}、最大差 {m['max_diff']}（8 位）。")
-    if m["from_ui"] is not None:
+    if m["from_ui_tiers"]:   # 层记了 A 怎么测的 (半透明一个都没有时比例是「无」, 计数照写)
         whole = n["recorded_translucent"]
-        # 按 ui 拟合的单帧单档最高占比 (12-16 lead: 闸只算 fitted 的整版汇总, 单帧最高照样报)
-        top = max(((r.get("fitted", 0) / r["translucent"], f.get("frame"), tier, r) for f in compared
-                   for tier, r in f["qc"]["ui_layer"].items() if "from_ui" in r and r["translucent"]),
-                  key=lambda x: x[0], default=None)
+        # 按 ui 拟合的单帧单档最高 (12-16 lead: 闸只算 fitted 的整版汇总, 单帧最高照样报)。层的 fitted 含拟合后 A 成了 0 的
+        # 像素 (不在半透明里), 所以是两个计数之比, 可以超过 1; 半透明是 0 的档只报计数
+        ratio = lambda r: (r.get("fitted", 0) / r["translucent"] if r["translucent"]
+                           else float("inf") if r.get("fitted", 0) else 0.0)
+        top = max(((ratio(r), f.get("frame"), tier, r) for f in compared
+                   for tier, r in f["qc"]["ui_layer"].items() if "from_ui" in r), key=lambda x: x[0], default=None)
         if top:
-            m["fitted_max"] = {"frame": top[1], "tier": top[2], "fitted": top[3].get("fitted", 0),
-                               "translucent": top[3]["translucent"]}
+            k, t = top[3].get("fitted", 0), top[3]["translucent"]
+            m["fitted_max"] = {"frame": top[1], "tier": top[2], "fitted": k, "translucent": t}
+            most = f"，单帧单档最高：帧 {top[1]}，{top[2]}，拟合 {k} 个、半透明 {t} 个" + (f"（{share(k, t)}）" if t else "")
         text += (f"有记录的 {whole} 个半透明像素"
                  + ("" if m["from_ui_tiers"] == m["tiers"] else f"（{m['from_ui_tiers']}/{m['tiers']} 档有记录）")
                  + f"里，白底三个通道均达到 255 的 {n['white_clipped']} 个（{share(n['white_clipped'], whole)}）；"
                  f"A 由 ui 反推（ui = RGB + tonemapped ×（255 − A）/ 255）的 {n['from_ui']} 个（{share(n['from_ui'], whole)}），"
-                 f"这些只有 A 取自 ui，颜色仍是叠黑底重画的结果，贴回要三个通道各自对上 ui；"
                  f"按 ui 拟合（界面在底上不是普通叠加，比如发光在白底上中途被夹）的 {n['fitted']} 个（{share(n['fitted'], whole)}"
-                 + (f"，单帧单档最高 {share(top[3].get('fitted', 0), top[3]['translucent'])}：帧 {top[1]}，{top[2]}" if top else "")
-                 + "），这些颜色和 A 都取自 ui，贴回本档成品等于 ui 是构造出来的，不是独立的检查。")
+                 + (most if top else "") + "）。"
+                 "这两项可以重叠（拟合的像素一般也反推了 A），也都含反推或拟合后 A 成了 0 的像素（几乎纯发光，不算半透明），"
+                 "括号里是计数和半透明像素数之比。只反推了 A、没有拟合的像素，颜色仍是叠黑底重画的结果，贴回要三个通道各自对上 ui；"
+                 "拟合的像素颜色和 A 都取自 ui，贴回本档成品等于 ui 是构造出来的，不是独立的检查。")
     untrusted = []
     if n["opaque_exact"] < n["opaque"]:
         bad = n["opaque"] - n["opaque_exact"]
