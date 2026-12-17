@@ -361,6 +361,7 @@ def center_publish(args):
         exclude=args.exclude,
         dedupe=args.dedupe,
         run_ids=getattr(args, "run_ids", None),
+        keep_composited_ui=getattr(args, "keep_composited_ui", False),
     )
     make_manifest(m_args)
     p_args = argparse.Namespace(
@@ -413,6 +414,11 @@ def main():
         type=float,
         default=DEFAULT_MAX_GAP_S,
         help=f"连拍按时间停顿断开连续段的阈值（秒，默认 {DEFAULT_MAX_GAP_S}；设 0 表示仅按帧号连续）",
+    )
+    m.add_argument(
+        "--keep-composited-ui",
+        action="store_true",
+        help="存在 ui_layer 时仍保留合成版 ui 通道（默认只留无 UI tonemapped + 独立透明 ui_layer，省 1 份全分辨率 PNG）",
     )
     m.set_defaults(run=make_manifest)
     p = sub.add_parser(
@@ -507,6 +513,11 @@ def main():
         action="store_false",
         default=argparse.SUPPRESS,
         help="额外输出每帧每档每通道的原尺寸无损 PNG（默认不输出，避免中心预览作业重复膨胀）",
+    )
+    cp.add_argument(
+        "--keep-composited-ui",
+        action="store_true",
+        help="存在 ui_layer 时仍保留合成版 ui 通道（默认只留无 UI tonemapped + 独立透明 ui_layer）",
     )
     cp.add_argument("--out-dir", type=Path, required=True, help="输出目录（中心作业传 @out）")
     cp.set_defaults(run=center_publish, legacy_previews=True)

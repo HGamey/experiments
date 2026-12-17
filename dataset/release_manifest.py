@@ -684,7 +684,7 @@ def _select_capture_report(root, run_id=None, run_dir_name=None):
     return report_file, report
 
 
-def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None, run_id=None):
+def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None, run_id=None, keep_composited_ui=False):
     root = Path(root).resolve()
     job = job_id or root.name
     report_file, report = _select_capture_report(root, run_id=run_id)
@@ -936,12 +936,17 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None,
             results = list(pool.map(capture_frame, *zip(*work), chunksize=4))
     else:
         results = [capture_frame(*item) for item in work]
+    drop_composited_ui = not (keep_composited_ui or bool(report.get("keep_composited_ui")))
     frames, decisions = [], []
     for frame, decision in results:
         if decision is not None:
             decisions.append(decision)
             if not decision["keep"] and not include_rejected or frame is None:   # 诊断段没有清单条目
                 continue
+        if drop_composited_ui and frame is not None:
+            for members in frame["tiers"].values():
+                if "ui_layer" in members and "ui" in members:
+                    members.pop("ui", None)
         frames.append(frame)
     return frames, decisions, render, clock, package
 
@@ -1033,6 +1038,7 @@ def make_manifest(args):
         group, decisions, render, clock, package = capture(
             root, template["labels"]["game_id"], args.scene, args.include_rejected, args.workers,
             job_id=job, run_id=selected_runs.get(job),
+            keep_composited_ui=bool(getattr(args, "keep_composited_ui", False)),
         )
         packages.add(package)
         if len(packages) != 1:

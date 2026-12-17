@@ -573,8 +573,11 @@ class ReleaseTests(unittest.TestCase):
             "f0000000040_replay_h_a0_32x16.raw": {"translucent": 64, "white_clipped": 16, "from_ui": 8, "fitted": 4}}})
         with patch("release_manifest.beauty.qc_frame", side_effect=lambda *args: (True, {"reasons": []}, {})):
             frames, *_ = capture(root, "com.miHoYo.Yuanshen", None, False)
+            frames_keep, *_ = capture(root, "com.miHoYo.Yuanshen", None, False, keep_composited_ui=True)
         tier = frames[0]["tiers"]["32x16"]
-        self.assertEqual(list(tier), ["tonemapped", "ui", "ui_layer"])
+        # Default when ui_layer is present: omit redundant composited ui, keep tonemapped + ui_layer (QC still ran against raw ui)
+        self.assertEqual(list(tier), ["tonemapped", "ui_layer"])
+        self.assertEqual(list(frames_keep[0]["tiers"]["32x16"]), ["tonemapped", "ui", "ui_layer"])
         self.assertEqual((tier["ui_layer"]["format"], tier["ui_layer"]["row_order"]), ("R8G8B8A8_UNORM(37)", "top_first"))
         self.assertIn("premultiplied", tier["ui_layer"]["encoding"])
         row = frames[0]["qc"]["ui_layer"]["32x16"]
@@ -663,9 +666,18 @@ class ReleaseTests(unittest.TestCase):
         save(self.work / "previews/dataset-manifest.json", doc)
         make_previews(SimpleNamespace(manifest=self.work / "previews/dataset-manifest.json", job=[str(root)],
                                       whole_format="png", legacy_previews=False, workers=1))
-        self.assertEqual(set(read(self.work / "previews/previews.json")["hidden"]), {"ui", "ui_layer"})
+        self.assertEqual(set(read(self.work / "previews/previews.json")["hidden"]), {"ui_layer"})
+        with Image.open(self.work / "previews/frames/123456ab-40/32x16.ui_layer.original.png") as image:
+            self.assertEqual(image.getpixel((28, 15))[:3], (32, 32, 32))
+        # Opt-in keep_composited_ui retains both ui and ui_layer and masks UID on both
+        doc_keep = {"dataset": "d", "version": "v", "game_id": "genshin", "tiers": {"32x16": [32, 16]},
+                    "channels": {c: "" for c in frames_keep[0]["tiers"]["32x16"]}, "frames": frames_keep}
+        save(self.work / "previews_keep/dataset-manifest.json", doc_keep)
+        make_previews(SimpleNamespace(manifest=self.work / "previews_keep/dataset-manifest.json", job=[str(root)],
+                                      whole_format="png", legacy_previews=False, workers=1))
+        self.assertEqual(set(read(self.work / "previews_keep/previews.json")["hidden"]), {"ui", "ui_layer"})
         for channel in ("ui", "ui_layer"):
-            with Image.open(self.work / f"previews/frames/123456ab-40/32x16.{channel}.original.png") as image:
+            with Image.open(self.work / f"previews_keep/frames/123456ab-40/32x16.{channel}.original.png") as image:
                 self.assertEqual(image.getpixel((28, 15))[:3], (32, 32, 32))
         # a template carrying the previous version's generated note gets this version's instead, once
         from release_manifest import UI_LAYER_NOTE

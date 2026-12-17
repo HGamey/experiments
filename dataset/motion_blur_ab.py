@@ -45,7 +45,14 @@ SETTINGS_CLOSE_BTN = (0.922, 0.058)
 
 
 def _needs_lease(argv):
-    return "--analyze" not in argv and "--analyze-job" not in argv and "-h" not in argv and "--help" not in argv and not os.environ.get("PF_LOCK_FDS")
+    return (
+        "--analyze" not in argv
+        and "--analyze-job" not in argv
+        and "--audit-job" not in argv
+        and "-h" not in argv
+        and "--help" not in argv
+        and not os.environ.get("PF_LOCK_FDS")
+    )
 
 
 if __name__ == "__main__" and _needs_lease(sys.argv[1:]):
@@ -659,6 +666,129 @@ def run_capture(a):
     return 0 if (rec.get("ok") and rec["restore"].get("ok")) else 1
 
 
+def audit_datasets(job_specs, max_frames=60):
+    """中心只读盘点：对一组已登记数据集（<结果ID>=<含 dataset-manifest.json 的作业ID>）抽样检测动态模糊占比。"""
+    import numpy as np
+    from PIL import Image
+    import mv_dt_qc as q
+    import read_frame as rf
+
+    jobs_dir = os.environ.get("HG_JOBS_DIR")
+    archive_root = os.environ.get("HG_DATASET_ARCHIVE")
+    if not jobs_dir:
+        raise RuntimeError("--audit-job 需要 HG_JOBS_DIR")
+
+    def lap_and_grad(rgb):
+        gray = 0.299 * rgb[..., 0].astype(np.float32) + 0.587 * rgb[..., 1].astype(np.float32) + 0.114 * rgb[..., 2].astype(np.float32)
+        lap = -4.0 * gray[1:-1, 1:-1] + gray[:-2, 1:-1] + gray[2:, 1:-1] + gray[1:-1, :-2] + gray[1:-1, 2:]
+        gx = float(np.abs(gray[:, 1:] - gray[:, :-1]).mean())
+        gy = float(np.abs(gray[1:, :] - gray[:-1, :]).mean())
+        return float(np.var(lap)), gx, gy
+
+    def roi_crop(rgb):
+        hh, ww = rgb.shape[:2]
+        return rgb[int(0.30 * hh):int(0.75 * hh), int(0.35 * ww):int(0.65 * ww)]
+
+    def load_rgb(item, path):
+        if str(path).endswith(".png"):
+            with Image.open(path) as im:
+                return np.asarray(im)[..., :3]
+        return rf.read_file("tonemapped", {**item, "file": os.path.basename(path)}, path)[..., :3]
+
+    out = []
+    for spec in job_specs:
+        rid, jid = spec.split("=", 1)
+        mpath = os.path.join(jobs_dir, jid, "out", "dataset-manifest.json")
+        if not os.path.isfile(mpath):
+            out.append({"dataset": rid, "manifest_job": jid, "error": f"missing {mpath}"})
+            continue
+        doc = json.load(open(mpath, encoding="utf-8"))
+        all_frames = [f for f in doc.get("frames", []) if "previous_of" not in f]
+        if max_frames > 0 and len(all_frames) > max_frames:
+            idxs = [int(round(i * (len(all_frames) - 1) / (max_frames - 1))) for i in range(max_frames)]
+            sampled = [all_frames[i] for i in dict.fromkeys(idxs)]
+        else:
+            sampled = all_frames
+        channels = sorted((doc.get("channels") or {}).keys())
+        tm_alb_ratios, tm_laps, fast_laps, slow_laps, mv_p90s = [], [], [], [], []
+        blur_frames = []
+        tier_used = None
+        for f in sampled:
+            tiers = f.get("tiers") or {}
+            cand = sorted(
+                (t for t, chs in tiers.items() if "tonemapped" in chs),
+                key=lambda t: int(t.split("x")[1]),
+            )
+            if not cand:
+                continue
+            tier = cand[0]
+            tier_used = tier
+            chs = tiers[tier]
+            tm_path = q._resolve_manifest_ref(chs["tonemapped"]["path"], archive_root, {})
+            tm_rgb = load_rgb(chs["tonemapped"], tm_path)
+            tm_lap_r, tm_gx_r, tm_gy_r = lap_and_grad(roi_crop(tm_rgb))
+            tm_lap_f, _, _ = lap_and_grad(tm_rgb)
+            tm_laps.append(tm_lap_r)
+            mv_p90 = None
+            if "motion_vectors" in chs:
+                try:
+                    mv_path = q._resolve_manifest_ref(chs["motion_vectors"]["path"], archive_root, {})
+                    mv = rf.read_file("motion_vectors", {**chs["motion_vectors"], "file": os.path.basename(mv_path)}, mv_path)
+                    mv_p90 = float(np.percentile(np.hypot(mv[..., 0], mv[..., 1]), 90))
+                    mv_p90s.append((mv_p90, tm_lap_r, f.get("frame")))
+                except Exception:
+                    pass
+            if "albedo" in chs:
+                alb_path = q._resolve_manifest_ref(chs["albedo"]["path"], archive_root, {})
+                alb_rgb = load_rgb(chs["albedo"], alb_path)
+                alb_lap_r, _, _ = lap_and_grad(roi_crop(alb_rgb))
+                ratio = tm_lap_r / max(alb_lap_r, 1e-6)
+                tm_alb_ratios.append((ratio, f.get("frame"), mv_p90))
+                if ratio < 0.30:
+                    blur_frames.append({"frame": f.get("frame"), "tm_over_alb_roi": round(ratio, 4), "mv_p90_px": round(mv_p90, 2) if mv_p90 is not None else None})
+
+        rec = {
+            "dataset": rid,
+            "manifest_job": jid,
+            "total_frames": len(all_frames),
+            "sampled": len(sampled),
+            "tier_used": tier_used,
+            "channels": channels,
+            "has_albedo": "albedo" in channels,
+            "has_mv": "motion_vectors" in channels,
+        }
+        if tm_alb_ratios:
+            vals = sorted(x[0] for x in tm_alb_ratios)
+            rec["tm_over_alb_roi_min"] = round(vals[0], 4)
+            rec["tm_over_alb_roi_p10"] = round(vals[max(0, int(len(vals) * 0.1))], 4)
+            rec["tm_over_alb_roi_med"] = round(vals[len(vals) // 2], 4)
+            rec["blur_count_lt_0p30"] = len(blur_frames)
+            rec["blur_frac_lt_0p30"] = round(len(blur_frames) / len(tm_alb_ratios), 4)
+            rec["worst_frames"] = [
+                {"frame": f, "tm_over_alb_roi": round(r, 4), "mv_p90_px": round(m, 2) if m is not None else None}
+                for r, f, m in sorted(tm_alb_ratios)[:5]
+            ]
+        if mv_p90s:
+            mvs_sorted = sorted(mv_p90s, key=lambda x: x[0])
+            q_n = max(1, len(mvs_sorted) // 4)
+            slow_med = float(np.median([x[1] for x in mvs_sorted[:q_n]]))
+            fast_med = float(np.median([x[1] for x in mvs_sorted[-q_n:]]))
+            rec["mv_p90_px_med"] = round(mvs_sorted[len(mvs_sorted) // 2][0], 2)
+            rec["mv_p90_px_max"] = round(mvs_sorted[-1][0], 2)
+            rec["tm_lap_slow_q_med"] = round(slow_med, 2)
+            rec["tm_lap_fast_q_med"] = round(fast_med, 2)
+            rec["tm_lap_fast_over_slow"] = round(fast_med / max(slow_med, 1e-6), 4)
+            # Flag severe lap collapse on high-MV frames (for albedo-free datasets)
+            med_lap = float(np.median(tm_laps)) if tm_laps else 0.0
+            rec["tm_lap_roi_med"] = round(med_lap, 2)
+            rec["tm_lap_roi_min"] = round(min(tm_laps), 2) if tm_laps else None
+            rec["fast_low_lap_count"] = sum(
+                1 for mv_v, lap_v, _ in mv_p90s if mv_v >= 15.0 and med_lap > 0 and lap_v < 0.25 * med_lap
+            )
+        out.append(rec)
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description="原神动态模糊开关 A/B 实机对照（跑动/冲刺/急转四档）")
     ap.add_argument("serial", nargs="?", help="设备串号（平台作业传 @serial）")
@@ -669,7 +799,19 @@ def main():
     ap.add_argument("--keep-off", action="store_true", help="A/B 通过后保留动态模糊关闭状态，不恢复原 playerprefs.xml")
     ap.add_argument("--analyze", metavar="DIR", help="离线分析已有 motion_blur_ab_* 输出目录")
     ap.add_argument("--analyze-job", metavar="JOB_ID", help="中心只读分析已有作业 ID（通过 HG_JOBS_DIR 定位）")
+    ap.add_argument("--audit-job", action="append", default=[], metavar="RID=JOB_ID",
+                    help="中心只读盘点现行数据集动态模糊帧占比（可重复）")
+    ap.add_argument("--audit-frames", type=int, default=60, help="--audit-job 每集抽样帧数（0=全帧，默认 60）")
     a = ap.parse_args()
+    if a.audit_job:
+        res = audit_datasets(a.audit_job, max_frames=a.audit_frames)
+        out_dir = os.environ.get("PF_JOB_OUT")
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+            with open(os.path.join(out_dir, "blur_audit.json"), "w", encoding="utf-8") as f:
+                json.dump(res, f, indent=2, ensure_ascii=False)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
     if a.analyze or a.analyze_job:
         if a.analyze_job:
             jobs_dir = os.environ.get("HG_JOBS_DIR")

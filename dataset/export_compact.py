@@ -123,7 +123,9 @@ depth.exr 用 OpenCV 读出来是 (H, W) float32；lit_hdr.exr 读出来是 floa
 def readme(channels, pairs=False):
     """README.md: 这次导出里有的才写 (界面层、成对的前一帧)。"""
     text = README
-    if "ui_layer" in channels:
+    if "ui_layer" in channels and "ui" not in channels:
+        text = text.replace(UI_ROW, UI_LAYER_ROW).replace(ALBEDO_EXAMPLE, ALBEDO_EXAMPLE + UI_LAYER_EXAMPLE)
+    elif "ui_layer" in channels:
         text = text.replace(UI_ROW, UI_ROW + UI_LAYER_ROW).replace(ALBEDO_EXAMPLE, ALBEDO_EXAMPLE + UI_LAYER_EXAMPLE)
     if pairs:
         line = text.index(CAMERA_LINE)
