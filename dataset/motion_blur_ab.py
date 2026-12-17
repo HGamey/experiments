@@ -689,6 +689,12 @@ def audit_datasets(job_specs, max_frames=60):
         hh, ww = rgb.shape[:2]
         return rgb[int(0.30 * hh):int(0.75 * hh), int(0.35 * ww):int(0.65 * ww)]
 
+    def resolve_ref(ref_path, manifest_dir):
+        p = q._resolve_manifest_ref(ref_path, archive_root, {})
+        if not p.is_absolute():
+            p = os.path.join(manifest_dir, str(p))
+        return str(p)
+
     def load_rgb(item, path):
         if str(path).endswith(".png"):
             with Image.open(path) as im:
@@ -702,6 +708,7 @@ def audit_datasets(job_specs, max_frames=60):
         if not os.path.isfile(mpath):
             out.append({"dataset": rid, "manifest_job": jid, "error": f"missing {mpath}"})
             continue
+        mdir = os.path.dirname(mpath)
         doc = json.load(open(mpath, encoding="utf-8"))
         all_frames = [f for f in doc.get("frames", []) if "previous_of" not in f]
         if max_frames > 0 and len(all_frames) > max_frames:
@@ -710,8 +717,9 @@ def audit_datasets(job_specs, max_frames=60):
         else:
             sampled = all_frames
         channels = sorted((doc.get("channels") or {}).keys())
-        tm_alb_ratios, tm_laps, fast_laps, slow_laps, mv_p90s = [], [], [], [], []
+        tm_alb_ratios, tm_laps, mv_p90s = [], [], []
         blur_frames = []
+        read_errors = 0
         tier_used = None
         for f in sampled:
             tiers = f.get("tiers") or {}
@@ -724,34 +732,41 @@ def audit_datasets(job_specs, max_frames=60):
             tier = cand[0]
             tier_used = tier
             chs = tiers[tier]
-            tm_path = q._resolve_manifest_ref(chs["tonemapped"]["path"], archive_root, {})
-            tm_rgb = load_rgb(chs["tonemapped"], tm_path)
+            try:
+                tm_path = resolve_ref(chs["tonemapped"]["path"], mdir)
+                tm_rgb = load_rgb(chs["tonemapped"], tm_path)
+            except Exception:
+                read_errors += 1
+                continue
             tm_lap_r, tm_gx_r, tm_gy_r = lap_and_grad(roi_crop(tm_rgb))
-            tm_lap_f, _, _ = lap_and_grad(tm_rgb)
             tm_laps.append(tm_lap_r)
             mv_p90 = None
             if "motion_vectors" in chs:
                 try:
-                    mv_path = q._resolve_manifest_ref(chs["motion_vectors"]["path"], archive_root, {})
+                    mv_path = resolve_ref(chs["motion_vectors"]["path"], mdir)
                     mv = rf.read_file("motion_vectors", {**chs["motion_vectors"], "file": os.path.basename(mv_path)}, mv_path)
                     mv_p90 = float(np.percentile(np.hypot(mv[..., 0], mv[..., 1]), 90))
                     mv_p90s.append((mv_p90, tm_lap_r, f.get("frame")))
                 except Exception:
                     pass
             if "albedo" in chs:
-                alb_path = q._resolve_manifest_ref(chs["albedo"]["path"], archive_root, {})
-                alb_rgb = load_rgb(chs["albedo"], alb_path)
-                alb_lap_r, _, _ = lap_and_grad(roi_crop(alb_rgb))
-                ratio = tm_lap_r / max(alb_lap_r, 1e-6)
-                tm_alb_ratios.append((ratio, f.get("frame"), mv_p90))
-                if ratio < 0.30:
-                    blur_frames.append({"frame": f.get("frame"), "tm_over_alb_roi": round(ratio, 4), "mv_p90_px": round(mv_p90, 2) if mv_p90 is not None else None})
+                try:
+                    alb_path = resolve_ref(chs["albedo"]["path"], mdir)
+                    alb_rgb = load_rgb(chs["albedo"], alb_path)
+                    alb_lap_r, _, _ = lap_and_grad(roi_crop(alb_rgb))
+                    ratio = tm_lap_r / max(alb_lap_r, 1e-6)
+                    tm_alb_ratios.append((ratio, f.get("frame"), mv_p90))
+                    if ratio < 0.30:
+                        blur_frames.append({"frame": f.get("frame"), "tm_over_alb_roi": round(ratio, 4), "mv_p90_px": round(mv_p90, 2) if mv_p90 is not None else None})
+                except Exception:
+                    read_errors += 1
 
         rec = {
             "dataset": rid,
             "manifest_job": jid,
             "total_frames": len(all_frames),
             "sampled": len(sampled),
+            "read_errors": read_errors,
             "tier_used": tier_used,
             "channels": channels,
             "has_albedo": "albedo" in channels,
