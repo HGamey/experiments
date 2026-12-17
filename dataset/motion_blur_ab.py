@@ -391,11 +391,10 @@ def analyze_run(src_dir, dst_dir=None):
         return np.frombuffer(raw_bytes, np.uint8).reshape(h, w, 4)[::-1, :, :3].copy()
 
     def decode_mv_speed(raw_bytes, w, h):
+        import gi_mv_check
+        mv = gi_mv_check.mv_pixels(raw_bytes, w, h)
+        mag = np.hypot(mv[..., 0], mv[..., 1])
         u = np.frombuffer(raw_bytes, "<u4").reshape(h, w)[::-1]
-        # Unity A2R10G10B10_UNORM (same as gi_mv_check.decode_mv)
-        vx = ((u >> 20) & 1023).astype(np.float32) / 1023.0 - 0.5
-        vy = ((u >> 10) & 1023).astype(np.float32) / 1023.0 - 0.5
-        mag = np.hypot(vx * w, vy * h)
         dyn = ((u & 1023) > 511).mean()
         return float(np.median(mag)), float(np.percentile(mag, 90)), float(np.percentile(mag, 99)), float(dyn)
 
@@ -600,7 +599,7 @@ def run_capture(a):
     if rec["before"]["debug.vulkan.layers"] or rec["before"]["knobs"]:
         step(f"手机上已有层或 knobs 残留，中止: {rec['before']}")
         return 1
-    step(f"已备份 playerprefs.xml ({len(prefs_before_bytes)} B, sha256={prefs_before_sha[:12]}), motionBlur={prefs_before.get('motionBlur')}")
+    step(f"已备份 playerprefs.xml ({len(prefs_before_bytes)} B, sha256={prefs_before_sha[:12]}), motionBlur={(prefs_before or {}).get('motionBlur')}")
 
     try:
         dev.shell("input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard")

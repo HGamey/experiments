@@ -443,6 +443,18 @@ class CaptureRunUnitTests(unittest.TestCase):
 
 
 class ConsecutiveCaptureIsolationTests(unittest.TestCase):
+    def setUp(self):
+        p1 = mock.patch.object(
+            gi_replay,
+            "check_genshin_motion_blur_prefs",
+            return_value=(True, {"entry_type": 11, "index": 0, "custom_grade": 1}, None),
+        )
+        p2 = mock.patch.object(gi_replay, "tonemap_motion_blur_problem", return_value=None)
+        p1.start()
+        p2.start()
+        self.addCleanup(p1.stop)
+        self.addCleanup(p2.stop)
+
     def _run_gi_capture_via_main(self, job_dir, fake_so, *, heights, frames_spec, ui=False, extra_args=(), omit_pulled=()):
         """Execute gi_replay.main() offline with mocked ADB/session, returning (rc, run_dir, device_bases, dev_labels)."""
         device_props = {}
@@ -2616,14 +2628,26 @@ class ConsecutiveCaptureIsolationTests(unittest.TestCase):
             pub = json.loads(pub_manifest.read_text(encoding="utf-8"))
             self.assertEqual([f["frame"] for f in pub["frames"]], [40, 41])
             self.assertIn("ui_layer", pub["channels"])
+            self.assertNotIn("ui", pub["channels"])
             for fr in pub["frames"]:
                 tier = fr["tiers"]["32x16"]
                 self.assertIn("ui_layer", tier)
-                self.assertIn("ui", tier)
+                self.assertNotIn("ui", tier)
                 self.assertIn("ui_layer", fr["qc"])
             self.assertIn("ui_layer", pub)
             self.assertEqual(pub["ui_layer"]["frames"], 2)
             self.assertTrue(any(x.startswith("ui_layer（只有界面的一层）：") for x in pub["limitations"]))
+            # Explicit keep_composited_ui=True retains composited ui alongside ui_layer
+            pub_manifest_keep = root / "pub_ui_layer_keep" / "dataset-manifest.json"
+            with mock.patch("release_manifest.beauty.qc_frame", side_effect=lambda *args: (True, {"reasons": []}, {})):
+                release_manifest.make_manifest(SimpleNamespace(
+                    template=tpl, job=[str(job_dir)], scene=None, include_rejected=False,
+                    workers=1, out=pub_manifest_keep, render_description=None, dedupe=None,
+                    exclude=None, run_ids=[run1_id], keep_composited_ui=True,
+                ))
+            pub_keep = json.loads(pub_manifest_keep.read_text(encoding="utf-8"))
+            self.assertIn("ui", pub_keep["channels"])
+            self.assertIn("ui_layer", pub_keep["channels"])
 
     def test_gi_incomplete_segment_corrupt_replay_json_and_safe_repull_command(self):
         with tempfile.TemporaryDirectory() as td:

@@ -1554,6 +1554,17 @@ class BurstClimbTests(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("--keep-composited-ui", res.stderr)
 
+    def test_motion_blur_gate_skips_probe_and_light_stage(self):
+        import types
+        mk = lambda **kw: types.SimpleNamespace(
+            **{"pkg": gi_replay.GENSHIN_PKG, "beauty": True, "probe": False, "beauty_stage": "full", "allow_motion_blur": False, **kw}
+        )
+        self.assertTrue(gi_replay._motion_blur_gate_enabled(mk()))
+        self.assertFalse(gi_replay._motion_blur_gate_enabled(mk(probe=True)))
+        self.assertFalse(gi_replay._motion_blur_gate_enabled(mk(beauty_stage="light")))
+        self.assertFalse(gi_replay._motion_blur_gate_enabled(mk(allow_motion_blur=True)))
+        self.assertFalse(gi_replay._motion_blur_gate_enabled(mk(beauty=False)))
+
     def test_accept_segment_and_burst_finish_enforce_motion_blur_gate(self):
         import hashlib
         import json as jsonlib

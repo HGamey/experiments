@@ -53,8 +53,8 @@ class TestMotionBlurAB(unittest.TestCase):
             sharp_rgba = np.dstack([sharp_gray, sharp_gray, sharp_gray, np.full((h, w), 255, np.uint8)])
             # Blurry tonemapped: uniform gray (lap var == 0)
             blur_rgba = np.full((h, w, 4), 120, dtype=np.uint8)
-            # Zero MV A2R10G10B10_UNORM (~0.5 -> 512)
-            mv_words = np.full((h, w), (512 << 20) | (512 << 10), dtype="<u4")
+            # Zero MV A2R10G10B10_UNORM (gi_mv_check zero point = 509)
+            mv_words = np.full((h, w), (509 << 20) | (509 << 10), dtype="<u4")
 
             for arm, tm_img, has_mb in (("blur_on", blur_rgba, True), ("blur_off", sharp_rgba, False)):
                 bdir = src / arm / "burst"
@@ -85,6 +85,7 @@ class TestMotionBlurAB(unittest.TestCase):
             self.assertEqual(res["blur_off"]["frames_with_halfres_mb_binding"], 0)
             self.assertLess(res["blur_on"]["tier_summary"]["540"]["tm_over_alb_roi_min"], 0.05)
             self.assertGreater(res["blur_off"]["tier_summary"]["540"]["tm_over_alb_roi_min"], 0.95)
+            self.assertEqual(res["blur_off"]["tier_summary"]["540"]["mv_p90_px_max"], 0.0)
             self.assertTrue((dst / "ab_analysis.json").is_file())
 
     def test_cli_help(self):

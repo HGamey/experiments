@@ -1746,6 +1746,17 @@ def tonemap_motion_blur_problem(manifest):
     return None
 
 
+def _motion_blur_gate_enabled(a):
+    """原神正式 beauty(full) 非探针采集默认启用动态模糊硬闸（仅显式 --allow-motion-blur 可跳过）。"""
+    return (
+        getattr(a, "pkg", None) == GENSHIN_PKG
+        and bool(getattr(a, "beauty", False))
+        and not bool(getattr(a, "probe", False))
+        and getattr(a, "beauty_stage", "full") == "full"
+        and not bool(getattr(a, "allow_motion_blur", False))
+    )
+
+
 def native_checks(local, manifest, files):
     """连拍里游戏渲染尺寸那一档的对照 (有就比): tone-check 帧里我们的成品 (t) 和游戏的成品 (T) sha 相同;
     界面画成送显尺寸的那一张 (u) 和同一帧的送显原图 (framedump_burst_present=1 时有) 逐字节相同。"""
@@ -1874,11 +1885,7 @@ def burst_finish(a, out, bur, step, *, run=None, dev=None):
             missing = frame_channels(raw_listed, manifest["frame"], heights, channels)
             if missing:
                 problems.append(f"f{entry['frame']}: {missing}")
-        if (
-            getattr(a, "pkg", None) == GENSHIN_PKG
-            and getattr(a, "beauty", False)
-            and not getattr(a, "allow_motion_blur", False)
-        ):
+        if _motion_blur_gate_enabled(a):
             mb_why = tonemap_motion_blur_problem(manifest)
             if mb_why:
                 problems.append(f"f{entry['frame']}: {mb_why}")
@@ -2243,12 +2250,7 @@ def stage_segment(a, seg, label, frame, manifest, record, out, present, bat, ste
                         "error": f"{label}: replay.json references files missing from device directory listing: {missing_in_dir[:8]}",
                     }
         if accept and not check["broken"]:
-            mb_check = (
-                getattr(a, "pkg", None) == GENSHIN_PKG
-                and getattr(a, "beauty", False)
-                and not getattr(a, "allow_motion_blur", False)
-            )
-            check = accept_segment(stage, label, check, *accept, check_motion_blur=mb_check)
+            check = accept_segment(stage, label, check, *accept, check_motion_blur=_motion_blur_gate_enabled(a))
     except (RuntimeError, OSError, ValueError, KeyError, csv.Error, subprocess.SubprocessError) as exc:
         check = {"error": f"收的那一帧没收成: {exc}", "broken": True, "verified": False}
         if a.segment_pairs:
@@ -2994,7 +2996,7 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
         step(f"手机上已有层/knobs/wm size 覆盖, 不动: {rec['before']}")
         _finish_run(ok=False)
         return 1
-    if a.pkg == GENSHIN_PKG and a.beauty and not a.allow_motion_blur:
+    if _motion_blur_gate_enabled(a):
         mb_ok, mb_info, mb_reason = check_genshin_motion_blur_prefs(dev, a.pkg)
         rec["motion_blur_gate"] = {"passed": mb_ok, "pref": mb_info, "reason": mb_reason}
         if not mb_ok:
@@ -3218,6 +3220,10 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
                 else:
                     dev_sha = want_sha
                 listed_raws = _verify_staged_replay_files(sdir_out, rep_doc, label, expected_sha256=dev_sha)
+                if _motion_blur_gate_enabled(a):
+                    mb_why = tonemap_motion_blur_problem(rep_doc)
+                    if mb_why:
+                        raise CaptureRunError(f"{label}: {mb_why}")
                 sum_p = os.path.join(sdir_out, "summary.json")
                 verify_segment_metadata(
                     sdir_out,
