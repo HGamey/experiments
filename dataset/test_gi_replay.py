@@ -1536,6 +1536,21 @@ class BurstClimbTests(unittest.TestCase):
         }
         self.assertIsNotNone(gi_replay.tonemap_motion_blur_problem(half_manifest))
 
+        # 1070x484 fmt=37 (RGBA8 sword-slash refraction/distortion, not B10G11R11/R8 motion blur) -> allowed
+        slash_manifest = {
+            "frame": 2560,
+            "passes": {"tonemap": [{"w": 2140, "h": 968, "fmt": 37}]},
+            "reads": [{
+                "height": 540,
+                "tonemap": [{"draw": 0, "reads": [
+                    {"binding": 0, "w": 1070, "h": 484, "kind": "other", "fmt": 37},
+                    {"binding": 1, "w": 1194, "h": 540, "kind": "tier", "fmt": 122},
+                    {"binding": 2, "w": 535, "h": 242, "kind": "other", "fmt": 122},
+                ]}],
+            }],
+        }
+        self.assertIsNone(gi_replay.tonemap_motion_blur_problem(slash_manifest))
+
         # Missing reads / tonemap -> fail-closed
         self.assertIsNotNone(gi_replay.tonemap_motion_blur_problem({"frame": 1}))
         self.assertIsNotNone(gi_replay.tonemap_motion_blur_problem({"frame": 1, "reads": [{"height": 540}]}))
@@ -1622,3 +1637,69 @@ class BurstClimbTests(unittest.TestCase):
                 bur = {"summary": {"first_frame": 100, "last_frame": 100, "err": ""}, "pid_changed": False}
                 rc = gi_replay.burst_finish(a, str(broot), bur, lambda _m: None)
                 self.assertEqual(rc, expect_rc, f"reads_blur={reads is blur_reads} allow_mb={allow_mb} problems={bur.get('problems')}")
+
+    def test_burst_finish_motion_blur_gate_isolated_vs_persistent(self):
+        import json as jsonlib
+        import types
+
+        clean_reads = [{"height": 16, "tonemap": [{"draw": 0, "reads": [
+            {"binding": 0, "w": 32, "h": 16, "kind": "tier", "fmt": 122},
+            {"binding": 1, "w": 535, "h": 242, "kind": "other", "fmt": 122},
+        ]}]}]
+        blur_reads = [{"height": 16, "tonemap": [{"draw": 0, "reads": [
+            {"binding": 0, "w": 32, "h": 16, "kind": "tier", "fmt": 122},
+            {"binding": 1, "w": 1070, "h": 484, "kind": "other", "fmt": 122},
+            {"binding": 2, "w": 1070, "h": 484, "kind": "other", "fmt": 9},
+        ]}]}]
+
+        def run_case(n_frames, blur_frames=(), missing_reads_frames=()):
+            with tempfile.TemporaryDirectory() as tmp:
+                broot = Path(tmp) / "run"
+                bdir = broot / "burst"
+                bdir.mkdir(parents=True)
+                rows = ["seq,frame,t_ns,dt_ns,gap_before"]
+                for i in range(n_frames):
+                    fnum = 100 + i
+                    raw_name = f"f{fnum:010d}_replay_t_a0_32x16.raw"
+                    (bdir / raw_name).write_bytes(b"\x00" * (32 * 16 * 4))
+                    doc = {
+                        "frame": fnum, "fence_ok": True, "err": "", "files": [raw_name],
+                        "present_ns": 1000 + i * 100, "interval_ns": 100,
+                        "passes": {"tonemap": [{"w": 2140, "h": 968, "fmt": 37}]},
+                    }
+                    if fnum not in missing_reads_frames:
+                        doc["reads"] = blur_reads if fnum in blur_frames else clean_reads
+                    (bdir / f"f{fnum:010d}.replay.json").write_text(jsonlib.dumps(doc) + "\n", encoding="utf-8")
+                    rows.append(f"{i},{fnum},{1000 + i * 100},100,0")
+                (bdir / "index.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+                (bdir / "summary.json").write_text(
+                    jsonlib.dumps({"first_frame": 100, "last_frame": 100 + n_frames - 1, "err": ""}) + "\n",
+                    encoding="utf-8",
+                )
+                a = types.SimpleNamespace(
+                    serial="SERIAL", pkg=gi_replay.GENSHIN_PKG, beauty=True,
+                    allow_motion_blur=False, burst=n_frames, heights="16", burst_read="tone",
+                )
+                bur = {"summary": {"first_frame": 100, "last_frame": 100 + n_frames - 1, "err": ""}, "pid_changed": False}
+                rc = gi_replay.burst_finish(a, str(broot), bur, lambda _m: None)
+                return rc, bur
+
+        # Isolated 1-frame transient VFX in 12 frames (8.3% <= 10%, non-consecutive) -> allowed & recorded
+        rc, bur = run_case(12, blur_frames=(105,))
+        self.assertEqual(rc, 0, bur.get("problems"))
+        self.assertEqual(bur.get("tonemap_halfres_mb_frames"), [105])
+
+        # Consecutive 2 frames in 24 frames (8.3% <= 10%, but consecutive) -> fail-closed
+        rc, bur = run_case(24, blur_frames=(105, 106))
+        self.assertEqual(rc, 1)
+        self.assertTrue(any("1070x484" in p for p in bur.get("problems", [])))
+
+        # Non-consecutive 2 frames in 12 frames (16.7% > 10%) -> fail-closed
+        rc, bur = run_case(12, blur_frames=(102, 108))
+        self.assertEqual(rc, 1)
+        self.assertTrue(any("1070x484" in p for p in bur.get("problems", [])))
+
+        # Even 1 frame missing reads in 12 frames -> always fail-closed
+        rc, bur = run_case(12, missing_reads_frames=(105,))
+        self.assertEqual(rc, 1)
+        self.assertTrue(any("缺少 reads" in p for p in bur.get("problems", [])))
