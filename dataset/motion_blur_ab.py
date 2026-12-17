@@ -45,7 +45,7 @@ SETTINGS_CLOSE_BTN = (0.922, 0.058)
 
 
 def _needs_lease(argv):
-    return "--analyze" not in argv and "-h" not in argv and "--help" not in argv and not os.environ.get("PF_LOCK_FDS")
+    return "--analyze" not in argv and "--analyze-job" not in argv and "-h" not in argv and "--help" not in argv and not os.environ.get("PF_LOCK_FDS")
 
 
 if __name__ == "__main__" and _needs_lease(sys.argv[1:]):
@@ -346,14 +346,17 @@ def _toggle_motion_blur_off(a, dev, out, fca, gi_enter, lock_fds_fn, step):
     return {"pick": pick, "prefs_after": prefs_after}
 
 
-def analyze_run(out_dir):
-    """计算两臂逐帧逐档锐度比（albedo / lit_hdr / tonemapped）、MV 位移与 tonemap 绑定，并生成三联对比图。"""
+def analyze_run(src_dir, dst_dir=None):
+    """计算两臂逐帧逐档锐度比（albedo / lit_hdr / tonemapped）、MV 位移与 tonemap 绑定，并生成对比图。"""
     try:
         import numpy as np
         from PIL import Image
     except ImportError as exc:
         print(f"[analyze] skipped: {exc}", flush=True)
         return None
+
+    dst_dir = dst_dir or src_dir
+    os.makedirs(dst_dir, exist_ok=True)
 
     def decode_b10g11r11(raw_bytes, w, h):
         u = np.frombuffer(raw_bytes, "<u4").reshape(h, w)[::-1]
@@ -382,41 +385,69 @@ def analyze_run(out_dir):
 
     def decode_mv_speed(raw_bytes, w, h):
         u = np.frombuffer(raw_bytes, "<u4").reshape(h, w)[::-1]
+        # Unity A2R10G10B10_UNORM (same as gi_mv_check.decode_mv)
         vx = ((u >> 20) & 1023).astype(np.float32) / 1023.0 - 0.5
         vy = ((u >> 10) & 1023).astype(np.float32) / 1023.0 - 0.5
         mag = np.hypot(vx * w, vy * h)
-        return float(np.median(mag)), float(np.percentile(mag, 90)), float(np.percentile(mag, 99))
+        dyn = ((u & 1023) > 511).mean()
+        return float(np.median(mag)), float(np.percentile(mag, 90)), float(np.percentile(mag, 99)), float(dyn)
 
-    def lap_var(rgb):
+    def sharp_metrics(rgb):
         gray = 0.299 * rgb[..., 0].astype(np.float32) + 0.587 * rgb[..., 1].astype(np.float32) + 0.114 * rgb[..., 2].astype(np.float32)
         lap = -4.0 * gray[1:-1, 1:-1] + gray[:-2, 1:-1] + gray[2:, 1:-1] + gray[1:-1, :-2] + gray[1:-1, 2:]
-        return float(np.var(lap))
+        gx = np.abs(gray[:, 1:] - gray[:, :-1]).mean()
+        gy = np.abs(gray[1:, :] - gray[:-1, :]).mean()
+        return float(np.var(lap)), float(gx), float(gy)
 
     def roi_crop(rgb):
         hh, ww = rgb.shape[:2]
         return rgb[int(0.30 * hh):int(0.75 * hh), int(0.35 * ww):int(0.65 * ww)]
 
+    def parse_files(bdir, rj):
+        fmap = {}
+        for fn in rj.get("files", []):
+            m = re.search(r"_replay_(g_a1|l_a0|t_a0|v_a0|m_a0)_(\d+)x(\d+)(?:_fmt(\d+))?\.raw$", fn)
+            if m:
+                kind = "v_a0" if m.group(1) == "m_a0" else m.group(1)
+                w, h = int(m.group(2)), int(m.group(3))
+                fmt = int(m.group(4)) if m.group(4) else (122 if kind == "l_a0" else (58 if kind == "v_a0" else 37))
+                fmap[(kind, h)] = (os.path.join(bdir, fn), w, h, fmt)
+        return fmap
+
     results = {}
     for arm_name in ("blur_on", "blur_off"):
-        bdir = os.path.join(out_dir, arm_name, "burst")
+        bdir = os.path.join(src_dir, arm_name, "burst")
         rjs = sorted(glob.glob(os.path.join(bdir, "f*.replay.json")))
         if not rjs:
             continue
-        arm_res = {"frames": [], "tonemap_bindings": None, "passes_post": None, "tier_summary": {}}
+        arm_res = {
+            "frames": [],
+            "tonemap_bindings": None,
+            "passes_post": None,
+            "frames_with_halfres_mb_binding": 0,
+            "frames_with_halfres_post_ops": 0,
+            "tier_summary": {},
+        }
         for rjp in rjs:
             rj = json.load(open(rjp, encoding="utf-8"))
             fnum = rj.get("frame")
-            if arm_res["tonemap_bindings"] is None and rj.get("reads"):
-                arm_res["tonemap_bindings"] = rj["reads"][0].get("tonemap")
+            tm_reads = (rj.get("reads") or [{}])[0].get("tonemap") or []
+            post_ops = ((rj.get("passes") or {}).get("post") or {}).get("ops") or []
+            if arm_res["tonemap_bindings"] is None and tm_reads:
+                arm_res["tonemap_bindings"] = tm_reads
                 arm_res["passes_post"] = (rj.get("passes") or {}).get("post")
-            fentry = {"frame": fnum, "engine_dt_s": rj.get("engine_dt_s"), "tiers": {}}
-            fmap = {}
-            for fn in rj.get("files", []):
-                m = re.search(r"_replay_(g_a1|l_a0|t_a0|m_a0)_(\d+)x(\d+)_fmt(\d+)\.raw$", fn)
-                if m:
-                    fmap[(m.group(1), int(m.group(3)))] = (
-                        os.path.join(bdir, fn), int(m.group(2)), int(m.group(3)), int(m.group(4))
-                    )
+            has_mb_bind = any(
+                r.get("w") == 1070 and r.get("h") == 484
+                for d in tm_reads for r in (d.get("reads") or [])
+            )
+            has_mb_post = any(":1070x484" in op for op in post_ops)
+            if has_mb_bind:
+                arm_res["frames_with_halfres_mb_binding"] += 1
+            if has_mb_post:
+                arm_res["frames_with_halfres_post_ops"] += 1
+
+            fentry = {"frame": fnum, "engine_dt_s": rj.get("engine_dt_s"), "has_mb_bind": has_mb_bind, "tiers": {}}
+            fmap = parse_files(bdir, rj)
             for hh in (540, 720, 1080, 1440):
                 tinfo = {}
                 for kind, cname in (("g_a1", "albedo"), ("l_a0", "lit_hdr"), ("t_a0", "tonemapped")):
@@ -424,17 +455,23 @@ def analyze_run(out_dir):
                         fp, w, h, fmt = fmap[(kind, hh)]
                         raw = open(fp, "rb").read()
                         rgb = decode_b10g11r11(raw, w, h) if fmt == 122 else decode_rgba8(raw, w, h)
-                        tinfo[f"{cname}_lap_full"] = round(lap_var(rgb), 2)
-                        tinfo[f"{cname}_lap_roi"] = round(lap_var(roi_crop(rgb)), 2)
-                if ("m_a0", hh) in fmap:
-                    fp, w, h, _ = fmap[("m_a0", hh)]
-                    p50, p90, p99 = decode_mv_speed(open(fp, "rb").read(), w, h)
+                        lf, gxf, gyf = sharp_metrics(rgb)
+                        lr, gxr, gyr = sharp_metrics(roi_crop(rgb))
+                        tinfo[f"{cname}_lap_full"] = round(lf, 2)
+                        tinfo[f"{cname}_lap_roi"] = round(lr, 2)
+                        tinfo[f"{cname}_gx_roi"] = round(gxr, 3)
+                        tinfo[f"{cname}_gy_roi"] = round(gyr, 3)
+                if ("v_a0", hh) in fmap:
+                    fp, w, h, _ = fmap[("v_a0", hh)]
+                    p50, p90, p99, dyn = decode_mv_speed(open(fp, "rb").read(), w, h)
                     tinfo["mv_p50_px"] = round(p50, 2)
                     tinfo["mv_p90_px"] = round(p90, 2)
                     tinfo["mv_p99_px"] = round(p99, 2)
+                    tinfo["mv_dyn_frac"] = round(dyn, 4)
                 if tinfo.get("albedo_lap_full", 0) > 0 and "tonemapped_lap_full" in tinfo:
                     tinfo["tm_over_alb_full"] = round(tinfo["tonemapped_lap_full"] / tinfo["albedo_lap_full"], 4)
                     tinfo["tm_over_alb_roi"] = round(tinfo["tonemapped_lap_roi"] / max(tinfo["albedo_lap_roi"], 1e-6), 4)
+                    tinfo["tm_gx_over_alb_gx_roi"] = round(tinfo["tonemapped_gx_roi"] / max(tinfo["albedo_gx_roi"], 1e-6), 4)
                 if tinfo.get("lit_hdr_lap_full", 0) > 0 and "tonemapped_lap_full" in tinfo:
                     tinfo["tm_over_lit_full"] = round(tinfo["tonemapped_lap_full"] / tinfo["lit_hdr_lap_full"], 4)
                     tinfo["tm_over_lit_roi"] = round(tinfo["tonemapped_lap_roi"] / max(tinfo["lit_hdr_lap_roi"], 1e-6), 4)
@@ -445,6 +482,7 @@ def analyze_run(out_dir):
 
         for hh in ("540", "720", "1080", "1440"):
             tma = sorted(f["tiers"][hh]["tm_over_alb_roi"] for f in arm_res["frames"] if hh in f["tiers"] and "tm_over_alb_roi" in f["tiers"][hh])
+            tma_full = sorted(f["tiers"][hh]["tm_over_alb_full"] for f in arm_res["frames"] if hh in f["tiers"] and "tm_over_alb_full" in f["tiers"][hh])
             tml = sorted(f["tiers"][hh]["tm_over_lit_roi"] for f in arm_res["frames"] if hh in f["tiers"] and "tm_over_lit_roi" in f["tiers"][hh])
             lia = sorted(f["tiers"][hh]["lit_over_alb_roi"] for f in arm_res["frames"] if hh in f["tiers"] and "lit_over_alb_roi" in f["tiers"][hh])
             mvs = sorted(f["tiers"][hh]["mv_p90_px"] for f in arm_res["frames"] if hh in f["tiers"] and "mv_p90_px" in f["tiers"][hh])
@@ -452,8 +490,12 @@ def analyze_run(out_dir):
                 arm_res["tier_summary"][hh] = {
                     "n": len(tma),
                     "tm_over_alb_roi_min": tma[0],
+                    "tm_over_alb_roi_p10": tma[max(0, int(len(tma) * 0.1))],
                     "tm_over_alb_roi_med": tma[len(tma) // 2],
                     "tm_over_alb_roi_max": tma[-1],
+                    "tm_over_alb_roi_lt_0p30": sum(1 for x in tma if x < 0.30),
+                    "tm_over_alb_full_min": tma_full[0],
+                    "tm_over_alb_full_med": tma_full[len(tma_full) // 2],
                     "tm_over_lit_roi_min": tml[0] if tml else None,
                     "tm_over_lit_roi_med": tml[len(tml) // 2] if tml else None,
                     "lit_over_alb_roi_min": lia[0] if lia else None,
@@ -462,7 +504,6 @@ def analyze_run(out_dir):
                     "mv_p90_px_max": mvs[-1] if mvs else None,
                 }
 
-        # 生成最糊帧与最快运动帧三联图 (albedo | lit_hdr | tonemapped)
         valid = [f for f in arm_res["frames"] if "1080" in f["tiers"] and "tm_over_alb_roi" in f["tiers"]["1080"]]
         if valid:
             worst = min(valid, key=lambda f: f["tiers"]["1080"]["tm_over_alb_roi"])
@@ -471,15 +512,10 @@ def analyze_run(out_dir):
             arm_res["fastest_1080_frame"] = fastest["frame"]
             for tag, fnum in (("worst", worst["frame"]), ("fastest", fastest["frame"])):
                 rj = json.load(open(os.path.join(bdir, f"f{fnum:010d}.replay.json"), encoding="utf-8"))
-                fmap = {}
-                for fn in rj.get("files", []):
-                    m = re.search(r"_replay_(g_a1|l_a0|t_a0)_(\d+)x(\d+)_fmt(\d+)\.raw$", fn)
-                    if m:
-                        fmap[(m.group(1), int(m.group(3)))] = (
-                            os.path.join(bdir, fn), int(m.group(2)), int(m.group(3)), int(m.group(4))
-                        )
+                fmap = parse_files(bdir, rj)
                 for hh in (540, 720, 1080, 1440):
                     panels = []
+                    fulls = []
                     for kind in ("g_a1", "l_a0", "t_a0"):
                         if (kind, hh) in fmap:
                             fp, w, h, fmt = fmap[(kind, hh)]
@@ -489,14 +525,22 @@ def analyze_run(out_dir):
                             rad = min(h // 3, w // 5)
                             crop = Image.fromarray(rgb[ch - rad:ch + rad, cw - rad:cw + rad]).resize((320, 320), Image.LANCZOS)
                             panels.append(crop)
+                            if hh == 1080:
+                                fulls.append(Image.fromarray(rgb).resize((480, int(h * 480 / w)), Image.LANCZOS))
                     if len(panels) == 3:
                         sheet = Image.new("RGB", (960, 320))
                         for idx, p in enumerate(panels):
                             sheet.paste(p, (idx * 320, 0))
-                        sheet.save(os.path.join(out_dir, f"sheet_{arm_name}_{tag}_f{fnum}_{hh}p.jpg"), quality=92)
+                        sheet.save(os.path.join(dst_dir, f"sheet_{arm_name}_{tag}_f{fnum}_{hh}p.jpg"), quality=92)
+                    if len(fulls) == 3:
+                        fw, fh = fulls[0].size
+                        fsheet = Image.new("RGB", (fw * 3, fh))
+                        for idx, p in enumerate(fulls):
+                            fsheet.paste(p, (idx * fw, 0))
+                        fsheet.save(os.path.join(dst_dir, f"full_{arm_name}_{tag}_f{fnum}_1080p.jpg"), quality=90)
         results[arm_name] = arm_res
 
-    with open(os.path.join(out_dir, "ab_analysis.json"), "w", encoding="utf-8") as f:
+    with open(os.path.join(dst_dir, "ab_analysis.json"), "w", encoding="utf-8") as f:
         json.dump(results, f, ensure_ascii=False, indent=2)
     return results
 
@@ -624,12 +668,36 @@ def main():
     ap.add_argument("--burst", type=int, default=40)
     ap.add_argument("--keep-off", action="store_true", help="A/B 通过后保留动态模糊关闭状态，不恢复原 playerprefs.xml")
     ap.add_argument("--analyze", metavar="DIR", help="离线分析已有 motion_blur_ab_* 输出目录")
+    ap.add_argument("--analyze-job", metavar="JOB_ID", help="中心只读分析已有作业 ID（通过 HG_JOBS_DIR 定位）")
     a = ap.parse_args()
-    if a.analyze:
-        res = analyze_run(a.analyze)
+    if a.analyze or a.analyze_job:
+        if a.analyze_job:
+            jobs_dir = os.environ.get("HG_JOBS_DIR")
+            if not jobs_dir:
+                sys.exit("--analyze-job 需要 HG_JOBS_DIR")
+            cands = sorted(glob.glob(os.path.join(jobs_dir, a.analyze_job, "out", "motion_blur_ab_*")))
+            if not cands:
+                sys.exit(f"未找到作业输出: {a.analyze_job}")
+            src_dir = cands[-1]
+            dst_dir = os.environ.get("PF_JOB_OUT") or src_dir
+        else:
+            src_dir = a.analyze
+            dst_dir = a.analyze
+        res = analyze_run(src_dir, dst_dir)
         if res is None:
             sys.exit("缺少 numpy 或 PIL，无法离线分析")
-        print(json.dumps({k: v.get("tier_summary") for k, v in res.items()}, indent=2, ensure_ascii=False))
+        summary = {
+            k: {
+                "frames": len(v.get("frames", [])),
+                "frames_with_halfres_mb_binding": v.get("frames_with_halfres_mb_binding"),
+                "frames_with_halfres_post_ops": v.get("frames_with_halfres_post_ops"),
+                "worst_1080_frame": v.get("worst_1080_frame"),
+                "fastest_1080_frame": v.get("fastest_1080_frame"),
+                "tier_summary": v.get("tier_summary"),
+            }
+            for k, v in res.items()
+        }
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
         return 0
     if not a.serial or not a.so:
         ap.error("真机采集需要 <serial> 和 --so")
