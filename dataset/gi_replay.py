@@ -1712,6 +1712,16 @@ def tonemap_motion_blur_problem(manifest):
             nw, nh = int(tone_atts[0].get("w") or 0), int(tone_atts[0].get("h") or 0)
         except (ValueError, TypeError):
             nw = nh = 0
+    post_info = passes.get("post") if isinstance(passes.get("post"), dict) else {}
+    post_ops = post_info.get("ops") if isinstance(post_info.get("ops"), list) else []
+    half_suffix = f":{nw // 2}x{nh // 2}" if nw >= 4 and nh >= 4 else ""
+    half_post_ops = sum(
+        1 for op in post_ops
+        if isinstance(op, str) and (op.endswith(":1070x484") or (half_suffix and op.endswith(half_suffix)))
+    )
+    # 实机验证：开启游戏内动态模糊时 passes.post.ops 含 ≥4 个半分辨率后处理 pass（含定向模糊 pass），
+    # 而关闭动态模糊时挥剑瞬态后效仅含 2 个半分辨率 op（无定向模糊，画面清晰）。缺失 post.ops 时按 fail-closed 拦截。
+    is_transient_2op_vfx = bool(post_ops) and half_post_ops <= 2
     saw_tonemap = False
     for tier_entry in reads:
         if not isinstance(tier_entry, dict):
@@ -1737,7 +1747,7 @@ def tonemap_motion_blur_problem(manifest):
                     nw >= 4 and nh >= 4 and w == nw // 2 and h == nh // 2
                     and kind != "tier" and fmt in MOTION_BLUR_HALFRES_FORMATS
                 )
-                if is_1070x484 or is_half_mb:
+                if (is_1070x484 or is_half_mb) and not is_transient_2op_vfx:
                     return (
                         f"tonemap 含半分辨率动态模糊绑定 (binding={r.get('binding')} {w}x{h} fmt={fmt} kind={kind})"
                     )

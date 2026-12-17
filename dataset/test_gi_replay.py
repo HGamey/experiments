@@ -1551,6 +1551,27 @@ class BurstClimbTests(unittest.TestCase):
         }
         self.assertIsNone(gi_replay.tonemap_motion_blur_problem(slash_manifest))
 
+        # 2-op half-res post.ops transient sword-slash VFX (no directional blur pass) -> allowed;
+        # >=3-op half-res post.ops (directional motion blur ON: 4 half-res ops) -> rejected.
+        vfx_2op = {
+            "frame": 2696,
+            "passes": {
+                "tonemap": [{"w": 2140, "h": 968, "fmt": 37}],
+                "post": {"ops": ["a:2140x968", "b:1070x484", "c:1070x484", "d:535x242"]},
+            },
+            "reads": blur_manifest["reads"],
+        }
+        self.assertIsNone(gi_replay.tonemap_motion_blur_problem(vfx_2op))
+        mb_4op = {
+            "frame": 1780,
+            "passes": {
+                "tonemap": [{"w": 2140, "h": 968, "fmt": 37}],
+                "post": {"ops": ["a:2140x968", "b:1070x484", "b:1070x484", "c:1070x484", "d:1070x484", "e:535x242"]},
+            },
+            "reads": blur_manifest["reads"],
+        }
+        self.assertIsNotNone(gi_replay.tonemap_motion_blur_problem(mb_4op))
+
         # Missing reads / tonemap -> fail-closed
         self.assertIsNotNone(gi_replay.tonemap_motion_blur_problem({"frame": 1}))
         self.assertIsNotNone(gi_replay.tonemap_motion_blur_problem({"frame": 1, "reads": [{"height": 540}]}))
