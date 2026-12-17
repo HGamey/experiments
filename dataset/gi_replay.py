@@ -1732,7 +1732,7 @@ def tonemap_motion_blur_problem(manifest):
                 except (ValueError, TypeError):
                     continue
                 kind = str(r.get("kind") or "")
-                is_1070x484 = (w == 1070 and h == 484)
+                is_1070x484 = (w == 1070 and h == 484 and kind != "tier" and fmt in MOTION_BLUR_HALFRES_FORMATS)
                 is_half_mb = (
                     nw >= 4 and nh >= 4 and w == nw // 2 and h == nh // 2
                     and kind != "tier" and fmt in MOTION_BLUR_HALFRES_FORMATS
@@ -1783,6 +1783,7 @@ def burst_finish(a, out, bur, step, *, run=None, dev=None):
     summary = bur["summary"]
     started = time.monotonic()
     frames, problems = [], []
+    mb_binding_frames = []
     recorded_specs = []
     manifest_docs = []
     all_raw_names = []
@@ -1888,11 +1889,24 @@ def burst_finish(a, out, bur, step, *, run=None, dev=None):
         if _motion_blur_gate_enabled(a):
             mb_why = tonemap_motion_blur_problem(manifest)
             if mb_why:
-                problems.append(f"f{entry['frame']}: {mb_why}")
+                if mb_why.startswith("tonemap 含半分辨率动态模糊绑定"):
+                    mb_binding_frames.append((int(entry["frame"]), mb_why))
+                else:
+                    problems.append(f"f{entry['frame']}: {mb_why}")
         if not entry["fence_ok"] or entry["err"] or entry["unreplayed"]:
             problems.append(f"f{entry['frame']}: fence_ok={entry['fence_ok']} err={entry['err']} unreplayed={entry['unreplayed']}")
         frames.append(entry)
         recorded_specs.append((path, manifest, entry))
+    if _motion_blur_gate_enabled(a) and mb_binding_frames:
+        # 实机验证：关动态模糊时偶发单帧挥剑后效可复用 1070x484 fmt=122/9 槽位（仅 1 帧、不连续、画面清晰）；
+        # 开动态模糊时 100% 连续帧命中。因此仅允许孤立单帧且占比 ≤ 10%；短连拍(≤2帧)、连续 ≥2 帧或占比 >10% 一律 fail-closed 拦截。
+        mb_nums = sorted(f for f, _ in mb_binding_frames)
+        has_consecutive = any(b == a_ + 1 for a_, b in zip(mb_nums, mb_nums[1:]))
+        ratio = len(mb_binding_frames) / max(len(frames), 1)
+        bur["tonemap_halfres_mb_frames"] = mb_nums[:20]
+        if len(frames) <= 2 or has_consecutive or ratio > 0.10:
+            for fnum, mb_why in mb_binding_frames[:5]:
+                problems.append(f"f{fnum}: {mb_why}")
     numbers = [e["frame"] for e in frames]
     if numbers != list(range(summary.get("first_frame", 0), summary.get("last_frame", -1) + 1)):
         problems.append(f"帧号不连续: {numbers[:3]}…{numbers[-3:]}")
