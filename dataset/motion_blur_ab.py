@@ -58,7 +58,7 @@ if __name__ == "__main__" and _needs_lease(sys.argv[1:]):
         [
             PF, "lease", "--serial", serial,
             "--label", (label + "-" if label else "") + f"motion-blur-ab@{serial}",
-            "--", sys.executable, "-I", os.path.abspath(__file__), *sys.argv[1:],
+            "--", sys.executable, os.path.abspath(__file__), *sys.argv[1:],
         ],
     )
 
@@ -142,21 +142,21 @@ def _motion_stimulus(serial, W, H, stop_ev, events_log, lock_fds_fn):
         )
         events_log.append({"t0": t0, "t1": round(time.monotonic() - t_start, 2), "tag": tag})
 
-    swipe(sx, sy, sx, sy - r, 1200, "lead_run")
+    swipe(sx, sy, sx, sy - r, 800, "lead_run")
     cycle = 0
     while not stop_ev.is_set():
         cycle += 1
         ang = math.radians(75 if cycle % 2 == 1 else -75)
-        swipe(sx, sy, sx + int(r * math.sin(ang)), sy - int(r * math.cos(ang)), 1000, f"run_turn_{cycle}")
+        swipe(sx, sy, sx + int(r * math.sin(ang)), sy - int(r * math.cos(ang)), 750, f"run_turn_{cycle}")
         if stop_ev.is_set():
             break
-        swipe(dx, dy, dx, dy, 850, f"sprint_dash_{cycle}")
+        swipe(dx, dy, dx, dy, 650, f"sprint_dash_{cycle}")
         if stop_ev.is_set():
             break
-        swipe(x_l, cam_y, x_r, cam_y, 320, f"whip_pan_r_{cycle}")
+        swipe(x_l, cam_y, x_r, cam_y, 260, f"whip_pan_r_{cycle}")
         if stop_ev.is_set():
             break
-        swipe(x_r, cam_y, x_l, cam_y, 320, f"whip_pan_l_{cycle}")
+        swipe(x_r, cam_y, x_l, cam_y, 260, f"whip_pan_l_{cycle}")
 
 
 def _capture_arm(a, dev, out, arm_name, fca, gi_enter, ab, lock_fds_fn, step):
@@ -232,7 +232,7 @@ def _capture_arm(a, dev, out, arm_name, fca, gi_enter, ab, lock_fds_fn, step):
             daemon=True,
         )
         mt.start()
-        time.sleep(1.5)
+        time.sleep(0.9)
         dev.shell("setprop debug.knobs.framedump_go burst")
         step(f"[{arm_name}] 已触发 {a.burst} 帧四档连拍 ({a.heights}, albedo+light+tone+mv)")
 
@@ -321,15 +321,9 @@ def _toggle_motion_blur_off(a, dev, out, fca, gi_enter, lock_fds_fn, step):
     if shot_dd:
         fca.redact_and_save_shot(shot_dd, os.path.join(tdir, "dropdown_open.png"))
 
-    span = detect_dropdown_rows(shot_dd, x_rel=0.85, y_min_rel=0.33, y_max_rel=0.82) if shot_dd else None
-    if span:
-        y0, y1 = span
-        row_h = (y1 - y0) / 4.0
-        y_click = int(y0 + 0.5 * row_h)
-        pick = {"detected": True, "y0": y0, "y1": y1, "y_click": y_click}
-    else:
-        y_click = int(0.38 * H)
-        pick = {"detected": False, "y_click": y_click}
+    # 976efe5a61e0 dropdown_open.png 实测四项坐标：关闭=0.34, 低=0.42, 高=0.50, 非常高=0.58
+    y_click = int(0.34 * H)
+    pick = {"fixed_off_rel_y": 0.34, "y_click": y_click}
     step(f"[toggle] 点击动态模糊「关闭」: {pick}")
     dev.shell(f"input tap {int(MOTION_BLUR_DROPDOWN[0] * W)} {y_click}")
     time.sleep(2.0)
@@ -357,7 +351,8 @@ def analyze_run(out_dir):
     try:
         import numpy as np
         from PIL import Image
-    except ImportError:
+    except ImportError as exc:
+        print(f"[analyze] skipped: {exc}", flush=True)
         return None
 
     def decode_b10g11r11(raw_bytes, w, h):
@@ -483,7 +478,7 @@ def analyze_run(out_dir):
                         fmap[(m.group(1), int(m.group(3)))] = (
                             os.path.join(bdir, fn), int(m.group(2)), int(m.group(3)), int(m.group(4))
                         )
-                for hh in (540, 1440):
+                for hh in (540, 720, 1080, 1440):
                     panels = []
                     for kind in ("g_a1", "l_a0", "t_a0"):
                         if (kind, hh) in fmap:
@@ -569,13 +564,10 @@ def run_capture(a):
         pdiff = diff_motion_blur_prefs(prefs_before, tog.get("prefs_after"))
         rec["toggle"] = {**tog, "diff": pdiff}
         step(f"[toggle] playerprefs 差分: {json.dumps(pdiff, ensure_ascii=False)}")
-        changed = (
-            pdiff["motionBlur"]["before"] != pdiff["motionBlur"]["after"]
-            or bool(pdiff["custom_grades_changed"])
-            or bool(pdiff["global_perf_items_changed"])
-        )
-        if not changed:
-            raise RuntimeError("UI 切换动态模糊后 playerprefs 未变化，中止 Arm B")
+        g11 = pdiff["global_perf_items_changed"].get("11", {}).get("after")
+        c11 = pdiff["custom_grades_changed"].get("11", {}).get("after")
+        if g11 != 0:
+            raise RuntimeError(f"UI 切换动态模糊后 entryType=11 不是关闭(0): global_11={g11}, custom_11={c11}")
 
         # Arm B: 动态模糊=关闭
         rec["arms"]["blur_off"] = _capture_arm(a, dev, out, "blur_off", fca, gi_enter, ab, lock_fds, step)
@@ -629,7 +621,7 @@ def main():
     ap.add_argument("--so", default="", help="采集层 .so 路径（平台作业传 @layer）")
     ap.add_argument("--pkg", default="com.miHoYo.Yuanshen")
     ap.add_argument("--heights", default="540,720,1080,1440")
-    ap.add_argument("--burst", type=int, default=20)
+    ap.add_argument("--burst", type=int, default=40)
     ap.add_argument("--keep-off", action="store_true", help="A/B 通过后保留动态模糊关闭状态，不恢复原 playerprefs.xml")
     ap.add_argument("--analyze", metavar="DIR", help="离线分析已有 motion_blur_ab_* 输出目录")
     a = ap.parse_args()
