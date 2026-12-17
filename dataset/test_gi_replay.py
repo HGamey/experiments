@@ -1684,13 +1684,18 @@ class BurstClimbTests(unittest.TestCase):
                 rc = gi_replay.burst_finish(a, str(broot), bur, lambda _m: None)
                 return rc, bur
 
-        # Isolated 1-frame transient VFX in 12 frames (8.3% <= 10%, non-consecutive) -> allowed & recorded
-        rc, bur = run_case(12, blur_frames=(105,))
-        self.assertEqual(rc, 0, bur.get("problems"))
-        self.assertEqual(bur.get("tonemap_halfres_mb_frames"), [105])
-
-        # Consecutive 2 frames in 24 frames (8.3% <= 10%, but consecutive) -> fail-closed
+        # Isolated 1-2 frame transient VFX in 24 frames (8.3% <= 10%, max_run=2 < 4) -> allowed & recorded
         rc, bur = run_case(24, blur_frames=(105, 106))
+        self.assertEqual(rc, 0, bur.get("problems"))
+        self.assertEqual(bur.get("tonemap_halfres_mb_frames"), [105, 106])
+
+        # Persistent >=4 consecutive frames in 60 frames (6.7% <= 10%, max_run=4 >= 4) -> fail-closed
+        rc, bur = run_case(60, blur_frames=(105, 106, 107, 108))
+        self.assertEqual(rc, 1)
+        self.assertTrue(any("1070x484" in p for p in bur.get("problems", [])))
+
+        # Short burst <=3 frames with even 1 frame -> fail-closed
+        rc, bur = run_case(3, blur_frames=(101,))
         self.assertEqual(rc, 1)
         self.assertTrue(any("1070x484" in p for p in bur.get("problems", [])))
 

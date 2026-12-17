@@ -1898,13 +1898,20 @@ def burst_finish(a, out, bur, step, *, run=None, dev=None):
         frames.append(entry)
         recorded_specs.append((path, manifest, entry))
     if _motion_blur_gate_enabled(a) and mb_binding_frames:
-        # 实机验证：关动态模糊时偶发单帧挥剑后效可复用 1070x484 fmt=122/9 槽位（仅 1 帧、不连续、画面清晰）；
-        # 开动态模糊时 100% 连续帧命中。因此仅允许孤立单帧且占比 ≤ 10%；短连拍(≤2帧)、连续 ≥2 帧或占比 >10% 一律 fail-closed 拦截。
+        # 实机验证：关动态模糊时挥剑后效偶发 1–2 帧复用 1070x484 fmt=122/9 槽位（仅 2 个半分辨率 op，画面清晰）；
+        # 开动态模糊时 100% 连续帧命中。因此仅放行长连拍(>3帧)中的短瞬态(连续 <4 帧且占比 ≤ 10%)；
+        # 短连拍(≤3帧)、连续 ≥4 帧或占比 >10% 一律 fail-closed 拦截。
         mb_nums = sorted(f for f, _ in mb_binding_frames)
-        has_consecutive = any(b == a_ + 1 for a_, b in zip(mb_nums, mb_nums[1:]))
+        max_run = cur_run = 0
+        prev = None
+        for fnum in mb_nums:
+            cur_run = cur_run + 1 if prev is not None and fnum == prev + 1 else 1
+            if cur_run > max_run:
+                max_run = cur_run
+            prev = fnum
         ratio = len(mb_binding_frames) / max(len(frames), 1)
         bur["tonemap_halfres_mb_frames"] = mb_nums[:20]
-        if len(frames) <= 2 or has_consecutive or ratio > 0.10:
+        if len(frames) <= 3 or max_run >= 4 or ratio > 0.10:
             for fnum, mb_why in mb_binding_frames[:5]:
                 problems.append(f"f{fnum}: {mb_why}")
     numbers = [e["frame"] for e in frames]
