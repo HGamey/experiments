@@ -1457,3 +1457,168 @@ class BurstClimbTests(unittest.TestCase):
             trunc_shas = {**shas, "f0000002362_replay_M_a0_16x16.raw": hashlib.sha256(trunc).hexdigest()}
             with self.assertRaises(CaptureRunError):
                 gi_replay._verify_staged_replay_files(str(stage), rep, "b0", expected_sha256=trunc_shas)
+
+    def test_genshin_motion_blur_pref_gate_fail_closed(self):
+        import json as jsonlib
+        import urllib.parse
+
+        def make_xml(save_items, custom_grades=None):
+            gd = {"globalPerfData": jsonlib.dumps({"saveItems": save_items})}
+            if custom_grades is not None:
+                gd["graphicsData"] = jsonlib.dumps({"customVolatileGrades": custom_grades})
+            return f'<map><string name="GENERAL_DATA">{urllib.parse.quote(jsonlib.dumps(gd))}</string></map>'
+
+        ok, info, err = gi_replay.parse_genshin_motion_blur_pref(
+            make_xml([{"entryType": 18, "index": 4}, {"entryType": 11, "index": 0}], [{"key": 11, "value": 1}])
+        )
+        self.assertTrue(ok, err)
+        self.assertIsNone(err)
+        self.assertEqual(info, {"entry_type": 11, "index": 0, "custom_grade": 1})
+
+        # Non-zero index (e.g. 3=非常高, 1=低) -> fail-closed
+        for bad_idx in (1, 2, 3):
+            ok, info, err = gi_replay.parse_genshin_motion_blur_pref(
+                make_xml([{"entryType": 11, "index": bad_idx}])
+            )
+            self.assertFalse(ok)
+            self.assertEqual(info["index"], bad_idx)
+            self.assertIn("动态模糊未关闭", err)
+
+        # Missing entryType=11, empty XML, corrupt XML -> fail-closed
+        for xml in ("", "<map></map>", make_xml([{"entryType": 18, "index": 4}]), '<map><string name="GENERAL_DATA">{bad</string></map>'):
+            ok, _, err = gi_replay.parse_genshin_motion_blur_pref(xml)
+            self.assertFalse(ok, f"expected fail-closed for {xml!r}")
+            self.assertTrue(err)
+
+    def test_tonemap_motion_blur_binding_gate_fail_closed(self):
+        clean_manifest = {
+            "frame": 1850,
+            "passes": {"tonemap": [{"w": 2140, "h": 968, "fmt": 37}]},
+            "reads": [{
+                "height": 540,
+                "tonemap": [{"draw": 0, "reads": [
+                    {"binding": 0, "w": 1194, "h": 540, "kind": "tier", "fmt": 122},
+                    {"binding": 1, "w": 535, "h": 242, "kind": "other", "fmt": 122},
+                    {"binding": 2, "w": 4, "h": 4, "kind": "other", "fmt": 43},
+                ]}],
+            }],
+        }
+        self.assertIsNone(gi_replay.tonemap_motion_blur_problem(clean_manifest))
+
+        # 1070x484 half-res motion blur binding -> rejected
+        blur_manifest = {
+            "frame": 1780,
+            "passes": {"tonemap": [{"w": 2140, "h": 968, "fmt": 37}]},
+            "reads": [{
+                "height": 540,
+                "tonemap": [{"draw": 0, "reads": [
+                    {"binding": 0, "w": 1194, "h": 540, "kind": "tier", "fmt": 122},
+                    {"binding": 1, "w": 1070, "h": 484, "kind": "other", "fmt": 122},
+                    {"binding": 2, "w": 1070, "h": 484, "kind": "other", "fmt": 9},
+                ]}],
+            }],
+        }
+        why = gi_replay.tonemap_motion_blur_problem(blur_manifest)
+        self.assertIsNotNone(why)
+        self.assertIn("1070x484", why)
+
+        # Generic native half-res B10G11R11/R8 binding (e.g. 1920x1080 -> 960x540) -> rejected
+        half_manifest = {
+            "frame": 100,
+            "passes": {"tonemap": [{"w": 1920, "h": 1080, "fmt": 37}]},
+            "reads": [{
+                "height": 720,
+                "tonemap": [{"draw": 0, "reads": [
+                    {"binding": 0, "w": 1280, "h": 720, "kind": "tier", "fmt": 122},
+                    {"binding": 1, "w": 960, "h": 540, "kind": "other", "fmt": 9},
+                ]}],
+            }],
+        }
+        self.assertIsNotNone(gi_replay.tonemap_motion_blur_problem(half_manifest))
+
+        # Missing reads / tonemap -> fail-closed
+        self.assertIsNotNone(gi_replay.tonemap_motion_blur_problem({"frame": 1}))
+        self.assertIsNotNone(gi_replay.tonemap_motion_blur_problem({"frame": 1, "reads": [{"height": 540}]}))
+
+    def test_keep_composited_ui_cli_requires_ui_layer(self):
+        import os
+        import subprocess
+        import sys
+
+        script = str(Path(gi_replay.__file__).resolve())
+        env = {**os.environ, "PF_LOCK_FDS": "1"}
+        res = subprocess.run(
+            [sys.executable, script, "SERIAL", "--so", "/tmp/dummy.so", "--beauty", "--keep-composited-ui"],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("--keep-composited-ui", res.stderr)
+
+    def test_motion_blur_gate_skips_probe_and_light_stage(self):
+        import types
+        mk = lambda **kw: types.SimpleNamespace(
+            **{"pkg": gi_replay.GENSHIN_PKG, "beauty": True, "probe": False, "beauty_stage": "full", "allow_motion_blur": False, **kw}
+        )
+        self.assertTrue(gi_replay._motion_blur_gate_enabled(mk()))
+        self.assertFalse(gi_replay._motion_blur_gate_enabled(mk(probe=True)))
+        self.assertFalse(gi_replay._motion_blur_gate_enabled(mk(beauty_stage="light")))
+        self.assertFalse(gi_replay._motion_blur_gate_enabled(mk(allow_motion_blur=True)))
+        self.assertFalse(gi_replay._motion_blur_gate_enabled(mk(beauty=False)))
+
+    def test_accept_segment_and_burst_finish_enforce_motion_blur_gate(self):
+        import hashlib
+        import json as jsonlib
+        import types
+
+        clean_reads = [{"height": 16, "tonemap": [{"draw": 0, "reads": [
+            {"binding": 0, "w": 32, "h": 16, "kind": "tier", "fmt": 122},
+            {"binding": 1, "w": 535, "h": 242, "kind": "other", "fmt": 122},
+        ]}]}]
+        blur_reads = [{"height": 16, "tonemap": [{"draw": 0, "reads": [
+            {"binding": 0, "w": 32, "h": 16, "kind": "tier", "fmt": 122},
+            {"binding": 1, "w": 1070, "h": 484, "kind": "other", "fmt": 122},
+            {"binding": 2, "w": 1070, "h": 484, "kind": "other", "fmt": 9},
+        ]}]}]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp) / "stage"
+            stage.mkdir()
+            raw_name = "f0000000100_replay_t_a0_32x16.raw"
+            (stage / raw_name).write_bytes(b"\x00" * (32 * 16 * 4))
+            base_doc = {
+                "frame": 100, "fence_ok": True, "err": "", "files": [raw_name],
+                "passes": {"tonemap": [{"w": 2140, "h": 968, "fmt": 37}]},
+            }
+            (stage / "b0_replay.json").write_text(jsonlib.dumps({**base_doc, "reads": blur_reads}), encoding="utf-8")
+            check = {"broken": False, "verified": True}
+            bad = gi_replay.accept_segment(str(stage), "b0", check, [16], ["tonemapped"], check_motion_blur=True)
+            self.assertTrue(bad["broken"])
+            self.assertIn("1070x484", bad["error"])
+
+            (stage / "b0_replay.json").write_text(jsonlib.dumps({**base_doc, "reads": clean_reads}), encoding="utf-8")
+            good = gi_replay.accept_segment(str(stage), "b0", check, [16], ["tonemapped"], check_motion_blur=True)
+            self.assertFalse(good["broken"])
+
+            # burst_finish with Genshin beauty fails closed on 1070x484 binding, passes on clean reads
+            for reads, allow_mb, expect_rc in (
+                (blur_reads, False, 1),
+                (blur_reads, True, 0),
+                (clean_reads, False, 0),
+            ):
+                broot = Path(tmp) / f"b_{allow_mb}_{expect_rc}"
+                bdir = broot / "burst"
+                bdir.mkdir(parents=True)
+                (bdir / raw_name).write_bytes(b"\x00" * (32 * 16 * 4))
+                (bdir / "f0000000100.replay.json").write_text(
+                    jsonlib.dumps({**base_doc, "present_ns": 1000, "interval_ns": 1000, "reads": reads}) + "\n",
+                    encoding="utf-8",
+                )
+                (bdir / "index.csv").write_text("seq,frame,t_ns,dt_ns,gap_before\n0,100,1000,1000,0\n", encoding="utf-8")
+                (bdir / "summary.json").write_text('{"first_frame":100,"last_frame":100,"err":""}\n', encoding="utf-8")
+                a = types.SimpleNamespace(
+                    serial="SERIAL", pkg=gi_replay.GENSHIN_PKG, beauty=True,
+                    allow_motion_blur=allow_mb, burst=1, heights="16", burst_read="tone",
+                )
+                bur = {"summary": {"first_frame": 100, "last_frame": 100, "err": ""}, "pid_changed": False}
+                rc = gi_replay.burst_finish(a, str(broot), bur, lambda _m: None)
+                self.assertEqual(rc, expect_rc, f"reads_blur={reads is blur_reads} allow_mb={allow_mb} problems={bur.get('problems')}")

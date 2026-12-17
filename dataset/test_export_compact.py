@@ -448,6 +448,14 @@ class ExportTests(unittest.TestCase):
             with self.assertRaisesRegex(ExportError, "不是同一份 raw"):
                 run(in_dir, "--out", exr_out)
 
+    def test_readme_omits_ui_row_when_only_ui_layer_present(self):
+        rm_only = export_compact.readme({"tonemapped", "ui_layer"})
+        self.assertIn("| ui_layer.png |", rm_only)
+        self.assertNotIn("| ui.png |", rm_only)
+        rm_both = export_compact.readme({"tonemapped", "ui", "ui_layer"})
+        self.assertIn("| ui_layer.png |", rm_both)
+        self.assertIn("| ui.png |", rm_both)
+
 
 if __name__ == "__main__":
     unittest.main()

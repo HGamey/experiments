@@ -33,6 +33,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1626,6 +1627,136 @@ def burst_pull(a, dev, out, bur, step, *, run=None):
     step(f"连拍拉回: {bur['pull_bytes'] / 1e9:.2f} GB, {len(device)} 个文件和手机上的核对过, {bur['pull_s']} 秒")
 
 
+GENSHIN_PKG = "com.miHoYo.Yuanshen"
+MOTION_BLUR_ENTRY_TYPE = 11
+MOTION_BLUR_HALFRES_FORMATS = (122, 9)  # B10G11R11_UFLOAT + R8_UNORM half-res motion blur buffers
+
+
+def parse_genshin_motion_blur_pref(xml_text):
+    """核对原神 playerprefs.xml 的动态模糊设置（fail-closed）：要求 globalPerfData.saveItems 中 entryType=11 且 index==0（关闭）。
+    返回 (ok, info_dict, error_reason)。"""
+    if not isinstance(xml_text, str) or not xml_text.strip():
+        return False, {}, "playerprefs.xml 为空或不可读，无法确认动态模糊已关闭"
+    m = re.search(r'name="GENERAL_DATA"[^>]*>([^<]*)<', xml_text)
+    if not m:
+        return False, {}, "playerprefs.xml 缺少 GENERAL_DATA，无法确认动态模糊已关闭"
+    try:
+        gd = json.loads(urllib.parse.unquote(m.group(1)))
+    except ValueError as exc:
+        return False, {}, f"playerprefs.xml GENERAL_DATA 解析失败: {exc}"
+    if not isinstance(gd, dict):
+        return False, {}, "playerprefs.xml GENERAL_DATA 非对象，无法确认动态模糊已关闭"
+    custom_grade = None
+    if isinstance(gd.get("graphicsData"), str):
+        try:
+            g = json.loads(gd["graphicsData"])
+            for item in g.get("customVolatileGrades", []):
+                if isinstance(item, dict) and item.get("key") == MOTION_BLUR_ENTRY_TYPE:
+                    custom_grade = int(item["value"])
+                    break
+        except (ValueError, TypeError, KeyError):
+            pass
+    gp_raw = gd.get("globalPerfData")
+    if not isinstance(gp_raw, str):
+        return False, {"custom_grade": custom_grade}, "playerprefs.xml 缺少 globalPerfData，无法确认动态模糊已关闭"
+    try:
+        gp = json.loads(gp_raw)
+    except ValueError as exc:
+        return False, {"custom_grade": custom_grade}, f"playerprefs.xml globalPerfData 解析失败: {exc}"
+    items = gp.get("saveItems") if isinstance(gp, dict) else None
+    if not isinstance(items, list):
+        return False, {"custom_grade": custom_grade}, "playerprefs.xml globalPerfData 缺少 saveItems"
+    mb_item = next(
+        (x for x in items if isinstance(x, dict) and x.get("entryType") == MOTION_BLUR_ENTRY_TYPE and "index" in x),
+        None,
+    )
+    if mb_item is None:
+        return False, {"custom_grade": custom_grade}, (
+            f"playerprefs.xml 未记录动态模糊项 (entryType={MOTION_BLUR_ENTRY_TYPE})，fail-closed 拒绝采集"
+        )
+    try:
+        idx = int(mb_item["index"])
+    except (ValueError, TypeError):
+        return False, {"custom_grade": custom_grade}, f"动态模糊项 index 非法: {mb_item.get('index')!r}"
+    info = {"entry_type": MOTION_BLUR_ENTRY_TYPE, "index": idx, "custom_grade": custom_grade}
+    if idx != 0:
+        return False, info, (
+            f"原神动态模糊未关闭 (entryType={MOTION_BLUR_ENTRY_TYPE} index={idx}, custom_grade={custom_grade}，期望 index=0=关闭)"
+        )
+    return True, info, None
+
+
+def check_genshin_motion_blur_prefs(dev, pkg):
+    """采集前在设备上读取原神 playerprefs.xml 并校验动态模糊已关闭（fail-closed）。"""
+    prefs_path = f"/data/data/{pkg}/shared_prefs/{pkg}.v2.playerprefs.xml"
+    try:
+        xml_text = _dev_su(dev, f"cat {shlex.quote(prefs_path)}", check=True)
+    except Exception as exc:
+        return False, {}, f"读取 {prefs_path} 失败: {exc}"
+    return parse_genshin_motion_blur_pref(xml_text)
+
+
+def tonemap_motion_blur_problem(manifest):
+    """采后核对单帧 replay.json：tonemap 采样读取不得包含原生半分辨率动态模糊绑定（1070x484 或原生半分辨率 B10G11R11/R8）。
+    缺失 reads/tonemap 时 fail-closed 返回错误串，通过返回 None。"""
+    if not isinstance(manifest, dict):
+        return "replay.json 非对象，无法核对 tonemap 动态模糊绑定"
+    reads = manifest.get("reads")
+    if not isinstance(reads, list) or not reads:
+        return "replay.json 缺少 reads，无法确认 tonemap 不含半分辨率动态模糊绑定"
+    passes = manifest.get("passes") if isinstance(manifest.get("passes"), dict) else {}
+    tone_atts = passes.get("tonemap") if isinstance(passes.get("tonemap"), list) else []
+    nw = nh = 0
+    if tone_atts and isinstance(tone_atts[0], dict):
+        try:
+            nw, nh = int(tone_atts[0].get("w") or 0), int(tone_atts[0].get("h") or 0)
+        except (ValueError, TypeError):
+            nw = nh = 0
+    saw_tonemap = False
+    for tier_entry in reads:
+        if not isinstance(tier_entry, dict):
+            continue
+        tm_draws = tier_entry.get("tonemap")
+        if not isinstance(tm_draws, list) or not tm_draws:
+            continue
+        saw_tonemap = True
+        for draw in tm_draws:
+            if not isinstance(draw, dict):
+                continue
+            for r in draw.get("reads") or []:
+                if not isinstance(r, dict):
+                    continue
+                try:
+                    w, h = int(r.get("w") or 0), int(r.get("h") or 0)
+                    fmt = int(r.get("fmt") or 0)
+                except (ValueError, TypeError):
+                    continue
+                kind = str(r.get("kind") or "")
+                is_1070x484 = (w == 1070 and h == 484)
+                is_half_mb = (
+                    nw >= 4 and nh >= 4 and w == nw // 2 and h == nh // 2
+                    and kind != "tier" and fmt in MOTION_BLUR_HALFRES_FORMATS
+                )
+                if is_1070x484 or is_half_mb:
+                    return (
+                        f"tonemap 含半分辨率动态模糊绑定 (binding={r.get('binding')} {w}x{h} fmt={fmt} kind={kind})"
+                    )
+    if not saw_tonemap:
+        return "replay.json 的 reads 缺少 tonemap 采样记录，无法确认无动态模糊绑定"
+    return None
+
+
+def _motion_blur_gate_enabled(a):
+    """原神正式 beauty(full) 非探针采集默认启用动态模糊硬闸（仅显式 --allow-motion-blur 可跳过）。"""
+    return (
+        getattr(a, "pkg", None) == GENSHIN_PKG
+        and bool(getattr(a, "beauty", False))
+        and not bool(getattr(a, "probe", False))
+        and getattr(a, "beauty_stage", "full") == "full"
+        and not bool(getattr(a, "allow_motion_blur", False))
+    )
+
+
 def native_checks(local, manifest, files):
     """连拍里游戏渲染尺寸那一档的对照 (有就比): tone-check 帧里我们的成品 (t) 和游戏的成品 (T) sha 相同;
     界面画成送显尺寸的那一张 (u) 和同一帧的送显原图 (framedump_burst_present=1 时有) 逐字节相同。"""
@@ -1754,6 +1885,10 @@ def burst_finish(a, out, bur, step, *, run=None, dev=None):
             missing = frame_channels(raw_listed, manifest["frame"], heights, channels)
             if missing:
                 problems.append(f"f{entry['frame']}: {missing}")
+        if _motion_blur_gate_enabled(a):
+            mb_why = tonemap_motion_blur_problem(manifest)
+            if mb_why:
+                problems.append(f"f{entry['frame']}: {mb_why}")
         if not entry["fence_ok"] or entry["err"] or entry["unreplayed"]:
             problems.append(f"f{entry['frame']}: fence_ok={entry['fence_ok']} err={entry['err']} unreplayed={entry['unreplayed']}")
         frames.append(entry)
@@ -2019,12 +2154,16 @@ def take_failed(record, bat, stage, out, label, error, step, *, run=None):
         run.fail_device_segment(label, error or record.get("previous_error") or "segment failed")
 
 
-def accept_segment(stage, label, check, heights, channels):
+def accept_segment(stage, label, check, heights, channels, *, check_motion_blur=False):
     """和设备核对过的这一段能不能交付 (frame_problem: 栅栏、实际要的档位和通道, 和发布同一条)。收的那一帧不能交付: 整段
     没收成。成对的前一帧不能交付: 这一帧不成对, 前一帧的文件不留, 设备上的就是这样, 原件留着。"""
     def problem(name):
         with open(os.path.join(stage, name)) as f:
-            return frame_problem(json.load(f), heights, channels)
+            doc = json.load(f)
+        why = frame_problem(doc, heights, channels)
+        if not why and check_motion_blur:
+            why = tonemap_motion_blur_problem(doc)
+        return why
     why = problem(f"{label}_replay.json")
     if why:
         return {**check, "broken": True, "verified": False, "error": f"收的那一帧不能交付: {why}"}
@@ -2111,7 +2250,7 @@ def stage_segment(a, seg, label, frame, manifest, record, out, present, bat, ste
                         "error": f"{label}: replay.json references files missing from device directory listing: {missing_in_dir[:8]}",
                     }
         if accept and not check["broken"]:
-            check = accept_segment(stage, label, check, *accept)
+            check = accept_segment(stage, label, check, *accept, check_motion_blur=_motion_blur_gate_enabled(a))
     except (RuntimeError, OSError, ValueError, KeyError, csv.Error, subprocess.SubprocessError) as exc:
         check = {"error": f"收的那一帧没收成: {exc}", "broken": True, "verified": False}
         if a.segment_pairs:
@@ -2591,7 +2730,11 @@ def main():
                     help="beauty 批量和连拍加 ui 通道: 层把 tonemap 之后画 HUD 的送显 pass 按档重画, 读回 u (成品铺本档 tonemap); "
                          "--tone-check 诊断段的原生档画成送显尺寸, 和同一帧送显比字节")
     ap.add_argument("--ui-layer", action="store_true",
-                    help="带上 --ui, 另外每档写只有界面的一层 (RGBA, 编码和贴回见 dataset/ui_matte.py)")
+                    help="带上 --ui 读回用于抠图质检, 发布/精简默认只留无 UI tonemapped + 独立透明 ui_layer RGBA（见 dataset/ui_matte.py）；需保留合成版 ui.png 时加 --keep-composited-ui")
+    ap.add_argument("--keep-composited-ui", action="store_true",
+                    help="开 --ui-layer 时同时保留合成版 ui 通道（默认不保留冗余合成版 ui.png）")
+    ap.add_argument("--allow-motion-blur", action="store_true",
+                    help="跳过原神动态模糊采前/采后硬闸（仅限诊断对照，正式采集禁止开启）")
     ap.add_argument("--tone-check-at", type=lambda v: {int(x) for x in v.split(",") if x}, default=set(), metavar="I,J,...",
                     help="批量: 这几段 (从 0 数) 是诊断段 (代替 --tone-check N 的前 N 段; 每个时段的第一段诊断用)")
     ap.add_argument("--seg-at", type=lambda v: [float(x) for x in v.split(",")], default=None, metavar="S0,S1,...",
@@ -2655,6 +2798,8 @@ def main():
                           or not math.isfinite(a.burst_pan_s) or a.burst_pan_s < CLIMB_SWEEP_MIN_S):
         ap.error(f"--burst-climb 要求 0 <= --burst-pitch <= {CLIMB_PITCH_MAX:g}、"
                  f"0 <= --burst-pan <= {CLIMB_PAN_MAX:g}（不同时为 0）且 --burst-pan-s >= {CLIMB_SWEEP_MIN_S:g}")
+    if a.keep_composited_ui and not a.ui_layer:
+        ap.error("--keep-composited-ui 需配合 --ui-layer 使用")
     a.ui = a.ui or a.ui_layer
     if a.ui and (not a.beauty or a.beauty_stage != "full" or a.probe):
         ap.error("--ui 要 --beauty (full), 不和探针一起用")
@@ -2768,6 +2913,8 @@ def main():
         "beauty": bool(a.beauty),
         "ui": bool(a.ui),
         "ui_layer": bool(a.ui_layer),
+        "keep_composited_ui": bool(a.keep_composited_ui),
+        "allow_motion_blur": bool(a.allow_motion_blur),
         "segment_frames": int(a.segment_frames),
         "segment_pairs": bool(a.segment_pairs),
         "probe": bool(a.probe),
@@ -2797,7 +2944,8 @@ def main():
     out = str(run.run_dir)
     dev = ab.Dev(a.serial)
     rec = {"run_id": run.run_id, "pkg": a.pkg, "sig": a.sig, "heights": a.heights, "atts": a.atts, "probe": a.probe, "ui": a.ui,
-           "ui_layer": a.ui_layer, "scene": a.scene,
+           "ui_layer": a.ui_layer, "keep_composited_ui": bool(a.keep_composited_ui),
+           "allow_motion_blur": bool(a.allow_motion_blur), "scene": a.scene,
            "experiment_commit": os.environ.get("PF_EXPERIMENT_COMMIT"),
            "so_sha256": so_sha256, "steps": []}
     run_finalized = False
@@ -2848,6 +2996,14 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
         step(f"手机上已有层/knobs/wm size 覆盖, 不动: {rec['before']}")
         _finish_run(ok=False)
         return 1
+    if _motion_blur_gate_enabled(a):
+        mb_ok, mb_info, mb_reason = check_genshin_motion_blur_prefs(dev, a.pkg)
+        rec["motion_blur_gate"] = {"passed": mb_ok, "pref": mb_info, "reason": mb_reason}
+        if not mb_ok:
+            step(f"动态模糊采前硬闸拦截 (fail-closed): {mb_reason}")
+            _finish_run(ok=False)
+            return 1
+        step(f"动态模糊采前硬闸通过: entryType={mb_info.get('entry_type')} index={mb_info.get('index')} custom_grade={mb_info.get('custom_grade')}")
     fan_path = "/sys/kernel/fan/fan_enable"
     if a.fan:
         rec["before"]["fan"] = _dev_su(dev, f"cat {fan_path} 2>/dev/null", check=False).strip()
@@ -3064,6 +3220,10 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
                 else:
                     dev_sha = want_sha
                 listed_raws = _verify_staged_replay_files(sdir_out, rep_doc, label, expected_sha256=dev_sha)
+                if _motion_blur_gate_enabled(a):
+                    mb_why = tonemap_motion_blur_problem(rep_doc)
+                    if mb_why:
+                        raise CaptureRunError(f"{label}: {mb_why}")
                 sum_p = os.path.join(sdir_out, "summary.json")
                 verify_segment_metadata(
                     sdir_out,
