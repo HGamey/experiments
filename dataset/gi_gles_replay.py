@@ -284,11 +284,18 @@ def restore_device_clean(serial, device_base=None):
         roco_replay.adb(serial, "shell", f"am force-stop {PACKAGE}", timeout=20)
     except Exception:
         pass
+    base_removed = True
     if device_base:
         try:
-            root_sh(serial, f"rm -rf {shlex.quote(device_base)}", timeout=30, label="rm device_base")
+            chk_rm = root_sh(
+                serial,
+                f"rm -rf {shlex.quote(device_base)} && test ! -e {shlex.quote(device_base)} && echo __ABSENT__",
+                timeout=30,
+                label="rm device_base",
+            ).strip()
+            base_removed = chk_rm.endswith("__ABSENT__")
         except Exception:
-            pass
+            base_removed = False
     try:
         root_sh(
             serial,
@@ -327,14 +334,24 @@ def restore_device_clean(serial, device_base=None):
     try:
         pm_out = roco_replay.adb(serial, "shell", f"pm path {PACKAGE}", timeout=20)
         apk_line = next((l for l in pm_out.splitlines() if l.startswith("package:")), "")
-        if apk_line:
+        if not apk_line:
+            left_so = "pm_path_empty"
+        else:
             apk_dir = os.path.dirname(apk_line.split(":", 1)[1].strip())
-            left_so = root_sh(
+            arm64_dir = f"{apk_dir}/lib/arm64"
+            sentinel = "__GI_GLES_LS_OK__"
+            ls_out = root_sh(
                 serial,
-                f"ls {shlex.quote(apk_dir + '/lib/arm64')} 2>/dev/null | grep refknobs || true",
+                f"if [ -d {shlex.quote(arm64_dir)} ]; then ls -1A {shlex.quote(arm64_dir)}; fi && echo {sentinel}",
                 timeout=20,
                 label="check residual gles so",
-            ).strip()
+            )
+            lines = [ln.rstrip("\r") for ln in (ls_out or "").splitlines() if ln.strip()]
+            if not lines or lines[-1] != sentinel:
+                left_so = "ls_incomplete"
+            else:
+                hits = [ln for ln in lines[:-1] if "refknobs" in ln]
+                left_so = ",".join(hits)
     except Exception as exc:
         left_so = f"check_failed:{exc}"
 
@@ -358,8 +375,9 @@ def restore_device_clean(serial, device_base=None):
         pid_left = f"check_failed:{exc}"
 
     gpu_dbg_clean = gpu_dbg in ("", "null", "0")
-    ok = (not left_so) and (not left_knobs) and gpu_dbg_clean and (not pid_left)
+    ok = base_removed and (not left_so) and (not left_knobs) and gpu_dbg_clean and (not pid_left)
     return {
+        "base_removed": base_removed,
         "so_left": left_so,
         "knobs_left": left_knobs,
         "enable_gpu_debug_layers": gpu_dbg,
@@ -399,6 +417,7 @@ def build_parser():
     )
     ap.add_argument("--serial", required=True, help="Target ADB device serial")
     ap.add_argument("--out", default=None, help="Output root directory (defaults to PF_JOB_OUT)")
+    ap.add_argument("--run-dir", default=None, help="Explicit exclusive run directory (refused if already exists)")
     ap.add_argument("--so", required=True, help="GLES layer path or @layer token for phonefarm gray-layer session")
     ap.add_argument("--heights", default="540,720,1080,1440", help="Comma-separated output heights")
     ap.add_argument(
@@ -444,9 +463,10 @@ def main(argv=None):
         )
 
     out_root = args.out or os.environ.get("PF_JOB_OUT")
-    if not out_root:
-        raise SystemExit("--out or PF_JOB_OUT is required")
-    Path(out_root).mkdir(parents=True, exist_ok=True)
+    if not out_root and not args.run_dir:
+        raise SystemExit("--out, --run-dir, or PF_JOB_OUT is required")
+    if out_root:
+        Path(out_root).mkdir(parents=True, exist_ok=True)
     # Keep session control directory strictly outside --out so remote artifact sync never stalls on session state.
     ctrl_dir = Path(tempfile.mkdtemp(prefix="gi_gles_ctrl_"))
     serial = args.serial
@@ -454,6 +474,7 @@ def main(argv=None):
     proc = None
     device_base = None
     preserve_device_files = False
+    ok_final = False
     t_start = time.monotonic()
 
     def step(msg):
@@ -508,6 +529,7 @@ def main(argv=None):
         native_h = args.compare_native_height or parse_screen_height_pref(prefs_xml) or 860
         run = CaptureRun.open(
             out_root=out_root,
+            run_dir=args.run_dir,
             prefix="gi_gles",
             script="gi_gles_replay.py",
             package=PACKAGE,
@@ -676,6 +698,9 @@ def main(argv=None):
             motion_thread = threading.Thread(target=motion_worker, daemon=True)
             motion_thread.start()
 
+        # Mark device segment pending BEFORE arming burst so any mid-burst or pull failure preserves device originals
+        run.mark_device_segment_pending("burst", bdir, local_dir=local)
+        preserve_device_files = True
         trigger_out = roco_replay.adb(serial, "shell", "setprop debug.knobs.gles_replay_go burst && date +%s%N", timeout=15)
         trigger_wall_ns = roco_replay._parse_single_wall_ns(trigger_out, label="burst trigger wall clock")
         step(f"burst armed (n={args.burst}, heights={heights}, channels={chan_names}, motion={args.motion})")
@@ -717,7 +742,6 @@ def main(argv=None):
         step("burst finished on device; stopped game before pulling files")
 
         # 6. Pull & SHA-256 verify summary, index.csv, manifests, and raw files
-        preserve_device_files = True
         roco_replay.pull_files_staged(serial, bdir, local, ["summary.json"])
         summary = json.loads((local / "summary.json").read_text(encoding="utf-8"))
         report["capture_summary"] = summary
@@ -883,24 +907,29 @@ def main(argv=None):
         step(f"capture complete: {len(parsed_frames)} frames, {raw_bytes / 1e9:.2f} GB")
     except Exception as exc:
         report["error"] = f"{type(exc).__name__}: {exc}"
-        raise
+        if run is not None and preserve_device_files:
+            run.fail_device_segment("burst", report["error"])
     finally:
         stop_session()
-        restore_res = restore_device_clean(serial, None if preserve_device_files else device_base)
+        preserve_base = preserve_device_files or (run is not None and run.should_preserve_device_base)
+        restore_res = restore_device_clean(serial, None if preserve_base else device_base)
         report["restore"] = restore_res
         report["restored"] = bool(restore_res.get("ok"))
-        report["battery_temp_c_end"] = battery_temp_c(serial)
+        try:
+            report["battery_temp_c_end"] = battery_temp_c(serial)
+        except Exception:
+            report["battery_temp_c_end"] = None
         ok_final = bool(
             report["restored"]
             and not report.get("error")
-            and not preserve_device_files
+            and not preserve_base
             and len(report["frames"]) == args.burst
         )
         if run is not None:
             run.finalize(ok=ok_final)
             report = run.write_report(report)
             run.close()
-        else:
+        elif out_root:
             (Path(out_root) / "report.json").write_text(
                 json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
             )

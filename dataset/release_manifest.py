@@ -43,6 +43,20 @@ CHANNEL_ENCODINGS = {
                 "tier's tonemapped equals ui (counted in limitations); composite over tonemapped S: "
                 "out = RGB + round(S*(255-A)/255)",
 }
+DEPTH_CONVENTIONS = {
+    "standard_z_gles": (
+        "OpenGL ES 3.2 Standard-Z D24_UNORM_S8_UINT（低 24 位除以 2^24−1，0–1）："
+        "0.0 为近平面、越远越大、1.0 为远平面（天空），与 Vulkan Reverse-Z 相反。"
+    ),
+    "reverse_z": (
+        "Reverse-Z D24_UNORM_S8_UINT（低 24 位除以 2^24−1，0–1）："
+        "越近越大、0.0 为远平面（天空）。"
+    ),
+}
+STANDARD_Z_LIMITATION = (
+    "深度通道采用 OpenGL ES Standard-Z 约定（depth_convention=standard_z_gles）："
+    "0.0 为近平面、越远越大、1.0 为远平面/天空（与 Vulkan Reverse-Z 数据集方向相反）。"
+)
 
 
 _MISSING = object()
@@ -244,7 +258,7 @@ def job_roots(paths):
     return roots
 
 
-def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_id=None, roles=None, top_first=False, samples=None, require_evidence=False, channel_formats=None, explicit_row_order=False):
+def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_id=None, roles=None, top_first=False, samples=None, require_evidence=False, channel_formats=None, explicit_row_order=False, depth_convention=None):
     job = job_id or root.name
     tiers, paths = {}, {}
     # 原神 tone-check 诊断段在游戏渲染尺寸多画一档, 和游戏的成品 T 比字节 (带 ui 时界面按送显尺寸画, 和送显比);
@@ -307,6 +321,9 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_
             not beauty_pass and channel in ("normal", "material")
         ):
             members[channel]["encoding"] = CHANNEL_ENCODINGS[channel]
+        elif channel == "depth" and depth_convention:
+            members[channel]["depth_convention"] = depth_convention
+            members[channel]["encoding"] = DEPTH_CONVENTIONS[depth_convention]
         elif channel == "motion_vectors" and fmt.startswith("R16G16_UNORM"):
             members[channel]["encoding"] = UE5_MV_ENCODING
         if (channel in ("ui", "ui_layer")) or (display_color and not explicit_row_order) or top_first:
@@ -467,7 +484,7 @@ def burst_times(base, captured, count, *, csv_path=None):
         raise ValueError(str(exc)) from exc
 
 
-def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst, scene, times, first, job_id=None, roles=None, top_first=False, samples=None, require_evidence=False, channel_formats=None, explicit_row_order=False):
+def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst, scene, times, first, job_id=None, roles=None, top_first=False, samples=None, require_evidence=False, channel_formats=None, explicit_row_order=False, depth_convention=None):
     """One replay record: inventory (sizes and digests) and, for beauty, the per-frame QC decision."""
     job, number = job_id or root.name, replay["frame"]
     if replay.get("fence_ok") is not True:
@@ -485,6 +502,7 @@ def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst
         root, path, replay, channels, heights, is_beauty, evidence if isinstance(evidence, dict) else None,
         job_id=job, roles=roles, top_first=top_first, samples=samples, require_evidence=require_evidence,
         channel_formats=channel_formats, explicit_row_order=explicit_row_order,
+        depth_convention=depth_convention,
     )
     segment = path.name.removesuffix("_replay.json") if path.name.endswith("_replay.json") else path.parent.name
     frame = {"job": job, "frame": number, "scene": scene, "segment": segment, "tiers": tiers}
@@ -712,6 +730,10 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None,
     explicit_row_order = False
     samples = None
     channel_formats = None
+    depth_convention = report.get("depth_convention")
+    if depth_convention is not None:
+        if not isinstance(depth_convention, str) or depth_convention not in DEPTH_CONVENTIONS:
+            raise ValueError(f"{report_file}: unsupported depth_convention {depth_convention!r}")
     if is_beauty:
         if not beauty.HAVE_NP:
             raise ValueError("beauty QC requires NumPy and Pillow")
@@ -785,6 +807,8 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None,
         chain = report.get("chain")
         if isinstance(chain, dict) and any(chain.values()):
             render["chain"] = {k: str(v) for k, v in chain.items() if v}
+        if depth_convention:
+            render["depth_convention"] = depth_convention
     if burst:
         if verified_run is not None:
             if "burst/burst_manifest.json" not in verified_run["files"]:
@@ -931,7 +955,7 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None,
                 require_present=any_tone_draws,
             )
     work = [
-        (root, path, replay, reported.get(replay["frame"], {}), channels, heights, is_beauty, burst, scene, times, first, job, roles, top_first, samples, require_evidence, channel_formats, explicit_row_order)
+        (root, path, replay, reported.get(replay["frame"], {}), channels, heights, is_beauty, burst, scene, times, first, job, roles, top_first, samples, require_evidence, channel_formats, explicit_row_order, depth_convention)
         for replay, path in records
     ]
     if workers > 1:   # 长连拍上千帧: 逐帧核对 sha 和 QC 分到多个进程, 结果按帧号顺序
@@ -1103,6 +1127,13 @@ def make_manifest(args):
         doc["previous_frames"] = previous
     note = ui_layer_note(frames)
     doc["limitations"] = with_ui_layer_note(doc["limitations"], note)
+    if any(
+        t.get("depth", {}).get("depth_convention") == "standard_z_gles"
+        for f in frames
+        for t in f["tiers"].values()
+    ):
+        if STANDARD_Z_LIMITATION not in doc["limitations"]:
+            doc["limitations"] = [*doc["limitations"], STANDARD_Z_LIMITATION]
     if note:
         doc["ui_layer"] = note
     if renderers:
