@@ -696,6 +696,8 @@ class GiGlesHdcTests(unittest.TestCase):
             if "echo __ABSENT__" in cmd:
                 return "__ABSENT__\n"
             if "echo __KNOBS_OK__" in cmd:
+                # OpenHarmony /bin/sh lacks `tr`; verify restore check uses shell builtins only.
+                self.assertNotIn("tr ", cmd)
                 return _knobs_output()
             if cmd.startswith("param get debug.graphic.debug_layer"):
                 return 'Get parameter "debug.graphic.debug_layer" fail! errNum is:106!\n'
