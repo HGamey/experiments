@@ -41,6 +41,7 @@ if __name__ == "__main__" and not os.environ.get("PF_LOCK_FDS"):
     os.execv(PF, [PF, "lease", "--serial", serial, "--label", (label + "-" if label else "") + f"fdatt@{serial}", "--",
                   sys.executable, "-I", os.path.abspath(__file__), *sys.argv[1:]])
 sys.path[:0] = [HERE, os.path.join(os.path.dirname(HERE), "selfsr")]
+import adb_root  # noqa: E402
 import selfsr_ab as ab  # noqa: E402
 import gi_enter  # noqa: E402
 from cruise import CAM_X, CAM_Y, STICK, lock_fds  # noqa: E402
@@ -53,7 +54,7 @@ MOVER_UP_TIMEOUT_S = 15
 
 def pull_bytes(serial, path, timeout=300):
     q = shlex.quote(path)
-    return subprocess.run(["adb", "-s", serial, "exec-out", f"su -c {shlex.quote(f'[ -f {q} ] && cat {q}')}"],
+    return subprocess.run(adb_root.adb_root_argv(serial, "exec-out", f"[ -f {q} ] && cat {q}"),
                           capture_output=True, timeout=timeout, pass_fds=lock_fds()).stdout
 
 

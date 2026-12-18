@@ -19,6 +19,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import adb_root  # noqa: E402
 import gi_replay as replay
 from gi_enter import raw_shot
 
@@ -124,7 +125,7 @@ def pull_frame(serial, directory, local, names, fast=False):
     command = shlex.join(["tar", "-cf" if fast else "-czf", "-", "-C", directory, *names])
     if fast:
         command += " | gzip -1"
-    with subprocess.Popen(["adb", "-s", serial, "exec-out", "su -c " + shlex.quote(command)],
+    with subprocess.Popen(adb_root.adb_root_argv(serial, "exec-out", command),
                           stdout=subprocess.PIPE, pass_fds=replay.lock_fds()) as source:
         try:
             subprocess.run(["tar", "-C", str(local), "-xzf", "-"], stdin=source.stdout,
@@ -322,7 +323,7 @@ def capture(args, out):
     def shell(cmd):
         return adb(serial, "shell", cmd)
     def root(cmd):
-        return shell("su -c " + shlex.quote(cmd))
+        return shell(adb_root.root_shell_arg(serial, cmd))
     label = "mc_replay_" + str(time.time_ns())
     base = f"/data/data/{PACKAGE}/files/{label}"
     heights = (909,) if args.compare_source else args.heights

@@ -47,6 +47,7 @@ if __name__ == "__main__" and not os.environ.get("PF_LOCK_FDS") and not {"-h", "
     os.execv(PF, [PF, "lease", "--serial", serial, "--label", (label + "-" if label else "") + f"girep@{serial}", "--",
                   sys.executable, "-I", os.path.abspath(__file__), *sys.argv[1:]])
 sys.path[:0] = [HERE, os.path.join(os.path.dirname(HERE), "selfsr")]
+import adb_root  # noqa: E402
 import selfsr_ab as ab  # noqa: E402
 import gi_enter  # noqa: E402
 from capture_checks import GAME_OUTPUT, RAW, beauty_channels, burst_times, frame_channels, frame_problem, read_channels, repeated_frames, times_differ  # noqa: E402
@@ -360,7 +361,7 @@ def pinch(serial, times, spread, frames=30):
     script = (f"for n in $(seq {times}); do cat {remote}_down > {node}; for i in $(seq 0 {len(moves) - 1}); do "
               f"dd if={remote}_move of={node} bs={len(moves[0])} skip=$i count=1 2>/dev/null; sleep 0.016; done; "
               f"cat {remote}_up > {node}; sleep 0.8; done; rm -f {remote}_down {remote}_move {remote}_up")
-    subprocess.run(["adb", "-s", serial, "shell", f"su -c {shlex.quote(script)}"], check=True, stdout=subprocess.DEVNULL,
+    subprocess.run(adb_root.adb_root_argv(serial, "shell", script), check=True, stdout=subprocess.DEVNULL,
                    timeout=60 + times * 5, pass_fds=lock_fds())
     return {"device": node, "max": [max_x, max_y], "gestures": times, "frames": frames, "spread": list(spread), **has}
 
@@ -637,7 +638,7 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
         tar_members = [*required_meta, *sorted(rf)]
         tar_cmd = f"cd {shlex.quote(seg)} && tar -cf - " + " ".join(shlex.quote(n) for n in tar_members)
         with tempfile.TemporaryDirectory(prefix=f".stage_{label}_", dir=sdir_out) as stage:
-            p = subprocess.Popen(["adb", "-s", serial, "exec-out", f"su -c {shlex.quote(tar_cmd)}"],
+            p = subprocess.Popen(adb_root.adb_root_argv(serial, "exec-out", tar_cmd),
                                  stdout=subprocess.PIPE, pass_fds=lock_fds())
             try:
                 t = subprocess.run(["tar", "-C", stage, "-xf", "-"], stdin=p.stdout, timeout=1800)
@@ -770,7 +771,7 @@ def device_sums(serial, seg, frame, manifest=None, extra=()):
     """设备上这一段里一帧的读回和清单 (再加 extra 里的文件): {文件名: sha256}。sha256sum 没全部成功 (退出码不是 0) 时
     抛 RuntimeError。"""
     cmd = f"cd {shlex.quote(seg)} && sha256sum f{frame}_replay_*.raw {manifest or f'f{frame}.replay.json'} {' '.join(extra)}"
-    done = subprocess.run(["adb", "-s", serial, "exec-out", f"su -c {shlex.quote(cmd)}"], capture_output=True, text=True,
+    done = subprocess.run(adb_root.adb_root_argv(serial, "exec-out", cmd), capture_output=True, text=True,
                           timeout=600, pass_fds=lock_fds())
     if done.returncode:
         raise RuntimeError(f"设备上 sha256sum 退出码 {done.returncode}")
@@ -781,7 +782,7 @@ def segment_sums(serial, seg, timeout=600):
     """手机上这一段目录里的所有文件 (含子目录): {相对路径: sha256}。find/sha256sum 没全部成功 (退出码不是 0) 时抛 RuntimeError,
     只列出一部分的结果不会被拿去核对。"""
     cmd = f"cd {shlex.quote(seg)} && find . -type f -exec sha256sum {{}} +"
-    done = subprocess.run(["adb", "-s", serial, "exec-out", f"su -c {shlex.quote(cmd)}"], capture_output=True, text=True,
+    done = subprocess.run(adb_root.adb_root_argv(serial, "exec-out", cmd), capture_output=True, text=True,
                           timeout=timeout, pass_fds=lock_fds())
     if done.returncode:
         raise RuntimeError(f"手机上列文件或 sha256sum 退出码 {done.returncode}")
@@ -1062,7 +1063,7 @@ def restore_check(a, dev, base, rec, fan_path, cancelled):
 
 def pull_tar(serial, seg, members, directory, timeout):
     archive = f"cd {shlex.quote(seg)} && tar -cf - {members}"
-    with subprocess.Popen(["adb", "-s", serial, "exec-out", f"su -c {shlex.quote(archive)}"],
+    with subprocess.Popen(adb_root.adb_root_argv(serial, "exec-out", archive),
                           stdout=subprocess.PIPE, pass_fds=lock_fds()) as proc:
         try:
             subprocess.run(["tar", "-C", directory, "-xf", "-"], stdin=proc.stdout, check=True, timeout=timeout)

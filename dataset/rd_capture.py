@@ -39,6 +39,7 @@ if __name__ == "__main__" and not os.environ.get("PF_LOCK_FDS"):   # 整个脚�
     os.execv(PF, [PF, "lease", "--serial", serial, "--label", (label + "-" if label else "") + f"renderdoc@{serial}", "--",
                   sys.executable, "-I", os.path.abspath(__file__), *sys.argv[1:]])
 sys.path[:0] = [HERE, os.path.join(os.path.dirname(HERE), "selfsr")]   # -I 不带脚本目录
+import adb_root  # noqa: E402
 import selfsr_ab as ab  # noqa: E402
 from capture_run import format_repull_command, sha256_file  # noqa: E402
 from cruise import CAM_X, CAM_Y, STICK, lock_fds  # noqa: E402
@@ -57,7 +58,7 @@ def pull_tar(serial, remote_dir, local_dir):
     """手机目录经 tar 流到节点 (root 读), 发送端与接收端均退出 0 才返回 True。"""
     os.makedirs(local_dir, exist_ok=True)
     p = subprocess.Popen(
-        ["adb", "-s", serial, "exec-out", f"su -c {shlex.quote(f'tar -C {shlex.quote(remote_dir)} -cf - .')}"],
+        adb_root.adb_root_argv(serial, "exec-out", f"tar -C {shlex.quote(remote_dir)} -cf - ."),
         stdout=subprocess.PIPE, pass_fds=lock_fds(),
     )
     try:
@@ -109,7 +110,7 @@ def pull_file(serial, remote, local, *, expected_sha256=None, expected_size=None
     h = hashlib.sha256()
     written = 0
     p = subprocess.Popen(
-        ["adb", "-s", serial, "exec-out", f"su -c {shlex.quote('cat ' + shlex.quote(remote))}"],
+        adb_root.adb_root_argv(serial, "exec-out", "cat " + shlex.quote(remote)),
         stdout=subprocess.PIPE, pass_fds=lock_fds(),
     )
     try:
@@ -298,7 +299,7 @@ def main():
         cap_exc = None
         try:
             r = subprocess.run(
-                ["adb", "-s", a.serial, "shell", f"su -c {shlex.quote(f'cd {shlex.quote(rd_dir)} && ./rdtool cap {a.frames} 900 {a.pkg}')}"],
+                adb_root.adb_root_argv(a.serial, "shell", f"cd {shlex.quote(rd_dir)} && ./rdtool cap {a.frames} 900 {a.pkg}"),
                 capture_output=True, text=True, timeout=1200, pass_fds=lock_fds(),
             )
             cap_out, cap_err, cap_rc = r.stdout or "", r.stderr or "", r.returncode

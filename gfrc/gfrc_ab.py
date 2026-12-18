@@ -37,9 +37,23 @@ def sh(cmd, timeout=120, check=True, ok=(0,)):
     return r.stdout
 
 
+def _is_direct_root(serial):
+    ds_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "dataset")
+    if ds_dir not in sys.path:
+        sys.path.append(ds_dir)
+    import adb_root
+    return adb_root.is_direct_root(serial)
+
+
 class Dev:
-    def __init__(self, serial):
+    def __init__(self, serial, direct_root=None):
         self.s = serial
+        self._direct_root = direct_root
+
+    def is_direct_root(self):
+        if self._direct_root is not None:
+            return bool(self._direct_root)
+        return _is_direct_root(self.s)
 
     def adb(self, args, timeout=120, check=True, ok=(0,)):
         return sh(f"adb -s {shlex.quote(self.s)} {args}", timeout, check, ok=ok)
@@ -48,6 +62,8 @@ class Dev:
         return self.adb(f"shell {shlex.quote(cmd)}", timeout, check=check, ok=ok)
 
     def su(self, cmd, timeout=120, check=True, ok=(0,)):
+        if self.is_direct_root():
+            return self.shell(cmd, timeout=timeout, check=check, ok=ok)
         return self.adb(f"shell su -c {shlex.quote(shlex.quote(cmd))}", timeout, check=check, ok=ok)
 
     def prop(self, name, check=True):

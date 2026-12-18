@@ -23,6 +23,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import adb_root  # noqa: E402
 from capture_run import (
     CaptureRun,
     CaptureRunError,
@@ -151,7 +152,7 @@ def _parse_sha256sum(text):
 
 def _adb_root_cmd(serial, inner, *, timeout=180, label="device command"):
     try:
-        return adb(serial, "shell", "su -c " + shlex.quote(inner), timeout=timeout)
+        return adb(serial, "shell", adb_root.root_shell_arg(serial, inner), timeout=timeout)
     except subprocess.CalledProcessError as exc:
         err = exc.stderr.decode(errors="replace").strip() if isinstance(exc.stderr, bytes) else (exc.stderr or "").strip()
         raise RuntimeError(f"{label} failed (rc={exc.returncode}): {err or exc}") from exc
@@ -360,7 +361,7 @@ def pull_files(serial, directory, local, names):
         return set()
     command = shlex.join(["tar", "-cf", "-", "-C", directory, *names]) + " | gzip -1"
     with subprocess.Popen(
-        ["adb", "-s", serial, "exec-out", "su -c " + shlex.quote(command)],
+        adb_root.adb_root_argv(serial, "exec-out", command),
         stdout=subprocess.PIPE,
         pass_fds=replay.lock_fds(),
     ) as source:
@@ -737,7 +738,7 @@ def capture(args, out):
         return adb(serial, "shell", cmd, timeout=timeout)
 
     def root(cmd, timeout=90):
-        return shell("su -c " + shlex.quote(cmd), timeout=timeout)
+        return shell(adb_root.root_shell_arg(serial, cmd), timeout=timeout)
 
     base = run.device_base
     heights = (720,) if args.compare_source else args.heights

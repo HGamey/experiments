@@ -27,6 +27,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import adb_root  # noqa: E402
 import gi_enter  # noqa: E402
 
 EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
@@ -91,7 +92,8 @@ class Touch:
         self.serial = serial
         self.info = find_touch(serial)
         self.vp = viewport(serial)
-        self.p = subprocess.Popen(["adb", "-s", serial, "shell", "su -c sh"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        self.p = subprocess.Popen(["adb", "-s", serial, "shell", adb_root.root_interactive_shell(serial)],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, pass_fds=_lock_fds())
         self.active, self.tid, self.lock, self.nsync = set(), 30000, threading.Lock(), 0
         # 上一个注入进程被杀时可能留下没抬起的手指: 先把自己用的槽位都抬起来

@@ -70,6 +70,7 @@ if __name__ == "__main__" and _needs_lease(sys.argv[1:]):
     )
 
 sys.path[:0] = [HERE, os.path.join(os.path.dirname(HERE), "selfsr")]
+import adb_root  # noqa: E402
 
 
 def parse_motion_blur_prefs(xml_text):
@@ -269,7 +270,7 @@ def _capture_arm(a, dev, out, arm_name, fca, gi_enter, ab, lock_fds_fn, step):
     os.makedirs(local_burst, exist_ok=True)
     step(f"[{arm_name}] 正在拉回连拍目录 {seg}...")
     p_tar = subprocess.Popen(
-        ["adb", "-s", a.serial, "exec-out", f"su -c {shlex.quote(f'tar -cf - -C {seg} .')}"],
+        adb_root.adb_root_argv(a.serial, "exec-out", f"tar -cf - -C {seg} ."),
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=lock_fds_fn(),
     )
     with tarfile.open(fileobj=p_tar.stdout, mode="r|") as tf:
