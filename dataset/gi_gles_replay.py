@@ -33,6 +33,30 @@ except ImportError:
 
 PACKAGE = "com.miHoYo.Yuanshen"
 GLES_SO_NAME = "libGLES_layer_refknobs.so"
+OHOS_SYS_SO_PATH = f"/system/lib64/{GLES_SO_NAME}"
+OHOS_HOST_FILES_DIR = f"/data/app/el2/100/base/{PACKAGE}/haps/entry/files"
+OHOS_SANDBOX_FILES_DIR = "/data/storage/el2/base/haps/entry/files"
+OHOS_KNOB_SUFFIXES = (
+    "gles_target",
+    "target",
+    "gles_audit",
+    "gles_audit_go",
+    "gles_audit_n",
+    "gles_replay",
+    "gles_replay_go",
+    "gles_replay_stop",
+    "gles_replay_base",
+    "gles_replay_dir",
+    "gles_replay_heights",
+    "gles_replay_profile",
+    "gles_replay_channels",
+    "gles_replay_flip_y",
+    "gles_replay_compare",
+    "gles_replay_burst",
+    "gles_replay_fmt",
+    "gles_replay_ext_msaa",
+    "gles_replay_trace",
+)
 DEFAULT_SIG = "gles32_deferred_gbuf_light_mv_post_tone"
 DEFAULT_HEIGHTS = (540, 720, 1080, 1440)
 DEFAULT_CHANNELS = ("tone", "depth", "mv", "albedo", "normal", "material")
@@ -212,10 +236,157 @@ def best_grid_offset(ref, cur, grid_w=32, grid_h=16, max_shift=2):
     return [best[1], best[2]]
 
 
-def battery_temp_c(serial):
+def is_hdc(serial):
+    return str(serial or "").startswith("hdc:")
+
+
+def hdc_target(serial):
+    s = str(serial or "")
+    return s[4:] if s.startswith("hdc:") else s
+
+
+def hdc(serial, *args, timeout=30, binary=False):
+    cmd = ["hdc", "-t", hdc_target(serial), *args]
+    r = subprocess.run(cmd, capture_output=True, text=not binary, timeout=timeout)
+    if r.returncode != 0:
+        err = r.stderr.decode("utf-8", "replace") if binary else r.stderr
+        raise RuntimeError(f"hdc {' '.join(args[:2])} failed (rc={r.returncode}): {err.strip()}")
+    if not binary and len(args) >= 2 and args[0] == "file" and args[1] in ("recv", "send"):
+        combined = f"{r.stdout or ''}\n{r.stderr or ''}"
+        if "[fail]" in combined.lower():
+            raise RuntimeError(f"hdc file {args[1]} failed: {combined.strip()}")
+    return r.stdout
+
+
+_OHOS_PARAM_NOT_FOUND_RE = re.compile(r'^Get parameter\s+"[^"]*"\s+fail!\s*errNum is:\s*106!?$')
+
+
+def parse_ohos_param_get(raw):
+    """Normalize OpenHarmony `param get` output.
+
+    Empty output or errNum=106 (parameter not found / unset) normalizes to "".
+    Any non-empty value or other error (e.g. errNum=105) is preserved verbatim
+    so callers remain fail-closed.
+    """
+    s = (raw or "").replace("\r", "").strip()
+    if not s or _OHOS_PARAM_NOT_FOUND_RE.match(s):
+        return ""
+    return s
+
+
+def dev_shell(serial, cmd, timeout=30):
+    if is_hdc(serial):
+        return hdc(serial, "shell", cmd, timeout=timeout).replace("\r", "")
+    return roco_replay.adb(serial, "shell", cmd, timeout=timeout)
+
+
+def parse_ohos_motion_blur_pref(text):
+    """Fail-closed check that OpenHarmony PlayerPreference.txt has motion blur disabled."""
+    if not text or not text.strip():
+        return False, {"present": False}, "PlayerPreference.txt is empty or missing"
+    general = None
+    for line in text.splitlines():
+        s = line.strip()
+        if not s.startswith("{") or "GENERAL_DATA" not in s:
+            continue
+        try:
+            obj = json.loads(s)
+            gd_raw = obj.get("GENERAL_DATA")
+            if isinstance(gd_raw, str):
+                general = json.loads(gd_raw)
+                break
+        except Exception:
+            continue
+    if not isinstance(general, dict):
+        return False, {"present": False}, "GENERAL_DATA not found in PlayerPreference.txt"
+
+    gpd_raw = general.get("globalPerfData")
+    if isinstance(gpd_raw, str):
+        try:
+            gpd = json.loads(gpd_raw)
+        except (ValueError, TypeError) as exc:
+            return False, {"present": True}, f"invalid globalPerfData JSON: {exc}"
+    else:
+        gpd = gpd_raw
+    if not isinstance(gpd, dict):
+        return False, {"present": False}, "globalPerfData missing in GENERAL_DATA"
+
+    items = gpd.get("saveItems") if isinstance(gpd.get("saveItems"), list) else []
+    entry11 = None
+    entry18 = None
+    for it in items:
+        if isinstance(it, dict):
+            if it.get("entryType") == 11:
+                entry11 = it.get("index")
+            elif it.get("entryType") == 18:
+                entry18 = it.get("index")
+
+    custom11 = None
+    mb_bool = general.get("motionBlur")
+    gr_raw = general.get("graphicsData")
+    if gr_raw is not None:
+        base_info = {
+            "present": True,
+            "entry11_index": entry11,
+            "entry18_index": entry18,
+            "custom_grade_11": None,
+            "motionBlur_flag": mb_bool,
+        }
+        if isinstance(gr_raw, str):
+            try:
+                gr = json.loads(gr_raw)
+            except (ValueError, TypeError) as exc:
+                return False, base_info, f"invalid graphicsData JSON: {exc}"
+        elif isinstance(gr_raw, dict):
+            gr = gr_raw
+        else:
+            return False, base_info, f"unexpected graphicsData type: {type(gr_raw).__name__}"
+        if not isinstance(gr, dict):
+            return False, base_info, "graphicsData is not a JSON object"
+        cv_list = gr.get("customVolatileGrades", [])
+        if not isinstance(cv_list, list):
+            return False, base_info, "customVolatileGrades is not a list"
+        for cv in cv_list:
+            if isinstance(cv, dict) and cv.get("key") == 11:
+                custom11 = cv.get("value")
+
+    info = {
+        "present": True,
+        "entry11_index": entry11,
+        "entry18_index": entry18,
+        "custom_grade_11": custom11,
+        "motionBlur_flag": mb_bool,
+    }
+    if entry11 != 0:
+        return False, info, f"entryType=11 motion blur is {entry11!r} (expected 0/OFF)"
+    if custom11 is not None and custom11 != 1:
+        return False, info, f"customVolatileGrades key=11 is {custom11!r} (expected 1/OFF)"
+    return True, info, None
+
+
+def battery_status(serial):
+    """Return (temp_c, capacity_pct) from dumpsys battery (ADB) or hidumper (HDC)."""
+    if is_hdc(serial):
+        out = dev_shell(serial, "hidumper -s 3302 -a -i", timeout=20)
+        mt = re.search(r"temperature:\s*(-?\d+)", out)
+        mc = re.search(r"capacity:\s*(\d+)", out)
+        temp_c = int(mt.group(1)) / 10.0 if mt else None
+        cap = int(mc.group(1)) if mc else None
+        return temp_c, cap
     out = roco_replay.adb(serial, "shell", "dumpsys battery", timeout=20)
-    m = re.search(r"temperature:\s*(\d+)", out)
-    return int(m.group(1)) / 10.0 if m else None
+    mt = re.search(r"temperature:\s*(\d+)", out)
+    mc = re.search(r"level:\s*(\d+)", out)
+    return (int(mt.group(1)) / 10.0 if mt else None), (int(mc.group(1)) if mc else None)
+
+
+def battery_temp_c(serial):
+    temp_c, _ = battery_status(serial)
+    return temp_c
+
+
+def battery_capacity_pct(serial):
+    _, cap = battery_status(serial)
+    return cap
 
 
 def screencap_rgb(serial):
@@ -264,24 +435,218 @@ def in_world(im):
 
 
 def root_sh(serial, cmd, timeout=30, label="adb root"):
+    if is_hdc(serial):
+        return dev_shell(serial, cmd, timeout=timeout)
     return roco_replay._adb_root_cmd(serial, cmd, timeout=timeout, label=label)
 
 
 def read_device_prefs_xml(serial):
+    if is_hdc(serial):
+        prefs_path = f"{OHOS_HOST_FILES_DIR}/PlayerPreference.txt"
+        return root_sh(serial, f"cat {shlex.quote(prefs_path)}", timeout=30, label="read ohos PlayerPreference.txt")
     prefs_path = f"/data/data/{PACKAGE}/shared_prefs/{PACKAGE}.v2.playerprefs.xml"
     return root_sh(serial, f"cat {shlex.quote(prefs_path)}", timeout=30, label="read playerprefs")
 
 
+def set_knob(serial, suffix, value, timeout=15):
+    if is_hdc(serial):
+        return dev_shell(
+            serial, f"param set {shlex.quote('debug.graphic.knobs.' + suffix)} {shlex.quote(str(value))}", timeout=timeout
+        )
+    return roco_replay.adb(
+        serial, "shell", f"setprop {shlex.quote('debug.knobs.' + suffix)} {shlex.quote(str(value))}", timeout=timeout
+    )
+
+
 def clear_gles_knobs(serial):
+    if is_hdc(serial):
+        cmds = "; ".join(f"param set debug.graphic.knobs.{k} ''" for k in OHOS_KNOB_SUFFIXES)
+        dev_shell(serial, cmds, timeout=30)
+        return
     props_out = roco_replay.adb(serial, "shell", "getprop", timeout=20)
     for k in re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", props_out, re.M):
         roco_replay.adb(serial, "shell", f"setprop {shlex.quote(k)} ''", timeout=15)
 
 
+def list_device_dir_strict(serial, device_dir, timeout=30):
+    if not is_hdc(serial):
+        return roco_replay._list_device_dir_strict(serial, device_dir)
+    sentinel = "__GI_GLES_DIR_OK__"
+    out = dev_shell(serial, f"ls -1A {shlex.quote(device_dir)} && echo {sentinel}", timeout=timeout)
+    lines = [ln.rstrip("\r") for ln in out.splitlines() if ln.strip()]
+    if not lines or lines[-1] != sentinel:
+        raise RuntimeError(f"incomplete directory listing on hdc for {device_dir}")
+    return lines[:-1]
+
+
+def pull_files_staged(serial, device_dir, local_dir, names, timeout=120):
+    if not is_hdc(serial):
+        return roco_replay.pull_files_staged(serial, device_dir, local_dir, names)
+    local_dir = Path(local_dir)
+    local_dir.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        src = f"{device_dir.rstrip('/')}/{name}"
+        dst = local_dir / name
+        tmp = local_dir / f".{name}.part"
+        if tmp.exists():
+            tmp.unlink()
+        try:
+            out = hdc(serial, "file", "recv", src, str(tmp), timeout=timeout)
+            if "[fail]" in (out or "").lower():
+                raise RuntimeError(f"hdc file recv failed for {src}: {(out or '').strip()}")
+            if not tmp.is_file():
+                raise RuntimeError(f"hdc file recv did not create {tmp}")
+            os.replace(tmp, dst)
+        except Exception:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+            raise
+
+
+def rm_device_files_chunked(serial, device_dir, names, label="rm device files"):
+    if not is_hdc(serial):
+        return roco_replay._rm_device_files_chunked(serial, device_dir, names, label=label)
+    base = device_dir.rstrip("/")
+    for i in range(0, len(names), 40):
+        chunk = names[i : i + 40]
+        paths = " ".join(shlex.quote(f"{base}/{n}") for n in chunk)
+        dev_shell(serial, f"rm -f {paths}", timeout=60)
+
+
+def landscape_size(serial):
+    if not is_hdc(serial):
+        return roco_replay.landscape_size(serial)
+    try:
+        out = dev_shell(serial, "hidumper -s 10 -a -a", timeout=15)
+        m = re.search(r"(\d{3,4})\s*[xX*]\s*(\d{3,4})", out)
+        if m:
+            a, b = int(m.group(1)), int(m.group(2))
+            if min(a, b) >= 480 and max(a, b) >= 800:
+                return max(a, b), min(a, b)
+    except Exception:
+        pass
+    return 2848, 1276
+
+
+def stop_game_app(serial):
+    if is_hdc(serial):
+        dev_shell(
+            serial,
+            f"aa force-stop {PACKAGE}; p=$(pidof {PACKAGE} 2>/dev/null || true); [ -n \"$p\" ] && kill -9 $p || true",
+            timeout=20,
+        )
+    else:
+        roco_replay.adb(serial, "shell", f"am force-stop {PACKAGE}", timeout=20)
+
+
 def restore_device_clean(serial, device_base=None):
     """Stop game, clean GPU debug layers / residual .so / knobs, and verify clean restore."""
+    if is_hdc(serial):
+        try:
+            stop_game_app(serial)
+        except Exception:
+            pass
+        base_removed = True
+        if device_base:
+            try:
+                chk_rm = dev_shell(
+                    serial,
+                    f"rm -rf {shlex.quote(device_base)} && test ! -e {shlex.quote(device_base)} && echo __ABSENT__",
+                    timeout=30,
+                ).strip()
+                base_removed = chk_rm.endswith("__ABSENT__")
+            except Exception:
+                base_removed = False
+        try:
+            dev_shell(serial, "param set debug.graphic.debug_hap ''; param set debug.graphic.debug_layer ''", timeout=20)
+        except Exception:
+            pass
+        try:
+            clear_gles_knobs(serial)
+        except Exception:
+            pass
+        try:
+            dev_shell(serial, f"rm -f {shlex.quote(OHOS_SYS_SO_PATH)}", timeout=20)
+        except Exception:
+            pass
+        try:
+            dev_shell(serial, "power-shell suspend", timeout=15)
+        except Exception:
+            pass
+        time.sleep(1.0)
+
+        left_so = ""
+        try:
+            chk_so = dev_shell(
+                serial,
+                f"if [ -e {shlex.quote(OHOS_SYS_SO_PATH)} ]; then echo PRESENT; else echo __ABSENT__; fi",
+                timeout=15,
+            ).strip()
+            if chk_so != "__ABSENT__":
+                left_so = OHOS_SYS_SO_PATH if chk_so == "PRESENT" else f"check_unexpected:{chk_so}"
+        except Exception as exc:
+            left_so = f"check_failed:{exc}"
+
+        left_knobs = []
+        try:
+            chk_cmd = "; ".join(
+                f"v=$(param get debug.graphic.knobs.{k} 2>&1 | tr '\\r\\n' '  '); "
+                f"echo \"debug.graphic.knobs.{k}=$v\""
+                for k in OHOS_KNOB_SUFFIXES
+            )
+            k_out = dev_shell(serial, f"{chk_cmd}; echo __KNOBS_OK__", timeout=25)
+            lines = [ln.strip() for ln in k_out.splitlines() if ln.strip()]
+            if not lines or lines[-1] != "__KNOBS_OK__":
+                left_knobs = ["check_incomplete"]
+            else:
+                seen_keys = set()
+                for ln in lines[:-1]:
+                    if "=" not in ln:
+                        left_knobs.append(f"unexpected:{ln}")
+                        continue
+                    k_full, raw_val = ln.split("=", 1)
+                    seen_keys.add(k_full)
+                    norm = parse_ohos_param_get(raw_val)
+                    if norm:
+                        left_knobs.append(f"{k_full}={norm}")
+                expected_keys = {f"debug.graphic.knobs.{k}" for k in OHOS_KNOB_SUFFIXES}
+                missing_keys = sorted(expected_keys - seen_keys)
+                if missing_keys:
+                    left_knobs.append(f"missing_keys:{','.join(missing_keys)}")
+        except Exception as exc:
+            left_knobs = [f"check_failed:{exc}"]
+
+        dbg_layer = ""
+        dbg_hap = ""
+        try:
+            dbg_layer = parse_ohos_param_get(dev_shell(serial, "param get debug.graphic.debug_layer 2>&1", timeout=15))
+            dbg_hap = parse_ohos_param_get(dev_shell(serial, "param get debug.graphic.debug_hap 2>&1", timeout=15))
+        except Exception as exc:
+            dbg_layer = f"check_failed:{exc}"
+
+        pid_left = ""
+        try:
+            pid_left = dev_shell(serial, f"pidof {PACKAGE} || true", timeout=15).strip()
+        except Exception as exc:
+            pid_left = f"check_failed:{exc}"
+
+        dbg_clean = (dbg_layer == "") and (dbg_hap == "")
+        ok = base_removed and (not left_so) and (not left_knobs) and dbg_clean and (not pid_left)
+        return {
+            "base_removed": base_removed,
+            "so_left": left_so,
+            "knobs_left": left_knobs,
+            "debug_graphic_layer": dbg_layer,
+            "debug_graphic_hap": dbg_hap,
+            "game_running": bool(pid_left),
+            "ok": ok,
+        }
+
     try:
-        roco_replay.adb(serial, "shell", f"am force-stop {PACKAGE}", timeout=20)
+        stop_game_app(serial)
     except Exception:
         pass
     base_removed = True
@@ -415,7 +780,7 @@ def build_parser():
     ap = argparse.ArgumentParser(
         description="Capture multi-resolution GLES 3.2 deferred replay channels of Genshin Impact."
     )
-    ap.add_argument("--serial", required=True, help="Target ADB device serial")
+    ap.add_argument("--serial", required=True, help="Target device serial (ADB serial or hdc:<serial> for OpenHarmony)")
     ap.add_argument("--out", default=None, help="Output root directory (defaults to PF_JOB_OUT)")
     ap.add_argument("--run-dir", default=None, help="Explicit exclusive run directory (refused if already exists)")
     ap.add_argument("--so", required=True, help="GLES layer path or @layer token for phonefarm gray-layer session")
@@ -436,6 +801,12 @@ def build_parser():
     )
     ap.add_argument("--compare-native-height", type=int, default=0, help="Override native height for --compare-native (0=auto)")
     ap.add_argument("--max-battery-c", type=float, default=43.0, help="Refuse capture if battery temp exceeds this °C")
+    ap.add_argument(
+        "--min-battery-pct",
+        type=int,
+        default=0,
+        help="Minimum battery capacity percent required to start capture (0=auto: 30 on hdc:, 0 on adb)",
+    )
     ap.add_argument("--max-seconds", type=int, default=600, help="Gray-layer session timeout in seconds")
     ap.add_argument("--enter-timeout", type=int, default=180, help="Seconds to wait for entering open world")
     ap.add_argument("--settle", type=float, default=3.0, help="Seconds to settle after entering world")
@@ -513,37 +884,57 @@ def main(argv=None):
         proc = None
 
     try:
-        # 1. Pre-flight: battery temp & fail-closed motion-blur prefs check
+        # 1. Pre-flight: battery temp/capacity & fail-closed motion-blur prefs check
         temp_c = battery_temp_c(serial)
         report["battery_temp_c_start"] = temp_c
         if temp_c is not None and temp_c > args.max_battery_c:
             raise RuntimeError(f"battery temp {temp_c:.1f}C exceeds --max-battery-c {args.max_battery_c:.1f}C")
+        min_bat = args.min_battery_pct if args.min_battery_pct > 0 else (30 if is_hdc(serial) else 0)
+        cap_pct = battery_capacity_pct(serial) if (min_bat > 0 or is_hdc(serial)) else None
+        report["battery_pct_start"] = cap_pct
+        if min_bat > 0 and (cap_pct is None or cap_pct < min_bat):
+            raise RuntimeError(f"battery capacity {cap_pct!r}% below minimum {min_bat}%")
 
-        prefs_xml = read_device_prefs_xml(serial)
-        mb_ok, mb_info, mb_err = gi_replay.parse_genshin_motion_blur_pref(prefs_xml)
+        prefs_text = read_device_prefs_xml(serial)
+        if is_hdc(serial):
+            mb_ok, mb_info, mb_err = parse_ohos_motion_blur_pref(prefs_text)
+        else:
+            mb_ok, mb_info, mb_err = gi_replay.parse_genshin_motion_blur_pref(prefs_text)
         report["motion_blur_pref"] = mb_info
         if not mb_ok and not args.allow_motion_blur:
             raise RuntimeError(f"motion-blur preflight failed: {mb_err}")
-        step(f"preflight ok (temp={temp_c}C, motion_blur={mb_info})")
+        step(f"preflight ok (temp={temp_c}C, bat={cap_pct}%, motion_blur={mb_info})")
 
-        native_h = args.compare_native_height or parse_screen_height_pref(prefs_xml) or 860
+        if args.compare_native_height:
+            native_h = args.compare_native_height
+        elif is_hdc(serial):
+            native_h = 688
+        else:
+            native_h = parse_screen_height_pref(prefs_text) or 860
+
+        device_parent = OHOS_HOST_FILES_DIR if is_hdc(serial) else f"/storage/emulated/0/Android/data/{PACKAGE}/files"
         run = CaptureRun.open(
             out_root=out_root,
             run_dir=args.run_dir,
             prefix="gi_gles",
             script="gi_gles_replay.py",
             package=PACKAGE,
-            device_parent=f"/storage/emulated/0/Android/data/{PACKAGE}/files",
+            device_parent=device_parent,
             device_prefix="gg",
             allow_empty_dir=False,
             metadata={"heights": list(heights), "channels": list(chan_names), "motion": args.motion, "scene": args.scene},
         )
         device_base = run.device_base
+        sandbox_base = f"{OHOS_SANDBOX_FILES_DIR}/{os.path.basename(device_base)}" if is_hdc(serial) else device_base
         report["run_id"] = run.run_id
 
-        roco_replay.adb(serial, "shell", f"am force-stop {PACKAGE}", timeout=20)
+        stop_game_app(serial)
         clear_gles_knobs(serial)
-        roco_replay.adb(serial, "shell", "input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard", timeout=15)
+        if is_hdc(serial):
+            dev_shell(serial, f"rm -f {shlex.quote(OHOS_HOST_FILES_DIR + '/gles_layer_out.json')}", timeout=15)
+            dev_shell(serial, "power-shell wakeup", timeout=15)
+        else:
+            roco_replay.adb(serial, "shell", "input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard", timeout=15)
 
         # 2. Launch managed GLES gray-layer session
         session_cmd = [
@@ -553,7 +944,7 @@ def main(argv=None):
             "--max-seconds", str(args.max_seconds),
             "--so", args.so,
             "--knob", "gles_replay=1",
-            "--knob", f"gles_replay_base={device_base}",
+            "--knob", f"gles_replay_base={sandbox_base}",
             "--knob", "gles_replay_fmt=platform",
             "--knob", "gles_replay_profile=deferred",
             "--knob", "gles_replay_flip_y=0",
@@ -587,25 +978,53 @@ def main(argv=None):
         seen = 0
         entered = False
         last_tap = 0.0
+        sw_disp, sh_disp = landscape_size(serial) if is_hdc(serial) else (0, 0)
         while time.monotonic() - t_enter < args.enter_timeout:
-            im = screencap_rgb(serial)
-            if im is not None:
-                if in_world(im):
+            if is_hdc(serial):
+                raw_probe = dev_shell(
+                    serial,
+                    f"cat {shlex.quote(OHOS_HOST_FILES_DIR + '/gles_layer_out.json')} 2>/dev/null || true",
+                    timeout=15,
+                ).strip()
+                world_now = False
+                if raw_probe:
+                    try:
+                        pr = json.loads(raw_probe)
+                        if int(pr.get("last_frame_fbo_binds") or 0) >= 25 and int(pr.get("last_frame_draws") or 0) >= 200:
+                            world_now = True
+                    except Exception:
+                        pass
+                if world_now:
                     seen += 1
                     if seen >= 2:
                         entered = True
                         break
                 else:
                     seen = 0
-                    if time.monotonic() - t_enter >= 18.0 and time.monotonic() - last_tap >= 6.0:
-                        w, h = im.size
-                        roco_replay.adb(serial, "shell", f"input tap {w // 2} {h // 2}", timeout=15)
+                    if time.monotonic() - t_enter >= 16.0 and time.monotonic() - last_tap >= 6.0:
+                        cx, cy = sw_disp // 2, sh_disp // 2
+                        dev_shell(serial, f"uinput -T -c {cx} {cy} >/dev/null 2>&1 || true", timeout=15)
+                        dev_shell(serial, f"uinput -T -c {cy} {cx} >/dev/null 2>&1 || true", timeout=15)
                         last_tap = time.monotonic()
+            else:
+                im = screencap_rgb(serial)
+                if im is not None:
+                    if in_world(im):
+                        seen += 1
+                        if seen >= 2:
+                            entered = True
+                            break
+                    else:
+                        seen = 0
+                        if time.monotonic() - t_enter >= 18.0 and time.monotonic() - last_tap >= 6.0:
+                            w, h = im.size
+                            roco_replay.adb(serial, "shell", f"input tap {w // 2} {h // 2}", timeout=15)
+                            last_tap = time.monotonic()
             time.sleep(2.5)
         if not entered:
             raise RuntimeError(f"did not enter Genshin open world within {args.enter_timeout}s")
         time.sleep(args.settle)
-        pid = roco_replay.adb(serial, "shell", f"pidof {PACKAGE} || true", timeout=15).strip()
+        pid = dev_shell(serial, f"pidof {PACKAGE} || true", timeout=15).strip()
         if not pid:
             raise RuntimeError("game pid missing after entering world")
         step(f"entered open world (pid={pid})")
@@ -614,16 +1033,16 @@ def main(argv=None):
         if args.compare_native:
             cmp_tag = "cmp_nat"
             cmp_dir = f"{device_base}/{cmp_tag}"
-            roco_replay.adb(serial, "shell", f"setprop debug.knobs.gles_replay_heights {native_h}", timeout=15)
-            roco_replay.adb(serial, "shell", "setprop debug.knobs.gles_replay_channels all", timeout=15)
-            roco_replay.adb(serial, "shell", "setprop debug.knobs.gles_replay_compare 1", timeout=15)
-            roco_replay.adb(serial, "shell", "setprop debug.knobs.gles_replay_burst 0", timeout=15)
-            roco_replay.adb(serial, "shell", f"setprop debug.knobs.gles_replay_go {cmp_tag}", timeout=15)
+            set_knob(serial, "gles_replay_heights", native_h)
+            set_knob(serial, "gles_replay_channels", "all")
+            set_knob(serial, "gles_replay_compare", 1)
+            set_knob(serial, "gles_replay_burst", 0)
+            set_knob(serial, "gles_replay_go", cmp_tag)
             s_cmp = None
             for _ in range(30):
                 time.sleep(1.0)
                 chk = root_sh(
-                    serial, f"[ -f {shlex.quote(cmp_dir + '/replay_summary.json')} ] && echo YES || true", timeout=15
+                    serial, f"[ -s {shlex.quote(cmp_dir + '/replay_summary.json')} ] && echo YES || true", timeout=15
                 ).strip()
                 if chk == "YES":
                     raw_js = root_sh(
@@ -652,21 +1071,26 @@ def main(argv=None):
         # 5. Trigger continuous multi-tier burst with concurrent causal motion
         bdir = f"{device_base}/burst"
         local = run.reserve_segment_dir("burst")
-        roco_replay.adb(serial, "shell", f"setprop debug.knobs.gles_replay_heights {','.join(map(str, heights))}", timeout=15)
-        roco_replay.adb(serial, "shell", f"setprop debug.knobs.gles_replay_channels {','.join(chan_names)}", timeout=15)
-        roco_replay.adb(serial, "shell", "setprop debug.knobs.gles_replay_compare 0", timeout=15)
-        roco_replay.adb(serial, "shell", f"setprop debug.knobs.gles_replay_burst {args.burst}", timeout=15)
+        set_knob(serial, "gles_replay_heights", ",".join(map(str, heights)))
+        set_knob(serial, "gles_replay_channels", ",".join(chan_names))
+        set_knob(serial, "gles_replay_compare", 0)
+        set_knob(serial, "gles_replay_burst", args.burst)
 
         action_windows = []
         stop_motion = threading.Event()
         motion_thread = None
 
         def shell_fn(cmd, timeout=15):
-            return roco_replay.adb(serial, "shell", cmd, timeout=timeout)
+            return dev_shell(serial, cmd, timeout=timeout)
+
+        def swipe_cmd(x0, y0, x1, y1, dur_ms):
+            if is_hdc(serial):
+                return f"uinput -T -m {x0} {y0} {x1} {y1} {dur_ms} >/dev/null"
+            return f"input swipe {x0} {y0} {x1} {y1} {dur_ms}"
 
         if args.motion != "static":
             # Use display landscape size for touch injection
-            sw, sh_px = roco_replay.landscape_size(serial)
+            sw, sh_px = landscape_size(serial)
 
             def motion_worker():
                 time.sleep(0.15)
@@ -676,19 +1100,19 @@ def main(argv=None):
                         if args.motion == "pan":
                             x0, x1 = (int(0.68 * sw), int(0.46 * sw)) if turn % 2 == 0 else (int(0.46 * sw), int(0.68 * sw))
                             y = int(0.50 * sh_px)
-                            w0, w1 = roco_replay._timed_device_input(shell_fn, f"input swipe {x0} {y} {x1} {y} 1600", timeout=10)
+                            w0, w1 = roco_replay._timed_device_input(shell_fn, swipe_cmd(x0, y, x1, y, 1600), timeout=10)
                             action_windows.append((w0, w1))
                         elif args.motion == "roam":
                             jx, jy = int(0.18 * sw), int(0.76 * sh_px)
                             w0, w1 = roco_replay._timed_device_input(
-                                shell_fn, f"input swipe {jx} {jy} {jx} {int(0.56 * sh_px)} 1200", timeout=10
+                                shell_fn, swipe_cmd(jx, jy, jx, int(0.56 * sh_px), 1200), timeout=10
                             )
                             action_windows.append((w0, w1))
                             if stop_motion.is_set():
                                 break
                             x0, x1 = (int(0.66 * sw), int(0.48 * sw)) if turn % 2 == 0 else (int(0.48 * sw), int(0.66 * sw))
                             y = int(0.50 * sh_px)
-                            w0, w1 = roco_replay._timed_device_input(shell_fn, f"input swipe {x0} {y} {x1} {y} 900", timeout=10)
+                            w0, w1 = roco_replay._timed_device_input(shell_fn, swipe_cmd(x0, y, x1, y, 900), timeout=10)
                             action_windows.append((w0, w1))
                         turn += 1
                     except Exception:
@@ -701,7 +1125,12 @@ def main(argv=None):
         # Mark device segment pending BEFORE arming burst so any mid-burst or pull failure preserves device originals
         run.mark_device_segment_pending("burst", bdir, local_dir=local)
         preserve_device_files = True
-        trigger_out = roco_replay.adb(serial, "shell", "setprop debug.knobs.gles_replay_go burst && date +%s%N", timeout=15)
+        trigger_cmd = (
+            "param set debug.graphic.knobs.gles_replay_go burst >/dev/null && date +%s%N"
+            if is_hdc(serial)
+            else "setprop debug.knobs.gles_replay_go burst && date +%s%N"
+        )
+        trigger_out = dev_shell(serial, trigger_cmd, timeout=15)
         trigger_wall_ns = roco_replay._parse_single_wall_ns(trigger_out, label="burst trigger wall clock")
         step(f"burst armed (n={args.burst}, heights={heights}, channels={chan_names}, motion={args.motion})")
 
@@ -712,8 +1141,8 @@ def main(argv=None):
         while time.monotonic() - t_wait < burst_timeout:
             chk = root_sh(
                 serial,
-                f"if [ -f {shlex.quote(bdir + '/summary.json')} ]; then echo SUMMARY; "
-                f"elif [ -f {shlex.quote(bdir + '/refused.json')} ]; then echo REFUSED; fi",
+                f"if [ -s {shlex.quote(bdir + '/summary.json')} ]; then echo SUMMARY; "
+                f"elif [ -s {shlex.quote(bdir + '/refused.json')} ]; then echo REFUSED; fi",
                 timeout=15,
             ).strip()
             if chk == "SUMMARY":
@@ -722,7 +1151,7 @@ def main(argv=None):
             if chk == "REFUSED":
                 refused = True
                 break
-            if roco_replay.adb(serial, "shell", f"pidof {PACKAGE} || true", timeout=15).strip() != pid:
+            if dev_shell(serial, f"pidof {PACKAGE} || true", timeout=15).strip() != pid:
                 raise RuntimeError("game exited during burst capture")
             time.sleep(1.5)
 
@@ -738,11 +1167,11 @@ def main(argv=None):
 
         # Stop game and session BEFORE pulling files so device storage/USB are idle
         stop_session()
-        roco_replay.adb(serial, "shell", f"am force-stop {PACKAGE}", timeout=20)
+        stop_game_app(serial)
         step("burst finished on device; stopped game before pulling files")
 
         # 6. Pull & SHA-256 verify summary, index.csv, manifests, and raw files
-        roco_replay.pull_files_staged(serial, bdir, local, ["summary.json"])
+        pull_files_staged(serial, bdir, local, ["summary.json"])
         summary = json.loads((local / "summary.json").read_text(encoding="utf-8"))
         report["capture_summary"] = summary
         if isinstance(summary.get("native_size"), list) and len(summary["native_size"]) == 2:
@@ -760,7 +1189,7 @@ def main(argv=None):
         ):
             raise RuntimeError(f"incomplete or errored burst: {summary}")
 
-        roco_replay.pull_files_staged(serial, bdir, local, ["index.csv"])
+        pull_files_staged(serial, bdir, local, ["index.csv"])
         with (local / "index.csv").open(encoding="utf-8") as f:
             reader = csv.DictReader(f)
             if not reader.fieldnames or "gap_before" not in reader.fieldnames:
@@ -773,7 +1202,7 @@ def main(argv=None):
         report["timing"] = roco_replay.interval_stats(times)
 
         expected_manifests = [f"f{fn:010d}.replay.json" for fn in expected_frames]
-        roco_replay.pull_files_staged(serial, bdir, local, expected_manifests)
+        pull_files_staged(serial, bdir, local, expected_manifests)
 
         want_pairs = {(role_k, h) for role_k in roles for h in heights}
         parsed_frames = []
@@ -836,7 +1265,7 @@ def main(argv=None):
         report["burst_motion_actions"] = len(confirmed_actions)
 
         expected_all_names = {"summary.json", "index.csv", *expected_manifests, *expected_raw_names}
-        dev_entries = set(roco_replay._list_device_dir_strict(serial, bdir))
+        dev_entries = set(list_device_dir_strict(serial, bdir))
         if dev_entries != expected_all_names:
             raise RuntimeError(
                 f"burst device dir mismatch: unexpected={sorted(dev_entries - expected_all_names)[:5]}, "
@@ -851,7 +1280,7 @@ def main(argv=None):
         non_const_channels = {"tonemapped", "albedo", "normal", "depth", "lit_hdr"}
         pull_t0 = time.monotonic()
         for idx, (fnum, ts, dt, wall_ns, raw_files, parsed_meta) in enumerate(parsed_frames):
-            roco_replay.pull_files_staged(serial, bdir, local, raw_files)
+            pull_files_staged(serial, bdir, local, raw_files)
             grids = {}
             for name in raw_files:
                 ch, rw, rh = parsed_meta[name]
@@ -899,7 +1328,7 @@ def main(argv=None):
         run.write_manifest(status="in_progress")
 
         def _remove_verified_burst():
-            roco_replay._rm_device_files_chunked(serial, bdir, sorted(expected_all_names), label="rm verified gi gles burst")
+            rm_device_files_chunked(serial, bdir, sorted(expected_all_names), label="rm verified gi gles burst")
             root_sh(serial, f"rmdir {shlex.quote(bdir)}", timeout=60, label="rmdir burst")
 
         run.complete_device_segment("burst", _remove_verified_burst)
