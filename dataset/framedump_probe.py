@@ -38,6 +38,7 @@ if __name__ == "__main__" and not os.environ.get("PF_LOCK_FDS"):   # 整个脚�
     os.execv(PF, [PF, "lease", "--serial", serial, "--label", (label + "-" if label else "") + f"framedump@{serial}", "--",
                   sys.executable, "-I", os.path.abspath(__file__), *sys.argv[1:]])
 sys.path[:0] = [HERE, os.path.join(os.path.dirname(HERE), "selfsr")]   # -I 不带脚本目录
+import adb_root  # noqa: E402
 import selfsr_ab as ab  # noqa: E402
 from cruise import CAM_X, CAM_Y, STICK, lock_fds  # noqa: E402
 
@@ -90,7 +91,7 @@ def move(dev, serial, side):
 
 
 def pull_bytes(serial, path, timeout=120):
-    r = subprocess.run(["adb", "-s", serial, "exec-out", f"su -c {shlex.quote('cat ' + shlex.quote(path))}"], capture_output=True, timeout=timeout, pass_fds=lock_fds())
+    r = subprocess.run(adb_root.adb_root_argv(serial, "exec-out", "cat " + shlex.quote(path)), capture_output=True, timeout=timeout, pass_fds=lock_fds())
     return r.stdout
 
 
@@ -254,7 +255,7 @@ def main():
             step("整段拉回")
             t, tar = time.time(), os.path.join(out, "segment.tar")
             with open(tar, "wb") as f:
-                subprocess.run(["adb", "-s", a.serial, "exec-out", f"su -c {shlex.quote(f'tar -C {seg} -cf - .')}"], stdout=f, timeout=3600, pass_fds=lock_fds())
+                subprocess.run(adb_root.adb_root_argv(a.serial, "exec-out", f"tar -C {seg} -cf - ."), stdout=f, timeout=3600, pass_fds=lock_fds())
             took = time.time() - t
             ok = bad = 0
             with tarfile.open(tar) as tf:

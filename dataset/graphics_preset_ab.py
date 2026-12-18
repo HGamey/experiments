@@ -52,6 +52,7 @@ if __name__ == "__main__" and _needs_lease(sys.argv[1:]):
     )
 
 sys.path[:0] = [HERE, os.path.join(os.path.dirname(HERE), "selfsr")]
+import adb_root  # noqa: E402
 
 
 def detect_dropdown_rows(shot, x_rel=0.85, y_min_rel=0.36, y_max_rel=0.88):
@@ -122,7 +123,7 @@ def diff_graphics_prefs(before, after):
 
 def _pull_file(serial, remote, local, lock_fds_fn):
     r = subprocess.run(
-        ["adb", "-s", serial, "exec-out", f"su -c {shlex.quote('cat ' + shlex.quote(remote))}"],
+        adb_root.adb_root_argv(serial, "exec-out", "cat " + shlex.quote(remote)),
         capture_output=True, timeout=300, pass_fds=lock_fds_fn(),
     )
     if r.returncode != 0 or not r.stdout:
@@ -135,7 +136,7 @@ def _pull_file(serial, remote, local, lock_fds_fn):
 def _read_prefs_bytes(serial, pkg, lock_fds_fn):
     prefs_path = f"/data/data/{pkg}/shared_prefs/{pkg}.v2.playerprefs.xml"
     r = subprocess.run(
-        ["adb", "-s", serial, "exec-out", f"su -c {shlex.quote('cat ' + shlex.quote(prefs_path))}"],
+        adb_root.adb_root_argv(serial, "exec-out", "cat " + shlex.quote(prefs_path)),
         capture_output=True, timeout=60, pass_fds=lock_fds_fn(),
     )
     if r.returncode != 0 or not r.stdout:
@@ -154,8 +155,7 @@ def _restore_prefs_bytes(serial, pkg, raw_bytes, lock_fds_fn):
     if r1.returncode != 0:
         return False, f"stage_failed:{r1.returncode}"
     r2 = subprocess.run(
-        ["adb", "-s", serial, "shell",
-         f"su -c {shlex.quote(f'cat {tmp_remote} > {prefs_path} && rm -f {tmp_remote}')}"],
+        adb_root.adb_root_argv(serial, "shell", f"cat {tmp_remote} > {prefs_path} && rm -f {tmp_remote}"),
         capture_output=True, timeout=60, pass_fds=lock_fds_fn(),
     )
     if r2.returncode != 0:

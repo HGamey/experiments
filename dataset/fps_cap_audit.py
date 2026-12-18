@@ -56,6 +56,7 @@ if __name__ == "__main__" and not os.environ.get("PF_LOCK_FDS"):
     )
 
 sys.path[:0] = [HERE, os.path.join(os.path.dirname(HERE), "selfsr")]
+import adb_root  # noqa: E402
 import gi_enter  # noqa: E402
 import selfsr_ab as ab  # noqa: E402
 from cruise import lock_fds  # noqa: E402
@@ -573,7 +574,7 @@ def main():
                 for c in fa_cands:
                     if dev.su(f"ls {shlex.quote(c)} 2>/dev/null", check=False).strip():
                         b = subprocess.run(
-                            ["adb", "-s", a.serial, "exec-out", f"su -c {shlex.quote('cat ' + c)}"],
+                            adb_root.adb_root_argv(a.serial, "exec-out", "cat " + c),
                             capture_output=True, timeout=300, pass_fds=lock_fds(),
                         ).stdout
                         with open(os.path.join(out, "knobs_frameaudit.json"), "wb") as fp:

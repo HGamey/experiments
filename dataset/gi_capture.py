@@ -52,6 +52,7 @@ import gi_enter  # noqa: E402
 import fd_convert  # noqa: E402
 from cruise import lock_fds  # noqa: E402
 from fd_att_probe import Mover  # noqa: E402
+import adb_root  # noqa: E402
 import gi_nav  # noqa: E402
 from capture_run import (  # noqa: E402
     device_sha256_files,
@@ -65,7 +66,7 @@ from framedump_probe import temps  # noqa: E402
 def pull_tar(serial, remote_dir, local_dir):
     os.makedirs(local_dir, exist_ok=True)
     p = subprocess.Popen(
-        ["adb", "-s", serial, "exec-out", f"su -c {shlex.quote(f'tar -C {shlex.quote(remote_dir)} -cf - .')}"],
+        adb_root.adb_root_argv(serial, "exec-out", f"tar -C {shlex.quote(remote_dir)} -cf - ."),
         stdout=subprocess.PIPE, pass_fds=lock_fds(),
     )
     try:
@@ -88,8 +89,7 @@ def pull_some(serial, remote_dir, local_dir, names, *, required=None):
         return not required
     lst = " ".join(shlex.quote(n) for n in clean)
     p = subprocess.Popen(
-        ["adb", "-s", serial, "exec-out",
-         f"su -c {shlex.quote(f'cd {shlex.quote(remote_dir)} && tar -cf - {lst}')}"],
+        adb_root.adb_root_argv(serial, "exec-out", f"cd {shlex.quote(remote_dir)} && tar -cf - {lst}"),
         stdout=subprocess.PIPE, pass_fds=lock_fds(),
     )
     try:

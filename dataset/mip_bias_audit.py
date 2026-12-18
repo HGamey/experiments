@@ -47,11 +47,12 @@ if __name__ == "__main__" and _needs_lease(sys.argv[1:]):
     )
 
 sys.path[:0] = [HERE, os.path.join(os.path.dirname(HERE), "selfsr")]
+import adb_root  # noqa: E402
 
 
 def pull_file(serial, remote, local, lock_fds_fn):
     r = subprocess.run(
-        ["adb", "-s", serial, "exec-out", f"su -c {shlex.quote('cat ' + shlex.quote(remote))}"],
+        adb_root.adb_root_argv(serial, "exec-out", "cat " + shlex.quote(remote)),
         capture_output=True, timeout=300, pass_fds=lock_fds_fn(),
     )
     if r.returncode != 0 or not r.stdout:
