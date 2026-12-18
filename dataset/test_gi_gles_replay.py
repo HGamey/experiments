@@ -613,6 +613,22 @@ def _make_ohos_prefs(entry11=0, custom11=1, motion_blur=False):
 
 
 class GiGlesHdcTests(unittest.TestCase):
+    def test_parse_ohos_param_get(self):
+        self.assertEqual(mod.parse_ohos_param_get(""), "")
+        self.assertEqual(mod.parse_ohos_param_get("   \r\n"), "")
+        self.assertEqual(
+            mod.parse_ohos_param_get('Get parameter "debug.graphic.knobs.gles_replay" fail! errNum is:106!\n'),
+            "",
+        )
+        self.assertEqual(
+            mod.parse_ohos_param_get('Get parameter "debug.graphic.debug_layer" fail! errNum is:106'),
+            "",
+        )
+        # Non-106 errors (e.g. permission denied 105) must remain fail-closed
+        err105 = 'Get parameter "debug.graphic.debug_layer" fail! errNum is:105!'
+        self.assertEqual(mod.parse_ohos_param_get(err105), err105)
+        self.assertEqual(mod.parse_ohos_param_get("GLES_layer_refknobs\n"), "GLES_layer_refknobs")
+
     def test_parse_ohos_motion_blur_pref(self):
         ok, info, err = mod.parse_ohos_motion_blur_pref(_make_ohos_prefs(entry11=0, custom11=1))
         self.assertTrue(ok, err)
@@ -629,6 +645,19 @@ class GiGlesHdcTests(unittest.TestCase):
 
         ok4, _, _ = mod.parse_ohos_motion_blur_pref("")
         self.assertFalse(ok4)
+
+        # Malformed globalPerfData JSON -> fail-closed tuple (no uncaught JSONDecodeError)
+        bad_gpd = json.dumps({"GENERAL_DATA": json.dumps({"globalPerfData": "{truncated"})}) + "\n"
+        ok5, _, err5 = mod.parse_ohos_motion_blur_pref(bad_gpd)
+        self.assertFalse(ok5)
+        self.assertIn("globalPerfData", err5)
+
+        # Malformed graphicsData JSON -> fail-closed (must not silently skip custom11)
+        gpd_ok = json.dumps({"saveItems": [{"entryType": 11, "index": 0}]})
+        bad_gr = json.dumps({"GENERAL_DATA": json.dumps({"globalPerfData": gpd_ok, "graphicsData": "{bad"})}) + "\n"
+        ok6, _, err6 = mod.parse_ohos_motion_blur_pref(bad_gr)
+        self.assertFalse(ok6)
+        self.assertIn("graphicsData", err6)
 
     def test_hdc_battery_status_and_low_battery_refusal(self):
         with patch.object(mod, "dev_shell", return_value="capacity: 85\ntemperature: 280\n"):
@@ -652,49 +681,103 @@ class GiGlesHdcTests(unittest.TestCase):
             self.assertIn("below minimum 30%", rep["error"])
 
     def test_hdc_restore_device_clean_fail_closed(self):
-        def fake_clean(_serial, cmd, timeout=30):
+        def _knobs_output(overrides=None):
+            ov = overrides or {}
+            lines = []
+            for k in mod.OHOS_KNOB_SUFFIXES:
+                full = f"debug.graphic.knobs.{k}"
+                val = ov.get(k, f'Get parameter "{full}" fail! errNum is:106!')
+                lines.append(f"{full}={val}")
+            lines.append("__KNOBS_OK__")
+            return "\n".join(lines) + "\n"
+
+        # errNum is:106! (unset) across all knobs + debug_layer + debug_hap -> clean
+        def fake_clean_106(_serial, cmd, timeout=30):
             if "echo __ABSENT__" in cmd:
                 return "__ABSENT__\n"
             if "echo __KNOBS_OK__" in cmd:
-                return "__KNOBS_OK__\n"
-            if cmd.startswith("param get "):
-                return "\n"
+                return _knobs_output()
+            if cmd.startswith("param get debug.graphic.debug_layer"):
+                return 'Get parameter "debug.graphic.debug_layer" fail! errNum is:106!\n'
+            if cmd.startswith("param get debug.graphic.debug_hap"):
+                return 'Get parameter "debug.graphic.debug_hap" fail! errNum is:106!\n'
             if cmd.startswith("pidof "):
                 return "\n"
             return ""
 
-        with patch.object(mod, "dev_shell", side_effect=fake_clean), patch("time.sleep"):
+        with patch.object(mod, "dev_shell", side_effect=fake_clean_106), patch("time.sleep"):
             res = mod.restore_device_clean("hdc:TEST_OHOS", device_base="/data/app/el2/100/base/com.miHoYo.Yuanshen/haps/entry/files/gg_1")
         self.assertTrue(res["ok"], res)
+        self.assertEqual(res["knobs_left"], [])
+        self.assertEqual(res["debug_graphic_layer"], "")
+        self.assertEqual(res["debug_graphic_hap"], "")
+
+        # Non-106 error (e.g. errNum is:105!) in debug_layer or knob -> fail-closed
+        def fake_err_105_layer(_serial, cmd, timeout=30):
+            if cmd.startswith("param get debug.graphic.debug_layer"):
+                return 'Get parameter "debug.graphic.debug_layer" fail! errNum is:105!\n'
+            return fake_clean_106(_serial, cmd, timeout=timeout)
+
+        with patch.object(mod, "dev_shell", side_effect=fake_err_105_layer), patch("time.sleep"):
+            res105 = mod.restore_device_clean("hdc:TEST_OHOS")
+        self.assertFalse(res105["ok"])
+        self.assertIn("errNum is:105", res105["debug_graphic_layer"])
+
+        def fake_err_105_knob(_serial, cmd, timeout=30):
+            if "echo __KNOBS_OK__" in cmd:
+                return _knobs_output({"gles_replay": 'Get parameter "debug.graphic.knobs.gles_replay" fail! errNum is:105!'})
+            return fake_clean_106(_serial, cmd, timeout=timeout)
+
+        with patch.object(mod, "dev_shell", side_effect=fake_err_105_knob), patch("time.sleep"):
+            res105k = mod.restore_device_clean("hdc:TEST_OHOS")
+        self.assertFalse(res105k["ok"])
+        self.assertEqual(len(res105k["knobs_left"]), 1)
+        self.assertIn("errNum is:105", res105k["knobs_left"][0])
 
         # Residual .so in /system/lib64 -> fail-closed
         def fake_so_left(_serial, cmd, timeout=30):
             if mod.OHOS_SYS_SO_PATH in cmd and "PRESENT" in cmd:
                 return "PRESENT\n"
-            return fake_clean(_serial, cmd, timeout=timeout)
+            return fake_clean_106(_serial, cmd, timeout=timeout)
 
         with patch.object(mod, "dev_shell", side_effect=fake_so_left), patch("time.sleep"):
             res2 = mod.restore_device_clean("hdc:TEST_OHOS")
         self.assertFalse(res2["ok"])
         self.assertEqual(res2["so_left"], mod.OHOS_SYS_SO_PATH)
 
-        # Residual debug.graphic.knobs.* -> fail-closed
+        # Residual debug.graphic.knobs.* value -> fail-closed
         def fake_knob_left(_serial, cmd, timeout=30):
             if "echo __KNOBS_OK__" in cmd:
-                return "debug.graphic.knobs.gles_replay=1\n__KNOBS_OK__\n"
-            return fake_clean(_serial, cmd, timeout=timeout)
+                return _knobs_output({"gles_replay": "1"})
+            return fake_clean_106(_serial, cmd, timeout=timeout)
 
         with patch.object(mod, "dev_shell", side_effect=fake_knob_left), patch("time.sleep"):
             res3 = mod.restore_device_clean("hdc:TEST_OHOS")
         self.assertFalse(res3["ok"])
         self.assertEqual(res3["knobs_left"], ["debug.graphic.knobs.gles_replay=1"])
 
+    def test_hdc_pull_files_staged_rejects_rc0_fail_banner_and_removes_part(self):
+        with tempfile.TemporaryDirectory() as td:
+            local = Path(td)
+
+            def fake_hdc_fail(_serial, *args, timeout=120, binary=False):
+                # Simulate hdc file recv writing a truncated .part and exiting 0 with [Fail]
+                Path(args[3]).write_bytes(b"truncated")
+                return "[Fail]Error opening file: interrupted\n"
+
+            with patch.object(mod, "hdc", side_effect=fake_hdc_fail):
+                with self.assertRaises(RuntimeError) as ctx:
+                    mod.pull_files_staged("hdc:TEST_OHOS", "/dev/dir", local, ["summary.json"])
+            self.assertIn("[Fail]", str(ctx.exception))
+            self.assertFalse((local / "summary.json").exists())
+            self.assertFalse((local / ".summary.json.part").exists())
+
     def test_hdc_main_end_to_end_and_pull_failure_preservation(self):
         tiers = [(128, 64), (256, 128)]
         _, roles, _ = mod.parse_channels("tone,depth,mv")
         burst_files = _build_device_burst_files((5000, 5001), tiers, roles)
 
-        for fail_pull in (False, True):
+        for fail_mode in (None, "exc", "rc0_fail"):
             with tempfile.TemporaryDirectory() as td:
                 root = Path(td)
                 out_dir = root / "out"
@@ -718,13 +801,17 @@ class GiGlesHdcTests(unittest.TestCase):
                     if args[0] == "file" and args[1] == "recv":
                         src, dst = args[2], Path(args[3])
                         pull_count[0] += 1
-                        if fail_pull and src.endswith(".raw"):
+                        if fail_mode == "exc" and src.endswith(".raw"):
                             raise RuntimeError("simulated hdc recv failure")
+                        if fail_mode == "rc0_fail" and src.endswith(".raw"):
+                            dst.parent.mkdir(parents=True, exist_ok=True)
+                            dst.write_bytes(b"half")
+                            return "[Fail]Transfer interrupted\n"
                         if src not in vdev_files:
                             raise RuntimeError(f"missing virtual file: {src}")
                         dst.parent.mkdir(parents=True, exist_ok=True)
                         dst.write_bytes(vdev_files[src])
-                        return ""
+                        return "FileTransfer finish\n"
                     if args[0] == "shell":
                         cmd = args[1]
                         if "hidumper -s 3302" in cmd:
@@ -818,7 +905,7 @@ class GiGlesHdcTests(unittest.TestCase):
                     f"gles_replay_base={mod.OHOS_SANDBOX_FILES_DIR}/" in tok
                     for cmd in seen_session_cmds for tok in cmd
                 ))
-                if not fail_pull:
+                if fail_mode is None:
                     self.assertEqual(rc, 0, rep)
                     self.assertTrue(rep["restored"])
                     self.assertEqual(rep["depth_convention"], "standard_z_gles")
@@ -833,6 +920,9 @@ class GiGlesHdcTests(unittest.TestCase):
                     self.assertIn("repull_command", rep)
                     # Originals preserved on device when pull fails
                     self.assertEqual(len([k for k in vdev_files if "/burst/" in k]), len(burst_files))
+                    # Truncated .part must never be promoted to a final .raw
+                    self.assertEqual(list((run_dir / "burst").glob("*.raw")), [])
+                    self.assertEqual(list((run_dir / "burst").glob("*.part")), [])
 
 
 if __name__ == "__main__":

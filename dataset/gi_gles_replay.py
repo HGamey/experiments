@@ -251,7 +251,27 @@ def hdc(serial, *args, timeout=30, binary=False):
     if r.returncode != 0:
         err = r.stderr.decode("utf-8", "replace") if binary else r.stderr
         raise RuntimeError(f"hdc {' '.join(args[:2])} failed (rc={r.returncode}): {err.strip()}")
+    if not binary and len(args) >= 2 and args[0] == "file" and args[1] in ("recv", "send"):
+        combined = f"{r.stdout or ''}\n{r.stderr or ''}"
+        if "[fail]" in combined.lower():
+            raise RuntimeError(f"hdc file {args[1]} failed: {combined.strip()}")
     return r.stdout
+
+
+_OHOS_PARAM_NOT_FOUND_RE = re.compile(r'^Get parameter\s+"[^"]*"\s+fail!\s*errNum is:\s*106!?$')
+
+
+def parse_ohos_param_get(raw):
+    """Normalize OpenHarmony `param get` output.
+
+    Empty output or errNum=106 (parameter not found / unset) normalizes to "".
+    Any non-empty value or other error (e.g. errNum=105) is preserved verbatim
+    so callers remain fail-closed.
+    """
+    s = (raw or "").replace("\r", "").strip()
+    if not s or _OHOS_PARAM_NOT_FOUND_RE.match(s):
+        return ""
+    return s
 
 
 def dev_shell(serial, cmd, timeout=30):
@@ -281,7 +301,13 @@ def parse_ohos_motion_blur_pref(text):
         return False, {"present": False}, "GENERAL_DATA not found in PlayerPreference.txt"
 
     gpd_raw = general.get("globalPerfData")
-    gpd = json.loads(gpd_raw) if isinstance(gpd_raw, str) else gpd_raw
+    if isinstance(gpd_raw, str):
+        try:
+            gpd = json.loads(gpd_raw)
+        except (ValueError, TypeError) as exc:
+            return False, {"present": True}, f"invalid globalPerfData JSON: {exc}"
+    else:
+        gpd = gpd_raw
     if not isinstance(gpd, dict):
         return False, {"present": False}, "globalPerfData missing in GENERAL_DATA"
 
@@ -296,17 +322,34 @@ def parse_ohos_motion_blur_pref(text):
                 entry18 = it.get("index")
 
     custom11 = None
-    gr_raw = general.get("graphicsData")
-    if isinstance(gr_raw, str):
-        try:
-            gr = json.loads(gr_raw)
-            for cv in gr.get("customVolatileGrades", []):
-                if isinstance(cv, dict) and cv.get("key") == 11:
-                    custom11 = cv.get("value")
-        except Exception:
-            pass
-
     mb_bool = general.get("motionBlur")
+    gr_raw = general.get("graphicsData")
+    if gr_raw is not None:
+        base_info = {
+            "present": True,
+            "entry11_index": entry11,
+            "entry18_index": entry18,
+            "custom_grade_11": None,
+            "motionBlur_flag": mb_bool,
+        }
+        if isinstance(gr_raw, str):
+            try:
+                gr = json.loads(gr_raw)
+            except (ValueError, TypeError) as exc:
+                return False, base_info, f"invalid graphicsData JSON: {exc}"
+        elif isinstance(gr_raw, dict):
+            gr = gr_raw
+        else:
+            return False, base_info, f"unexpected graphicsData type: {type(gr_raw).__name__}"
+        if not isinstance(gr, dict):
+            return False, base_info, "graphicsData is not a JSON object"
+        cv_list = gr.get("customVolatileGrades", [])
+        if not isinstance(cv_list, list):
+            return False, base_info, "customVolatileGrades is not a list"
+        for cv in cv_list:
+            if isinstance(cv, dict) and cv.get("key") == 11:
+                custom11 = cv.get("value")
+
     info = {
         "present": True,
         "entry11_index": entry11,
@@ -447,10 +490,20 @@ def pull_files_staged(serial, device_dir, local_dir, names, timeout=120):
         tmp = local_dir / f".{name}.part"
         if tmp.exists():
             tmp.unlink()
-        hdc(serial, "file", "recv", src, str(tmp), timeout=timeout)
-        if not tmp.is_file():
-            raise RuntimeError(f"hdc file recv did not create {tmp}")
-        os.replace(tmp, dst)
+        try:
+            out = hdc(serial, "file", "recv", src, str(tmp), timeout=timeout)
+            if "[fail]" in (out or "").lower():
+                raise RuntimeError(f"hdc file recv failed for {src}: {(out or '').strip()}")
+            if not tmp.is_file():
+                raise RuntimeError(f"hdc file recv did not create {tmp}")
+            os.replace(tmp, dst)
+        except Exception:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+            raise
 
 
 def rm_device_files_chunked(serial, device_dir, names, label="rm device files"):
@@ -480,7 +533,11 @@ def landscape_size(serial):
 
 def stop_game_app(serial):
     if is_hdc(serial):
-        dev_shell(serial, f"aa force-stop {PACKAGE}", timeout=20)
+        dev_shell(
+            serial,
+            f"aa force-stop {PACKAGE}; p=$(pidof {PACKAGE} 2>/dev/null || true); [ -n \"$p\" ] && kill -9 $p || true",
+            timeout=20,
+        )
     else:
         roco_replay.adb(serial, "shell", f"am force-stop {PACKAGE}", timeout=20)
 
@@ -536,8 +593,8 @@ def restore_device_clean(serial, device_base=None):
         left_knobs = []
         try:
             chk_cmd = "; ".join(
-                f"v=$(param get debug.graphic.knobs.{k} 2>/dev/null | tr -d '\\r\\n '); "
-                f"[ -n \"$v\" ] && echo debug.graphic.knobs.{k}=$v"
+                f"v=$(param get debug.graphic.knobs.{k} 2>&1 | tr '\\r\\n' '  '); "
+                f"echo \"debug.graphic.knobs.{k}=$v\""
                 for k in OHOS_KNOB_SUFFIXES
             )
             k_out = dev_shell(serial, f"{chk_cmd}; echo __KNOBS_OK__", timeout=25)
@@ -545,15 +602,28 @@ def restore_device_clean(serial, device_base=None):
             if not lines or lines[-1] != "__KNOBS_OK__":
                 left_knobs = ["check_incomplete"]
             else:
-                left_knobs = lines[:-1]
+                seen_keys = set()
+                for ln in lines[:-1]:
+                    if "=" not in ln:
+                        left_knobs.append(f"unexpected:{ln}")
+                        continue
+                    k_full, raw_val = ln.split("=", 1)
+                    seen_keys.add(k_full)
+                    norm = parse_ohos_param_get(raw_val)
+                    if norm:
+                        left_knobs.append(f"{k_full}={norm}")
+                expected_keys = {f"debug.graphic.knobs.{k}" for k in OHOS_KNOB_SUFFIXES}
+                missing_keys = sorted(expected_keys - seen_keys)
+                if missing_keys:
+                    left_knobs.append(f"missing_keys:{','.join(missing_keys)}")
         except Exception as exc:
             left_knobs = [f"check_failed:{exc}"]
 
         dbg_layer = ""
         dbg_hap = ""
         try:
-            dbg_layer = dev_shell(serial, "param get debug.graphic.debug_layer", timeout=15).strip()
-            dbg_hap = dev_shell(serial, "param get debug.graphic.debug_hap", timeout=15).strip()
+            dbg_layer = parse_ohos_param_get(dev_shell(serial, "param get debug.graphic.debug_layer 2>&1", timeout=15))
+            dbg_hap = parse_ohos_param_get(dev_shell(serial, "param get debug.graphic.debug_hap 2>&1", timeout=15))
         except Exception as exc:
             dbg_layer = f"check_failed:{exc}"
 
