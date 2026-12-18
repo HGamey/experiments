@@ -593,7 +593,7 @@ def restore_device_clean(serial, device_base=None):
         left_knobs = []
         try:
             chk_cmd = "; ".join(
-                f"v=$(param get debug.graphic.knobs.{k} 2>&1 | tr '\\r\\n' '  '); "
+                f"v=$(param get debug.graphic.knobs.{k} 2>&1); "
                 f"echo \"debug.graphic.knobs.{k}=$v\""
                 for k in OHOS_KNOB_SUFFIXES
             )
