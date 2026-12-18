@@ -120,9 +120,15 @@ depth.exr 用 OpenCV 读出来是 (H, W) float32；lit_hdr.exr 读出来是 floa
 """
 
 
-def readme(channels, pairs=False):
-    """README.md: 这次导出里有的才写 (界面层、成对的前一帧)。"""
+DEPTH_ROW = "| depth.exr | 深度，通道 Y，float32，0–1，reverse-Z：越近越大，0 是远平面（天空） |"
+DEPTH_ROW_STANDARD_Z = "| depth.exr | 深度，通道 Y，float32，0–1，standard-Z（OpenGL ES）：越远越大，0 是近平面，1 是远平面（天空） |"
+
+
+def readme(channels, pairs=False, depth_convention=None):
+    """README.md: 这次导出里有的才写 (界面层、成对的前一帧、深度方向约定)。"""
     text = README
+    if depth_convention == "standard_z_gles":
+        text = text.replace(DEPTH_ROW, DEPTH_ROW_STANDARD_Z)
     if "ui_layer" in channels and "ui" not in channels:
         text = text.replace(UI_ROW, UI_LAYER_ROW).replace(ALBEDO_EXAMPLE, ALBEDO_EXAMPLE + UI_LAYER_EXAMPLE)
     elif "ui_layer" in channels:
@@ -136,12 +142,18 @@ def readme(channels, pairs=False):
 
 def write_readme(out):
     """README.md 按输出包里已经导出的所有帧写 (这一批和之前批次的): 包里有的可选通道、成对的前一帧才写它们的说明。"""
-    channels, pairs = set(), False
+    channels, pairs, depth_conv = set(), False, None
     for path in out.glob("*/frame.json"):
         meta = json.loads(path.read_text(encoding="utf-8"))
         channels.update(c for members in meta["tiers"].values() for c in members)
         pairs = pairs or "previous_of" in meta
-    (out / "README.md").write_text(readme(channels, pairs), encoding="utf-8")
+        if depth_conv is None:
+            for members in meta["tiers"].values():
+                dc = (members.get("depth") or {}).get("depth_convention")
+                if dc:
+                    depth_conv = dc
+                    break
+    (out / "README.md").write_text(readme(channels, pairs, depth_convention=depth_conv), encoding="utf-8")
 
 
 class ExportError(Exception):
@@ -239,9 +251,11 @@ def depth(item, data):
     stencil = np.frombuffer(data, "<u4") >> 24
     if stencil.any():
         raise ExportError(f"{item['file']}: stencil 不全是 0 ({np.count_nonzero(stencil)} 个像素), 输出里没地方存, 不能无损")
-    return ({"Y": decode("depth", item, data)}, np.float32,
-            ("OpenEXR ZIP, Y float32",
-             "深度, D24 的低 24 位除以 2^24−1, 0–1, reverse-Z: 越近越大, 0 是远平面 (天空)。raw 的 stencil 全是 0, 没存"))
+    if item.get("depth_convention") == "standard_z_gles":
+        meaning = "深度, D24 的低 24 位除以 2^24−1, 0–1, standard-Z (OpenGL ES): 越远越大, 0 是近平面, 1 是远平面 (天空)。raw 的 stencil 全是 0, 没存"
+    else:
+        meaning = "深度, D24 的低 24 位除以 2^24−1, 0–1, reverse-Z: 越近越大, 0 是远平面 (天空)。raw 的 stencil 全是 0, 没存"
+    return ({"Y": decode("depth", item, data)}, np.float32, ("OpenEXR ZIP, Y float32", meaning))
 
 
 def motion_vectors(item, data):
@@ -323,8 +337,11 @@ def export_file(channel, item, data, folder):
         write_exr(folder / out, expected, dtype)
     body = (folder / out).read_bytes()
     raw = {k: item[k] for k in ("format", "bytes", "sha256", "row_order", "path") if k in item}
-    return {"file": out.as_posix(), "size": [w, h], "format": fmt, "meaning": meaning, "row_order": "top_first",
-            "bytes": len(body), "sha256": hashlib.sha256(body).hexdigest(), "raw": raw}
+    res = {"file": out.as_posix(), "size": [w, h], "format": fmt, "meaning": meaning, "row_order": "top_first",
+           "bytes": len(body), "sha256": hashlib.sha256(body).hexdigest(), "raw": raw}
+    if "depth_convention" in item:
+        res["depth_convention"] = item["depth_convention"]
+    return res
 
 
 def convert_frame(job, out_root):

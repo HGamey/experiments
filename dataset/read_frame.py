@@ -25,7 +25,7 @@ tar 或解开后的目录 (每帧一个子目录), 逐帧处理。不带选项�
   material                  uint8 (H, W, 4) RGBA (g_a2, SRGB): RGB = 镜面 F0/二次着色色, A = 离散着色模型 ID（0地形/2植被/4角色/5角色描边）。
   ui_layer                  uint8 (H, W, 4) RGBA: 只有界面的一层, RGB = 预乘过 α 的界面颜色, A = α; 贴回见 ui_matte.composite。
   lit_hdr                   float32 (H, W, 3) 线性 RGB, B10G11R11_UFLOAT 的原值, 没有 tonemap。
-  depth                     float32 (H, W), D24 的低 24 位除以 2^24−1, 0–1。reverse-Z: 越近越大, 0 是远平面 (天空)。
+  depth                     float32 (H, W), D24 的低 24 位除以 2^24−1, 0–1。默认 reverse-Z (越近越大, 0 是远平面/天空); 若 frame.json 标注 depth_convention="standard_z_gles" (OpenGL ES) 则为 standard-Z (0 为近平面, 1 为远平面/天空)。
   motion_vectors            float32 (H, W, 2), 单位是本档像素, 屏幕坐标: 像素 (x, y) 上的这一点在上一帧的位置是
                             (x − mv[y, x, 0], y − mv[y, x, 1])。和文件里 UV 编码的换算见 gi_mv_check.mv_pixels。
 raw 文件里的行序: frame.json 标了 "row_order": "top_first" 的 (带界面的 ui, Megacity 的成品) 从上往下存, 其余都是

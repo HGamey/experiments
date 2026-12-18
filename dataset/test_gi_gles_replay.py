@@ -1,0 +1,603 @@
+"""Unit and FakeDevice end-to-end tests for dataset/gi_gles_replay.py and GLES Genshin release_manifest."""
+import argparse
+import contextlib
+import csv
+import hashlib
+import io
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import capture_run  # noqa: E402
+import export_compact  # noqa: E402
+import gi_gles_replay as mod  # noqa: E402
+import read_frame  # noqa: E402
+import release_manifest  # noqa: E402
+import roco_replay  # noqa: E402
+from fake_device import FakeDevice  # noqa: E402
+
+
+VALID_PREFS_XML = (
+    '<?xml version="1.0" encoding="utf-8"?>'
+    "<map>"
+    '<int name="Screenmanager Resolution Height" value="860" />'
+    '<string name="GENERAL_DATA">'
+    "%7B%22globalPerfData%22%3A%22%7B%5C%22saveItems%5C%22%3A%5B%7B%5C%22entryType%5C%22%3A11%2C%5C%22index%5C%22%3A0%7D%5D%7D%22%7D"
+    "</string>"
+    "</map>"
+)
+
+
+def _make_raw(w, h, channel, seed=1):
+    buf = bytearray(w * h * 4)
+    for y in range(h):
+        for x in range(w):
+            off = (y * w + x) * 4
+            if channel == "depth":
+                # Standard-Z GLES depth in [0.90, 0.99]
+                val = int((0.90 + 0.08 * ((x + y + seed) % 17) / 16.0) * 16777215)
+                struct.pack_into("<I", buf, off, val & 0xFFFFFF)
+            elif channel == "motion_vectors":
+                # A2R10G10B10_UNORM around zero point 509
+                r = 509 + ((seed + x) % 5)
+                g = 509 - ((seed + y) % 3)
+                b = 0
+                word = ((r & 1023) << 20) | ((g & 1023) << 10) | (b & 1023)
+                struct.pack_into("<I", buf, off, word)
+            elif channel == "lit_hdr":
+                struct.pack_into("<I", buf, off, (100 + ((x + y) & 0xFF)) | ((120 + (y & 0xFF)) << 11) | (60 << 22))
+            else:
+                buf[off] = (30 + x * 7 + seed * 3) & 0xFF
+                buf[off + 1] = (60 + y * 9 + seed * 5) & 0xFF
+                buf[off + 2] = (90 + (x + y) * 5) & 0xFF
+                buf[off + 3] = 4 if channel == "material" else 255
+    return bytes(buf)
+
+
+def _build_device_burst_files(frames, tiers, roles):
+    """Build synthetic device burst files (summary.json, index.csv, manifests, raw files)."""
+    files = {}
+    idx_rows = []
+    t0 = 1_000_000_000
+    wall0 = 1_797_600_000_000_000_000
+    total_raw_bytes = 0
+    for seq, fnum in enumerate(frames):
+        t_ns = t0 + seq * 16_666_667
+        dt_ns = 16_666_667
+        raw_names = []
+        for w, h in tiers:
+            for rkey, ch in roles.items():
+                sc, ai = rkey[0], rkey[1]
+                fname = f"f{fnum:010d}_replay_{sc}_a{ai}_{w}x{h}.raw"
+                raw = _make_raw(w, h, ch, seed=fnum)
+                files[fname] = raw
+                raw_names.append(fname)
+                total_raw_bytes += len(raw)
+        mname = f"f{fnum:010d}.replay.json"
+        files[mname] = json.dumps({
+            "frame": fnum,
+            "present_ns": t_ns,
+            "interval_ns": dt_ns,
+            "wall_ns": wall0 + seq * dt_ns,
+            "fence_ok": True,
+            "native_size": [1920, 860],
+            "row_order": "bottom_first",
+            "gl_errors": 0,
+            "files": raw_names,
+        }).encode("utf-8")
+        idx_rows.append([seq, fnum, t_ns, dt_ns, 0, mname, 1000])
+
+    sio = io.StringIO()
+    wcsv = csv.writer(sio)
+    wcsv.writerow(["seq", "frame", "t_ns", "dt_ns", "gap_before", "file", "write_us"])
+    wcsv.writerows(idx_rows)
+    files["index.csv"] = sio.getvalue().encode("utf-8")
+    files["summary.json"] = json.dumps({
+        "schema": "gles_refknobs/burst_summary@1",
+        "tag": "burst",
+        "mode": "deferred_rec_replay_gbuf_light_mv_post_tone",
+        "burst_requested": len(frames),
+        "first_frame": frames[0],
+        "last_frame": frames[-1],
+        "replay_frames_written": len(frames),
+        "replay_bytes_written": total_raw_bytes,
+        "peak_frames_inflight": 1,
+        "gl_errors": 0,
+        "preexisting_gl_errors": 0,
+        "native_size": [1920, 860],
+        "err": "",
+    }).encode("utf-8")
+    return files
+
+
+class _FakeSession:
+    def __init__(self):
+        self.rc = None
+
+    def poll(self):
+        return self.rc
+
+    def send_signal(self, _sig):
+        self.rc = 0
+
+    def wait(self, timeout=None):
+        return 0
+
+
+class GiGlesReplayUnitTests(unittest.TestCase):
+    def test_parse_heights_and_channels(self):
+        self.assertEqual(mod.parse_heights("1440,540,720,1080,540"), (540, 720, 1080, 1440))
+        with self.assertRaises(ValueError):
+            mod.parse_heights("")
+        with self.assertRaises(ValueError):
+            mod.parse_heights("32")
+
+        names, roles, fmts = mod.parse_channels("default")
+        self.assertEqual(names, mod.DEFAULT_CHANNELS)
+        self.assertEqual(roles["v0"], "motion_vectors")
+        self.assertEqual(roles["g3"], "depth")
+        self.assertEqual(fmts["motion_vectors"], "A2R10G10B10_UNORM")
+
+        all_names, all_roles, _ = mod.parse_channels("all")
+        self.assertIn("hdr", all_names)
+        self.assertEqual(all_roles["l0"], "lit_hdr")
+
+        light_names, _, _ = mod.parse_channels("tone,light,depth")
+        self.assertEqual(light_names, ("tone", "hdr", "depth"))
+
+        with self.assertRaises(ValueError):
+            mod.parse_channels("depth,mv")
+        with self.assertRaises(ValueError):
+            mod.parse_channels("tone,bogus")
+
+    def test_parse_raw_name(self):
+        self.assertEqual(
+            mod.parse_raw_name("f0000002046_replay_v_a0_1206x540.raw"),
+            (2046, "v0", "motion_vectors", 1206, 540),
+        )
+        self.assertEqual(
+            mod.parse_raw_name("f0000002046_replay_g_a3_3216x1440.raw"),
+            (2046, "g3", "depth", 3216, 1440),
+        )
+        with self.assertRaises(ValueError):
+            mod.parse_raw_name("f0000002046_replay_m_a0_1206x540.raw")
+        with self.assertRaises(ValueError):
+            mod.parse_raw_name("f0000002046_replay_t_a0_0x540.raw")
+
+    def test_validate_native_compare(self):
+        good = {
+            "gl_errors": 0,
+            "compare": {k: {"byte_identical": True, "diff_bytes": 0} for k in mod.REQUIRED_COMPARE_KEYS},
+        }
+        ok, err = mod.validate_native_compare(good)
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+
+        ok, err = mod.validate_native_compare(dict(good, gl_errors=1))
+        self.assertFalse(ok)
+        self.assertIn("gl_errors=1", err)
+
+        bad_stage = {
+            "gl_errors": 0,
+            "compare": {k: {"byte_identical": (k != "gi_gbuf_depth")} for k in mod.REQUIRED_COMPARE_KEYS},
+        }
+        ok, err = mod.validate_native_compare(bad_stage)
+        self.assertFalse(ok)
+        self.assertIn("gi_gbuf_depth", err)
+
+    def test_parse_screen_height_pref(self):
+        self.assertEqual(mod.parse_screen_height_pref(VALID_PREFS_XML), 860)
+        self.assertIsNone(mod.parse_screen_height_pref("<map/>"))
+
+    def test_preview_grid_and_offset(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "f0000000001_replay_t_a0_64x32.raw"
+            p.write_bytes(_make_raw(64, 32, "tonemapped", seed=3))
+            g = mod.sample_preview_grid(p, 64, 32, "tonemapped")
+            self.assertEqual(len(g), 32 * 16)
+            self.assertGreater(max(g), min(g))
+            self.assertEqual(mod.grid_rmse(g, g, "tonemapped"), 0.0)
+            self.assertEqual(mod.best_grid_offset(g, g), [0, 0])
+
+    def test_restore_device_clean_fail_closed(self):
+        # pm path empty -> fail-closed (ok=False, so_left="pm_path_empty")
+        def fake_adb_empty_pm(_serial, _sub, cmd, **_kw):
+            if cmd.startswith("pm path"):
+                return ""
+            if cmd == "getprop":
+                return ""
+            if cmd.startswith("settings get"):
+                return "null"
+            return ""
+
+        with patch.object(roco_replay, "adb", side_effect=fake_adb_empty_pm), \
+                patch.object(mod, "root_sh", return_value=""), \
+                patch("time.sleep"):
+            res = mod.restore_device_clean("SER")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["so_left"], "pm_path_empty")
+
+        # ls without sentinel -> fail-closed (ok=False, so_left="ls_incomplete")
+        def fake_adb_ok_pm(_serial, _sub, cmd, **_kw):
+            if cmd.startswith("pm path"):
+                return "package:/data/app/com.miHoYo.Yuanshen/base.apk"
+            if cmd == "getprop":
+                return ""
+            if cmd.startswith("settings get"):
+                return "null"
+            return ""
+
+        with patch.object(roco_replay, "adb", side_effect=fake_adb_ok_pm), \
+                patch.object(mod, "root_sh", return_value="libunity.so\n"), \
+                patch("time.sleep"):
+            res2 = mod.restore_device_clean("SER")
+        self.assertFalse(res2["ok"])
+        self.assertEqual(res2["so_left"], "ls_incomplete")
+
+        # residual refknobs .so -> fail-closed
+        with patch.object(roco_replay, "adb", side_effect=fake_adb_ok_pm), \
+                patch.object(mod, "root_sh", return_value="libGLES_layer_refknobs.so\n__GI_GLES_LS_OK__\n"), \
+                patch("time.sleep"):
+            res3 = mod.restore_device_clean("SER")
+        self.assertFalse(res3["ok"])
+        self.assertIn("refknobs", res3["so_left"])
+
+    def test_release_manifest_depth_convention_and_export_compact(self):
+        """Verify depth_convention=standard_z_gles propagates through release_manifest and export_compact."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "a1b2c3d4e5f6"
+            root.mkdir()
+            names, roles, fmts = mod.parse_channels("default")
+            tiers = [(32, 16), (64, 32)]
+            heights = [16, 32]
+            run = capture_run.CaptureRun.open(
+                out_root=root,
+                prefix="gi_gles",
+                script="gi_gles_replay.py",
+                package=mod.PACKAGE,
+                device_parent="/storage/emulated/0/Android/data/com.miHoYo.Yuanshen/files",
+                device_prefix="gg",
+                allow_empty_dir=False,
+                metadata={"heights": heights, "channels": list(names)},
+            )
+            local = run.reserve_segment_dir("burst")
+            burst_files = _build_device_burst_files((100, 101), tiers, roles)
+            for fname, data in burst_files.items():
+                (local / fname).write_bytes(data)
+            frames_meta = []
+            for fnum in (100, 101):
+                mpath = local / f"f{fnum:010d}.replay.json"
+                mdata = json.loads(mpath.read_text(encoding="utf-8"))
+                digests = run.record_frame(
+                    fnum,
+                    segment="burst",
+                    replay_path=mpath,
+                    raw_paths=[local / n for n in sorted(mdata["files"])],
+                )
+                frames_meta.append({
+                    "frame": fnum,
+                    "present_ns": mdata["present_ns"],
+                    "interval_ns": mdata["interval_ns"],
+                    "files": digests,
+                })
+            run.set_clock(local / "index.csv")
+            run.finalize(ok=True)
+            run.write_report({
+                "package": mod.PACKAGE,
+                "scene": "hm43-grass-pan",
+                "height_tiers": heights,
+                "channels": list(names),
+                "attachment_roles": roles,
+                "channel_formats": fmts,
+                "row_order": "bottom_first",
+                "samples": 1,
+                "pass_signature": mod.DEFAULT_SIG,
+                "depth_convention": "standard_z_gles",
+                "source_size": [1920, 860],
+                "burst": {"requested": 2, "captured": 2, "first_frame": 100, "last_frame": 101},
+                "frames": frames_meta,
+                "restored": True,
+                "error": None,
+            })
+            run.close()
+
+            tpl = {
+                "dataset": {"name": "gi-hm43-test", "version": "1.0.0"},
+                "title": "HM4.3 Test",
+                "description": "test",
+                "labels": {"game_id": mod.PACKAGE},
+                "channels": list(roles.values()),
+            }
+            tpl_path = Path(td) / "tpl.json"
+            tpl_path.write_text(json.dumps(tpl), encoding="utf-8")
+            args = argparse.Namespace(
+                job=[str(root)],
+                run_ids=None,
+                scene=None,
+                template=tpl_path,
+                out=Path(td) / "dataset-manifest.json",
+                render_description=None,
+                dedupe=None,
+                exclude=None,
+                include_rejected=False,
+                keep_composited_ui=False,
+                max_gap_s=2.0,
+                workers=1,
+            )
+            release_manifest.make_manifest(args)
+            manifest = json.loads(args.out.read_text(encoding="utf-8"))
+            self.assertEqual(len(manifest["frames"]), 2)
+            self.assertEqual(manifest["render"]["depth_convention"], "standard_z_gles")
+            self.assertIn("eglSwapBuffers", manifest["timing"]["present_ns"])
+            self.assertIn(release_manifest.STANDARD_Z_LIMITATION, manifest["limitations"])
+
+            t32 = manifest["frames"][0]["tiers"]["32x16"]
+            self.assertEqual(t32["depth"]["depth_convention"], "standard_z_gles")
+            self.assertIn("Standard-Z", t32["depth"]["encoding"])
+            self.assertIn("encoding", t32["normal"])
+            self.assertIn("encoding", t32["material"])
+            for ch in roles.values():
+                self.assertNotIn("row_order", t32[ch])
+
+            # Verify read_frame.decode and export_compact.depth / readme agree on standard-Z
+            for ch, item in t32.items():
+                rel = item["path"].split(":", 2)[2]
+                raw_bytes = (root / rel).read_bytes()
+                arr = read_frame.decode(ch, item, raw_bytes)
+                self.assertEqual(arr.shape[:2], (16, 32))
+                if ch == "depth":
+                    item_with_file = dict(item, file="32x16/depth.raw")
+                    _, _, (_, meaning) = export_compact.depth(item_with_file, raw_bytes)
+                    self.assertIn("standard-Z", meaning)
+                    self.assertNotIn("reverse-Z", meaning)
+            rd = export_compact.readme(set(roles.values()), depth_convention="standard_z_gles")
+            self.assertIn("standard-Z", rd)
+            self.assertNotIn("reverse-Z", rd)
+
+            # Fail-closed: restored=False refused
+            rep_path = next(root.glob("gi_gles_*/report.json"))
+            bad_rep = json.loads(rep_path.read_text(encoding="utf-8"))
+            bad_rep["restored"] = False
+            rep_path.write_text(json.dumps(bad_rep), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                release_manifest.make_manifest(args)
+
+
+class GiGlesMainEndToEndTests(unittest.TestCase):
+    """End-to-end tests invoking gi_gles_replay.main() over FakeDevice (TEAM.md merge rule #3)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.dev = FakeDevice(self.root / "fake")
+        self.base_dev = f"/storage/emulated/0/Android/data/{mod.PACKAGE}/files/gg_fixed"
+        self.burst_dev = f"{self.base_dev}/burst"
+        self.dev.alias(
+            rf"/storage/emulated/0/Android/data/{re.escape(mod.PACKAGE)}/files/gg_[A-Za-z0-9._-]+",
+            self.base_dev,
+        )
+        self.dev.add_file(
+            f"/data/data/{mod.PACKAGE}/shared_prefs/{mod.PACKAGE}.v2.playerprefs.xml",
+            VALID_PREFS_XML,
+        )
+        # Provide APK lib/arm64 directory and clean shell tools (pm, settings, dumpsys) on FakeDevice PATH
+        self.dev.add_file(f"/data/app/{mod.PACKAGE}/lib/arm64/libunity.so", b"elf")
+        fake_bin = self.root / "fake" / "bin"
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        for name, body in {
+            "pm": f"#!/bin/sh\necho 'package:/data/app/{mod.PACKAGE}/base.apk'\n",
+            "settings": "#!/bin/sh\nif [ \"$1\" = get ]; then echo null; fi\nexit 0\n",
+            "dumpsys": "#!/bin/sh\necho '  temperature: 310'\n",
+        }.items():
+            p = fake_bin / name
+            p.write_text(body, encoding="utf-8")
+            p.chmod(0o755)
+        self.jid = self.root / "c1d2e3f4a5b6"
+        self.jid.mkdir()
+        self.tpl_path = self.root / "tpl.json"
+        self.tpl_path.write_text(
+            json.dumps({
+                "dataset": {"name": "gi-hm43-e2e", "version": "1.0.0"},
+                "title": "HM4.3 E2E",
+                "description": "e2e",
+                "labels": {"game_id": mod.PACKAGE},
+            }),
+            encoding="utf-8",
+        )
+
+    def _arm_game_burst(self, frames):
+        _, roles, _ = mod.parse_channels("default")
+        tiers = [(32, 64), (64, 128)]
+        files = _build_device_burst_files(frames, tiers, roles)
+        self.dev.on_command(
+            r"setprop debug\.knobs\.gles_replay_go burst",
+            {f"{self.burst_dev}/{name}": data for name, data in files.items()},
+        )
+        return {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+
+    def _run_main(self, extra_args=(), *, battery_end_exc=False):
+        real_popen = subprocess.Popen
+        real_adb = roco_replay.adb
+        state = {"stopped": False}
+
+        def popen(argv, *a, **kw):
+            if len(argv) >= 3 and list(argv[1:3]) == ["gray-layer", "session"]:
+                state["stopped"] = False
+                return _FakeSession()
+            return real_popen(argv, *a, **kw)
+
+        def wrapped_adb(serial, *args, **kw):
+            if len(args) >= 2 and args[0] == "shell":
+                cmd = args[1]
+                if f"am force-stop {mod.PACKAGE}" in cmd:
+                    state["stopped"] = True
+                elif cmd.startswith(f"pidof {mod.PACKAGE}"):
+                    return "" if state["stopped"] else "33333"
+            return real_adb(serial, *args, **kw)
+
+        temp_calls = {"n": 0}
+        orig_temp = mod.battery_temp_c
+
+        def flaky_temp(serial):
+            temp_calls["n"] += 1
+            if battery_end_exc and temp_calls["n"] >= 2:
+                raise RuntimeError("adb disconnected")
+            return orig_temp(serial)
+
+        argv = [
+            "--serial", "FAKE_SER",
+            "--out", str(self.jid),
+            "--so", "/fake/libGLES_layer_refknobs.so",
+            "--heights", "64,128",
+            "--burst", "2",
+            "--motion", "static",
+            "--no-compare-native",
+            "--settle", "0",
+            *extra_args,
+        ]
+        with self.dev.active(timeout_clamp=15), \
+                patch.object(subprocess, "Popen", side_effect=popen), \
+                patch.object(roco_replay, "adb", side_effect=wrapped_adb), \
+                patch.object(mod, "pf_json", return_value=(0, {"phase": "ready", "session_id": "s1"})), \
+                patch.object(mod, "screencap_rgb", return_value=object()), \
+                patch.object(mod, "in_world", return_value=True), \
+                patch.object(mod, "battery_temp_c", side_effect=flaky_temp), \
+                patch("time.sleep"), \
+                patch.dict(os.environ, {"PF_LOCK_FDS": "3"}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            return mod.main(argv)
+
+    def test_consecutive_two_captures_into_same_out_publish_only_second(self):
+        # Run #1: frames 1000..1001
+        exp1 = self._arm_game_burst((1000, 1001))
+        rc1 = self._run_main()
+        self.assertEqual(rc1, 0)
+        self.assertEqual(self.dev.snapshot(self.burst_dev), {})
+
+        run_dirs_1 = sorted(self.jid.glob("gi_gles_*"))
+        self.assertEqual(len(run_dirs_1), 1)
+        run1_dir = run_dirs_1[0]
+        rep1 = json.loads((run1_dir / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(rep1["restored"], True)
+        self.assertEqual([f["frame"] for f in rep1["frames"]], [1000, 1001])
+        run1_snap = {p.name: p.read_bytes() for p in (run1_dir / "burst").iterdir()}
+        self.assertTrue(all(hashlib.sha256(run1_snap[n]).hexdigest() == d for n, d in exp1.items()))
+
+        # Run #2 into the EXACT same --out directory: frames 2000..2001
+        self.dev.clear_triggers()
+        exp2 = self._arm_game_burst((2000, 2001))
+        rc2 = self._run_main()
+        self.assertEqual(rc2, 0)
+        self.assertEqual(self.dev.snapshot(self.burst_dev), {})
+
+        run_dirs_2 = sorted(self.jid.glob("gi_gles_*"))
+        self.assertEqual(len(run_dirs_2), 2)
+        run2_dir = next(d for d in run_dirs_2 if d != run1_dir)
+        rep2 = json.loads((run2_dir / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(rep2["restored"], True)
+        self.assertEqual([f["frame"] for f in rep2["frames"]], [2000, 2001])
+        self.assertTrue(
+            all(hashlib.sha256((run2_dir / "burst" / n).read_bytes()).hexdigest() == d for n, d in exp2.items())
+        )
+
+        # Ambiguous 2-run job dir without --run must be refused
+        out_manifest = self.root / "dataset-manifest.json"
+        base_ns = argparse.Namespace(
+            job=[str(self.jid)],
+            run_ids=None,
+            scene=None,
+            template=self.tpl_path,
+            out=out_manifest,
+            render_description=None,
+            dedupe=None,
+            exclude=None,
+            include_rejected=False,
+            keep_composited_ui=False,
+            max_gap_s=2.0,
+            workers=1,
+        )
+        with self.assertRaises(ValueError):
+            release_manifest.make_manifest(base_ns)
+
+        # Selecting run #2 via --run publishes ONLY frames [2000, 2001] with zero mixing from run #1
+        base_ns.run_ids = [f"{self.jid.name}={rep2['run_id']}"]
+        release_manifest.make_manifest(base_ns)
+        doc = json.loads(out_manifest.read_text(encoding="utf-8"))
+        self.assertEqual([f["frame"] for f in doc["frames"]], [2000, 2001])
+        self.assertEqual(doc["render"]["depth_convention"], "standard_z_gles")
+        for f in doc["frames"]:
+            for members in f["tiers"].values():
+                for item in members.values():
+                    self.assertIn(run2_dir.name, item["path"])
+                    self.assertNotIn(run1_dir.name, item["path"])
+
+        # Reusing explicit --run-dir of run #1 is refused and alters nothing in run #1
+        rc_reuse = self._run_main(extra_args=("--run-dir", str(run1_dir)))
+        self.assertNotEqual(rc_reuse, 0)
+        now_snap = {p.name: p.read_bytes() for p in (run1_dir / "burst").iterdir()}
+        self.assertEqual(now_snap, run1_snap)
+
+    def test_transfer_abort_preserves_originals_writes_repull_and_refuses_publish(self):
+        expected = self._arm_game_burst((3000, 3001))
+        self.dev.inject("pull_abort", files=1)
+        rc = self._run_main()
+        self.assertNotEqual(rc, 0)
+
+        # Every original on the phone must remain intact with identical SHA-256
+        on_phone = self.dev.snapshot(self.burst_dev)
+        self.assertEqual(on_phone, expected)
+
+        run_dir = next(self.jid.glob("gi_gles_*"))
+        rep = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
+        self.assertTrue(rep.get("error"))
+        self.assertIn("preserved_device_dir", rep)
+        self.assertIn("repull_command", rep)
+        self.assertIn("tar -cf -", rep["repull_command"])
+
+        # release_manifest must refuse to publish the failed run
+        args = argparse.Namespace(
+            job=[str(self.jid)],
+            run_ids=None,
+            scene=None,
+            template=self.tpl_path,
+            out=self.root / "fail-manifest.json",
+            render_description=None,
+            dedupe=None,
+            exclude=None,
+            include_rejected=False,
+            keep_composited_ui=False,
+            max_gap_s=2.0,
+            workers=1,
+        )
+        with self.assertRaises(ValueError):
+            release_manifest.make_manifest(args)
+
+    def test_missing_raw_and_finally_adb_disconnect_still_write_report(self):
+        expected = self._arm_game_burst((4000, 4001))
+        raw_name = next(n for n in expected if n.endswith(".raw"))
+        self.dev.inject("drop_files", names=[raw_name], where=["pull", "tar"])
+        rc = self._run_main(battery_end_exc=True)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(self.dev.snapshot(self.burst_dev), expected)
+
+        run_dir = next(self.jid.glob("gi_gles_*"))
+        rep = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
+        self.assertIsNone(rep["battery_temp_c_end"])
+        self.assertTrue(rep.get("error"))
+        self.assertIn("preserved_device_dir", rep)
+        self.assertIn("repull_command", rep)
+
+
+if __name__ == "__main__":
+    unittest.main()
