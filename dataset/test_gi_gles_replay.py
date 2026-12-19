@@ -926,6 +926,136 @@ class GiGlesHdcTests(unittest.TestCase):
                     self.assertEqual(list((run_dir / "burst").glob("*.raw")), [])
                     self.assertEqual(list((run_dir / "burst").glob("*.part")), [])
 
+    def test_hdc_dynamic_native_compare_retry_and_fail_closed(self):
+        tiers = [(128, 64), (256, 128)]
+        _, roles, _ = mod.parse_channels("tone,depth,mv")
+        burst_files = _build_device_burst_files((6000, 6001), tiers, roles)
+
+        for mode in ("dynamic_height_retry", "real_pixel_diff_no_retry"):
+            with tempfile.TemporaryDirectory() as td:
+                out_dir = Path(td) / "out"
+                vdev_files = {}
+                cmp_heights_history = []
+                cmp_tags_seen = []
+                armed_base = [None]
+                wall_now = [1_797_600_000_000_000_000]
+                cur_heights = [""]
+
+                def fake_popen(cmd, **_kw):
+                    for i, tok in enumerate(cmd):
+                        if tok == "--knob" and i + 1 < len(cmd) and cmd[i + 1].startswith("gles_replay_base="):
+                            sb = cmd[i + 1].split("=", 1)[1]
+                            armed_base[0] = f"{mod.OHOS_HOST_FILES_DIR}/{os.path.basename(sb)}"
+                    return _FakeSession()
+
+                def fake_hdc(_serial, *args, timeout=30, binary=False):
+                    if args[0] == "file" and args[1] == "recv":
+                        src, dst = args[2], Path(args[3])
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        dst.write_bytes(vdev_files[src])
+                        return "FileTransfer finish\n"
+                    cmd = args[1]
+                    if "hidumper -s 3302" in cmd:
+                        return "capacity: 95\ntemperature: 280\n"
+                    if "hidumper -s 10" in cmd:
+                        return "screen 2848x1276\n"
+                    if "PlayerPreference.txt" in cmd:
+                        return _make_ohos_prefs(entry11=0, custom11=1)
+                    if "gles_layer_out.json" in cmd and cmd.startswith("cat "):
+                        return json.dumps({"last_frame_fbo_binds": 42, "last_frame_draws": 350})
+                    if cmd.startswith("param set debug.graphic.knobs."):
+                        for m in re.finditer(r"param set debug\.graphic\.knobs\.(\S+)\s+('[^']*'|\S+)", cmd):
+                            k, v = m.group(1), m.group(2).strip("'")
+                            if k == "gles_replay_heights":
+                                cur_heights[0] = v
+                            elif k == "gles_replay_go" and v.startswith("cmp_nat") and armed_base[0]:
+                                cmp_tags_seen.append(v)
+                                cmp_heights_history.append(cur_heights[0])
+                                cmp_p = f"{armed_base[0]}/{v}/replay_summary.json"
+                                if mode == "dynamic_height_retry":
+                                    if v == "cmp_nat":
+                                        # Device dynamically renders at 774p (neither 688 nor 860) -> all valid=False
+                                        vdev_files[cmp_p] = json.dumps({
+                                            "gl_errors": 0,
+                                            "native_size": [1726, 774],
+                                            "compare": {ck: {"valid": False, "byte_identical": False, "diff_bytes": 0} for ck in mod.REQUIRED_COMPARE_KEYS},
+                                        }).encode("utf-8")
+                                    else:
+                                        vdev_files[cmp_p] = json.dumps({
+                                            "gl_errors": 0,
+                                            "native_size": [1726, 774],
+                                            "compare": {ck: {"valid": True, "byte_identical": True, "diff_bytes": 0} for ck in mod.REQUIRED_COMPARE_KEYS},
+                                        }).encode("utf-8")
+                                else:
+                                    # Actual pixel mismatch on gi_tone_c0 -> must fail immediately with zero retry
+                                    cmp_obj = {ck: {"valid": True, "byte_identical": True, "diff_bytes": 0} for ck in mod.REQUIRED_COMPARE_KEYS}
+                                    cmp_obj["gi_tone_c0"] = {"valid": True, "byte_identical": False, "diff_bytes": 128}
+                                    vdev_files[cmp_p] = json.dumps({
+                                        "gl_errors": 0,
+                                        "native_size": [1534, 688],
+                                        "compare": cmp_obj,
+                                    }).encode("utf-8")
+                            elif k == "gles_replay_go" and v == "burst" and armed_base[0]:
+                                for fn, blob in burst_files.items():
+                                    vdev_files[f"{armed_base[0]}/burst/{fn}"] = blob
+                        if "date +%s%N" in cmd:
+                            return f"{wall_now[0]}\n"
+                        return "Set parameter success\n"
+                    if "replay_summary.json" in cmd and "echo YES" in cmd:
+                        m = re.search(r"(\S+/replay_summary\.json)", cmd)
+                        p = m.group(1).strip("'\"") if m else ""
+                        return "YES\n" if p in vdev_files else "\n"
+                    if cmd.startswith("cat ") and "replay_summary.json" in cmd:
+                        p = cmd.split("cat ", 1)[1].strip().strip("'\"")
+                        return vdev_files[p].decode("utf-8")
+                    if "echo SUMMARY" in cmd:
+                        m = re.search(r"(\S+/summary\.json)", cmd)
+                        p = m.group(1).strip("'\"") if m else ""
+                        return "SUMMARY\n" if p in vdev_files else "\n"
+                    if "__GI_GLES_DIR_OK__" in cmd:
+                        m = re.search(r"ls -1A\s+(\S+)", cmd)
+                        dprefix = m.group(1).strip("'\"") + "/"
+                        names = sorted(k[len(dprefix):] for k in vdev_files if k.startswith(dprefix) and "/" not in k[len(dprefix):])
+                        return "\n".join(names + ["__GI_GLES_DIR_OK__"]) + "\n"
+                    if cmd.startswith("rm -f "):
+                        for tok in shlex.split(cmd)[2:]:
+                            vdev_files.pop(tok, None)
+                        return ""
+                    if cmd.startswith("rm -rf "):
+                        m = re.search(r"rm -rf\s+(\S+)", cmd)
+                        pref = m.group(1).strip("'\"") if m else ""
+                        for k in [kk for kk in list(vdev_files) if kk == pref or kk.startswith(pref + "/")]:
+                            vdev_files.pop(k, None)
+                        return "__ABSENT__\n" if "__ABSENT__" in cmd else ""
+                    if cmd.startswith("pidof "):
+                        return "41986\n"
+                    return ""
+
+                with patch.object(mod, "hdc", side_effect=fake_hdc), \
+                        patch.object(mod.subprocess, "Popen", side_effect=fake_popen), \
+                        patch.object(mod, "pf_json", return_value=(0, {"phase": "ready"})), \
+                        patch.object(mod, "restore_device_clean", return_value={"ok": True, "so_left": "", "knobs_left": []}), \
+                        patch("time.sleep"):
+                    rc = mod.main([
+                        "--serial", "hdc:TEST_OHOS",
+                        "--out", str(out_dir),
+                        "--so", "@layer",
+                        "--heights", "64,128",
+                        "--channels", "tone,depth,mv",
+                        "--burst", "2",
+                        "--motion", "static",
+                        "--scene", "liyue-harbor",
+                    ])
+
+                if mode == "dynamic_height_retry":
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(cmp_tags_seen, ["cmp_nat", "cmp_nat_1"])
+                    self.assertEqual(cmp_heights_history, ["688,860", "688,774,860"])
+                else:
+                    self.assertNotEqual(rc, 0)
+                    self.assertEqual(cmp_tags_seen, ["cmp_nat"])
+                    self.assertEqual(cmp_heights_history, ["688,860"])
+
 
 if __name__ == "__main__":
     unittest.main()
