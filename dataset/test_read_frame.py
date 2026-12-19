@@ -447,20 +447,46 @@ class CompactTests(unittest.TestCase):
         # Raw preview renders cleanly
         shown_raw = display({"4x2": {"normal": item}}, lambda _t, _c: data)
         self.assertEqual(shown_raw["4x2"]["normal"].size, (w, h))
-        # Compact export produces lossless normal.exr and reads back bit-identical
+        # Compact export produces lossless normal.exr and reads back bit-identical,
+        # and resume (refresh_meanings) preserves UE5 G-Buffer encodings on albedo/material.
         import export_compact
         if export_compact.OpenEXR is not None:
+            rgba_px = np.zeros((h, w, 4), dtype=np.uint8)
+            rgba_px[..., :3] = 128
+            rgba_px[..., 3] = 200
+            rgba_bytes = rgba_px.tobytes()
             in_dir = self.work / "in_norm10" / "f1"
             (in_dir / "4x2").mkdir(parents=True)
             (in_dir / "4x2" / "normal.raw").write_bytes(data)
-            meta = {"frame": 1, "tiers": {"4x2": {"normal": item}}}
+            (in_dir / "4x2" / "albedo.raw").write_bytes(rgba_bytes)
+            (in_dir / "4x2" / "material.raw").write_bytes(rgba_bytes)
+            alb_enc = "UE5 GBufferC a3 (R8G8B8A8_SRGB, top_first): RGB=BaseColor/Albedo (sRGB)"
+            mat_enc = "UE5 GBufferB a2 (R8G8B8A8_UNORM, top_first): R=Metallic, G=Specular, B=Roughness"
+            meta = {
+                "frame": 1,
+                "tiers": {
+                    "4x2": {
+                        "normal": item,
+                        "albedo": {"file": "4x2/albedo.raw", "size": [w, h], "format": "R8G8B8A8_SRGB(43)", "row_order": "top_first", "encoding": alb_enc},
+                        "material": {"file": "4x2/material.raw", "size": [w, h], "format": "R8G8B8A8_UNORM(37)", "row_order": "top_first", "encoding": mat_enc},
+                    }
+                },
+            }
             (in_dir / "frame.json").write_text(json.dumps(meta), encoding="utf-8")
             out_dir = self.work / "out_norm10"
+            export_compact.main([str(in_dir), "--out", str(out_dir), "--workers", "1"])
+            # Resume run triggers refresh_meanings() on already-exported f1; UE5 encodings must be preserved
             export_compact.main([str(in_dir), "--out", str(out_dir), "--workers", "1"])
             cmeta = json.loads((out_dir / "f1" / "frame.json").read_text(encoding="utf-8"))
             citem = cmeta["tiers"]["4x2"]["normal"]
             self.assertEqual(citem["file"], "4x2/normal.exr")
             self.assertEqual(citem["format"], "OpenEXR ZIP, R G B A float32")
+            self.assertEqual(cmeta["tiers"]["4x2"]["albedo"]["raw"]["encoding"], alb_enc)
+            self.assertIn("UE5 GBufferC", cmeta["tiers"]["4x2"]["albedo"]["meaning"])
+            self.assertNotIn("g_a1", cmeta["tiers"]["4x2"]["albedo"]["meaning"])
+            self.assertEqual(cmeta["tiers"]["4x2"]["material"]["raw"]["encoding"], mat_enc)
+            self.assertIn("UE5 GBufferB", cmeta["tiers"]["4x2"]["material"]["meaning"])
+            self.assertNotIn("g_a2", cmeta["tiers"]["4x2"]["material"]["meaning"])
             back = read_frame.read_file("normal", citem, out_dir / "f1" / citem["file"])
             self.assertEqual(back.tobytes(), norm.tobytes())
             shown_compact = display({"4x2": {"normal": citem}}, lambda _t, _c: back)

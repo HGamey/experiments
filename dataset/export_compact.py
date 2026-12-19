@@ -219,22 +219,24 @@ def read_raw(source, item):
 
 # ---- 每个通道: raw -> 要存的数组 ----
 
-def png_meaning(channel, fmt):
+def png_meaning(channel, fmt, encoding=None):
     """PNG 通道在 frame.json 里的说明: 由通道和存法定 (续导时已经转好的帧也按它更新, 见 refresh_meanings)。"""
+    what = encoding if (encoding and channel in ("albedo", "material")) else WHAT[channel]
     if fmt == "PNG 8 位 RGB":
-        return f"{WHAT[channel]}; 值是 raw 的 R G B 字节原样。raw 的 alpha 全是 255, 没存"
-    return f"{WHAT[channel]}; 值是 raw 的 R G B A 字节原样"
+        return f"{what}; 值是 raw 的 R G B 字节原样。raw 的 alpha 全是 255, 没存"
+    return f"{what}; 值是 raw 的 R G B A 字节原样"
 
 
 def rgba8(channel, item, data):
     """-> (PNG 的像素, 说明)。RGB 是 read_frame 的数组; alpha 也走 decode (每个字节都换成 alpha), 行序规则只有一份。"""
+    enc = item.get("encoding")
     decoded = decode(channel, item, data)
     if decoded.shape[-1] == 4:
-        return decoded, ("PNG 8 位 RGBA", png_meaning(channel, "PNG 8 位 RGBA"))
+        return decoded, ("PNG 8 位 RGBA", png_meaning(channel, "PNG 8 位 RGBA", encoding=enc))
     alpha = decode(channel, item, np.repeat(np.frombuffer(data, np.uint8)[3::4], 4).tobytes())[..., 0]
     if channel not in FORCE_RGBA8 and (alpha == 255).all():
-        return decoded, ("PNG 8 位 RGB", png_meaning(channel, "PNG 8 位 RGB"))
-    return np.dstack([decoded, alpha]), ("PNG 8 位 RGBA", png_meaning(channel, "PNG 8 位 RGBA"))
+        return decoded, ("PNG 8 位 RGB", png_meaning(channel, "PNG 8 位 RGB", encoding=enc))
+    return np.dstack([decoded, alpha]), ("PNG 8 位 RGBA", png_meaning(channel, "PNG 8 位 RGBA", encoding=enc))
 
 
 def lit_hdr(item, data):
@@ -334,8 +336,6 @@ def export_file(channel, item, data, folder):
     is_normal_10bit = channel == "normal" and item.get("format", "").startswith("A2B10G10R10_UNORM")
     if channel in RGBA8 and not is_normal_10bit:
         pixels, (fmt, meaning) = rgba8(channel, item, data)
-        if item.get("encoding") and channel in ("albedo", "material"):
-            meaning = f"{item['encoding']}; 值是 raw 的 R G B A 字节原样"
         out = rel.with_suffix(".png")
         (folder / out).parent.mkdir(parents=True, exist_ok=True)
         write_png(folder / out, pixels)
@@ -348,7 +348,7 @@ def export_file(channel, item, data, folder):
         (folder / out).parent.mkdir(parents=True, exist_ok=True)
         write_exr(folder / out, expected, dtype)
     body = (folder / out).read_bytes()
-    raw = {k: item[k] for k in ("format", "bytes", "sha256", "row_order", "path") if k in item}
+    raw = {k: item[k] for k in ("format", "bytes", "sha256", "row_order", "path", "encoding") if k in item}
     res = {"file": out.as_posix(), "size": [w, h], "format": fmt, "meaning": meaning, "row_order": "top_first",
            "bytes": len(body), "sha256": hashlib.sha256(body).hexdigest(), "raw": raw}
     if "depth_convention" in item:
@@ -421,7 +421,8 @@ def refresh_meanings(out_root, name):
     for members in meta["tiers"].values():
         for channel, item in members.items():
             if channel in WHAT and item.get("format") in ("PNG 8 位 RGBA", "PNG 8 位 RGB"):
-                meaning = png_meaning(channel, item["format"])
+                enc = (item.get("raw") or {}).get("encoding")
+                meaning = png_meaning(channel, item["format"], encoding=enc)
                 changed |= item.get("meaning") != meaning
                 item["meaning"] = meaning
     if changed:
