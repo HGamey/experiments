@@ -10,11 +10,11 @@
   lit_hdr                   EXR (ZIP) R G B half: B10G11R11 的 11/10 位浮点 half 都能精确表示, 逐位核对;
                             read_frame 把指数全 1 的编码 (Inf/NaN) 读成 65536 以上的数, half 存不下, 这时这个文件存 float32
   depth                     EXR (ZIP) Y float32: D24 的低 24 位除以 2^24−1, 0–1, reverse-Z。通道叫 Y (灰度) 而不叫 Z:
-                            OpenCV 读只有 Z 通道的 EXR 会读出全 0
+                            OpenCV 读只有 Z 通道的 EXR 会读出全 0。raw 高 8 位 stencil 不全是 0 时 (如 Maleoon 920 D24S8)
+                            多存一个通道 S = stencil (0–255 精确整数, float32)
   motion_vectors            EXR (ZIP) R G B float32: R G 是本档像素的位移, 定义同 read_frame (上一帧位置 = 当前 − mv);
                             B 是 raw 的 B 分量 / 1023 (实拍只有 0 和 1, 1 落在角色、怪物这类会动的物体上)
                           运动矢量 raw 的 2 位 A 不全是 0 时 (4K 数据集里有, 只有 0 和 3), 多存一个通道 A = A / 3
-read_frame 不读、这里也不存的位: 深度的 8 位 stencil。不是全 0 时报错, 不静默丢掉。
 
 无损校验: 每个文件写出后马上读回, 和 raw 解码出的数组逐位比较, 不同就报错; raw 的字节数、sha256 也先和 frame.json 核对。
 出错时停下 (退出码 1), 已经转完的帧留着。一帧先写进 .<帧>.partial, 全部通过后再改名, 所以有 frame.json 的帧都是完整的;
@@ -88,7 +88,7 @@ README = """\
 | material.png | 镜面 F0/二次着色色与着色模型 ID（`g_a2`，无损 8 位 RGBA）：RGB = 地形 F0（恒 56≈0.04 线性）/植被透射色/角色亮面卡通色，A = 离散着色模型 ID（`0`=地形 PBR，`2`=植被，`4`=角色本体卡通，`5`=角色 1px 描边） |
 | ui.png | 带界面的画面，8 位 RGBA，A 是 raw 的 alpha 原样 |
 | lit_hdr.exr | 光照，线性 RGB，没有 tonemap；通道 R G B，half（个别帧是 float32，见 frame.json） |
-| depth.exr | 深度，通道 Y，float32，0–1，reverse-Z：越近越大，0 是远平面（天空） |
+| depth.exr | 深度，通道 Y，float32，0–1，reverse-Z：越近越大，0 是远平面（天空）；若 raw 高 8 位 stencil 不全为 0（如 Maleoon 920 D24S8），另附通道 S（0–255 整数 stencil 原值，frame.json 的 format 会写明） |
 | motion_vectors.exr | 通道 R G B，float32。R、G 是本档像素的位移：像素 (x, y) 在上一帧的位置是 (x − R, y − G)；B 实拍只有 0 和 1，1 落在角色、怪物这类会动的物体上（动态物体掩码）。raw 的 2 位 A 不全是 0 的帧（4K 数据集）多一个通道 A（0 或 1，raw 的 A / 3），frame.json 的 format 会写明 |
 
 若采集层支持，每帧 `frame.json` 另带 `engine_dt_s`/`wall_ns` 与行主序 4×4 相机矩阵 `camera_view`/`camera_proj`/`camera_vp`（`p_clip = P @ V @ p_world`）及 `camera_pos`。
@@ -120,8 +120,8 @@ depth.exr 用 OpenCV 读出来是 (H, W) float32；lit_hdr.exr 读出来是 floa
 """
 
 
-DEPTH_ROW = "| depth.exr | 深度，通道 Y，float32，0–1，reverse-Z：越近越大，0 是远平面（天空） |"
-DEPTH_ROW_STANDARD_Z = "| depth.exr | 深度，通道 Y，float32，0–1，standard-Z（OpenGL ES）：越远越大，0 是近平面，1 是远平面（天空） |"
+DEPTH_ROW = "| depth.exr | 深度，通道 Y，float32，0–1，reverse-Z：越近越大，0 是远平面（天空）；若 raw 高 8 位 stencil 不全为 0（如 Maleoon 920 D24S8），另附通道 S（0–255 整数 stencil 原值，frame.json 的 format 会写明） |"
+DEPTH_ROW_STANDARD_Z = "| depth.exr | 深度，通道 Y，float32，0–1，standard-Z（OpenGL ES）：越远越大，0 是近平面，1 是远平面（天空）；若 raw 高 8 位 stencil 不全为 0，另附通道 S（0–255 整数 stencil 原值，frame.json 的 format 会写明） |"
 
 
 def readme(channels, pairs=False, depth_convention=None):
@@ -250,14 +250,21 @@ def lit_hdr(item, data):
 
 
 def depth(item, data):
-    stencil = np.frombuffer(data, "<u4") >> 24
-    if stencil.any():
-        raise ExportError(f"{item['file']}: stencil 不全是 0 ({np.count_nonzero(stencil)} 个像素), 输出里没地方存, 不能无损")
+    w, h = item["size"]
+    top_first = item.get("row_order") == "top_first"
+    y = decode("depth", item, data)
+    stencil = (np.frombuffer(data, "<u4").reshape(h, w) >> 24)
+    if not top_first:
+        stencil = stencil[::-1]
     if item.get("depth_convention") == "standard_z_gles":
-        meaning = "深度, D24 的低 24 位除以 2^24−1, 0–1, standard-Z (OpenGL ES): 越远越大, 0 是近平面, 1 是远平面 (天空)。raw 的 stencil 全是 0, 没存"
+        base = "深度, D24 的低 24 位除以 2^24−1, 0–1, standard-Z (OpenGL ES): 越远越大, 0 是近平面, 1 是远平面 (天空)"
     else:
-        meaning = "深度, D24 的低 24 位除以 2^24−1, 0–1, reverse-Z: 越近越大, 0 是远平面 (天空)。raw 的 stencil 全是 0, 没存"
-    return ({"Y": decode("depth", item, data)}, np.float32, ("OpenEXR ZIP, Y float32", meaning))
+        base = "深度, D24 的低 24 位除以 2^24−1, 0–1, reverse-Z: 越近越大, 0 是远平面 (天空)"
+    if stencil.any():
+        channels = {"Y": y, "S": stencil.astype(np.float32)}
+        meaning = base + "。S: raw 高 8 位 stencil 整数原值 (0–255, float32 精确存储, 行序同 Y 为 top_first)"
+        return (channels, np.float32, ("OpenEXR ZIP, Y S float32", meaning))
+    return ({"Y": y}, np.float32, ("OpenEXR ZIP, Y float32", base + "。raw 的 stencil 全是 0, 没存"))
 
 
 def motion_vectors(item, data):
