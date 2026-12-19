@@ -2110,6 +2110,220 @@ class YhReleasePipelineTests(unittest.TestCase):
             self.assertEqual(done2.returncode, 0, done2.stderr)
             self.assertEqual(len(json.loads((root / "pub_leg2" / "m.json").read_text(encoding="utf-8"))["frames"]), 2)
 
+    def test_yh_7channel_3pass_deferred_and_compare_source(self):
+        """3-pass explicit deferred UE5 chain (--chain-decal/--chain-light + --atts 0,1,2,3,4):
+        verifies 7-channel capture, --compare-source with explicit --heights 720, and release manifest encodings."""
+        import argparse
+        from array import array
+        import re
+        import shlex
+        import shutil
+        from unittest.mock import patch
+        import yh_replay
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            job = root / "abcdef012345"
+            out = job / "yh_replay"
+            out.mkdir(parents=True)
+            dev_root = root / "dev"
+            dev_root.mkdir()
+            state = {"set_history": [], "props": {}}
+            fnum = 420
+
+            def mk_normal10(w, h):
+                words = array("I")
+                for y in range(h):
+                    for x in range(w):
+                        r = (x * 1023) // max(1, w - 1)
+                        g = (y * 1023) // max(1, h - 1)
+                        b = 768
+                        words.append((1 << 30) | (b << 20) | (g << 10) | r)
+                return words.tobytes()
+
+            def make_7ch_files(seg_dir, heights, *, include_src=False):
+                seg_dir.mkdir(parents=True, exist_ok=True)
+                files = []
+                for h in heights:
+                    w = h * 2
+                    payloads = {
+                        f"f{fnum:010d}_replay_a0_{w}x{h}.raw": _make_top_bright_hdr(w, h),
+                        f"f{fnum:010d}_replay_a1_{w}x{h}.raw": mk_normal10(w, h),
+                        f"f{fnum:010d}_replay_a2_{w}x{h}.raw": _make_top_bright_tone(w, h),
+                        f"f{fnum:010d}_replay_a3_{w}x{h}.raw": _make_top_bright_tone(w, h),
+                        f"f{fnum:010d}_replay_a4_{w}x{h}.raw": _make_top_near_depth(w, h),
+                        f"f{fnum:010d}_replay_v_a0_{w}x{h}.raw": _make_top_dynamic_mv(w, h),
+                        f"f{fnum:010d}_replay_t_a0_{w}x{h}.raw": _make_top_bright_tone(w, h),
+                    }
+                    if include_src:
+                        payloads.update({
+                            f"f{fnum:010d}_replay_s_a0_{w}x{h}.raw": payloads[f"f{fnum:010d}_replay_a0_{w}x{h}.raw"],
+                            f"f{fnum:010d}_replay_s_a1_{w}x{h}.raw": payloads[f"f{fnum:010d}_replay_a1_{w}x{h}.raw"],
+                            f"f{fnum:010d}_replay_s_a2_{w}x{h}.raw": payloads[f"f{fnum:010d}_replay_a2_{w}x{h}.raw"],
+                            f"f{fnum:010d}_replay_s_a3_{w}x{h}.raw": payloads[f"f{fnum:010d}_replay_a3_{w}x{h}.raw"],
+                            f"f{fnum:010d}_replay_s_a4_{w}x{h}.raw": payloads[f"f{fnum:010d}_replay_a4_{w}x{h}.raw"],
+                            f"f{fnum:010d}_replay_V_a0_{w}x{h}.raw": payloads[f"f{fnum:010d}_replay_v_a0_{w}x{h}.raw"],
+                            f"f{fnum:010d}_replay_T_a0_{w}x{h}.raw": payloads[f"f{fnum:010d}_replay_t_a0_{w}x{h}.raw"],
+                        })
+                    for fn, data in payloads.items():
+                        (seg_dir / fn).write_bytes(data)
+                        files.append(fn)
+                (seg_dir / "replay.json").write_text(json.dumps({
+                    "frame": fnum, "fence_ok": True, "present_ns": 1000000000, "interval_ns": 16666667,
+                    "files": sorted(files), "tone_draws": {"kept": 1, "total": 1},
+                }), encoding="utf-8")
+                (seg_dir / "summary.json").write_text(json.dumps({"label": seg_dir.name, "err": ""}), encoding="utf-8")
+                (seg_dir / "index.csv").write_text(f"frame,present_ns,interval_ns\n{fnum},1000000000,16666667\n", encoding="utf-8")
+
+            def run_case(case_out, heights, *, compare_source=False):
+                dev_case = dev_root / ("cmp" if compare_source else "multi")
+                dev_case.mkdir(parents=True, exist_ok=True)
+                state["set_history"].clear()
+
+                def map_dev(dev_path):
+                    return dev_case / dev_path.lstrip("/")
+
+                def fake_adb(_serial, *cmd_args, binary=False, timeout=90):
+                    if cmd_args[:2] == ("exec-out", "screencap -p"):
+                        return b"\x89PNG\r\n\x1a\n"
+                    if cmd_args[0] == "logcat":
+                        return ""
+                    cmd = cmd_args[1]
+                    if cmd.startswith("getprop "):
+                        return state["props"].get(cmd.split()[1], "")
+                    if cmd.startswith("pidof "):
+                        return "" if state.get("stopped") else "54321"
+                    if cmd.startswith("setprop "):
+                        for part in cmd.split("&&"):
+                            toks = shlex.split(part.strip())
+                            val = toks[2] if len(toks) > 2 else ""
+                            state["props"][toks[1]] = val
+                            state["set_history"].append((toks[1], val))
+                            if toks[1] == "debug.knobs.framedump_go" and val:
+                                base = state["props"]["debug.knobs.framedump_dir"]
+                                eff_h = [int(x) for x in state["props"]["debug.knobs.framedump_replay_heights"].split(",")]
+                                make_7ch_files(map_dev(base) / val, eff_h, include_src=compare_source)
+                        return ""
+                    inner = shlex.split(cmd)[2] if cmd.startswith("su -c ") else cmd
+                    if inner.startswith("test ! -e "):
+                        exists = map_dev(shlex.split(inner)[3]).exists()
+                        if "&& echo absent" in inner:
+                            return "" if exists else "absent"
+                        if exists:
+                            raise subprocess.CalledProcessError(1, ["adb", *cmd_args])
+                        return ""
+                    if inner.startswith("test -e "):
+                        return "yes" if map_dev(shlex.split(inner)[2]).exists() else ""
+                    if inner.startswith("ls "):
+                        mark_suf = "; echo __hgamey_done__$?"
+                        has_mark = inner.endswith(mark_suf)
+                        ls_cmd = inner[:-len(mark_suf)] if has_mark else inner
+                        p = map_dev(shlex.split(ls_cmd)[1])
+                        if not p.exists():
+                            if has_mark:
+                                return "\n__hgamey_done__1"
+                            if "|| true" in inner:
+                                return ""
+                            raise subprocess.CalledProcessError(1, ["adb", *cmd_args])
+                        out_ls = "\n".join(sorted(x.name for x in p.iterdir()))
+                        return f"{out_ls}\n__hgamey_done__0" if has_mark else out_ls
+                    if "&& sha256sum " in inner:
+                        head, tail = inner.split("&& sha256sum ", 1)
+                        dev_dir = map_dev(shlex.split(head)[1])
+                        return "\n".join(
+                            f"{hashlib.sha256((dev_dir / name).read_bytes()).hexdigest()}  {name}"
+                            for name in shlex.split(tail)
+                        )
+                    if inner.startswith("rm -rf "):
+                        shutil.rmtree(map_dev(shlex.split(inner)[2]), ignore_errors=True)
+                        return ""
+                    if inner.startswith("cat "):
+                        p = map_dev(shlex.split(inner)[1])
+                        return p.read_text(encoding="utf-8") if p.exists() else ""
+                    return ""
+
+                class FakeProc:
+                    def __init__(self, ctrl_dir):
+                        self._done = False
+                        self.ctrl = Path(ctrl_dir)
+                    def poll(self):
+                        return 0 if self._done else None
+                    def send_signal(self, _sig):
+                        self._done = True
+                        state["stopped"] = True
+                        self.ctrl.mkdir(parents=True, exist_ok=True)
+                        (self.ctrl / "session-control.json").write_text(
+                            json.dumps({"recovery": {"status": "reported_complete"}}), encoding="utf-8"
+                        )
+                    def wait(self, timeout=None):
+                        self._done = True
+                        state["stopped"] = True
+                        return 0
+
+                def fake_pull(_s, src, dst, names):
+                    Path(dst).mkdir(parents=True, exist_ok=True)
+                    src_dir = map_dev(src)
+                    for n in names:
+                        shutil.copy2(src_dir / n, Path(dst) / n)
+                    return []
+
+                state["stopped"] = False
+
+                ns = argparse.Namespace(
+                    serial="TESTSER", so=None, scene="序章大道", sig="d300b134",
+                    heights=heights, atts="0,1,2,3,4", ue5_chain=True,
+                    chain_decal="ff229b60", chain_light="0bf22f90",
+                    chain_mv="", chain_taa="", chain_tone="",
+                    knob=[], probe=False, compare_source=compare_source,
+                    keep_presents=False, stay_title=True, enter_wait=0, enter_tap=(0.5, 0.9),
+                    ingame_wait=0, frames=1, burst=0, burst_motion="pan", pre_walk=0,
+                    interval=0, walk=False, n=4, session_seconds=60,
+                    out=str(case_out), run_dir=None, resume=None,
+                )
+                with (
+                    patch.object(yh_replay, "adb", side_effect=fake_adb),
+                    patch.object(yh_replay.adb_root, "root_shell_arg", side_effect=lambda _s, cmd: cmd),
+                    patch.object(yh_replay, "pull_files", side_effect=fake_pull),
+                    patch.object(yh_replay.subprocess, "Popen", side_effect=lambda cmd, **kw: FakeProc(cmd[cmd.index("--out") + 1])),
+                    patch.object(yh_replay.replay.ab, "pf_json", return_value=(0, {"phase": "ready"})),
+                    patch.object(yh_replay.time, "sleep", return_value=None),
+                ):
+                    rc = yh_replay.capture(ns, case_out)
+                return rc, json.loads((case_out / "report.json").read_text(encoding="utf-8"))
+
+            # 1. Compare-source with explicit single --heights must honor it and verify all 7 channels
+            cmp_out = root / "cmp_out"
+            cmp_out.mkdir()
+            rc_cmp, rep_cmp = run_case(cmp_out, (16,), compare_source=True)
+            self.assertEqual(rc_cmp, 0)
+            self.assertEqual(rep_cmp["heights"], [16])
+            self.assertEqual(sorted(rep_cmp["frames"][0]["source_compares"].keys()),
+                             ["albedo", "depth", "lit_hdr", "material", "motion_vectors", "normal", "tonemapped"])
+            self.assertTrue(all(v["byte_identical"] for v in rep_cmp["frames"][0]["source_compares"].values()))
+            self.assertIn(("debug.knobs.framedump_replay_decal", "ff229b60"), state["set_history"])
+            self.assertIn(("debug.knobs.framedump_replay_light", "0bf22f90"), state["set_history"])
+
+            # 2. Multi-tier 7-channel capture + release.py manifest generation
+            rc_m, rep_m = run_case(out, (16, 32), compare_source=False)
+            self.assertEqual(rc_m, 0)
+            self.assertEqual(rep_m["chain"]["decal"], "ff229b60")
+            self.assertEqual(rep_m["chain"]["light"], "0bf22f90")
+            tpl = self._template(root)
+            mf_path = root / "pub7" / "dataset-manifest.json"
+            done = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(job), "--out", str(mf_path),
+            ], capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            doc = json.loads(mf_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(doc["frames"]), 1)
+            t32 = doc["frames"][0]["tiers"]["64x32"]
+            self.assertEqual(set(t32.keys()), {"tonemapped", "lit_hdr", "depth", "motion_vectors", "normal", "material", "albedo"})
+            self.assertEqual(t32["normal"]["format"], "A2B10G10R10_UNORM_PACK32(64)")
+            self.assertIn("UE5 GBufferA", t32["normal"]["encoding"])
+            self.assertIn("UE5 GBufferB", t32["material"]["encoding"])
+            self.assertIn("UE5 GBufferC", t32["albedo"]["encoding"])
+
 
 if __name__ == "__main__":
     unittest.main()

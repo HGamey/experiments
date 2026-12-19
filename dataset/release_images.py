@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 from beauty_batch import decode_lit, decode_rgba8, tonemap_png
 from gi_mv_check import mv_pixels
-from read_frame import ue5_mv_pixels
+from read_frame import decode_a2b10g10r10, ue5_mv_pixels
 from PIL import Image, ImageDraw
 from release_manifest import CHANNELS, job_roots, read, save
 from ui_matte import composite
@@ -126,6 +126,13 @@ def display(tiers, read, hide=None):
             elif channel == "ui_layer":
                 layer = data if array else np.frombuffer(data, np.uint8).reshape(h, w, 4)
                 decoded[tier][channel] = Image.fromarray(composite(layer, checker(h, w)))
+            elif channel == "normal" and (
+                (array and np.issubdtype(data.dtype, np.floating))
+                or (not array and artifact.get("format", "").startswith("A2B10G10R10_UNORM"))
+            ):
+                norm = data if array else decode_a2b10g10r10(data, w, h, top_first=top_first)
+                rgb = np.clip(np.rint(norm[..., :3] * 255.0), 0, 255).astype(np.uint8)
+                decoded[tier][channel] = Image.fromarray(rgb)
             elif array or top_first:
                 if array:
                     decoded[tier][channel] = Image.fromarray(data[..., :3] if data.ndim == 3 and data.shape[-1] == 4 else data)

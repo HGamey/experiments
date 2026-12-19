@@ -21,12 +21,20 @@ import ui_matte
 YH_PACKAGE = "com.hottagames.yh.laohu"
 ROCO_PACKAGE = "com.tencent.nrc"
 GI_PACKAGE = "com.miHoYo.Yuanshen"
-YH_DEFAULT_ATT_ROLES = {"0": "lit_hdr", "4": "depth"}
+YH_DEFAULT_ATT_ROLES = {"0": "lit_hdr", "1": "normal", "2": "material", "3": "albedo", "4": "depth"}
 YH_CHANNEL_FORMATS = {
     "lit_hdr": beauty.CHAN_FMT["lit_hdr"],
+    "normal": "A2B10G10R10_UNORM_PACK32(64)",
+    "material": "R8G8B8A8_UNORM(37)",
+    "albedo": "R8G8B8A8_SRGB(43)",
     "depth": beauty.CHAN_FMT["depth"],
     "tonemapped": beauty.TONE_FMT,
     "motion_vectors": "R16G16_UNORM(77)",
+}
+UE5_GBUF_ENCODINGS = {
+    "normal": "UE5 GBufferA a1 (A2B10G10R10_UNORM_PACK32, top_first): 10-bit RGB encoded world normal + 2-bit alpha (per-pixel 10/10/10/2 UNORM)",
+    "material": "UE5 GBufferB a2 (R8G8B8A8_UNORM, top_first): R=Metallic, G=Specular, B=Roughness, A=ShadingModelID/material flags",
+    "albedo": "UE5 GBufferC a3 (R8G8B8A8_SRGB, top_first): RGB=BaseColor/Albedo (sRGB), A=AO/GBufferC alpha",
 }
 UE5_MV_ENCODING = (
     "UE5 SceneVelocity v_a0 (R16G16_UNORM, top_first): (u,v)=(0,0) is static background sentinel; "
@@ -258,7 +266,7 @@ def job_roots(paths):
     return roots
 
 
-def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_id=None, roles=None, top_first=False, samples=None, require_evidence=False, channel_formats=None, explicit_row_order=False, depth_convention=None):
+def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_id=None, roles=None, top_first=False, samples=None, require_evidence=False, channel_formats=None, explicit_row_order=False, depth_convention=None, package=None):
     job = job_id or root.name
     tiers, paths = {}, {}
     # 原神 tone-check 诊断段在游戏渲染尺寸多画一档, 和游戏的成品 T 比字节 (带 ui 时界面按送显尺寸画, 和送显比);
@@ -317,7 +325,9 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_
             "bytes": size,
             "sha256": sha,
         }
-        if (beauty_pass and channel in ("normal", "material", "ui_layer")) or (
+        if not beauty_pass and package == YH_PACKAGE and channel in UE5_GBUF_ENCODINGS:
+            members[channel]["encoding"] = UE5_GBUF_ENCODINGS[channel]
+        elif (beauty_pass and channel in ("normal", "material", "ui_layer")) or (
             not beauty_pass and channel in ("normal", "material")
         ):
             members[channel]["encoding"] = CHANNEL_ENCODINGS[channel]
@@ -484,7 +494,7 @@ def burst_times(base, captured, count, *, csv_path=None):
         raise ValueError(str(exc)) from exc
 
 
-def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst, scene, times, first, job_id=None, roles=None, top_first=False, samples=None, require_evidence=False, channel_formats=None, explicit_row_order=False, depth_convention=None):
+def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst, scene, times, first, job_id=None, roles=None, top_first=False, samples=None, require_evidence=False, channel_formats=None, explicit_row_order=False, depth_convention=None, package=None):
     """One replay record: inventory (sizes and digests) and, for beauty, the per-frame QC decision."""
     job, number = job_id or root.name, replay["frame"]
     if replay.get("fence_ok") is not True:
@@ -502,7 +512,7 @@ def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst
         root, path, replay, channels, heights, is_beauty, evidence if isinstance(evidence, dict) else None,
         job_id=job, roles=roles, top_first=top_first, samples=samples, require_evidence=require_evidence,
         channel_formats=channel_formats, explicit_row_order=explicit_row_order,
-        depth_convention=depth_convention,
+        depth_convention=depth_convention, package=package,
     )
     segment = path.name.removesuffix("_replay.json") if path.name.endswith("_replay.json") else path.parent.name
     frame = {"job": job, "frame": number, "scene": scene, "segment": segment, "tiers": tiers}
@@ -955,7 +965,7 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None,
                 require_present=any_tone_draws,
             )
     work = [
-        (root, path, replay, reported.get(replay["frame"], {}), channels, heights, is_beauty, burst, scene, times, first, job, roles, top_first, samples, require_evidence, channel_formats, explicit_row_order, depth_convention)
+        (root, path, replay, reported.get(replay["frame"], {}), channels, heights, is_beauty, burst, scene, times, first, job, roles, top_first, samples, require_evidence, channel_formats, explicit_row_order, depth_convention, package)
         for replay, path in records
     ]
     if workers > 1:   # 长连拍上千帧: 逐帧核对 sha 和 QC 分到多个进程, 结果按帧号顺序
