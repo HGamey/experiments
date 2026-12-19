@@ -71,6 +71,9 @@ def rebuild_raw(entry, folder):
         ch = {name: c.pixels.astype(np.float32) for name, c in f.channels().items()}
     if raw["format"].startswith("D24"):
         word = np.rint(ch["Y"].astype(np.float64) * 0xFFFFFF).astype(np.uint32)
+        if "S" in ch:
+            word |= np.rint(ch["S"]).astype(np.uint32) << 24
+        return np.ascontiguousarray((word[::-1] if bottom_first else word).astype("<u4")).tobytes()
     elif raw["format"].startswith("B10G11R11"):
         word = small_float(ch["R"], 6) | (small_float(ch["G"], 6) << 11) | (small_float(ch["B"], 5) << 22)
     else:
@@ -326,22 +329,61 @@ class ExportTests(unittest.TestCase):
             with self.assertRaisesRegex(ExportError, "albedo.png: PNG 读回来和 raw 解码的数组不一致"):
                 run(frame, "--out", self.work / "out", "--workers", 1)
 
-    def test_bits_with_nowhere_to_go_and_bad_downloads_stop_the_run(self):
-        depth = np.array([[0x01000005, 5]], np.uint32)          # stencil 1 on one pixel
-        frame = write_frame(self.work / "in" / "s", {(2, 1): {"depth": words(depth)}})
-        with self.assertRaisesRegex(ExportError, "s: 2x1/depth.raw: stencil 不全是 0"):
-            run(frame, "--out", self.work / "out", "--workers", 2)   # an error in a worker process stops the run too
-        script = Path(export_compact.__file__)
-        done = subprocess.run([sys.executable, "-I", script, self.work / "in" / "s", "--out", self.work / "out"],
-                              capture_output=True, text=True)
-        self.assertEqual((done.returncode, done.stderr.strip()),
-                         (1, "export_compact: s: 2x1/depth.raw: stencil 不全是 0 (1 个像素), 输出里没地方存, 不能无损"))
+    def test_bad_downloads_stop_the_run(self):
         frame, _ = self.full_frame(self.work / "in" / "c")
         raw = frame / "64x32" / "depth.raw"
         raw.write_bytes(b"\x01" + raw.read_bytes()[1:])
-        with self.assertRaisesRegex(ExportError, "64x32/depth.raw: sha256 和 frame.json 不一致"):
-            run(frame, "--out", self.work / "out")
+        with self.assertRaisesRegex(ExportError, "c: 64x32/depth.raw: sha256 和 frame.json 不一致"):
+            run(frame, "--out", self.work / "out", "--workers", 2)   # an error in a worker process stops the run too
+        script = Path(export_compact.__file__)
+        done = subprocess.run([sys.executable, "-I", script, frame, "--out", self.work / "out"],
+                              capture_output=True, text=True)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("64x32/depth.raw: sha256 和 frame.json 不一致", done.stderr)
         self.assertFalse(any(p.name.endswith(".partial") for p in (self.work / "out").iterdir()))
+
+    def test_depth_stencil_bits_get_their_own_channel(self):
+        # words() encodes screen-order (top_first) into bottom-first raw bytes
+        depth_screen = np.array([[0x01000005, 0xFF000010], [0x00000020, 0x10000030]], np.uint32)
+        raw_bytes = words(depth_screen)
+        frame = write_frame(self.work / "in" / "s", {(2, 2): {"depth": raw_bytes}})
+        run(frame, "--out", self.work / "out")
+        entry = json.loads((self.work / "out" / "s" / "frame.json").read_text(encoding="utf-8"))
+        self.assertEqual(entry["tiers"]["2x2"]["depth"]["format"], "OpenEXR ZIP, Y S float32")
+        self.assertIn("stencil", entry["tiers"]["2x2"]["depth"]["meaning"])
+        channels = OpenEXR.File(str(self.work / "out" / "s" / "2x2" / "depth.exr"),
+                                separate_channels=True).channels()
+        self.assertEqual(sorted(channels), ["S", "Y"])
+        self.assertEqual(channels["S"].pixels.tolist(), [[1.0, 255.0], [0.0, 16.0]])
+        self.assertEqual(rebuild_raw(entry["tiers"]["2x2"]["depth"], self.work / "out" / "s"), raw_bytes)
+        loaded = load_frame(self.work / "out" / "s")["2x2"]["depth"]
+        expected_y = decode("depth", {"size": [2, 2], "format": "D24_UNORM_S8_UINT(129)"}, raw_bytes)
+        np.testing.assert_array_equal(loaded, expected_y)
+
+    def test_depth_stencil_top_first_unit(self):
+        # Pure unit check (also runs without OpenEXR): top_first keeps row order for both Y and S, all-zero stencil omits S.
+        d_nz = np.array([[0x01000005, 0xFF000010], [0x00000020, 0x10000030]], "<u4")
+        item_tf = {"file": "2x2/depth.raw", "size": [2, 2], "format": "D24_UNORM_S8_UINT(129) depth aspect", "row_order": "top_first"}
+        chans, dtype, (fmt, meaning) = export_compact.depth(item_tf, d_nz.tobytes())
+        self.assertEqual(dtype, np.float32)
+        self.assertEqual(fmt, "OpenEXR ZIP, Y S float32")
+        self.assertEqual(sorted(chans), ["S", "Y"])
+        self.assertEqual(chans["S"].tolist(), [[1.0, 255.0], [0.0, 16.0]])
+        self.assertIn("stencil", meaning)
+        # bottom-first flips S to match Y
+        item_bf = {"file": "2x2/depth.raw", "size": [2, 2], "format": "D24_UNORM_S8_UINT(129)"}
+        chans_bf, _, (fmt_bf, _) = export_compact.depth(item_bf, d_nz.tobytes())
+        self.assertEqual(fmt_bf, "OpenEXR ZIP, Y S float32")
+        self.assertEqual(chans_bf["S"].tolist(), [[0.0, 16.0], [1.0, 255.0]])
+        # all-zero stencil omits S channel (unchanged for existing datasets)
+        d_zero = np.array([[0x00000005, 0x00000010]], "<u4")
+        chans_z, _, (fmt_z, meaning_z) = export_compact.depth(
+            {"file": "2x1/depth.raw", "size": [2, 1], "format": "D24_UNORM_S8_UINT(129)", "row_order": "top_first"},
+            d_zero.tobytes(),
+        )
+        self.assertEqual(fmt_z, "OpenEXR ZIP, Y float32")
+        self.assertEqual(list(chans_z), ["Y"])
+        self.assertIn("stencil 全是 0", meaning_z)
 
     def test_motion_vector_alpha_bits_get_their_own_channel(self):
         mv = np.array([[(3 << 30) | (509 << 20) | (509 << 10), (509 << 20) | (509 << 10) | 1023]], np.uint32)
