@@ -413,6 +413,85 @@ class CompactTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "row_order=top_first"):
             display({"4x2": {"motion_vectors": {"size": [w, h], "format": "R16G16_UNORM(77)"}}}, lambda _t, _c: data)
 
+    def test_ue5_a2b10g10r10_normal_decode_compact_and_preview(self):
+        from release_images import display
+        w, h = 4, 2
+        # Pack distinct 10-bit R,G,B + 2-bit A values into A2B10G10R10_UNORM_PACK32
+        words_u32 = np.array([
+            [
+                (0 << 30) | (512 << 20) | (512 << 10) | 1023,
+                (1 << 30) | (1023 << 20) | (0 << 10) | 512,
+                (2 << 30) | (256 << 20) | (768 << 10) | 128,
+                (3 << 30) | (1023 << 20) | (1023 << 10) | 1023,
+            ],
+            [
+                (0 << 30) | (0 << 20) | (0 << 10) | 0,
+                (1 << 30) | (341 << 20) | (682 << 10) | 100,
+                (2 << 30) | (900 << 20) | (100 << 10) | 500,
+                (3 << 30) | (500 << 20) | (500 << 10) | 500,
+            ],
+        ], dtype="<u4")
+        data = words_u32.tobytes()
+        item = {
+            "file": "4x2/normal.raw",
+            "size": [w, h],
+            "format": "A2B10G10R10_UNORM_PACK32(64)",
+            "row_order": "top_first",
+        }
+        norm = read_frame.decode("normal", item, data)
+        self.assertEqual(norm.shape, (h, w, 4))
+        self.assertEqual(norm.dtype, np.float32)
+        np.testing.assert_allclose(norm[0, 0], [1.0, 512 / 1023.0, 512 / 1023.0, 0.0], rtol=0, atol=1e-6)
+        np.testing.assert_allclose(norm[0, 3], [1.0, 1.0, 1.0, 1.0], rtol=0, atol=1e-6)
+        np.testing.assert_allclose(norm[1, 0], [0.0, 0.0, 0.0, 0.0], rtol=0, atol=1e-6)
+        # Raw preview renders cleanly
+        shown_raw = display({"4x2": {"normal": item}}, lambda _t, _c: data)
+        self.assertEqual(shown_raw["4x2"]["normal"].size, (w, h))
+        # Compact export produces lossless normal.exr and reads back bit-identical,
+        # and resume (refresh_meanings) preserves UE5 G-Buffer encodings on albedo/material.
+        import export_compact
+        if export_compact.OpenEXR is not None:
+            rgba_px = np.zeros((h, w, 4), dtype=np.uint8)
+            rgba_px[..., :3] = 128
+            rgba_px[..., 3] = 200
+            rgba_bytes = rgba_px.tobytes()
+            in_dir = self.work / "in_norm10" / "f1"
+            (in_dir / "4x2").mkdir(parents=True)
+            (in_dir / "4x2" / "normal.raw").write_bytes(data)
+            (in_dir / "4x2" / "albedo.raw").write_bytes(rgba_bytes)
+            (in_dir / "4x2" / "material.raw").write_bytes(rgba_bytes)
+            alb_enc = "UE5 GBufferC a3 (R8G8B8A8_SRGB, top_first): RGB=BaseColor/Albedo (sRGB)"
+            mat_enc = "UE5 GBufferB a2 (R8G8B8A8_UNORM, top_first): R=Metallic, G=Specular, B=Roughness"
+            meta = {
+                "frame": 1,
+                "tiers": {
+                    "4x2": {
+                        "normal": item,
+                        "albedo": {"file": "4x2/albedo.raw", "size": [w, h], "format": "R8G8B8A8_SRGB(43)", "row_order": "top_first", "encoding": alb_enc},
+                        "material": {"file": "4x2/material.raw", "size": [w, h], "format": "R8G8B8A8_UNORM(37)", "row_order": "top_first", "encoding": mat_enc},
+                    }
+                },
+            }
+            (in_dir / "frame.json").write_text(json.dumps(meta), encoding="utf-8")
+            out_dir = self.work / "out_norm10"
+            export_compact.main([str(in_dir), "--out", str(out_dir), "--workers", "1"])
+            # Resume run triggers refresh_meanings() on already-exported f1; UE5 encodings must be preserved
+            export_compact.main([str(in_dir), "--out", str(out_dir), "--workers", "1"])
+            cmeta = json.loads((out_dir / "f1" / "frame.json").read_text(encoding="utf-8"))
+            citem = cmeta["tiers"]["4x2"]["normal"]
+            self.assertEqual(citem["file"], "4x2/normal.exr")
+            self.assertEqual(citem["format"], "OpenEXR ZIP, R G B A float32")
+            self.assertEqual(cmeta["tiers"]["4x2"]["albedo"]["raw"]["encoding"], alb_enc)
+            self.assertIn("UE5 GBufferC", cmeta["tiers"]["4x2"]["albedo"]["meaning"])
+            self.assertNotIn("g_a1", cmeta["tiers"]["4x2"]["albedo"]["meaning"])
+            self.assertEqual(cmeta["tiers"]["4x2"]["material"]["raw"]["encoding"], mat_enc)
+            self.assertIn("UE5 GBufferB", cmeta["tiers"]["4x2"]["material"]["meaning"])
+            self.assertNotIn("g_a2", cmeta["tiers"]["4x2"]["material"]["meaning"])
+            back = read_frame.read_file("normal", citem, out_dir / "f1" / citem["file"])
+            self.assertEqual(back.tobytes(), norm.tobytes())
+            shown_compact = display({"4x2": {"normal": citem}}, lambda _t, _c: back)
+            self.assertEqual(shown_compact["4x2"]["normal"].size, (w, h))
+
 
 if __name__ == "__main__":
     unittest.main()

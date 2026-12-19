@@ -37,17 +37,36 @@ import gi_replay as replay
 
 PACKAGE = "com.hottagames.yh.laohu"
 DEFAULT_SIG = "3c1aa2d4cfdfbccc"
+DEFAULT_CHAIN_DECAL = "ff229b60"
+DEFAULT_CHAIN_LIGHT = "0bf22f90"
 DEFAULT_CHAIN_MV = "013c2ea7"
 DEFAULT_CHAIN_TAA = "be844f30"
 DEFAULT_CHAIN_TONE = "2a13d474"
 DEFAULT_HEIGHTS = (540, 720, 1080, 1440)
+YH_ATT_ROLES = {
+    "0": "lit_hdr",
+    "1": "normal",
+    "2": "material",
+    "3": "albedo",
+    "4": "depth",
+}
 YH_CHANNEL_FORMATS = {
     "lit_hdr": "B10G11R11_UFLOAT_PACK32(122)",
+    "normal": "A2B10G10R10_UNORM_PACK32(64)",
+    "material": "R8G8B8A8_UNORM(37)",
+    "albedo": "R8G8B8A8_SRGB(43)",
     "depth": "D24_UNORM_S8_UINT(129) depth aspect",
     "tonemapped": "R8G8B8A8_UNORM(37)",
     "motion_vectors": "R16G16_UNORM(77)",
 }
-GRID_CH_NAMES = {"lit_hdr": "hdr", "depth": "depth", "tonemapped": "tone"}
+GRID_CH_NAMES = {
+    "lit_hdr": "hdr",
+    "normal": "normal",
+    "material": "material",
+    "albedo": "albedo",
+    "depth": "depth",
+    "tonemapped": "tone",
+}
 RAW_RE = re.compile(r"^f(\d+)_replay_(?:([sVTtvgluh])_)?a(\d+)_(\d+)x(\d+)\.raw$")
 MANAGED_KNOBS = frozenset({
     "framedump",
@@ -62,6 +81,8 @@ MANAGED_KNOBS = frozenset({
     "framedump_replay_ref",
     "framedump_replay_burst",
     "framedump_replay_beauty",
+    "framedump_replay_decal",
+    "framedump_replay_light",
     "framedump_replay_mv",
     "framedump_replay_taa",
     "framedump_replay_tone",
@@ -530,10 +551,14 @@ def check_raw(path, width, height, depth=False, channel=None):
             d = words & np.uint32(0xFFFFFF)
             if int(d.min()) == int(d.max()):
                 raise ValueError(f"{path.name}: constant D24 depth {int(d[0])}")
-        elif ch == "tonemapped":
+        elif ch in ("tonemapped", "albedo", "material"):
             rgb = words & np.uint32(0xFFFFFF)
             if not np.any(rgb) or int(rgb.min()) == int(rgb.max()):
-                raise ValueError(f"{path.name}: constant RGBA8 tonemapped color")
+                raise ValueError(f"{path.name}: constant RGBA8 {ch} color")
+        elif ch == "normal":
+            rgb10 = words & np.uint32(0x3FFFFFFF)
+            if not np.any(rgb10) or int(rgb10.min()) == int(rgb10.max()):
+                raise ValueError(f"{path.name}: constant A2B10G10R10 normal")
         elif ch == "motion_vectors":
             first = int(words[0])
             if first != 0 and int(words.min()) == int(words.max()):
@@ -560,10 +585,14 @@ def check_raw(path, width, height, depth=False, channel=None):
         first = words[0] & 0xFFFFFF
         if all((v & 0xFFFFFF) == first for v in words):
             raise ValueError(f"{path.name}: constant D24 depth {first}")
-    elif ch == "tonemapped":
+    elif ch in ("tonemapped", "albedo", "material"):
         first = words[0] & 0xFFFFFF
         if not any(v & 0xFFFFFF for v in words) or all((v & 0xFFFFFF) == first for v in words):
-            raise ValueError(f"{path.name}: constant RGBA8 tonemapped color")
+            raise ValueError(f"{path.name}: constant RGBA8 {ch} color")
+    elif ch == "normal":
+        first = words[0] & 0x3FFFFFFF
+        if not any(v & 0x3FFFFFFF for v in words) or all((v & 0x3FFFFFFF) == first for v in words):
+            raise ValueError(f"{path.name}: constant A2B10G10R10 normal")
     elif ch == "motion_vectors":
         first = words[0]
         if first != 0 and all(v == first for v in words):
@@ -617,8 +646,14 @@ def preview_grid(path, width, height, depth=False, channel=None):
                 pixel = struct.unpack_from("<I", data, pos)[0]
                 if ch == "depth":
                     values.append((pixel & 0xFFFFFF) / 0xFFFFFF)
-                elif ch == "tonemapped":
+                elif ch in ("tonemapped", "albedo", "material"):
                     values.extend((pixel & 0xFF, (pixel >> 8) & 0xFF, (pixel >> 16) & 0xFF))
+                elif ch == "normal":
+                    values.extend((
+                        round((pixel & 0x3FF) * 255 / 1023),
+                        round(((pixel >> 10) & 0x3FF) * 255 / 1023),
+                        round(((pixel >> 20) & 0x3FF) * 255 / 1023),
+                    ))
                 else:
                     values.extend((
                         tone(pixel & 2047, 6),
@@ -662,11 +697,28 @@ def parse_raw_dims(name):
     return w, h
 
 
+def _effective_heights(args):
+    if args.compare_source:
+        return tuple(args.heights) if len(args.heights) == 1 else (792,)
+    return tuple(args.heights)
+
+
+def _chain_dict(chain_mv, chain_taa, chain_tone, chain_decal="", chain_light=""):
+    d = {"mv": chain_mv, "taa": chain_taa, "tone": chain_tone}
+    if chain_decal:
+        d["decal"] = chain_decal
+    if chain_light:
+        d["light"] = chain_light
+    return d
+
+
 def _capture_metadata(args):
-    heights = (792,) if args.compare_source else args.heights
+    heights = _effective_heights(args)
     so_path = (getattr(args, "so", None) or "").strip() or (os.environ.get("PF_GRAY_LAYER_SO") or "").strip() or None
     so_sha256 = sha256_file(Path(so_path)) if so_path and Path(so_path).is_file() else None
     ue5_chain = bool(getattr(args, "ue5_chain", False))
+    chain_decal = (getattr(args, "chain_decal", "") or "").strip()
+    chain_light = (getattr(args, "chain_light", "") or "").strip()
     chain_mv = (getattr(args, "chain_mv", "") or (DEFAULT_CHAIN_MV if ue5_chain else "")).strip()
     chain_taa = (getattr(args, "chain_taa", "") or (DEFAULT_CHAIN_TAA if ue5_chain else "")).strip()
     chain_tone = (getattr(args, "chain_tone", "") or (DEFAULT_CHAIN_TONE if ue5_chain else "")).strip()
@@ -679,7 +731,7 @@ def _capture_metadata(args):
         "so_sha256": so_sha256,
         "mode": "burst" if args.burst else ("probe" if args.probe else "segment"),
         "compare_source": bool(args.compare_source),
-        "chain": {"mv": chain_mv, "taa": chain_taa, "tone": chain_tone},
+        "chain": _chain_dict(chain_mv, chain_taa, chain_tone, chain_decal, chain_light),
         "extra_knobs": dict(sorted(extra_knobs.items())),
     }
 
@@ -710,10 +762,18 @@ def capture(args, out):
         return shell(adb_root.root_shell_arg(serial, cmd), timeout=timeout)
 
     ue5_chain = bool(getattr(args, "ue5_chain", False))
+    chain_decal = (getattr(args, "chain_decal", "") or "").strip()
+    chain_light = (getattr(args, "chain_light", "") or "").strip()
     chain_mv = (getattr(args, "chain_mv", "") or (DEFAULT_CHAIN_MV if ue5_chain else "")).strip()
     chain_taa = (getattr(args, "chain_taa", "") or (DEFAULT_CHAIN_TAA if ue5_chain else "")).strip()
     chain_tone = (getattr(args, "chain_tone", "") or (DEFAULT_CHAIN_TONE if ue5_chain else "")).strip()
-    for cname, cval in (("chain-mv", chain_mv), ("chain-taa", chain_taa), ("chain-tone", chain_tone)):
+    for cname, cval in (
+        ("chain-decal", chain_decal),
+        ("chain-light", chain_light),
+        ("chain-mv", chain_mv),
+        ("chain-taa", chain_taa),
+        ("chain-tone", chain_tone),
+    ):
         if cval and not SIG_VALUE_RE.fullmatch(cval):
             raise ValueError(f"invalid --{cname} value: {cval!r}")
     if chain_taa and not chain_tone:
@@ -723,21 +783,19 @@ def capture(args, out):
     att_roles = {}
     att_tokens = [a.strip() for a in args.atts.split(",") if a.strip()]
     if not args.probe and not att_tokens:
-        raise ValueError("--atts must specify at least one attachment (0 and/or 4)")
+        raise ValueError("--atts must specify at least one attachment (0..4)")
     for tok in att_tokens:
-        if tok == "0":
-            att_roles["0"] = "lit_hdr"
-        elif tok == "4":
-            att_roles["4"] = "depth"
+        if tok in YH_ATT_ROLES:
+            att_roles[tok] = YH_ATT_ROLES[tok]
         elif not args.probe:
-            raise ValueError(f"unsupported attachment index in --atts: {tok!r} (expected 0 and/or 4)")
+            raise ValueError(f"unsupported attachment index in --atts: {tok!r} (expected subset of 0,1,2,3,4)")
     if chain_tone:
         att_roles["t0"] = "tonemapped"
     if chain_mv:
         att_roles["v0"] = "motion_vectors"
 
     base = run.device_base
-    heights = (792,) if args.compare_source else args.heights
+    heights = _effective_heights(args)
     ctrl_name = "control" if run.resumed_count == 0 else f"control_r{run.resumed_count}"
     ctrl = str(out / ctrl_name)
     props = {
@@ -753,6 +811,8 @@ def capture(args, out):
         "framedump_replay_ref": "1" if args.compare_source else "0",
         "framedump_replay_burst": str(args.burst) if args.burst else "0",
         "framedump_replay_beauty": "0",
+        "framedump_replay_decal": chain_decal,
+        "framedump_replay_light": chain_light,
         "framedump_replay_mv": chain_mv,
         "framedump_replay_taa": chain_taa,
         "framedump_replay_tone": chain_tone,
@@ -801,8 +861,8 @@ def capture(args, out):
     }
     if run.metadata and run.metadata.get("so_sha256") is not None:
         report["so_sha256"] = run.metadata["so_sha256"]
-    if chain_mv or chain_taa or chain_tone:
-        report["chain"] = {"mv": chain_mv, "taa": chain_taa, "tone": chain_tone}
+    if chain_decal or chain_light or chain_mv or chain_taa or chain_tone:
+        report["chain"] = _chain_dict(chain_mv, chain_taa, chain_tone, chain_decal, chain_light)
     if extra_knobs:
         report["extra_knobs"] = dict(extra_knobs)
     if diagnostic_tone_override:
@@ -1430,7 +1490,8 @@ def capture(args, out):
                         entry["mv_dynamic_frac"] = mv_dyn
 
                     if args.compare_source:
-                        want_src_keys = want_keys & {"0", "t0", "v0"}
+                        ref_candidates = {"0", "1", "2", "3", "4", "t0", "v0"} if chain_light else {"0", "t0", "v0"}
+                        want_src_keys = want_keys & ref_candidates
                         want_src_pairs = {(k, h) for k in want_src_keys for h in heights}
                         missing_src = sorted(want_src_pairs - seen_src_pairs)
                         if missing_src:
@@ -1562,8 +1623,10 @@ def main():
     ap.add_argument("--scene", default="新手城", help="Scene label stored in report.json for dataset release")
     ap.add_argument("--sig", default=DEFAULT_SIG, help="Target render-pass signature prefix or fmt rule")
     ap.add_argument("--heights", default="540,720,1080,1440", help="Comma-separated target heights")
-    ap.add_argument("--atts", default="0,4", help="Comma-separated attachment indices to read back (0=Lit HDR, 4=Depth)")
+    ap.add_argument("--atts", default="0,4", help="Comma-separated attachment indices to read back (0=Lit HDR, 1=Normal, 2=Material, 3=Albedo, 4=Depth)")
     ap.add_argument("--ue5-chain", action="store_true", help="Enable standard YH multi-pass chain (Velocity MV + TAA + UI-free Tonemap)")
+    ap.add_argument("--chain-decal", default="", help="Optional G-Buffer decal/continuation pass signature prefix (explicit multi-pass deferred)")
+    ap.add_argument("--chain-light", default="", help="Optional deferred lighting pass signature prefix (explicit multi-pass deferred)")
     ap.add_argument("--chain-mv", default="", help="Velocity/MV pass signature prefix (outputs v_a0 R16G16_UNORM)")
     ap.add_argument("--chain-taa", default="", help="Intermediate TAA pass signature prefix for multi-pass chain")
     ap.add_argument("--chain-tone", default="", help="Tonemap UI-free pass signature prefix (outputs t_a0 R8G8B8A8_UNORM)")
@@ -1604,7 +1667,13 @@ def main():
         ap.error("--burst cannot be combined with --probe or --compare-source")
     try:
         _parse_extra_knobs(args.knob)
-        for cname, cval in (("chain-mv", args.chain_mv), ("chain-taa", args.chain_taa), ("chain-tone", args.chain_tone)):
+        for cname, cval in (
+            ("chain-decal", args.chain_decal),
+            ("chain-light", args.chain_light),
+            ("chain-mv", args.chain_mv),
+            ("chain-taa", args.chain_taa),
+            ("chain-tone", args.chain_tone),
+        ):
             if cval and not SIG_VALUE_RE.fullmatch(cval):
                 raise ValueError(f"invalid --{cname} value: {cval!r}")
         eff_mv = args.chain_mv.strip() or (DEFAULT_CHAIN_MV if args.ue5_chain else "")
@@ -1615,10 +1684,10 @@ def main():
         if not args.probe:
             att_tokens = [a.strip() for a in args.atts.split(",") if a.strip()]
             if not att_tokens:
-                raise ValueError("--atts must specify at least one attachment (0 and/or 4)")
-            bad = [a for a in att_tokens if a not in ("0", "4")]
+                raise ValueError("--atts must specify at least one attachment (0..4)")
+            bad = [a for a in att_tokens if a not in YH_ATT_ROLES]
             if bad:
-                raise ValueError(f"unsupported attachment index in --atts: {bad!r} (expected 0 and/or 4)")
+                raise ValueError(f"unsupported attachment index in --atts: {bad!r} (expected subset of 0,1,2,3,4)")
     except ValueError as exc:
         ap.error(str(exc))
 

@@ -219,22 +219,24 @@ def read_raw(source, item):
 
 # ---- 每个通道: raw -> 要存的数组 ----
 
-def png_meaning(channel, fmt):
+def png_meaning(channel, fmt, encoding=None):
     """PNG 通道在 frame.json 里的说明: 由通道和存法定 (续导时已经转好的帧也按它更新, 见 refresh_meanings)。"""
+    what = encoding if (encoding and channel in ("albedo", "material")) else WHAT[channel]
     if fmt == "PNG 8 位 RGB":
-        return f"{WHAT[channel]}; 值是 raw 的 R G B 字节原样。raw 的 alpha 全是 255, 没存"
-    return f"{WHAT[channel]}; 值是 raw 的 R G B A 字节原样"
+        return f"{what}; 值是 raw 的 R G B 字节原样。raw 的 alpha 全是 255, 没存"
+    return f"{what}; 值是 raw 的 R G B A 字节原样"
 
 
 def rgba8(channel, item, data):
     """-> (PNG 的像素, 说明)。RGB 是 read_frame 的数组; alpha 也走 decode (每个字节都换成 alpha), 行序规则只有一份。"""
+    enc = item.get("encoding")
     decoded = decode(channel, item, data)
     if decoded.shape[-1] == 4:
-        return decoded, ("PNG 8 位 RGBA", png_meaning(channel, "PNG 8 位 RGBA"))
+        return decoded, ("PNG 8 位 RGBA", png_meaning(channel, "PNG 8 位 RGBA", encoding=enc))
     alpha = decode(channel, item, np.repeat(np.frombuffer(data, np.uint8)[3::4], 4).tobytes())[..., 0]
     if channel not in FORCE_RGBA8 and (alpha == 255).all():
-        return decoded, ("PNG 8 位 RGB", png_meaning(channel, "PNG 8 位 RGB"))
-    return np.dstack([decoded, alpha]), ("PNG 8 位 RGBA", png_meaning(channel, "PNG 8 位 RGBA"))
+        return decoded, ("PNG 8 位 RGB", png_meaning(channel, "PNG 8 位 RGB", encoding=enc))
+    return np.dstack([decoded, alpha]), ("PNG 8 位 RGBA", png_meaning(channel, "PNG 8 位 RGBA", encoding=enc))
 
 
 def lit_hdr(item, data):
@@ -288,7 +290,15 @@ def motion_vectors(item, data):
     return (channels, np.float32, (f"OpenEXR ZIP, {' '.join(channels)} float32", meaning))
 
 
-EXR_CHANNELS = {"lit_hdr": lit_hdr, "depth": depth, "motion_vectors": motion_vectors}
+def normal_10bit(item, data):
+    """UE5 A2B10G10R10_UNORM_PACK32 normal -> OpenEXR ZIP R G B A float32 (bit-exact lossless with read_frame)."""
+    norm = decode("normal", item, data)
+    meaning = (item.get("encoding") or
+               "世界空间法线与编码属性 (UE5 GBufferA A2B10G10R10_UNORM_PACK32): R/G/B 为 10 位量化值 / 1023, A 为 2 位量化值 / 3")
+    return ({c: norm[..., k] for k, c in enumerate("RGBA")}, np.float32, ("OpenEXR ZIP, R G B A float32", meaning))
+
+
+EXR_CHANNELS = {"lit_hdr": lit_hdr, "depth": depth, "motion_vectors": motion_vectors, "normal_10bit": normal_10bit}
 
 
 # ---- 写出、读回、逐位比较 ----
@@ -323,20 +333,22 @@ def export_file(channel, item, data, folder):
     """一个 raw -> 一个 PNG/EXR, 返回 frame.json 里它的条目。"""
     rel = _relative(item["file"])
     w, h = item["size"]
-    if channel in RGBA8:
+    is_normal_10bit = channel == "normal" and item.get("format", "").startswith("A2B10G10R10_UNORM")
+    if channel in RGBA8 and not is_normal_10bit:
         pixels, (fmt, meaning) = rgba8(channel, item, data)
         out = rel.with_suffix(".png")
         (folder / out).parent.mkdir(parents=True, exist_ok=True)
         write_png(folder / out, pixels)
     else:
-        if channel not in EXR_CHANNELS:
+        exr_key = "normal_10bit" if is_normal_10bit else channel
+        if exr_key not in EXR_CHANNELS:
             raise ExportError(f"{rel}: 不认识的通道 {channel}")
-        expected, dtype, (fmt, meaning) = EXR_CHANNELS[channel](item, data)
+        expected, dtype, (fmt, meaning) = EXR_CHANNELS[exr_key](item, data)
         out = rel.with_suffix(".exr")
         (folder / out).parent.mkdir(parents=True, exist_ok=True)
         write_exr(folder / out, expected, dtype)
     body = (folder / out).read_bytes()
-    raw = {k: item[k] for k in ("format", "bytes", "sha256", "row_order", "path") if k in item}
+    raw = {k: item[k] for k in ("format", "bytes", "sha256", "row_order", "path", "encoding") if k in item}
     res = {"file": out.as_posix(), "size": [w, h], "format": fmt, "meaning": meaning, "row_order": "top_first",
            "bytes": len(body), "sha256": hashlib.sha256(body).hexdigest(), "raw": raw}
     if "depth_convention" in item:
@@ -409,7 +421,8 @@ def refresh_meanings(out_root, name):
     for members in meta["tiers"].values():
         for channel, item in members.items():
             if channel in WHAT and item.get("format") in ("PNG 8 位 RGBA", "PNG 8 位 RGB"):
-                meaning = png_meaning(channel, item["format"])
+                enc = (item.get("raw") or {}).get("encoding")
+                meaning = png_meaning(channel, item["format"], encoding=enc)
                 changed |= item.get("meaning") != meaning
                 item["meaning"] = meaning
     if changed:

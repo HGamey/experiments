@@ -52,10 +52,25 @@ except ImportError:
     OpenEXR = None
 
 # 每个通道的 raw 格式 (frame.json 的 format 以它开头), 每像素 4 字节
-FORMATS = {"tonemapped": "R8G8B8A8_", "albedo": "R8G8B8A8_", "normal": "R8G8B8A8_", "material": "R8G8B8A8_",
-           "ui": "R8G8B8A8_", "ui_layer": "R8G8B8A8_", "lit_hdr": "B10G11R11_UFLOAT", "depth": "D24_UNORM_S8_UINT",
+FORMATS = {"tonemapped": "R8G8B8A8_", "albedo": "R8G8B8A8_", "normal": ("R8G8B8A8_", "A2B10G10R10_UNORM"),
+           "material": "R8G8B8A8_", "ui": "R8G8B8A8_", "ui_layer": "R8G8B8A8_",
+           "lit_hdr": "B10G11R11_UFLOAT", "depth": "D24_UNORM_S8_UINT",
            "motion_vectors": ("A2R10G10B10_UNORM", "R16G16_UNORM")}
 RGBA8_KEEP_ALPHA = ("normal", "material", "ui_layer")
+
+
+def decode_a2b10g10r10(raw, w, h, top_first=True):
+    """A2B10G10R10_UNORM_PACK32 (e.g. UE5 GBufferA Normal) -> (h, w, 4) float32 in [0, 1]."""
+    if len(raw) != w * h * 4:
+        raise ValueError(f"normal: {len(raw)} 字节, {w}x{h} 应是 {w * h * 4}")
+    words = np.frombuffer(raw, "<u4").reshape(h, w)
+    if not top_first:
+        words = words[::-1]
+    r = (words & 0x3FF).astype(np.float32) / np.float32(1023)
+    g = ((words >> 10) & 0x3FF).astype(np.float32) / np.float32(1023)
+    b = ((words >> 20) & 0x3FF).astype(np.float32) / np.float32(1023)
+    a = ((words >> 30) & 0x3).astype(np.float32) / np.float32(3)
+    return np.stack([r, g, b, a], axis=-1).copy()
 
 
 def ue5_mv_pixels(raw, w, h):
@@ -102,6 +117,8 @@ def decode(channel, item, data):
         if top_first:
             raise ValueError("motion_vectors 暂不支持 row_order=top_first（当前 A2R10G10B10 解码仅适用于 Unity 编码）")
         return mv_pixels(data, w, h).astype(np.float32)
+    if channel == "normal" and fmt.startswith("A2B10G10R10_UNORM"):
+        return decode_a2b10g10r10(data, w, h, top_first=top_first)
     if channel in RGBA8_KEEP_ALPHA:
         arr = np.frombuffer(data, np.uint8).reshape(h, w, 4)
         return (arr if top_first else arr[::-1]).copy()
@@ -133,6 +150,8 @@ def read_file(channel, item, path):
         pixels = {name: c.pixels for name, c in f.channels().items()}
     if channel == "depth":
         return pixels["Y"].astype(np.float32)
+    if channel == "normal":
+        return np.dstack([pixels[c] for c in "RGBA"]).astype(np.float32)
     return np.dstack([pixels[c] for c in ("RGB" if channel == "lit_hdr" else "RG")]).astype(np.float32)
 
 
