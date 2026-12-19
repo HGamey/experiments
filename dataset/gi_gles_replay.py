@@ -906,11 +906,13 @@ def main(argv=None):
         step(f"preflight ok (temp={temp_c}C, bat={cap_pct}%, motion_blur={mb_info})")
 
         if args.compare_native_height:
-            native_h = args.compare_native_height
+            cmp_heights_spec = str(args.compare_native_height)
         elif is_hdc(serial):
-            native_h = 688
+            # OpenHarmony iGraphicsCore.z dynamically switches between 0.8x (688) and 1.0x (860);
+            # passing both lets gles_replay auto-match whichever native height is active on that frame.
+            cmp_heights_spec = "688,860"
         else:
-            native_h = parse_screen_height_pref(prefs_text) or 860
+            cmp_heights_spec = str(parse_screen_height_pref(prefs_text) or 860)
 
         device_parent = OHOS_HOST_FILES_DIR if is_hdc(serial) else f"/storage/emulated/0/Android/data/{PACKAGE}/files"
         run = CaptureRun.open(
@@ -1031,26 +1033,53 @@ def main(argv=None):
 
         # 4. Optional native 1:1 8/8 self-comparison gate
         if args.compare_native:
-            cmp_tag = "cmp_nat"
-            cmp_dir = f"{device_base}/{cmp_tag}"
-            set_knob(serial, "gles_replay_heights", native_h)
-            set_knob(serial, "gles_replay_channels", "all")
-            set_knob(serial, "gles_replay_compare", 1)
-            set_knob(serial, "gles_replay_burst", 0)
-            set_knob(serial, "gles_replay_go", cmp_tag)
             s_cmp = None
-            for _ in range(30):
-                time.sleep(1.0)
-                chk = root_sh(
-                    serial, f"[ -s {shlex.quote(cmp_dir + '/replay_summary.json')} ] && echo YES || true", timeout=15
-                ).strip()
-                if chk == "YES":
-                    raw_js = root_sh(
-                        serial, f"cat {shlex.quote(cmp_dir + '/replay_summary.json')}", timeout=30
-                    )
-                    s_cmp = json.loads(raw_js)
+            ok_cmp = False
+            cmp_err = None
+            cur_heights_spec = cmp_heights_spec
+            max_cmp_attempts = 2 if not args.compare_native_height else 1
+            for attempt in range(max_cmp_attempts):
+                cmp_tag = "cmp_nat" if attempt == 0 else f"cmp_nat_{attempt}"
+                cmp_dir = f"{device_base}/{cmp_tag}"
+                set_knob(serial, "gles_replay_heights", cur_heights_spec)
+                set_knob(serial, "gles_replay_channels", "all")
+                set_knob(serial, "gles_replay_compare", 1)
+                set_knob(serial, "gles_replay_burst", 0)
+                set_knob(serial, "gles_replay_go", cmp_tag)
+                s_cmp = None
+                for _ in range(30):
+                    time.sleep(1.0)
+                    chk = root_sh(
+                        serial, f"[ -s {shlex.quote(cmp_dir + '/replay_summary.json')} ] && echo YES || true", timeout=15
+                    ).strip()
+                    if chk == "YES":
+                        raw_js = root_sh(
+                            serial, f"cat {shlex.quote(cmp_dir + '/replay_summary.json')}", timeout=30
+                        )
+                        s_cmp = json.loads(raw_js)
+                        break
+                ok_cmp, cmp_err = validate_native_compare(s_cmp)
+                root_sh(serial, f"rm -rf {shlex.quote(cmp_dir)}", timeout=30)
+                if ok_cmp:
                     break
-            ok_cmp, cmp_err = validate_native_compare(s_cmp)
+                # If auto mode encountered a different dynamic native height (or a transient uncompared
+                # stage during resolution switch), adapt to observed native_size[1] and retry once;
+                # any actual pixel mismatch (valid=True, byte_identical=False) fails immediately.
+                if attempt + 1 < max_cmp_attempts and isinstance(s_cmp, dict):
+                    obs_sz = s_cmp.get("native_size")
+                    cmp_map = s_cmp.get("compare") or {}
+                    has_pixel_diff = any(
+                        isinstance(cmp_map.get(k), dict) and cmp_map[k].get("valid") and not cmp_map[k].get("byte_identical")
+                        for k in REQUIRED_COMPARE_KEYS
+                    )
+                    if not has_pixel_diff and isinstance(obs_sz, list) and len(obs_sz) == 2 and int(obs_sz[1]) > 0:
+                        obs_h = int(obs_sz[1])
+                        cur_heights = {int(x) for x in cur_heights_spec.split(",") if x.isdigit()}
+                        cur_heights.add(obs_h)
+                        cur_heights_spec = ",".join(str(x) for x in sorted(cur_heights))
+                        time.sleep(2.0)
+                        continue
+                break
             report["native_compare"] = {
                 "ok": ok_cmp,
                 "error": cmp_err,
@@ -1063,7 +1092,6 @@ def main(argv=None):
                 if isinstance(s_cmp, dict)
                 else {},
             }
-            root_sh(serial, f"rm -rf {shlex.quote(cmp_dir)}", timeout=30)
             if not ok_cmp:
                 raise RuntimeError(f"pre-burst native 1:1 compare failed: {cmp_err}")
             step(f"native 1:1 compare 8/8 byte-exact passed ({s_cmp.get('native_size')})")
