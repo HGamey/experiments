@@ -65,7 +65,8 @@ def rebuild_raw(entry, folder):
         with Image.open(path) as image:
             px = np.asarray(image)
         if px.shape[2] == 3:
-            px = np.dstack([px, np.full((h, w), 255, np.uint8)])
+            const_a = entry.get("alpha_omitted_constant", 255)
+            px = np.dstack([px, np.full((h, w), const_a, np.uint8)])
         return (px[::-1] if bottom_first else px).tobytes()
     with OpenEXR.File(str(path), separate_channels=True) as f:
         ch = {name: c.pixels.astype(np.float32) for name, c in f.channels().items()}
@@ -497,6 +498,157 @@ class ExportTests(unittest.TestCase):
         rm_both = export_compact.readme({"tonemapped", "ui", "ui_layer"})
         self.assertIn("| ui_layer.png |", rm_both)
         self.assertIn("| ui.png |", rm_both)
+
+    def test_tonemapped_constant_zero_alpha_exports_rgb_losslessly(self):
+        w, h = 16, 8
+        tm_a0 = self.rgba(w, h, alpha=0)
+        tm_mixed = self.rgba(w, h, alpha=0)
+        tm_mixed[0, 0, 3] = 128
+        alb_a0 = self.rgba(w, h, alpha=0)
+        ui_layer_a0 = self.rgba(w, h, alpha=0)
+
+        frame_a0 = write_frame(
+            self.work / "in" / "roco-a0",
+            {(w, h): {"tonemapped": tm_a0.tobytes(), "albedo": alb_a0.tobytes(), "ui_layer": ui_layer_a0.tobytes()}},
+            "roco-a0",
+        )
+        # Mark top_first on tonemapped as GLES Roco does
+        meta = json.loads((frame_a0 / "frame.json").read_text(encoding="utf-8"))
+        meta["tiers"][f"{w}x{h}"]["tonemapped"]["row_order"] = "top_first"
+        (frame_a0 / "frame.json").write_text(json.dumps(meta), encoding="utf-8")
+
+        out = self.work / "out_a0"
+        code, log = run(frame_a0, "--out", out, "--workers", 1)
+        self.assertEqual(code, 0, log)
+        folder, entry = exported(out, "roco-a0")
+        tier = entry["tiers"][f"{w}x{h}"]
+        self.assertEqual(tier["tonemapped"]["format"], "PNG 8 位 RGB")
+        self.assertEqual(tier["tonemapped"]["alpha_omitted_constant"], 0)
+        self.assertIn("alpha 全是 0", tier["tonemapped"]["meaning"])
+        with Image.open(folder / tier["tonemapped"]["file"]) as im:
+            self.assertEqual(im.mode, "RGB")
+            np.testing.assert_array_equal(np.asarray(im), tm_a0[..., :3])
+        self.assertEqual(rebuild_raw(tier["tonemapped"], folder), tm_a0.tobytes())
+        # FORCE_RGBA8 channels must keep RGBA even when alpha is all 0
+        self.assertEqual(tier["albedo"]["format"], "PNG 8 位 RGBA")
+        self.assertNotIn("alpha_omitted_constant", tier["albedo"])
+        self.assertEqual(tier["ui_layer"]["format"], "PNG 8 位 RGBA")
+        self.assertNotIn("alpha_omitted_constant", tier["ui_layer"])
+        # refresh_meanings preserves the alpha=0 description on rerun
+        export_compact.refresh_meanings(out, "roco-a0")
+        refreshed = exported(out, "roco-a0")[1]["tiers"][f"{w}x{h}"]["tonemapped"]
+        self.assertIn("alpha 全是 0", refreshed["meaning"])
+        self.assertEqual(refreshed["alpha_omitted_constant"], 0)
+
+        # Mixed alpha on tonemapped must remain RGBA
+        frame_mix = write_frame(self.work / "in" / "roco-mix", {(w, h): {"tonemapped": tm_mixed.tobytes()}}, "roco-mix")
+        self.assertEqual(run(frame_mix, "--out", out, "--workers", 1)[0], 0)
+        _, entry_mix = exported(out, "roco-mix")
+        self.assertEqual(entry_mix["tiers"][f"{w}x{h}"]["tonemapped"]["format"], "PNG 8 位 RGBA")
+        self.assertNotIn("alpha_omitted_constant", entry_mix["tiers"][f"{w}x{h}"]["tonemapped"])
+
+    def test_repack_compact_converts_alpha0_rgba_to_rgb_losslessly(self):
+        w, h = 16, 8
+        tm_a0 = self.rgba(w, h, alpha=0)
+        alb_a0 = self.rgba(w, h, alpha=0)
+        # Build a synthetic old compact directory (where tonemapped.png was saved as RGBA with A=0)
+        old_root = self.work / "old_compact"
+        fdir = old_root / "f0001"
+        tdir = fdir / f"{w}x{h}"
+        tdir.mkdir(parents=True)
+        tm_path = tdir / "tonemapped.png"
+        alb_path = tdir / "albedo.png"
+        depth_path = tdir / "depth.exr"
+        Image.fromarray(tm_a0, "RGBA").save(tm_path, format="PNG")
+        Image.fromarray(alb_a0, "RGBA").save(alb_path, format="PNG")
+        depth_fake = b"FAKE-EXR-PAYLOAD-0123456789"
+        depth_path.write_bytes(depth_fake)
+
+        tm_raw_sha = hashlib.sha256(tm_a0.tobytes()).hexdigest()
+        alb_raw_sha = hashlib.sha256(alb_a0.tobytes()).hexdigest()
+        old_meta = {
+            "frame": 1001,
+            "tiers": {
+                f"{w}x{h}": {
+                    "tonemapped": {
+                        "file": f"{w}x{h}/tonemapped.png",
+                        "size": [w, h],
+                        "format": "PNG 8 位 RGBA",
+                        "meaning": "成品色 (tonemapped): R G B 是画面颜色, A 按 raw 原样保留",
+                        "row_order": "top_first",
+                        "bytes": tm_path.stat().st_size,
+                        "sha256": hashlib.sha256(tm_path.read_bytes()).hexdigest(),
+                        "raw": {"format": "R8G8B8A8_UNORM(37)", "bytes": len(tm_a0.tobytes()), "sha256": tm_raw_sha, "row_order": "top_first"},
+                    },
+                    "albedo": {
+                        "file": f"{w}x{h}/albedo.png",
+                        "size": [w, h],
+                        "format": "PNG 8 位 RGBA",
+                        "meaning": "固有色",
+                        "row_order": "top_first",
+                        "bytes": alb_path.stat().st_size,
+                        "sha256": hashlib.sha256(alb_path.read_bytes()).hexdigest(),
+                        "raw": {"format": "R8G8B8A8_UNORM(37)", "bytes": len(alb_a0.tobytes()), "sha256": alb_raw_sha, "row_order": "top_first"},
+                    },
+                    "depth": {
+                        "file": f"{w}x{h}/depth.exr",
+                        "size": [w, h],
+                        "format": "OpenEXR ZIP, Y float32",
+                        "meaning": "深度",
+                        "row_order": "top_first",
+                        "bytes": len(depth_fake),
+                        "sha256": hashlib.sha256(depth_fake).hexdigest(),
+                        "raw": {"format": "D24_UNORM_S8_UINT(129)", "bytes": w * h * 4, "sha256": "0" * 64, "row_order": "top_first"},
+                    },
+                }
+            },
+        }
+        (fdir / "frame.json").write_text(json.dumps(old_meta, ensure_ascii=False), encoding="utf-8")
+
+        new_root = self.work / "new_compact"
+        # Works even without OpenEXR installed
+        with patch.object(export_compact, "OpenEXR", None):
+            code, log = run("--repack-compact", old_root, "--out", new_root, "--workers", 1)
+        self.assertEqual(code, 0, log)
+        folder, entry = exported(new_root, "f0001")
+        tier = entry["tiers"][f"{w}x{h}"]
+        self.assertEqual(tier["tonemapped"]["format"], "PNG 8 位 RGB")
+        self.assertEqual(tier["tonemapped"]["alpha_omitted_constant"], 0)
+        self.assertIn("alpha 全是 0", tier["tonemapped"]["meaning"])
+        self.assertEqual(tier["tonemapped"]["raw"]["sha256"], tm_raw_sha)
+        with Image.open(folder / tier["tonemapped"]["file"]) as im:
+            self.assertEqual(im.mode, "RGB")
+            np.testing.assert_array_equal(np.asarray(im), tm_a0[..., :3])
+        self.assertEqual(rebuild_raw(tier["tonemapped"], folder), tm_a0.tobytes())
+        # albedo stays RGBA, depth copied bit-exact
+        self.assertEqual(tier["albedo"]["format"], "PNG 8 位 RGBA")
+        self.assertEqual((folder / tier["albedo"]["file"]).read_bytes(), alb_path.read_bytes())
+        self.assertEqual((folder / tier["depth"]["file"]).read_bytes(), depth_fake)
+        # README includes NDC formulas
+        readme = (new_root / "README.md").read_text(encoding="utf-8")
+        self.assertIn("P[1, 1] < 0", readme)
+        self.assertIn("2.0 * (v + 0.5) / H - 1.0", readme)
+        self.assertIn("1.0 - 2.0 * (v + 0.5) / H", readme)
+        # Resume skips already repacked frame cleanly
+        code2, log2 = run("--repack-compact", old_root, "--out", new_root, "--workers", 1)
+        self.assertEqual(code2, 0, log2)
+        self.assertIn("1 帧已经转好, 跳过; 转 0 帧", log2)
+        # In-place overwrite is rejected
+        with self.assertRaisesRegex(ExportError, "原地覆盖"):
+            run("--repack-compact", old_root, "--out", old_root, "--workers", 1)
+        # Tampered compact PNG is rejected
+        tm_path.write_bytes(tm_path.read_bytes() + b"\x00")
+        with self.assertRaisesRegex(ExportError, "frame.json 写的是"):
+            run("--repack-compact", old_root, "--out", self.work / "new_compact_bad", "--workers", 1)
+
+    def test_readme_documents_ndc_convention_and_alpha0(self):
+        rm_text = export_compact.readme({"tonemapped", "depth"}, pairs=True)
+        self.assertIn("previous_of", rm_text)
+        self.assertIn("P[1, 1] < 0", rm_text)
+        self.assertIn("P[1, 1] > 0", rm_text)
+        self.assertIn("2.0 * (v + 0.5) / H - 1.0", rm_text)
+        self.assertIn("1.0 - 2.0 * (v + 0.5) / H", rm_text)
+        self.assertIn("alpha_omitted_constant", rm_text)
 
 
 if __name__ == "__main__":

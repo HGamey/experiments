@@ -161,6 +161,7 @@ def discover_from_manifest(manifest_path, archive_root=None, job_roots=None):
             records.append({
                 "frame": int(entry["frame"]),
                 "job": entry.get("job"),
+                "segment": entry.get("segment"),
                 "timing": _extract_timing(entry),
                 "tiers": tiers,
             })
@@ -173,13 +174,17 @@ def discover_from_frame_dir(root_dir):
     root = Path(root_dir)
     manifest_file = root / "dataset-manifest.json"
     manifest_timing = {}
+    manifest_segment = {}
     meta_info = {"source": str(root)}
     if manifest_file.is_file():
         doc = json.loads(manifest_file.read_text(encoding="utf-8"))
         meta_info["dataset"] = doc.get("dataset")
         meta_info["version"] = doc.get("version")
         for f in doc.get("frames", []):
-            manifest_timing[int(f["frame"])] = _extract_timing(f)
+            fno = int(f["frame"])
+            manifest_timing[fno] = _extract_timing(f)
+            if f.get("segment") is not None:
+                manifest_segment[fno] = f.get("segment")
 
     records = []
     for fj in sorted(root.glob("*/frame.json")):
@@ -199,7 +204,13 @@ def discover_from_frame_dir(root_dir):
             }
         if tiers:
             timing = {**manifest_timing.get(frame_no, {}), **_extract_timing(meta)}
-            records.append({"frame": frame_no, "job": meta.get("job"), "timing": timing, "tiers": tiers})
+            records.append({
+                "frame": frame_no,
+                "job": meta.get("job"),
+                "segment": meta.get("segment") if meta.get("segment") is not None else manifest_segment.get(frame_no),
+                "timing": timing,
+                "tiers": tiers,
+            })
     records.sort(key=lambda r: r["frame"])
     return records, meta_info
 
@@ -577,6 +588,115 @@ def make_plots(result, plots_dir):
     return saved
 
 
+ENGINE_TIME_MAX_JUMP_S = 5.0
+ENGINE_TIME_REL_INTERVAL_MULT = 3.0
+
+
+def _extract_frame_timing_fields(rec):
+    """从 mv_dt_qc record (含 timing 子字典) 或 release_manifest 扁平 frame 条目中提取段/时间字段。"""
+    t = rec.get("timing") if isinstance(rec.get("timing"), dict) else rec
+    seg = rec.get("segment")
+    if seg is None and isinstance(rec.get("timing"), dict):
+        seg = rec["timing"].get("segment")
+    job = rec.get("job")
+    eng_t = t.get("engine_time_s")
+    eng_dt = t.get("engine_dt_s")
+    itv_s = t.get("interval_s")
+    if itv_s is None and isinstance(t.get("interval_ns"), (int, float)) and not isinstance(t.get("interval_ns"), bool):
+        itv_s = float(t["interval_ns"]) / 1e9
+    return {
+        "frame": rec.get("frame"),
+        "segment": seg,
+        "job": job,
+        "engine_time_s": float(eng_t) if isinstance(eng_t, (int, float)) and not isinstance(eng_t, bool) and math.isfinite(eng_t) else None,
+        "engine_dt_s": float(eng_dt) if isinstance(eng_dt, (int, float)) and not isinstance(eng_dt, bool) and math.isfinite(eng_dt) and eng_dt > 0 else 0.0,
+        "interval_s": float(itv_s) if isinstance(itv_s, (int, float)) and not isinstance(itv_s, bool) and math.isfinite(itv_s) and itv_s > 0 else 0.0,
+    }
+
+
+def check_engine_time_monotonicity(records, *, max_jump_s=ENGINE_TIME_MAX_JUMP_S, rel_interval_mult=ENGINE_TIME_REL_INTERVAL_MULT):
+    """检查同一连续段（同 segment/job 且帧号相邻 b == a + 1）内 engine_time_s 的单调性与大跳变。
+
+    返回摘要字典：
+      checked_pairs: 参与比对的相邻帧对数
+      ok:            是否无倒退且无异常跳变
+      regressions:   段内倒退次数 (delta < -1e-6)
+      jumps:         段内异常跳变次数 (delta > max(max_jump_s, rel_interval_mult * max(interval_s, engine_dt_s)))
+      max_jump_s:    基础跳变阈值（秒）
+      anomalies:     异常明细列表（每条含 kind, prev_frame, frame, segment, prev_engine_time_s, engine_time_s, delta_engine_time_s）
+    """
+    extracted = []
+    for rec in records:
+        info = _extract_frame_timing_fields(rec)
+        f = info["frame"]
+        if isinstance(f, int) and not isinstance(f, bool):
+            extracted.append(info)
+    # 按 (segment, job, frame) 分组排序；若原输入本身未带 segment/job，则按 frame 排序
+    extracted.sort(key=lambda x: (str(x["segment"] or ""), str(x["job"] or ""), x["frame"]))
+
+    checked = 0
+    regressions = 0
+    jumps = 0
+    anomalies = []
+    for prev, cur in zip(extracted, extracted[1:]):
+        if cur["segment"] != prev["segment"] or cur["job"] != prev["job"]:
+            continue
+        if cur["frame"] != prev["frame"] + 1:
+            continue
+        if prev["engine_time_s"] is None or cur["engine_time_s"] is None:
+            continue
+        checked += 1
+        delta = cur["engine_time_s"] - prev["engine_time_s"]
+        ref_dt = max(cur["interval_s"], cur["engine_dt_s"])
+        jump_limit = max(float(max_jump_s), float(rel_interval_mult) * ref_dt)
+        kind = None
+        if delta < -1e-6:
+            kind = "regression"
+            regressions += 1
+        elif delta > jump_limit:
+            kind = "jump"
+            jumps += 1
+        if kind is not None:
+            anomalies.append({
+                "kind": kind,
+                "prev_frame": prev["frame"],
+                "frame": cur["frame"],
+                "segment": cur["segment"],
+                "job": cur["job"],
+                "prev_engine_time_s": round(prev["engine_time_s"], 6),
+                "engine_time_s": round(cur["engine_time_s"], 6),
+                "delta_engine_time_s": round(delta, 6),
+                "threshold_s": round(jump_limit, 6) if kind == "jump" else 0.0,
+            })
+    return {
+        "checked_pairs": checked,
+        "ok": (regressions == 0 and jumps == 0),
+        "regressions": regressions,
+        "jumps": jumps,
+        "max_jump_s": float(max_jump_s),
+        "anomalies": anomalies,
+    }
+
+
+def format_engine_time_warnings(mono):
+    """把 check_engine_time_monotonicity 的异常整理为可读告警列表。"""
+    if mono["ok"]:
+        return []
+    msgs = [
+        f"engine_time_s 段内单调性告警: regressions={mono['regressions']}, jumps={mono['jumps']} "
+        f"(checked_pairs={mono['checked_pairs']}, max_jump_s={mono['max_jump_s']})"
+    ]
+    for a in mono["anomalies"][:10]:
+        seg_txt = f"[{a['segment']}] " if a.get("segment") else ""
+        msgs.append(
+            f"  {seg_txt}{a['kind']}: frame {a['prev_frame']}->{a['frame']} "
+            f"engine_time_s {a['prev_engine_time_s']} -> {a['engine_time_s']} (delta={a['delta_engine_time_s']:+.6f}s)"
+        )
+    if len(mono["anomalies"]) > 10:
+        msgs.append(f"  ... 共 {len(mono['anomalies'])} 处异常")
+    return msgs
+
+
 def run_qc(records, meta_info, tier=None, stride=1, max_pairs=None, frame_range=None, plots_dir=None):
     if frame_range:
         lo, hi = frame_range
@@ -734,6 +854,12 @@ def run_qc(records, meta_info, tier=None, stride=1, max_pairs=None, frame_range=
     else:
         dt_track_pass = None
 
+    engine_time_mono = check_engine_time_monotonicity(records)
+    warnings = format_engine_time_warnings(engine_time_mono)
+    for w in warnings:
+        print(f"[WARN] {w}", file=sys.stderr)
+    engine_time_pass = engine_time_mono["ok"] if engine_time_mono["checked_pairs"] > 0 else None
+
     result = {
         "schema": "hgamey/mv-dt-qc@1",
         "meta": meta_info,
@@ -750,13 +876,16 @@ def run_qc(records, meta_info, tier=None, stride=1, max_pairs=None, frame_range=
         "dt_analysis": dt_analysis,
         "lag_correlations": lag_correlations,
         "clock_comparison": clock_comparison,
+        "engine_time_monotonicity": engine_time_mono,
+        "warnings": warnings,
         "verdict": {
             "static_warp_pass": static_pass,
             "static_ratio_threshold": STATIC_RATIO_PASS_MAX,
             "dynamic_separated": True,
             "dt_tracking_pass": dt_track_pass,
+            "engine_time_monotonic_pass": engine_time_pass,
             "dt_source": "engine_dt_s" if has_engine_dt else ("interval_ns_lag-1" if primary_dt_key == "prev_interval_s" else ("interval_ns" if prim.get("available") else "none")),
-            "overall_pass": bool(static_pass and (dt_track_pass is not False)),
+            "overall_pass": bool(static_pass and (dt_track_pass is not False) and (engine_time_pass is not False)),
         },
         "pairs": pair_rows,
     }

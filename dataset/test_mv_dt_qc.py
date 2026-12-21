@@ -152,6 +152,207 @@ class TestMvDtQc(unittest.TestCase):
             self.assertAlmostEqual(frame["engine_time_s"], 12.345, places=3)
             self.assertEqual(frame["wall_ns"], 1797223000000000000)
 
+    def test_engine_time_monotonicity_checks_regression_jump_and_segment_reset(self):
+        # 1. Clean monotonic sequence
+        clean = [
+            {"frame": 10, "segment": "burst-01", "job": "j1", "engine_time_s": 100.0, "engine_dt_s": 0.016},
+            {"frame": 11, "segment": "burst-01", "job": "j1", "engine_time_s": 100.016, "engine_dt_s": 0.016},
+            {"frame": 12, "segment": "burst-01", "job": "j1", "engine_time_s": 100.033, "engine_dt_s": 0.017},
+            # New segment resets engine_time_s -> must NOT trigger warning
+            {"frame": 13, "segment": "burst-02", "job": "j1", "engine_time_s": 5.0, "engine_dt_s": 0.016},
+            {"frame": 14, "segment": "burst-02", "job": "j1", "engine_time_s": 5.016, "engine_dt_s": 0.016},
+            # Frame gap within same segment -> skipped (not adjacent)
+            {"frame": 20, "segment": "burst-02", "job": "j1", "engine_time_s": 1.0, "engine_dt_s": 0.016},
+        ]
+        mono_ok = qc.check_engine_time_monotonicity(clean)
+        self.assertTrue(mono_ok["ok"])
+        self.assertEqual(mono_ok["checked_pairs"], 3)
+        self.assertEqual(mono_ok["regressions"], 0)
+        self.assertEqual(mono_ok["jumps"], 0)
+        self.assertEqual(qc.format_engine_time_warnings(mono_ok), [])
+
+        # 2. Intra-segment regression and large jump
+        bad = [
+            {"frame": 10, "segment": "burst-01", "job": "j1", "timing": {"engine_time_s": 100.0, "engine_dt_s": 0.016}},
+            {"frame": 11, "segment": "burst-01", "job": "j1", "timing": {"engine_time_s": 99.5, "engine_dt_s": 0.016}},
+            {"frame": 12, "segment": "burst-01", "job": "j1", "timing": {"engine_time_s": 120.0, "engine_dt_s": 0.016}},
+        ]
+        mono_bad = qc.check_engine_time_monotonicity(bad)
+        self.assertFalse(mono_bad["ok"])
+        self.assertEqual(mono_bad["checked_pairs"], 2)
+        self.assertEqual(mono_bad["regressions"], 1)
+        self.assertEqual(mono_bad["jumps"], 1)
+        kinds = [a["kind"] for a in mono_bad["anomalies"]]
+        self.assertEqual(kinds, ["regression", "jump"])
+        warns = qc.format_engine_time_warnings(mono_bad)
+        self.assertTrue(any("regressions=1, jumps=1" in w for w in warns))
+
+    @unittest.skipIf(OpenEXR is None, "OpenEXR required for compact EXR test")
+    def test_run_qc_flags_engine_time_regression(self):
+        import io
+        from contextlib import redirect_stderr
+
+        h, w = 32, 48
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            times = [10.0, 10.02, 9.50, 9.52]  # regression at 101 -> 102
+            for idx, et in enumerate(times):
+                fdir = root / f"f{100 + idx:04d}"
+                tdir = fdir / f"{w}x{h}"
+                tdir.mkdir(parents=True)
+                rgb = np.full((h, w, 3), 100, dtype=np.uint8)
+                Image.fromarray(rgb).save(tdir / "tonemapped.png")
+                _write_exr(tdir / "depth.exr", {"Y": np.full((h, w), 0.5, dtype=np.float32)})
+                _write_exr(
+                    tdir / "motion_vectors.exr",
+                    {
+                        "R": np.zeros((h, w), dtype=np.float32),
+                        "G": np.zeros((h, w), dtype=np.float32),
+                        "B": np.zeros((h, w), dtype=np.float32),
+                    },
+                )
+                meta = {
+                    "frame": 100 + idx,
+                    "segment": "burst-01",
+                    "present_ns": 1_000_000_000 + idx * 20_000_000,
+                    "interval_ns": 20_000_000,
+                    "engine_dt_s": 0.02,
+                    "engine_time_s": et,
+                    "tiers": {
+                        f"{w}x{h}": {
+                            "tonemapped": {"file": f"{w}x{h}/tonemapped.png", "size": [w, h]},
+                            "depth": {"file": f"{w}x{h}/depth.exr", "size": [w, h]},
+                            "motion_vectors": {"file": f"{w}x{h}/motion_vectors.exr", "size": [w, h]},
+                        }
+                    },
+                }
+                (fdir / "frame.json").write_text(json.dumps(meta), encoding="utf-8")
+            records, meta_info = qc.discover_from_frame_dir(root)
+            err = io.StringIO()
+            with redirect_stderr(err):
+                res = qc.run_qc(records, meta_info, tier=f"{w}x{h}")
+            self.assertFalse(res["engine_time_monotonicity"]["ok"])
+            self.assertEqual(res["engine_time_monotonicity"]["regressions"], 1)
+            self.assertFalse(res["verdict"]["engine_time_monotonic_pass"])
+            self.assertFalse(res["verdict"]["overall_pass"])
+            self.assertIn("[WARN]", err.getvalue())
+
+    def test_release_compact_tiers_propagates_alpha_omitted_constant(self):
+        import release
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fdir = root / "f0001"
+            tdir = fdir / "8x4"
+            tdir.mkdir(parents=True)
+            img_path = tdir / "tonemapped.png"
+            Image.fromarray(np.zeros((4, 8, 3), dtype=np.uint8), "RGB").save(img_path, format="PNG")
+            body = img_path.read_bytes()
+            meta = {
+                "frame": 1,
+                "tiers": {
+                    "8x4": {
+                        "tonemapped": {
+                            "file": "8x4/tonemapped.png",
+                            "size": [8, 4],
+                            "format": "PNG 8 位 RGB",
+                            "row_order": "top_first",
+                            "meaning": "成品色",
+                            "bytes": len(body),
+                            "sha256": "0" * 64,
+                            "raw": {"format": "R8G8B8A8_UNORM(37)", "bytes": 128, "sha256": "1" * 64},
+                            "alpha_omitted_constant": 0,
+                        }
+                    }
+                },
+            }
+            (fdir / "frame.json").write_text(json.dumps(meta), encoding="utf-8")
+            _, tiers = release.compact_tiers(fdir, root)
+            self.assertEqual(tiers["8x4"]["tonemapped"]["alpha_omitted_constant"], 0)
+
+    def test_make_manifest_warns_on_engine_time_regression(self):
+        import io
+        from contextlib import redirect_stderr
+        from types import SimpleNamespace
+
+        w, h = 16, 8
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            job_dir = root / "abcdef012345"
+            run_dir = job_dir / "gi_replay"
+            bdir = run_dir / "burst"
+            bdir.mkdir(parents=True)
+            # 3 contiguous frames where frame 11 -> 12 regresses engine_time_s
+            times = [(10, 1000, 16666667, 50.0), (11, 16667667, 16666667, 50.017), (12, 33334334, 16666667, 49.0)]
+            raw = np.full((h, w, 4), 120, dtype=np.uint8).tobytes()
+            frames_rep = []
+            csv_lines = ["frame,t_ns,dt_ns,gap_before"]
+            for fno, p_ns, itv_ns, et in times:
+                files = [f"f{fno:010d}_replay_t_a0_{w}x{h}.raw", f"f{fno:010d}_replay_g_a3_{w}x{h}.raw"]
+                for nm in files:
+                    (bdir / nm).write_bytes(raw)
+                replay = {
+                    "frame": fno,
+                    "fence_ok": True,
+                    "present_ns": p_ns,
+                    "interval_ns": itv_ns,
+                    "engine_dt_s": 0.01667,
+                    "engine_time_s": et,
+                    "files": files,
+                }
+                (bdir / f"f{fno:010d}.replay.json").write_text(json.dumps(replay), encoding="utf-8")
+                frames_rep.append({"frame": fno, "present_ns": p_ns, "interval_ns": itv_ns})
+                csv_lines.append(f"{fno},{p_ns},{itv_ns},0")
+            (bdir / "index.csv").write_text("\n".join(csv_lines) + "\n", encoding="utf-8")
+            report = {
+                "package": "com.miHoYo.Yuanshen",
+                "height_tiers": [h],
+                "channels": ["tone", "depth"],
+                "attachment_roles": {"t0": "tonemapped", "g3": "depth"},
+                "pass_signature": "gi",
+                "source_size": [w, h],
+                "burst": 3,
+                "restored": True,
+                "frames": frames_rep,
+            }
+            (run_dir / "report.json").write_text(json.dumps(report), encoding="utf-8")
+            tpl = root / "tpl.json"
+            tpl.write_text(
+                json.dumps(
+                    {
+                        "result_id": "test-mono",
+                        "labels": {"game_id": "com.miHoYo.Yuanshen"},
+                        "dataset": {"name": "test-ds", "version": "v1", "description": "test"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_manifest = root / "dataset-manifest.json"
+            args = SimpleNamespace(
+                template=tpl,
+                job=[str(job_dir)],
+                run_ids=[],
+                scene="test_scene",
+                include_rejected=True,
+                workers=1,
+                exclude=None,
+                dedupe=0,
+                max_gap_s=2.0,
+                render_description=None,
+                keep_composited_ui=False,
+                out=out_manifest,
+            )
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rm.make_manifest(args)
+            doc = json.loads(out_manifest.read_text(encoding="utf-8"))
+            mono = doc["timing"]["engine_time_monotonicity"]
+            self.assertFalse(mono["ok"])
+            self.assertEqual(mono["regressions"], 1)
+            self.assertEqual(mono["checked_pairs"], 2)
+            self.assertIn("engine_time_warnings", doc["timing"])
+            self.assertIn("[WARN]", err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
