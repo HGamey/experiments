@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import sys
 import tempfile
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
@@ -1192,6 +1193,16 @@ def make_manifest(args):
             timing["wall_ns"] = "设备系统墙钟时间戳（纳秒，CLOCK_REALTIME）"
         doc["timing"] = timing
         doc["segments"] = translucent_qc.recompute_burst_segments(frames, max_gap_s=max_gap_s)
+        if any("engine_time_s" in f for f in frames):
+            import mv_dt_qc
+
+            mono = mv_dt_qc.check_engine_time_monotonicity(frames)
+            doc["timing"]["engine_time_monotonicity"] = mono
+            if not mono["ok"]:
+                warn_lines = mv_dt_qc.format_engine_time_warnings(mono)
+                doc["timing"]["engine_time_warnings"] = warn_lines
+                for w in warn_lines:
+                    print(f"[WARN] {w}", file=sys.stderr)
     translucent_excluded = [
         {
             "name": f"{d['job'][:8]}-{d['frame']}",

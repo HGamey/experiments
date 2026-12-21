@@ -6,7 +6,7 @@
 输入和 read_frame.py 一样: 「下载这一帧」或「下载全部」的 tar (不压缩的; 平台下载的就是), 或解开后的目录。
 解码全部用 read_frame.decode, 数组的行序和含义以 read_frame 为准。输出都是从上往下的行序 (屏幕坐标, y 向下):
   <输出目录>/<帧>/<W>x<H>/<通道>.png|.exr, <帧>/frame.json (每个文件的格式、尺寸、数值含义、行序), README.md (怎么读)
-  tonemapped / albedo / ui  PNG 8 位。alpha 全是 255 时存 RGB, 否则存 RGBA (A 是 raw 的 alpha 原样)
+  tonemapped / albedo / ui  PNG 8 位。非 FORCE_RGBA8 通道在 raw 的 alpha 全是 255 或全是 0 时存 RGB (避免 A=0 在看图软件中黑屏/透明, A=0 时在 frame.json 标注 alpha_omitted_constant=0), 否则存 RGBA (A 是 raw 的 alpha 原样)
   lit_hdr                   EXR (ZIP) R G B half: B10G11R11 的 11/10 位浮点 half 都能精确表示, 逐位核对;
                             read_frame 把指数全 1 的编码 (Inf/NaN) 读成 65536 以上的数, half 存不下, 这时这个文件存 float32
   depth                     EXR (ZIP) Y float32: D24 的低 24 位除以 2^24−1, 0–1, reverse-Z。通道叫 Y (灰度) 而不叫 Z:
@@ -82,7 +82,7 @@ README = """\
 
 | 文件 | 内容 |
 |---|---|
-| tonemapped.png | 成品画面，8 位 RGB（raw 的 alpha 全是 255 时不存；不是时存 RGBA） |
+| tonemapped.png | 成品画面，8 位 RGB（raw 的 alpha 全是 255 或全是 0 时不存，避免 A=0 在看图软件/浏览器中显示透明/黑屏，A=0 时在 frame.json 标注 `alpha_omitted_constant: 0`；否则存 RGBA） |
 | albedo.png | 物体本色与材质分组（`g_a1`），8 位 RGBA：RGB 是 sRGB 编码的 BaseColor/Albedo，A 是实体材质分组标签（`0`=地形/岩石/沙地，`1`=植被灌木，`57–60`=角色） |
 | normal.png | 世界空间法线与光滑度（`g_a0`，无损 8 位 RGBA）：RGB = `N*0.5+0.5`（解码 `N = RGB/255*2 - 1`，非天空区为单位向量 `||N||≈1.0`），A = 表面光滑度（0–255） |
 | material.png | 镜面 F0/二次着色色与着色模型 ID（`g_a2`，无损 8 位 RGBA）：RGB = 地形 F0（恒 56≈0.04 线性）/植被透射色/角色亮面卡通色，A = 离散着色模型 ID（`0`=地形 PBR，`2`=植被，`4`=角色本体卡通，`5`=角色 1px 描边） |
@@ -92,6 +92,27 @@ README = """\
 | motion_vectors.exr | 通道 R G B，float32。R、G 是本档像素的位移：像素 (x, y) 在上一帧的位置是 (x − R, y − G)；B 实拍只有 0 和 1，1 落在角色、怪物这类会动的物体上（动态物体掩码）。raw 的 2 位 A 不全是 0 的帧（4K 数据集）多一个通道 A（0 或 1，raw 的 A / 3），frame.json 的 format 会写明 |
 
 若采集层支持，每帧 `frame.json` 另带 `engine_dt_s`/`wall_ns` 与行主序 4×4 相机矩阵 `camera_view`/`camera_proj`/`camera_vp`（`p_clip = P @ V @ p_world`）及 `camera_pos`。
+
+### 相机矩阵与 NDC 坐标约定（由 `P[1, 1]` 符号判定）
+
+像素中心 `(u, v)`（`0 <= u < W, 0 <= v < H`，`u` 向右，`v` 向下）与深度 `depth` 重投影到上一帧（`VP_curr = P_curr @ V_curr`，`VP_prev = P_prev @ V_prev`，`T = VP_prev @ np.linalg.inv(VP_curr)`）：
+
+- **`P[1, 1] < 0`（Vulkan NDC，y 向下，`v = 0` 对应 `y_ndc = -1`）**：
+  ```python
+  x_ndc = 2.0 * (u + 0.5) / W - 1.0
+  y_ndc = 2.0 * (v + 0.5) / H - 1.0
+  cx, cy, _, cw = T @ np.array([x_ndc, y_ndc, depth, 1.0])
+  u_prev, v_prev = (cx / cw * 0.5 + 0.5) * W - 0.5, (cy / cw * 0.5 + 0.5) * H - 0.5
+  ```
+- **`P[1, 1] > 0`（OpenGL / GLES NDC，y 向上，`v = 0` 对应 `y_ndc = +1`）**：
+  ```python
+  x_ndc = 2.0 * (u + 0.5) / W - 1.0
+  y_ndc = 1.0 - 2.0 * (v + 0.5) / H
+  cx, cy, _, cw = T @ np.array([x_ndc, y_ndc, depth, 1.0])
+  u_prev, v_prev = (cx / cw * 0.5 + 0.5) * W - 0.5, (0.5 - cy / cw * 0.5) * H - 0.5
+  ```
+
+静态像素预测光流 `mv_pred = (u - u_prev, v - v_prev)` 与 `motion_vectors.exr` 同号（像素 `(u, v)` 在上一帧位于 `(u - R, v - G)`）。请勿对 `P[1, 1] < 0` 的 Vulkan 数据套用 OpenGL 的 `y_ndc = 1 - 2v/H`，否则 y 向光流符号会反转（标准实现见 `dataset/camera_pose_qc.py`）。
 
 ## Python（numpy、Pillow、`pip install OpenEXR`）
 
@@ -219,24 +240,36 @@ def read_raw(source, item):
 
 # ---- 每个通道: raw -> 要存的数组 ----
 
-def png_meaning(channel, fmt, encoding=None):
+def png_meaning(channel, fmt, encoding=None, alpha_omitted_constant=None):
     """PNG 通道在 frame.json 里的说明: 由通道和存法定 (续导时已经转好的帧也按它更新, 见 refresh_meanings)。"""
     what = encoding if (encoding and channel in ("albedo", "material")) else WHAT[channel]
     if fmt == "PNG 8 位 RGB":
-        return f"{what}; 值是 raw 的 R G B 字节原样。raw 的 alpha 全是 255, 没存"
+        const_a = 255 if alpha_omitted_constant is None else int(alpha_omitted_constant)
+        return f"{what}; 值是 raw 的 R G B 字节原样。raw 的 alpha 全是 {const_a}, 没存"
     return f"{what}; 值是 raw 的 R G B A 字节原样"
 
 
-def rgba8(channel, item, data):
-    """-> (PNG 的像素, 说明)。RGB 是 read_frame 的数组; alpha 也走 decode (每个字节都换成 alpha), 行序规则只有一份。"""
+def _rgba8_with_meta(channel, item, data):
+    """-> (PNG 的像素, (format, meaning), alpha_omitted_constant|None)。
+    RGB 是 read_frame 的数组; alpha 也走 decode (每个字节都换成 alpha), 行序规则只有一份。
+    非 FORCE_RGBA8 通道在 alpha 恒为 255 或恒为 0 时均存为 8-bit RGB, 避免 A=0 导致看图软件显示透明/黑屏。"""
     enc = item.get("encoding")
     decoded = decode(channel, item, data)
     if decoded.shape[-1] == 4:
-        return decoded, ("PNG 8 位 RGBA", png_meaning(channel, "PNG 8 位 RGBA", encoding=enc))
+        return decoded, ("PNG 8 位 RGBA", png_meaning(channel, "PNG 8 位 RGBA", encoding=enc)), None
     alpha = decode(channel, item, np.repeat(np.frombuffer(data, np.uint8)[3::4], 4).tobytes())[..., 0]
-    if channel not in FORCE_RGBA8 and (alpha == 255).all():
-        return decoded, ("PNG 8 位 RGB", png_meaning(channel, "PNG 8 位 RGB", encoding=enc))
-    return np.dstack([decoded, alpha]), ("PNG 8 位 RGBA", png_meaning(channel, "PNG 8 位 RGBA", encoding=enc))
+    if channel not in FORCE_RGBA8:
+        for const_a in (255, 0):
+            if (alpha == const_a).all():
+                meaning = png_meaning(channel, "PNG 8 位 RGB", encoding=enc, alpha_omitted_constant=const_a)
+                return decoded, ("PNG 8 位 RGB", meaning), const_a
+    return np.dstack([decoded, alpha]), ("PNG 8 位 RGBA", png_meaning(channel, "PNG 8 位 RGBA", encoding=enc)), None
+
+
+def rgba8(channel, item, data):
+    """-> (PNG 的像素, 说明)。保留二元组签名兼容已有调用方。"""
+    pixels, meta, _ = _rgba8_with_meta(channel, item, data)
+    return pixels, meta
 
 
 def lit_hdr(item, data):
@@ -315,11 +348,12 @@ def _same(a, b):
 
 
 def write_png(path, pixels):
-    Image.fromarray(pixels).save(path, compress_level=PNG_LEVEL)
+    Image.fromarray(pixels).save(path, format="PNG", compress_level=PNG_LEVEL)
     with Image.open(path) as image:
         back = np.asarray(image)
     if not _same(back, pixels):
         raise ExportError(f"{path}: PNG 读回来和 raw 解码的数组不一致")
+    return back
 
 
 def write_exr(path, expected, dtype):
@@ -340,12 +374,21 @@ def export_file(channel, item, data, folder):
     """一个 raw -> 一个 PNG/EXR, 返回 frame.json 里它的条目。"""
     rel = _relative(item["file"])
     w, h = item["size"]
+    alpha_omitted_constant = None
     is_normal_10bit = channel == "normal" and item.get("format", "").startswith("A2B10G10R10_UNORM")
     if channel in RGBA8 and not is_normal_10bit:
-        pixels, (fmt, meaning) = rgba8(channel, item, data)
+        pixels, (fmt, meaning), alpha_omitted_constant = _rgba8_with_meta(channel, item, data)
         out = rel.with_suffix(".png")
         (folder / out).parent.mkdir(parents=True, exist_ok=True)
-        write_png(folder / out, pixels)
+        back = write_png(folder / out, pixels)
+        if alpha_omitted_constant is not None:
+            rebuilt = np.dstack([back, np.full((h, w), alpha_omitted_constant, np.uint8)])
+            if item.get("row_order") != "top_first":
+                rebuilt = rebuilt[::-1]
+            if rebuilt.tobytes() != data:
+                raise ExportError(
+                    f"{folder / out}: PNG 读回加恒定 alpha={alpha_omitted_constant} 后与 raw 字节不一致"
+                )
     else:
         exr_key = "normal_10bit" if is_normal_10bit else channel
         if exr_key not in EXR_CHANNELS:
@@ -358,6 +401,8 @@ def export_file(channel, item, data, folder):
     raw = {k: item[k] for k in ("format", "bytes", "sha256", "row_order", "path", "encoding") if k in item}
     res = {"file": out.as_posix(), "size": [w, h], "format": fmt, "meaning": meaning, "row_order": "top_first",
            "bytes": len(body), "sha256": hashlib.sha256(body).hexdigest(), "raw": raw}
+    if alpha_omitted_constant == 0:
+        res["alpha_omitted_constant"] = 0
     if "depth_convention" in item:
         res["depth_convention"] = item["depth_convention"]
     return res
@@ -419,6 +464,25 @@ def already_done(out_root, name, meta):
     return True
 
 
+def already_done_repack(out_root, name, meta):
+    """--repack-compact 续跑检查: 已输出帧的 raw 签名需与输入 compact 帧一致。"""
+    path = Path(out_root) / name / "frame.json"
+    if not path.is_file():
+        return False
+    done = json.loads(path.read_text(encoding="utf-8"))["tiers"]
+    listed = {(tier, channel) for tier, members in done.items() for channel in members}
+    wanted = {
+        (tier, channel): _raw_signature(item.get("raw") or {}, item.get("size"))
+        for tier, channel, item in _items(meta)
+    }
+    if listed != set(wanted) or any(
+        _raw_signature(done[t][c].get("raw") or {}, done[t][c].get("size")) != sig
+        for (t, c), sig in wanted.items()
+    ):
+        raise ExportError(f"{path.parent}: 已经有这一帧的输出, 但和输入的不是同一份 raw; 换个 --out 或删掉它")
+    return True
+
+
 def refresh_meanings(out_root, name):
     """输出包里已经转好的帧 (这一批没传进来的也算): frame.json 里 PNG 通道的说明换成现在的写法 (12-15 ui_layer 的说明改过,
     沿用的老帧还是旧的, 精简清单从 frame.json 读)。PNG 和 raw 的摘要不动; 说明没变就不写。"""
@@ -429,7 +493,9 @@ def refresh_meanings(out_root, name):
         for channel, item in members.items():
             if channel in WHAT and item.get("format") in ("PNG 8 位 RGBA", "PNG 8 位 RGB"):
                 enc = (item.get("raw") or {}).get("encoding")
-                meaning = png_meaning(channel, item["format"], encoding=enc)
+                meaning = png_meaning(
+                    channel, item["format"], encoding=enc, alpha_omitted_constant=item.get("alpha_omitted_constant")
+                )
                 changed |= item.get("meaning") != meaning
                 item["meaning"] = meaning
     if changed:
@@ -438,13 +504,101 @@ def refresh_meanings(out_root, name):
         os.replace(tmp, path)
 
 
-def _results(todo, out, workers):
+def repack_compact_frame(job, out_root):
+    """已有 compact 帧目录无损重打包 -> <out_root>/<名>/。
+    只把非 FORCE_RGBA8 且 alpha 恒为 0 或 255 的 RGBA PNG 逐像素无损转为 8-bit RGB PNG (逐位校验 RGB 一致且原 A 全恒定),
+    其余文件校验字节数与 sha256 后原样拷贝, 保留原 raw 元数据, 原目录只读不改。"""
+    name, meta, source = job
+    if source[0] != "dir":
+        raise ExportError(f"{name}: --repack-compact 只支持解开后的 compact 帧目录输入")
+    src_dir = Path(source[1])
+    final = Path(out_root) / name
+    if src_dir.resolve() == final.resolve():
+        raise ExportError(f"{name}: --repack-compact 不允许原地覆盖输入目录, 请指定新的 --out 目录")
+    partial = final.with_name(f".{final.name}.partial")
+    start = time.monotonic()
+    try:
+        if partial.exists():
+            shutil.rmtree(partial)
+        partial.mkdir(parents=True)
+        entry = {k: v for k, v in meta.items() if k != "tiers"}
+        entry["tiers"] = {}
+        sizes = {}
+        for tier, channel, item in _items(meta):
+            rel = _relative(item["file"])
+            if rel.suffix == ".raw" or not isinstance(item.get("raw"), dict):
+                raise ExportError(f"{rel}: 输入不是 compact 帧目录 (仍为 .raw 或缺少 raw 元数据)")
+            src_file = src_dir / rel
+            if not src_file.is_file():
+                raise ExportError(f"{rel}: 缺少源文件")
+            src_bytes = src_file.read_bytes()
+            if "bytes" in item and len(src_bytes) != item["bytes"]:
+                raise ExportError(f"{rel}: {len(src_bytes)} 字节, frame.json 写的是 {item['bytes']}")
+            if "sha256" in item and hashlib.sha256(src_bytes).hexdigest() != item["sha256"]:
+                raise ExportError(f"{rel}: sha256 和 frame.json 不一致")
+            dst_file = partial / rel
+            dst_file.parent.mkdir(parents=True, exist_ok=True)
+            new_item = dict(item)
+            new_item.setdefault("bytes", len(src_bytes))
+            new_item.setdefault("sha256", hashlib.sha256(src_bytes).hexdigest())
+            converted = False
+            if channel in RGBA8 and channel not in FORCE_RGBA8 and rel.suffix == ".png":
+                with Image.open(src_file) as image:
+                    arr = np.asarray(image)
+                if arr.ndim == 3 and arr.shape[2] == 4:
+                    alpha = arr[..., 3]
+                    const_a = None
+                    for candidate in (255, 0):
+                        if (alpha == candidate).all():
+                            const_a = candidate
+                            break
+                    if const_a is not None:
+                        rgb = np.ascontiguousarray(arr[..., :3])
+                        back = write_png(dst_file, rgb)
+                        if not _same(back, arr[..., :3]):
+                            raise ExportError(f"{rel}: 重打包 PNG 读回 RGB 与原图不一致")
+                        out_bytes = dst_file.read_bytes()
+                        enc = (item.get("raw") or {}).get("encoding")
+                        new_item["format"] = "PNG 8 位 RGB"
+                        new_item["meaning"] = png_meaning(
+                            channel, "PNG 8 位 RGB", encoding=enc, alpha_omitted_constant=const_a
+                        )
+                        new_item["bytes"] = len(out_bytes)
+                        new_item["sha256"] = hashlib.sha256(out_bytes).hexdigest()
+                        if const_a == 0:
+                            new_item["alpha_omitted_constant"] = 0
+                        else:
+                            new_item.pop("alpha_omitted_constant", None)
+                        converted = True
+            if not converted:
+                dst_file.write_bytes(src_bytes)
+                if channel in WHAT and new_item.get("format") in ("PNG 8 位 RGBA", "PNG 8 位 RGB"):
+                    enc = (new_item.get("raw") or {}).get("encoding")
+                    new_item["meaning"] = png_meaning(
+                        channel,
+                        new_item["format"],
+                        encoding=enc,
+                        alpha_omitted_constant=new_item.get("alpha_omitted_constant"),
+                    )
+            entry["tiers"].setdefault(tier, {})[channel] = new_item
+            total = sizes.setdefault(channel, [0, 0])
+            total[0] += len(src_bytes)
+            total[1] += new_item["bytes"]
+        (partial / "frame.json").write_text(json.dumps(entry, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        partial.rename(final)
+    except (ExportError, ValueError, OSError) as e:
+        shutil.rmtree(partial, ignore_errors=True)
+        raise ExportError(f"{name}: {e}") from None
+    return sizes, time.monotonic() - start
+
+
+def _results(todo, out, workers, fn=convert_frame):
     if workers <= 1:
         for job in todo:
-            yield job[0], convert_frame(job, out)
+            yield job[0], fn(job, out)
         return
     with ProcessPoolExecutor(workers) as pool:
-        futures = {pool.submit(convert_frame, job, out): job[0] for job in todo}
+        futures = {pool.submit(fn, job, out): job[0] for job in todo}
         try:
             for future in as_completed(futures):
                 yield futures[future], future.result()
@@ -461,8 +615,14 @@ def main(argv=None):
     ap.add_argument("inputs", nargs="+", help="帧目录、frame.json、帧或整版的 tar、含多个帧目录的目录")
     ap.add_argument("--out", type=Path, required=True, help="输出目录 (重跑时跳过已转好的帧)")
     ap.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 1), help="并行的进程数 (默认 min(8, CPU 数))")
+    ap.add_argument(
+        "--repack-compact",
+        action="store_true",
+        help="输入为已有 compact 帧目录: 仅将非 FORCE_RGBA8 且 alpha 恒 0/255 的 RGBA PNG 无损转为 8-bit RGB 并更新 frame.json 与 README.md",
+    )
     a = ap.parse_args(argv)
-    require_openexr()
+    if not a.repack_compact:
+        require_openexr()
     jobs, seen = [], {}
     for path in a.inputs:
         for job in find_frames(path):
@@ -471,14 +631,23 @@ def main(argv=None):
             seen[job[0]] = path
             jobs.append(job)
     a.out.mkdir(parents=True, exist_ok=True)
-    todo = [job for job in jobs if not already_done(a.out, job[0], job[1])]
+    if a.repack_compact:
+        for job in jobs:
+            if job[2][0] != "dir":
+                raise ExportError(f"{job[0]}: --repack-compact 只支持解开后的 compact 帧目录输入")
+            if Path(job[2][1]).resolve() == (a.out / job[0]).resolve():
+                raise ExportError(f"{job[0]}: --repack-compact 不允许原地覆盖输入目录, 请指定新的 --out 目录")
+        todo = [job for job in jobs if not already_done_repack(a.out, job[0], job[1])]
+    else:
+        todo = [job for job in jobs if not already_done(a.out, job[0], job[1])]
     for path in a.out.glob("*/frame.json"):   # 和 README 一样按整个输出包: 续导只传新帧时, 之前批次的帧也换
         refresh_meanings(a.out, path.parent.name)
     print(f"{len(jobs)} 帧: {len(jobs) - len(todo)} 帧已经转好, 跳过; 转 {len(todo)} 帧, {a.workers} 个进程")
     totals = {}
     start = time.monotonic()
+    worker_fn = repack_compact_frame if a.repack_compact else convert_frame
     try:
-        for number, (name, (sizes, seconds)) in enumerate(_results(todo, a.out, a.workers), 1):
+        for number, (name, (sizes, seconds)) in enumerate(_results(todo, a.out, a.workers, fn=worker_fn), 1):
             raw, out = (sum(s[k] for s in sizes.values()) for k in (0, 1))
             print(f"[{number}/{len(todo)}] {name}: {_mb(raw)} -> {_mb(out)} ({raw / out:.2f} 倍), {seconds:.1f} 秒",
                   flush=True)

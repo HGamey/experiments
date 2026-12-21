@@ -257,10 +257,14 @@ def compact_tiers(folder, root):
             size = (folder / item["file"]).stat().st_size
             if size != item["bytes"]:
                 raise ValueError(f"{folder / item['file']}: {size} bytes, frame.json says {item['bytes']}")
-            tiers.setdefault(tier, {})[channel] = {
+            entry = {
                 "path": f"archive:{(at / item['file']).as_posix()}",
                 **{k: item[k] for k in ("bytes", "sha256", "format", "size", "row_order", "meaning", "raw")},
             }
+            for opt in ("alpha_omitted_constant", "depth_convention"):
+                if opt in item:
+                    entry[opt] = item[opt]
+            tiers.setdefault(tier, {})[channel] = entry
     return meta, tiers
 
 
