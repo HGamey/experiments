@@ -44,14 +44,20 @@ except ImportError:
 
 NO_OPENEXR = ("缺少 Python 包 OpenEXR, 写不了 EXR。先装: pip install OpenEXR "
               "(国内可用镜像: pip install -i https://mirrors.aliyun.com/pypi/simple OpenEXR)")
-RGBA8 = ("tonemapped", "albedo", "normal", "material", "ui", "ui_layer")
-FORCE_RGBA8 = ("albedo", "normal", "material", "ui_layer")
+RGBA8 = ("tonemapped", "albedo", "normal", "material", "ui", "ui_layer",
+         "right_tonemapped", "right_albedo", "right_normal", "right_material")
+FORCE_RGBA8 = ("albedo", "normal", "material", "ui_layer",
+               "right_albedo", "right_normal", "right_material")
 PNG_LEVEL = 6   # zlib 级别: 9 只小 3%, 慢 6 倍
 WHAT = {
     "tonemapped": "成品画面 (tonemap 之后)",
     "albedo": "物体本色与实体材质分组 (G-buffer g_a1, sRGB): RGB=BaseColor/Albedo, A=实体材质分组标签 (0地形/1植被/57-60角色)",
     "normal": "世界空间单位法线与表面光滑度 (G-buffer g_a0, UNORM): RGB=N*0.5+0.5 (解码 N=RGB/255*2-1, 非天空区 ||N||≈1.0), A=光滑度 (0-255)",
     "material": "镜面 F0/二次着色色与着色模型 ID (G-buffer g_a2, sRGB): RGB=地形F0(恒56≈0.04线性)/植被透射色/角色亮面色, A=离散着色模型ID (0地形PBR/2植被/4角色本体/5角色1px描边)",
+    "right_tonemapped": "右视角成品画面 (同一冻结帧外参微扰 p_a0, tonemap 之后)",
+    "right_albedo": "右视角物体本色与实体材质分组 (同一冻结帧外参微扰 q_a1, sRGB)",
+    "right_normal": "右视角世界空间单位法线与表面光滑度 (同一冻结帧外参微扰 q_a0, UNORM)",
+    "right_material": "右视角镜面 F0/二次着色色与着色模型 ID (同一冻结帧外参微扰 q_a2, sRGB)",
     "ui": "带界面的画面",
     "ui_layer": "只有界面的一层: RGB=预乘过 α 的界面颜色 (界面叠在透明黑底上), A=界面的不透明度 (和叠在白底上的那次重画对比测得); "
                 "界面在底上不是普通叠加的像素 (比如发光在白底上中途被夹), RGB 和 A 按 ui 拟合, 贴回本档成品正好是 ui (数目见清单的 "
@@ -143,10 +149,19 @@ depth.exr 用 OpenCV 读出来是 (H, W) float32；lit_hdr.exr 读出来是 floa
 
 DEPTH_ROW = "| depth.exr | 深度，通道 Y，float32，0–1，reverse-Z：越近越大，0 是远平面（天空）；若 raw 高 8 位 stencil 不全为 0（如 Maleoon 920 D24S8），另附通道 S（0–255 整数 stencil 原值，frame.json 的 format 会写明） |"
 DEPTH_ROW_STANDARD_Z = "| depth.exr | 深度，通道 Y，float32，0–1，standard-Z（OpenGL ES）：越远越大，0 是近平面，1 是远平面（天空）；若 raw 高 8 位 stencil 不全为 0，另附通道 S（0–255 整数 stencil 原值，frame.json 的 format 会写明） |"
+CAM_DELTA_STEREO_SECTION = """
+## 零时间差双视角立体配对（`cam_delta`）
+
+本数据集在**同一冻结帧**（`Δt = 0.00 ms`，角色动画、粒子、阴影与光照完全静止同刻）同时输出基线左视角与外参微扰右视角：
+
+- **左视角（基线）**：`tonemapped.png` / `albedo.png` / `normal.png` / `material.png` / `depth.exr`（及可选 `lit_hdr.exr`），相机位姿为 `frame.json` 的 `camera_view`、`camera_proj`、`camera_vp`、`camera_pos`。
+- **右视角（微扰）**：`right_tonemapped.png` / `right_albedo.png` / `right_normal.png` / `right_material.png` / `right_depth.exr`（及可选 `right_lit_hdr.exr`），精确位姿与相机局部坐标系微扰量（`dx/dy/dz` 米，Unity 相机空间 `+右/+上/+前`；`yaw_deg` 右转、`pitch_deg` 抬头）记录在 `frame.json["cam_delta"]`（`perturbed_view`、`perturbed_proj`、`perturbed_vp`、`perturbed_pos`）。
+- **左→右跨视角深度重投影**：将 `VP_left = P_left @ V_left` 与 `VP_right = np.array(meta["cam_delta"]["perturbed_vp"]).reshape(4, 4)` 代入 `T = VP_right @ np.linalg.inv(VP_left)`，按上方 NDC 约定（Vulkan `P[1, 1] < 0`）即可逐像素将左视角深度精确重投影至右视角。
+"""
 
 
 def readme(channels, pairs=False, depth_convention=None):
-    """README.md: 这次导出里有的才写 (界面层、成对的前一帧、深度方向约定)。"""
+    """README.md: 这次导出里有的才写 (界面层、成对的前一帧、深度方向约定、双视角立体配对)。"""
     text = README
     if depth_convention == "standard_z_gles":
         text = text.replace(DEPTH_ROW, DEPTH_ROW_STANDARD_Z)
@@ -158,6 +173,8 @@ def readme(channels, pairs=False, depth_convention=None):
         line = text.index(CAMERA_LINE)
         line = text.index("\n", line) + 1
         text = text[:line] + PREVIOUS_FRAMES + text[line:]
+    if any(c.startswith("right_") for c in channels):
+        text = text + CAM_DELTA_STEREO_SECTION
     return text
 
 
@@ -272,9 +289,9 @@ def rgba8(channel, item, data):
     return pixels, meta
 
 
-def lit_hdr(item, data):
+def lit_hdr(item, data, channel="lit_hdr"):
     """-> ({EXR 通道: 读回后应得的 float32 数组}, 存的类型, 说明)。half 表示不了的 (指数全 1 的编码) 整个文件存 float32。"""
-    lit = decode("lit_hdr", item, data)
+    lit = decode(channel, item, data)
     with np.errstate(over="ignore"):   # 超出 half 的值变成 inf, 下面的比较就不相等
         exact = np.array_equal(lit.astype(np.float16).astype(np.float32).view(np.uint32), lit.view(np.uint32))
     kind = "half" if exact else "float32 (有 half 表示不了的值)"
@@ -282,10 +299,10 @@ def lit_hdr(item, data):
             (f"OpenEXR ZIP, R G B {kind}", "光照, 线性 RGB, 没有 tonemap; B10G11R11_UFLOAT 的原值"))
 
 
-def depth(item, data):
+def depth(item, data, channel="depth"):
     w, h = item["size"]
     top_first = item.get("row_order") == "top_first"
-    y = decode("depth", item, data)
+    y = decode(channel, item, data)
     stencil = (np.frombuffer(data, "<u4").reshape(h, w) >> 24)
     if not top_first:
         stencil = stencil[::-1]
@@ -338,7 +355,14 @@ def normal_10bit(item, data):
     return ({c: norm[..., k] for k, c in enumerate("RGBA")}, np.float32, ("OpenEXR ZIP, R G B A float32", meaning))
 
 
-EXR_CHANNELS = {"lit_hdr": lit_hdr, "depth": depth, "motion_vectors": motion_vectors, "normal_10bit": normal_10bit}
+EXR_CHANNELS = {
+    "lit_hdr": lit_hdr,
+    "depth": depth,
+    "motion_vectors": motion_vectors,
+    "normal_10bit": normal_10bit,
+    "right_lit_hdr": lambda item, data: lit_hdr(item, data, channel="right_lit_hdr"),
+    "right_depth": lambda item, data: depth(item, data, channel="right_depth"),
+}
 
 
 # ---- 写出、读回、逐位比较 ----

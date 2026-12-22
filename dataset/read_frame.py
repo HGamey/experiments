@@ -55,8 +55,11 @@ except ImportError:
 FORMATS = {"tonemapped": "R8G8B8A8_", "albedo": "R8G8B8A8_", "normal": ("R8G8B8A8_", "A2B10G10R10_UNORM"),
            "material": "R8G8B8A8_", "ui": "R8G8B8A8_", "ui_layer": "R8G8B8A8_",
            "lit_hdr": "B10G11R11_UFLOAT", "depth": "D24_UNORM_S8_UINT",
-           "motion_vectors": ("A2R10G10B10_UNORM", "R16G16_UNORM")}
-RGBA8_KEEP_ALPHA = ("normal", "material", "ui_layer")
+           "motion_vectors": ("A2R10G10B10_UNORM", "R16G16_UNORM"),
+           "right_tonemapped": "R8G8B8A8_", "right_albedo": "R8G8B8A8_",
+           "right_normal": ("R8G8B8A8_", "A2B10G10R10_UNORM"), "right_material": "R8G8B8A8_",
+           "right_lit_hdr": "B10G11R11_UFLOAT", "right_depth": "D24_UNORM_S8_UINT"}
+RGBA8_KEEP_ALPHA = ("normal", "material", "ui_layer", "right_normal", "right_material")
 
 
 def decode_a2b10g10r10(raw, w, h, top_first=True):
@@ -101,12 +104,12 @@ def decode(channel, item, data):
     if len(data) != w * h * 4:
         raise ValueError(f"{channel}: {len(data)} 字节, {w}x{h} 应是 {w * h * 4}")
     top_first = item.get("row_order") == "top_first"
-    if channel == "depth":
+    if channel in ("depth", "right_depth"):
         if top_first:
             words = np.frombuffer(data, "<u4").reshape(h, w) & 0x00FFFFFF
             return (words.astype(np.float64) / float(0x00FFFFFF)).astype(np.float32)
         return decode_depth(data, w, h).astype(np.float32)
-    if channel == "lit_hdr":
+    if channel in ("lit_hdr", "right_lit_hdr"):
         lit = decode_lit(data, w, h)
         return (lit if top_first else lit[::-1]).astype(np.float32).copy()
     if channel == "motion_vectors":
@@ -148,11 +151,11 @@ def read_file(channel, item, path):
                          "(国内可用镜像: pip install -i https://mirrors.aliyun.com/pypi/simple OpenEXR)")
     with OpenEXR.File(str(path), separate_channels=True) as f:
         pixels = {name: c.pixels for name, c in f.channels().items()}
-    if channel == "depth":
+    if channel in ("depth", "right_depth"):
         return pixels["Y"].astype(np.float32)
-    if channel == "normal":
+    if channel in ("normal", "right_normal"):
         return np.dstack([pixels[c] for c in "RGBA"]).astype(np.float32)
-    return np.dstack([pixels[c] for c in ("RGB" if channel == "lit_hdr" else "RG")]).astype(np.float32)
+    return np.dstack([pixels[c] for c in ("RGB" if channel in ("lit_hdr", "right_lit_hdr") else "RG")]).astype(np.float32)
 
 
 def read_dynamic_mask(item, path):

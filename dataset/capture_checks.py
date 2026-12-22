@@ -6,17 +6,56 @@ import json
 import os
 import re
 
-RAW = re.compile(r"f(\d+)_replay_(?:(g|l|t|u|v|h)_)?a(\d+)_(\d+)x(\d+)\.raw")
+RAW = re.compile(r"f(\d+)_replay_(?:(g|l|t|u|v|h|q|k|p)_)?a(\d+)_(\d+)x(\d+)\.raw")
 GAME_TONE = re.compile(r"f\d+_replay_T_a0_\d+x\d+\.raw")   # tone-check: 游戏自己的成品, 在游戏渲染尺寸
 # tone-check 段里拿来和我们逐像素比的游戏自己的成品 (T, RGBA8) 和光照 (M, B10G11R11): 和数据集通道一样每个像素 4 字节
 GAME_OUTPUT = re.compile(r"f\d+_replay_[TM]_a0_(\d+)x(\d+)\.raw")
 ROLES = {"t0": "tonemapped", "l0": "lit_hdr", "g3": "depth", "g1": "albedo", "g0": "normal", "g2": "material",
-         "u0": "ui", "h0": "ui_layer", "v0": "motion_vectors", "1": "lit_hdr", "0": "depth"}
+         "u0": "ui", "h0": "ui_layer", "v0": "motion_vectors", "1": "lit_hdr", "0": "depth",
+         "p0": "right_tonemapped", "k0": "right_lit_hdr", "q3": "right_depth", "q1": "right_albedo",
+         "q0": "right_normal", "q2": "right_material"}
+RIGHT_VIEW_MAP = {
+    "tonemapped": "right_tonemapped",
+    "lit_hdr": "right_lit_hdr",
+    "depth": "right_depth",
+    "albedo": "right_albedo",
+    "normal": "right_normal",
+    "material": "right_material",
+}
 BEAUTY_CHANNELS = ("tonemapped", "lit_hdr", "depth", "albedo")
-CHANNELS = (*BEAUTY_CHANNELS, "normal", "material", "ui", "ui_layer", "motion_vectors")
+CHANNELS = (*BEAUTY_CHANNELS, "normal", "material", "ui", "ui_layer", "motion_vectors",
+            "right_tonemapped", "right_lit_hdr", "right_depth", "right_albedo", "right_normal", "right_material")
 # gi_replay 连拍的 --burst-read 通道名
 BURST_READ = {"tone": "tonemapped", "light": "lit_hdr", "depth": "depth", "albedo": "albedo",
               "normal": "normal", "material": "material", "mv": "motion_vectors", "ui": "ui", "uimatte": "ui_layer"}
+
+
+def cam_delta_pair_active(props):
+    """Return True iff debug.knobs.framedump_cam_delta is active in pair mode (emitting q/k/p right-view channels)."""
+    spec = str((props or {}).get("debug.knobs.framedump_cam_delta") or "").strip()
+    if not spec or spec.lower() in ("0", "off", "false"):
+        return False
+    pair = True
+    vals = []
+    for raw_tok in spec.split(","):
+        tok = raw_tok.strip()
+        if not tok:
+            continue
+        if tok == "pair":
+            pair = True
+            continue
+        if tok == "replace":
+            pair = False
+            continue
+        if len(vals) < 5:
+            try:
+                v = float(tok)
+            except ValueError:
+                return False
+            if v != v or abs(v) == float("inf"):
+                return False
+            vals.append(v)
+    return pair and sum(abs(v) for v in vals) > 1.0e-7
 
 
 def read_channels(value):
@@ -30,9 +69,14 @@ def read_channels(value):
 
 
 def beauty_channels(props):
-    """原神批量/连拍层按 framedump_beauty_read 读回的通道 (连拍是 --burst-read, 批量带 --ui 时六个全读); 没设就是默认四个。"""
+    """原神批量/连拍层按 framedump_beauty_read 读回的通道 (连拍是 --burst-read, 批量带 --ui 时六个全读); 没设就是默认四个。
+    若启用了 framedump_cam_delta 的 pair 模式，自动附带对应右视角通道 (right_*)。"""
     read = props.get("debug.knobs.framedump_beauty_read")
-    return tuple(c for c in CHANNELS if c in read_channels(read)) if read else BEAUTY_CHANNELS
+    base = tuple(c for c in CHANNELS if c in read_channels(read)) if read else BEAUTY_CHANNELS
+    if not cam_delta_pair_active(props):
+        return base
+    extras = tuple(RIGHT_VIEW_MAP[c] for c in base if c in RIGHT_VIEW_MAP)
+    return base + extras
 
 
 def sha256_file(path):

@@ -96,13 +96,13 @@ def display(tiers, read, hide=None):
             data = read(tier, channel)
             array = isinstance(data, np.ndarray)   # 行序已是从上往下
             top_first = artifact.get("row_order") == "top_first"
-            if channel == "depth":   # D24 的整数值; 数组是它除以 2^24−1 的 float32, 乘回去取整就是原值
+            if channel in ("depth", "right_depth"):   # D24 的整数值; 数组是它除以 2^24−1 的 float32, 乘回去取整就是原值
                 if array:
-                    depths[tier] = np.rint(data.astype(np.float64) * 0xFFFFFF).astype(np.uint32)
+                    depths[(tier, channel)] = np.rint(data.astype(np.float64) * 0xFFFFFF).astype(np.uint32)
                 else:
                     words = np.frombuffer(data, "<u4").reshape(h, w)
-                    depths[tier] = (words if top_first else words[::-1]) & 0xFFFFFF
-            elif channel == "lit_hdr":   # tonemap_png 收从下往上的行序并翻成从上往下
+                    depths[(tier, channel)] = (words if top_first else words[::-1]) & 0xFFFFFF
+            elif channel in ("lit_hdr", "right_lit_hdr"):   # tonemap_png 收从下往上的行序并翻成从上往下
                 if array:
                     lit = data[::-1].astype(np.float64)
                 else:
@@ -145,13 +145,14 @@ def display(tiers, read, hide=None):
                 ImageDraw.Draw(decoded[tier][channel]).rectangle(
                     (round(x0 * w), round(y0 * h), round(x1 * w) - 1, round(y1 * h) - 1), fill=(32, 32, 32))
     if depths:
-        ref = min(depths.values(), key=lambda a: abs(a.shape[0] - 1080))
+        base_depths = [a for (_, ch), a in depths.items() if ch == "depth"] or list(depths.values())
+        ref = min(base_depths, key=lambda a: abs(a.shape[0] - 1080))
         valid = ref[ref > 0]
         lo, hi = np.percentile(valid, [1, 99.5]) if valid.size else (0, 1)
-        for tier, values in depths.items():
+        for (tier, channel), values in depths.items():
             scaled = np.clip((values.astype(float) - lo) / max(hi - lo, 1), 0, 1) ** 0.6
             scaled[values == 0] = 0
-            decoded[tier]["depth"] = Image.fromarray((scaled * 255).astype(np.uint8))
+            decoded[tier][channel] = Image.fromarray((scaled * 255).astype(np.uint8))
     return decoded
 
 
