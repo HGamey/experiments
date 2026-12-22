@@ -174,6 +174,21 @@ class TestCameraPoseQc(unittest.TestCase):
             self.assertEqual(frame["camera_pos"], [1.0, 2.0, 3.0])
             self.assertEqual(frame["camera_meta"]["ubo_layout"], "col_major")
 
+    def test_decode_mv_and_dyn_mask_reads_low_10_bit_b_channel(self):
+        # A2R10G10B10_UNORM_PACK32 layout: R in bits 20..29 (mv_x), G in bits 10..19 (mv_y), B in bits 0..9 (dyn mask).
+        # Static background with positive mv_x (R >= 512, B = 0) must NOT be classified as dynamic.
+        w, h = 4, 2
+        words = np.zeros((h, w), dtype=np.uint32)
+        # Bottom row in raw (becomes top row after [::-1]): static pixels with R=900 (>=512), G=509, B=0
+        words[1, :] = (900 << 20) | (509 << 10) | 0
+        # Top row in raw (becomes bottom row after [::-1]): dynamic pixels with R=100 (<512), G=509, B=1023
+        words[0, :] = (100 << 20) | (509 << 10) | 1023
+        mv, dyn = qc.decode_mv_and_dyn_mask(words.tobytes(), w, h)
+        self.assertEqual(mv.shape, (h, w, 2))
+        self.assertEqual(dyn.shape, (h, w))
+        self.assertFalse(bool(np.any(dyn[0, :])), "static R>=512/B=0 row must not be masked as dynamic")
+        self.assertTrue(bool(np.all(dyn[1, :])), "dynamic R<512/B=1023 row must be masked as dynamic")
+
 
 if __name__ == "__main__":
     unittest.main()

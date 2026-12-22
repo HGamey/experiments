@@ -153,8 +153,9 @@ def predict_static_mv_from_depth(
 
 def decode_mv_and_dyn_mask(mv_bytes: bytes, w: int, h: int) -> tuple[np.ndarray, np.ndarray]:
     mv = mv_pixels(mv_bytes, w, h).astype(np.float32)
+    # A2R10G10B10_UNORM_PACK32: R=bits 20..29 (mv_x), G=bits 10..19 (mv_y), B=bits 0..9 (dynamic mask)
     u32 = np.frombuffer(mv_bytes, dtype=np.uint32).reshape(h, w)[::-1]
-    dyn_mask = ((u32 >> 20) & 0x3FF) >= 512
+    dyn_mask = (u32 & 0x3FF) >= 512
     return mv, dyn_mask
 
 
