@@ -2452,6 +2452,22 @@ class YhReleasePipelineTests(unittest.TestCase):
             self.assertFalse(doc_ex["frames"][0]["qc"]["keep"])
             self.assertIn("excluded: smoke_exclude", doc_ex["frames"][0]["qc"]["reasons"])
 
+    def test_yh_replay_chain_pretone_metadata_and_validation(self):
+        import yh_replay
+        self.assertIn("framedump_replay_pretone", yh_replay.MANAGED_KNOBS)
+        d = yh_replay._chain_dict("013c2ea7", "be844f30", "58dd0f15", "ff229b60", "0bf22f90", "6634766f", "a830d7da")
+        self.assertEqual(d["pretone"], "a830d7da")
+        d_no = yh_replay._chain_dict("013c2ea7", "be844f30", "2a13d474")
+        self.assertNotIn("pretone", d_no)
+        # CLI requires --chain-tone when --chain-pretone is set
+        done = subprocess.run([
+            sys.executable, str(HERE / "yh_replay.py"),
+            "FAKE", "--scene", "s", "--out", "/tmp/unused_pretone_test",
+            "--chain-pretone", "a830d7da",
+        ], capture_output=True, text=True)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("--chain-pretone requires --chain-tone", done.stderr + done.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
