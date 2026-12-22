@@ -6,12 +6,12 @@ import json
 import os
 import re
 
-RAW = re.compile(r"f(\d+)_replay_(?:(g|l|t|u|v|h|q|k|p)_)?a(\d+)_(\d+)x(\d+)\.raw")
+RAW = re.compile(r"f(\d+)_replay_(?:(g|l|t|u|v|h|q|k|p|s)_)?a(\d+)_(\d+)x(\d+)\.raw")
 GAME_TONE = re.compile(r"f\d+_replay_T_a0_\d+x\d+\.raw")   # tone-check: 游戏自己的成品, 在游戏渲染尺寸
 # tone-check 段里拿来和我们逐像素比的游戏自己的成品 (T, RGBA8) 和光照 (M, B10G11R11): 和数据集通道一样每个像素 4 字节
 GAME_OUTPUT = re.compile(r"f\d+_replay_[TM]_a0_(\d+)x(\d+)\.raw")
 ROLES = {"t0": "tonemapped", "l0": "lit_hdr", "g3": "depth", "g1": "albedo", "g0": "normal", "g2": "material",
-         "u0": "ui", "h0": "ui_layer", "v0": "motion_vectors", "1": "lit_hdr", "0": "depth",
+         "u0": "ui", "h0": "ui_layer", "v0": "motion_vectors", "s0": "dynamic_mask", "1": "lit_hdr", "0": "depth",
          "p0": "right_tonemapped", "k0": "right_lit_hdr", "q3": "right_depth", "q1": "right_albedo",
          "q0": "right_normal", "q2": "right_material"}
 RIGHT_VIEW_MAP = {
@@ -23,7 +23,7 @@ RIGHT_VIEW_MAP = {
     "material": "right_material",
 }
 BEAUTY_CHANNELS = ("tonemapped", "lit_hdr", "depth", "albedo")
-CHANNELS = (*BEAUTY_CHANNELS, "normal", "material", "ui", "ui_layer", "motion_vectors",
+CHANNELS = (*BEAUTY_CHANNELS, "normal", "material", "ui", "ui_layer", "motion_vectors", "dynamic_mask",
             "right_tonemapped", "right_lit_hdr", "right_depth", "right_albedo", "right_normal", "right_material")
 # gi_replay 连拍的 --burst-read 通道名
 BURST_READ = {"tone": "tonemapped", "light": "lit_hdr", "depth": "depth", "albedo": "albedo",
@@ -124,7 +124,11 @@ def frame_channels(files, frame, heights, channels, roles=None, beauty=True):
         if not match:
             continue
         number, stage, att, width, height = match.groups()
-        if (check and int(height) not in heights) or (stage == "u" and "ui" not in channels):
+        if (
+            (check and int(height) not in heights)
+            or (stage == "u" and "ui" not in channels)
+            or (stage == "s" and "dynamic_mask" not in channels)
+        ):
             continue
         channel = roles.get((stage or "") + att)
         if channel not in channels or (beauty and not stage) or int(number) != int(frame):

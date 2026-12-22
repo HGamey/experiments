@@ -207,11 +207,14 @@ def group_files(paths):
 NORMAL_FMT = "R8G8B8A8_UNORM(37)"     # G-buffer g_a0: RGB=世界空间单位法线(N*0.5+0.5), A=表面光滑度
 MATERIAL_FMT = "R8G8B8A8_SRGB(43)"    # G-buffer g_a2: RGB=镜面F0/二次着色色, A=离散着色模型ID(0地形/2植被/4角色/5描边)
 MV_FMT = "A2R10G10B10_UNORM_PACK32(58)"   # 原神连拍的运动矢量: R、G 两个 10 位分量, 解码见 gi_mv_check.decode_mv
+DYNAMIC_MASK_FMT = "R8_UNORM(9)"      # 动态骨骼实例掩码 s_a0: 0=静态背景/场景, 1..255=动态骨骼角色/精灵绘制实例 ID
 CHAN_FMT = {"tonemapped": TONE_FMT, "depth": DEPTH_FMT, "lit_hdr": LIT_FMT, "albedo": ALBEDO_FMT,
             "normal": NORMAL_FMT, "material": MATERIAL_FMT, "motion_vectors": MV_FMT,
+            "dynamic_mask": DYNAMIC_MASK_FMT,
             "right_tonemapped": TONE_FMT, "right_depth": DEPTH_FMT, "right_lit_hdr": LIT_FMT,
             "right_albedo": ALBEDO_FMT, "right_normal": NORMAL_FMT, "right_material": MATERIAL_FMT}
 EXPECT_BYTES = {"tonemapped": 4, "depth": 4, "lit_hdr": 4, "albedo": 4, "normal": 4, "material": 4,
+                "dynamic_mask": 1,
                 "right_tonemapped": 4, "right_depth": 4, "right_lit_hdr": 4, "right_albedo": 4,
                 "right_normal": 4, "right_material": 4}   # 每像素字节
 # G-buffer g_a2.A 着色模型 ID 白名单（实测：0=地形PBR，2=植被，4=角色本体卡通，5=角色描边；留足 0..15 兼容其他生物群落/特殊材质）

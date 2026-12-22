@@ -36,6 +36,23 @@ def motion_png(v, h):
     return np.asarray(Image.fromarray(hsv, "HSV").convert("RGB"))
 
 
+def dynamic_mask_png(mask):
+    """动态骨骼实例掩码 (H, W) uint8 预览: 0 为深灰背景, 1..255 按实例 ID 映射高对比度伪彩色。"""
+    palette = np.array([
+        [20, 20, 24],
+        [46, 230, 92],
+        [255, 92, 64],
+        [64, 180, 255],
+        [255, 214, 48],
+        [224, 96, 255],
+        [64, 240, 210],
+        [255, 148, 48],
+        [176, 255, 64],
+    ], dtype=np.uint8)
+    idx = np.where(mask == 0, 0, ((mask.astype(np.int32) - 1) % (len(palette) - 1)) + 1)
+    return palette[idx]
+
+
 def laplacian(image):
     pixels = np.asarray(image, dtype=float)
     if pixels.ndim == 3:
@@ -126,6 +143,11 @@ def display(tiers, read, hide=None):
             elif channel == "ui_layer":
                 layer = data if array else np.frombuffer(data, np.uint8).reshape(h, w, 4)
                 decoded[tier][channel] = Image.fromarray(composite(layer, checker(h, w)))
+            elif channel == "dynamic_mask":
+                mask = data if array else np.frombuffer(data, np.uint8).reshape(h, w)
+                if not array and not top_first:
+                    mask = mask[::-1]
+                decoded[tier][channel] = Image.fromarray(dynamic_mask_png(mask))
             elif channel == "normal" and (
                 (array and np.issubdtype(data.dtype, np.floating))
                 or (not array and artifact.get("format", "").startswith("A2B10G10R10_UNORM"))

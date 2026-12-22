@@ -24,6 +24,7 @@ tar 或解开后的目录 (每帧一个子目录), 逐帧处理。不带选项�
   normal                    uint8 (H, W, 4) RGBA (g_a0, UNORM): RGB = 世界空间单位法线 N*0.5+0.5（解码 N=RGB/255*2-1）, A = 表面光滑度。
   material                  uint8 (H, W, 4) RGBA (g_a2, SRGB): RGB = 镜面 F0/二次着色色, A = 离散着色模型 ID（0地形/2植被/4角色/5角色描边）。
   ui_layer                  uint8 (H, W, 4) RGBA: 只有界面的一层, RGB = 预乘过 α 的界面颜色, A = α; 贴回见 ui_matte.composite。
+  dynamic_mask              uint8 (H, W) 灰度 (s_a0, R8_UNORM, 1 字节/像素): 0 = 静态背景/场景, 1–255 = 动态骨骼角色/精灵绘制实例 ID。
   lit_hdr                   float32 (H, W, 3) 线性 RGB, B10G11R11_UFLOAT 的原值, 没有 tonemap。
   depth                     float32 (H, W), D24 的低 24 位除以 2^24−1, 0–1。默认 reverse-Z (越近越大, 0 是远平面/天空); 若 frame.json 标注 depth_convention="standard_z_gles" (OpenGL ES) 则为 standard-Z (0 为近平面, 1 为远平面/天空)。
   motion_vectors            float32 (H, W, 2), 单位是本档像素, 屏幕坐标: 像素 (x, y) 上的这一点在上一帧的位置是
@@ -51,9 +52,10 @@ try:
 except ImportError:
     OpenEXR = None
 
-# 每个通道的 raw 格式 (frame.json 的 format 以它开头), 每像素 4 字节
+# 每个通道的 raw 格式 (frame.json 的 format 以它开头); dynamic_mask 每像素 1 字节, 其余每像素 4 字节
 FORMATS = {"tonemapped": "R8G8B8A8_", "albedo": "R8G8B8A8_", "normal": ("R8G8B8A8_", "A2B10G10R10_UNORM"),
            "material": "R8G8B8A8_", "ui": "R8G8B8A8_", "ui_layer": "R8G8B8A8_",
+           "dynamic_mask": "R8_UNORM",
            "lit_hdr": "B10G11R11_UFLOAT", "depth": "D24_UNORM_S8_UINT",
            "motion_vectors": ("A2R10G10B10_UNORM", "R16G16_UNORM"),
            "right_tonemapped": "R8G8B8A8_", "right_albedo": "R8G8B8A8_",
@@ -101,9 +103,13 @@ def decode(channel, item, data):
     fmt = item.get("format", "")
     if not fmt.startswith(FORMATS.get(channel, "\0")):
         raise ValueError(f"不认识的通道或格式: {channel} {fmt!r}")
-    if len(data) != w * h * 4:
-        raise ValueError(f"{channel}: {len(data)} 字节, {w}x{h} 应是 {w * h * 4}")
+    bpp = 1 if channel == "dynamic_mask" else 4
+    if len(data) != w * h * bpp:
+        raise ValueError(f"{channel}: {len(data)} 字节, {w}x{h} 应是 {w * h * bpp}")
     top_first = item.get("row_order") == "top_first"
+    if channel == "dynamic_mask":
+        arr = np.frombuffer(data, np.uint8).reshape(h, w)
+        return (arr if top_first else arr[::-1]).copy()
     if channel in ("depth", "right_depth"):
         if top_first:
             words = np.frombuffer(data, "<u4").reshape(h, w) & 0x00FFFFFF
@@ -143,6 +149,8 @@ def read_file(channel, item, path):
     if suffix == ".png":
         with Image.open(path) as image:
             arr = np.asarray(image)
+            if channel == "dynamic_mask":
+                return arr.copy()
             return arr.copy() if channel in RGBA8_KEEP_ALPHA else arr[..., :3].copy()
     if suffix != ".exr":
         return decode(channel, item, Path(path).read_bytes())
