@@ -584,50 +584,94 @@ def _evaluate_gate2_time_proj(frames, *, max_jump_s, rel_interval_mult):
 
 # ── Gate 3: full-frame camera reprojection vs MV (+ optional OpenCV SIFT/ORB) ──
 
-def _sift_orb_crosscheck(prev_rgb, curr_rgb, mv_curr, mv_pred, dyn_mask, depth_curr, *, min_matches):
-    """使用 OpenCV SIFT（无 SIFT 时降级 ORB）在静态像素上交叉核验 MV 与相机重投影。"""
+def _sift_orb_crosscheck(
+    prev_rgb,
+    curr_rgb,
+    mv_curr,
+    mv_pred,
+    dyn_mask,
+    depth_curr,
+    *,
+    min_matches,
+    source_channel="tonemapped",
+    max_pred_span_px=2.5,
+):
+    """使用 OpenCV SIFT（无 SIFT 时降级 ORB）在静态平滑不透明像素上交叉核验 MV 与相机重投影。
+
+    采用双向 Lowe 比率互检（剔除大位移重复纹理单向误匹配）、动态掩码形态学膨胀
+    （剔除动态角色轮廓）以及连续重投影光流 5×5 跳变过滤（剔除前景/背景深度边缘骑跨点）。
+    """
     if cv2 is None:
-        return {"status": "SKIP", "reason": "cv2_not_installed"}
+        return {"status": "SKIP", "reason": "cv2_not_installed", "source_channel": source_channel}
     g_prev = cv2.cvtColor(prev_rgb, cv2.COLOR_RGB2GRAY)
     g_curr = cv2.cvtColor(curr_rgb, cv2.COLOR_RGB2GRAY)
     if hasattr(cv2, "SIFT_create"):
-        det = cv2.SIFT_create(nfeatures=2000)
+        det = cv2.SIFT_create(nfeatures=3000)
         norm = cv2.NORM_L2
         method = "SIFT"
     else:
-        det = cv2.ORB_create(nfeatures=2000)
+        det = cv2.ORB_create(nfeatures=3000)
         norm = cv2.NORM_HAMMING
         method = "ORB"
     kp_p, des_p = det.detectAndCompute(g_prev, None)
     kp_c, des_c = det.detectAndCompute(g_curr, None)
     if des_p is None or des_c is None or len(kp_p) < min_matches or len(kp_c) < min_matches:
-        return {"status": "SKIP", "method": method, "reason": "too_few_keypoints"}
+        return {
+            "status": "SKIP",
+            "method": method,
+            "source_channel": source_channel,
+            "reason": "too_few_keypoints",
+        }
 
     bf = cv2.BFMatcher(norm)
-    raw_matches = bf.knnMatch(des_c, des_p, k=2)
+    fwd_matches = bf.knnMatch(des_c, des_p, k=2)
+    rev_matches = bf.knnMatch(des_p, des_c, k=2)
+    rev_best = {}
+    for pair in rev_matches:
+        if len(pair) >= 2 and pair[0].distance < 0.75 * pair[1].distance:
+            rev_best[pair[0].queryIdx] = pair[0].trainIdx
+
     H, W = depth_curr.shape
+    dyn_dil = cv2.dilate(dyn_mask.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+    k5 = np.ones((5, 5), np.uint8)
+    pred_f32 = np.ascontiguousarray(mv_pred, dtype=np.float32)
+    px_span = cv2.dilate(pred_f32[..., 0], k5) - cv2.erode(pred_f32[..., 0], k5)
+    py_span = cv2.dilate(pred_f32[..., 1], k5) - cv2.erode(pred_f32[..., 1], k5)
+    pred_span5 = np.hypot(px_span, py_span)
+
     obs_flows = []
     mv_flows = []
     pred_flows = []
-    for pair in raw_matches:
+    for pair in fwd_matches:
         if len(pair) < 2:
             continue
         m1, m2 = pair[0], pair[1]
         if m1.distance >= 0.75 * m2.distance:
             continue
-        uc, vc = kp_c[m1.queryIdx].pt
-        up, vp = kp_p[m1.trainIdx].pt
+        qi, ti = m1.queryIdx, m1.trainIdx
+        if rev_best.get(ti) != qi:
+            continue
+        uc, vc = kp_c[qi].pt
+        up, vp = kp_p[ti].pt
         ix, iy = int(round(uc)), int(round(vc))
         if not (4 <= ix < W - 4 and 4 <= iy < H - 4):
             continue
-        if dyn_mask[iy, ix] or depth_curr[iy, ix] <= 1e-4 or depth_curr[iy, ix] >= 0.9999:
+        if dyn_dil[iy, ix] or depth_curr[iy, ix] <= 1e-4 or depth_curr[iy, ix] >= 0.9999:
+            continue
+        if not math.isfinite(float(pred_span5[iy, ix])) or float(pred_span5[iy, ix]) >= max_pred_span_px:
             continue
         obs_flows.append((uc - up, vc - vp))
         mv_flows.append((float(mv_curr[iy, ix, 0]), float(mv_curr[iy, ix, 1])))
         pred_flows.append((float(mv_pred[iy, ix, 0]), float(mv_pred[iy, ix, 1])))
 
     if len(obs_flows) < min_matches:
-        return {"status": "SKIP", "method": method, "n_matches": len(obs_flows), "reason": "too_few_static_matches"}
+        return {
+            "status": "SKIP",
+            "method": method,
+            "source_channel": source_channel,
+            "n_matches": len(obs_flows),
+            "reason": "too_few_static_matches",
+        }
 
     obs = np.asarray(obs_flows, dtype=np.float64)
     mv_a = np.asarray(mv_flows, dtype=np.float64)
@@ -637,6 +681,7 @@ def _sift_orb_crosscheck(prev_rgb, curr_rgb, mv_curr, mv_pred, dyn_mask, depth_c
     return {
         "status": "OK",
         "method": method,
+        "source_channel": source_channel,
         "n_matches": len(obs_flows),
         "sift_vs_mv_med_px": round(float(np.median(err_mv)), 4),
         "sift_vs_reproj_med_px": round(float(np.median(err_pr)), 4),
@@ -713,9 +758,22 @@ def _evaluate_reproj_pair_worker(task):
     sift_res = None
     if run_sift and arrays is not None:
         pt = (pm.get("tiers") or {}).get(tier) or {}
-        if "tonemapped" in pt and "tonemapped" in ct:
-            _, prev_arr = _decode_png_bytes(_read_member_bytes(prev_rec["source"], PurePosixPath(pt["tonemapped"]["file"]).as_posix()))
-            _, curr_arr = _decode_png_bytes(_read_member_bytes(curr_rec["source"], PurePosixPath(ct["tonemapped"]["file"]).as_posix()))
+        # 优先采用不透明 G-buffer albedo（与 depth/motion_vectors 共享同一不透明表面，避免
+        # 前向半透明物体/发光特效/雾气未写深度导致的大视差 SIFT 误报）；无 albedo 时回退 tonemapped。
+        sift_ch = None
+        for cand_ch in ("albedo", "tonemapped"):
+            p_item = pt.get(cand_ch)
+            c_item = ct.get(cand_ch)
+            if (
+                isinstance(p_item, dict) and isinstance(c_item, dict)
+                and str(p_item.get("file", "")).lower().endswith(".png")
+                and str(c_item.get("file", "")).lower().endswith(".png")
+            ):
+                sift_ch = cand_ch
+                break
+        if sift_ch is not None:
+            _, prev_arr = _decode_png_bytes(_read_member_bytes(prev_rec["source"], PurePosixPath(pt[sift_ch]["file"]).as_posix()))
+            _, curr_arr = _decode_png_bytes(_read_member_bytes(curr_rec["source"], PurePosixPath(ct[sift_ch]["file"]).as_posix()))
             sift_res = _sift_orb_crosscheck(
                 np.ascontiguousarray(prev_arr[..., :3]),
                 np.ascontiguousarray(curr_arr[..., :3]),
@@ -724,6 +782,7 @@ def _evaluate_reproj_pair_worker(task):
                 dyn_mask,
                 depth_curr,
                 min_matches=cfg["min_sift_matches"],
+                source_channel=sift_ch,
             )
             if sift_res.get("status") == "OK":
                 if sift_res["sift_vs_mv_med_px"] > cfg["max_sift_med_px"]:

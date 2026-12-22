@@ -495,6 +495,140 @@ class TestDeliveryAudit(unittest.TestCase):
         self.assertIn("time_proj_consistency", rep_stall["failed_gates"])
         self.assertEqual(rep_stall["gates"]["time_proj_consistency"]["engine_time_monotonicity"]["non_increasing"], 1)
 
+    def test_sift_crosscheck_mutual_edge_dyn_and_albedo_preference(self):
+        H, W = 64, 96
+        prev_rgb = np.full((H, W, 3), 1, dtype=np.uint8)
+        curr_rgb = np.full((H, W, 3), 2, dtype=np.uint8)
+        depth = np.full((H, W), 0.5, dtype=np.float32)
+        dyn = np.zeros((H, W), dtype=bool)
+        dyn[10, 10] = True  # single dynamic pixel -> dilated 9x9 covers [6..14, 6..14]
+
+        mv_pred = np.zeros((H, W, 2), dtype=np.float32)
+        mv_pred[..., 0] = 20.0
+        # Inject sharp 12px depth/parallax discontinuity around x=48
+        mv_pred[:, 48:, 0] = 32.0
+        mv_curr = mv_pred.copy()
+
+        class _KP:
+            def __init__(self, x, y):
+                self.pt = (float(x), float(y))
+
+        class _DM:
+            def __init__(self, q, t, d):
+                self.queryIdx = q
+                self.trainIdx = t
+                self.distance = d
+
+        # 6 clean interior matches + 1 near dyn_mask + 1 on parallax edge + 1 one-way bogus match
+        kp_c = [
+            _KP(20, 30), _KP(22, 34), _KP(25, 38), _KP(28, 42), _KP(31, 46), _KP(34, 50),
+            _KP(13, 13),  # 3px from dyn_mask (10,10) -> must be excluded by 9x9 dilation
+            _KP(48, 30),  # right on 12px parallax jump -> must be excluded by pred_span5
+            _KP(70, 30),  # one-way false match (300px error) -> must be excluded by mutual check
+        ]
+        kp_p = [
+            _KP(0.0, 30.0), _KP(2.0, 34.0), _KP(5.0, 38.0), _KP(8.0, 42.0), _KP(11.0, 46.0), _KP(14.0, 50.0),
+            _KP(5.0, 13.0),     # wrong flow (obs_x=8 vs 20) near dyn_mask
+            _KP(28.0, 30.0),    # straddling edge (obs_x=20 vs 32)
+            _KP(370.0, 30.0),   # bogus match (obs_x=-300)
+        ]
+
+        class _FakeDet:
+            def detectAndCompute(self, img, _mask):
+                if int(img[0, 0]) == 1:
+                    return kp_p, np.ones((len(kp_p), 4), dtype=np.float32)
+                return kp_c, np.ones((len(kp_c), 4), dtype=np.float32)
+
+        class _FakeBF:
+            def knnMatch(self, des1, des2, k=2):
+                # Distinguish forward (curr->prev) vs reverse (prev->curr) via call count
+                self.calls = getattr(self, "calls", 0) + 1
+                if self.calls == 1:
+                    return [[_DM(i, i, 10.0), _DM(i, (i + 1) % len(kp_p), 50.0)] for i in range(len(kp_c))]
+                # Reverse: index 8 maps to 0 (NOT 8), breaking mutual consistency for the bogus match
+                out = [[_DM(i, i, 10.0), _DM(i, (i + 1) % len(kp_c), 50.0)] for i in range(len(kp_p) - 1)]
+                out.append([_DM(8, 0, 10.0), _DM(8, 1, 50.0)])
+                return out
+
+        def _box_op(arr, k, fn):
+            kh, kw = k.shape
+            py, px = kh // 2, kw // 2
+            pad = np.pad(arr, ((py, py), (px, px)), mode="edge")
+            out = np.empty_like(arr)
+            for y in range(arr.shape[0]):
+                for x in range(arr.shape[1]):
+                    out[y, x] = fn(pad[y : y + kh, x : x + kw])
+            return out
+
+        class _FakeCV2:
+            COLOR_RGB2GRAY = 1
+            NORM_L2 = 2
+            @staticmethod
+            def cvtColor(img, _code):
+                return img[..., 0]
+            @staticmethod
+            def SIFT_create(nfeatures=3000):
+                return _FakeDet()
+            @staticmethod
+            def BFMatcher(_norm):
+                return _FakeBF()
+            @staticmethod
+            def dilate(arr, k):
+                return _box_op(arr, k, np.max)
+            @staticmethod
+            def erode(arr, k):
+                return _box_op(arr, k, np.min)
+
+        with patch.object(da, "cv2", _FakeCV2):
+            res = da._sift_orb_crosscheck(
+                prev_rgb, curr_rgb, mv_curr, mv_pred, dyn, depth, min_matches=5, source_channel="albedo"
+            )
+            self.assertEqual(res["status"], "OK", res)
+            self.assertEqual(res["source_channel"], "albedo")
+            self.assertEqual(res["n_matches"], 6)
+            self.assertLess(res["sift_vs_mv_med_px"], 0.01)
+            self.assertLess(res["sift_vs_reproj_med_px"], 0.01)
+
+            # Real bias (+6px) on clean interior must still be detected!
+            mv_bad = mv_curr.copy()
+            mv_bad[..., 0] += 6.0
+            res_bad = da._sift_orb_crosscheck(
+                prev_rgb, curr_rgb, mv_bad, mv_pred, dyn, depth, min_matches=5, source_channel="albedo"
+            )
+            self.assertEqual(res_bad["status"], "OK")
+            self.assertAlmostEqual(res_bad["sift_vs_mv_med_px"], 6.0, places=3)
+
+        # Verify Gate 3 prefers opaque albedo PNG over tonemapped PNG when both exist
+        ds_dir = self.work / "sift_ch_pref"
+        _build_clean_compact_dataset(ds_dir, n_frames=3, include_camera_mv=True, include_albedo=False)
+        for fdir in sorted(ds_dir.glob("deadbeef-*")):
+            meta = json.loads((fdir / "frame.json").read_text(encoding="utf-8"))
+            lo_key = next(t for t, chs in meta["tiers"].items() if "depth" in chs)
+            lw, lh = meta["tiers"][lo_key]["tonemapped"]["size"]
+            alb_path = fdir / lo_key / "albedo.png"
+            alb_arr = np.full((lh, lw, 3), 128, dtype=np.uint8)
+            ab, asha = _save_png(alb_path, alb_arr, "RGB")
+            meta["tiers"][lo_key]["albedo"] = {
+                "file": f"{lo_key}/albedo.png",
+                "size": [lw, lh],
+                "format": "PNG 8 位 RGB",
+                "bytes": ab,
+                "sha256": asha,
+            }
+            (fdir / "frame.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+
+        seen_channels = []
+
+        def _spy_sift(*args, **kwargs):
+            seen_channels.append(kwargs.get("source_channel"))
+            return {"status": "SKIP", "reason": "spy", "source_channel": kwargs.get("source_channel")}
+
+        with patch.object(da, "cv2", object()), patch.object(da, "_sift_orb_crosscheck", side_effect=_spy_sift):
+            rep = da.run_audit([ds_dir], workers=1, cfg_overrides={"sift_samples": 2})
+        self.assertEqual(rep["verdict"], "PASS", rep)
+        self.assertTrue(seen_channels)
+        self.assertTrue(all(ch == "albedo" for ch in seen_channels), seen_channels)
+
 
 if __name__ == "__main__":
     unittest.main()
