@@ -62,8 +62,11 @@ WHAT = {
     "ui_layer": "只有界面的一层: RGB=预乘过 α 的界面颜色 (界面叠在透明黑底上), A=界面的不透明度 (和叠在白底上的那次重画对比测得); "
                 "界面在底上不是普通叠加的像素 (比如发光在白底上中途被夹), RGB 和 A 按 ui 拟合, 贴回本档成品正好是 ui (数目见清单的 "
                 "limitations); 贴回 out=RGB+round(tonemapped*(255-A)/255)",
+    "dynamic_mask": "动态骨骼实例掩码 (s_a0, R8_UNORM): 0=静态场景/背景, 1-255=动态骨骼角色/精灵绘制实例 ID (经主场景深度遮挡测试)",
 }
 UI_ROW = "| ui.png | 带界面的画面，8 位 RGBA，A 是 raw 的 alpha 原样 |\n"
+DYNAMIC_MASK_ROW = "| dynamic_mask.png | 动态骨骼实例掩码（`s_a0`），8 位灰度 PNG：`0` 为静态背景/场景，`1–255` 为动态骨骼角色/精灵绘制实例 ID（经主场景深度遮挡测试，多档原生逐像素对齐） |\n"
+DYNAMIC_MASK_EXAMPLE = 'dyn    = np.asarray(Image.open("2388x1080/dynamic_mask.png"))                     # (H, W) uint8: 0=静态背景, 1-255=动态骨骼实例 ID\n'
 ALBEDO_EXAMPLE = 'a_rgba = np.asarray(Image.open("2388x1080/albedo.png"))                           # (H, W, 4) uint8: albedo(sRGB)=RGB, material_group=A\n'
 # 只有导出里有界面层 / 成对的前一帧时 README 才写它们
 UI_LAYER_ROW = """| ui_layer.png | 只有界面的一层，8 位 RGBA。RGB = 界面叠在透明黑底上的结果（预乘过 α 的界面颜色），A = 界面的不透明度（和叠在不透明白底上的那次重画对比测得）；界面在底上不是普通叠加的像素（比如发光在白底上中途被夹），RGB 和 A 按 ui.png 拟合，贴回本档成品正好是 ui.png。贴回本档成品：`out = RGB + round(tonemapped × (255 − A) / 255)`；舍入会让半透明处差几个色阶（游戏每画一个半透明元素都舍入成 8 位再画下一个，单独一层只有一个 8 位的颜色和 α）。这一版贴回和 ui.png 的实测，包括差得更多、贴回不可信的像素，见清单的 limitations |
@@ -169,6 +172,10 @@ def readme(channels, pairs=False, depth_convention=None):
         text = text.replace(UI_ROW, UI_LAYER_ROW).replace(ALBEDO_EXAMPLE, ALBEDO_EXAMPLE + UI_LAYER_EXAMPLE)
     elif "ui_layer" in channels:
         text = text.replace(UI_ROW, UI_ROW + UI_LAYER_ROW).replace(ALBEDO_EXAMPLE, ALBEDO_EXAMPLE + UI_LAYER_EXAMPLE)
+    if "dynamic_mask" in channels:
+        anchor = UI_LAYER_ROW if "ui_layer" in channels else UI_ROW
+        text = text.replace(anchor, anchor + DYNAMIC_MASK_ROW, 1)
+        text = text.replace(ALBEDO_EXAMPLE, ALBEDO_EXAMPLE + DYNAMIC_MASK_EXAMPLE, 1)
     if pairs:
         line = text.index(CAMERA_LINE)
         line = text.index("\n", line) + 1
@@ -400,7 +407,15 @@ def export_file(channel, item, data, folder):
     w, h = item["size"]
     alpha_omitted_constant = None
     is_normal_10bit = channel == "normal" and item.get("format", "").startswith("A2B10G10R10_UNORM")
-    if channel in RGBA8 and not is_normal_10bit:
+    if channel == "dynamic_mask":
+        pixels = decode(channel, item, data)
+        fmt = "PNG 8 位灰度"
+        what = item.get("encoding") or WHAT["dynamic_mask"]
+        meaning = f"{what}; 值是 raw 的 R8 字节原样 (0=静态, 1-255=动态实例 ID)"
+        out = rel.with_suffix(".png")
+        (folder / out).parent.mkdir(parents=True, exist_ok=True)
+        write_png(folder / out, pixels)
+    elif channel in RGBA8 and not is_normal_10bit:
         pixels, (fmt, meaning), alpha_omitted_constant = _rgba8_with_meta(channel, item, data)
         out = rel.with_suffix(".png")
         (folder / out).parent.mkdir(parents=True, exist_ok=True)

@@ -40,9 +40,35 @@ GLES_STATE = "/data/local/tmp/gles_layer_state"
 DEFAULT_SIG = "gles_ue4_forward"
 DEFAULT_HEIGHTS = (540, 720, 1080, 1440)
 ATTACHMENT_ROLES = {"t0": "tonemapped", "l0": "lit_hdr", "g3": "depth"}
+OPTIONAL_ATTACHMENT_ROLES = {"u0": "ui", "h0": "ui_layer", "s0": "dynamic_mask"}
+ALL_ATTACHMENT_ROLES = {**ATTACHMENT_ROLES, **OPTIONAL_ATTACHMENT_ROLES}
 REQUIRED_CHANNELS = ("tonemapped", "lit_hdr", "depth")
 REQUIRED_COMPARE_KEYS = ("p02_c0", "p02_c1", "p06_c0", "p22_c0")
-RAW_RE = re.compile(r"^f(\d+)_replay_(t|l|g)_a(\d+)_(\d+)x(\d+)\.raw$")
+RAW_RE = re.compile(r"^f(\d+)_replay_(t|l|g|u|h|s)_a(\d+)_(\d+)x(\d+)\.raw$")
+
+
+def _active_attachment_roles(args):
+    roles = dict(ATTACHMENT_ROLES)
+    if getattr(args, "ui", False):
+        roles["u0"] = "ui"
+    if getattr(args, "ui_layer", False):
+        roles["h0"] = "ui_layer"
+    if getattr(args, "dynamic_mask", False):
+        roles["s0"] = "dynamic_mask"
+    return roles
+
+
+def _opt_in_knobs(args):
+    knobs = {}
+    if getattr(args, "ui", False):
+        knobs["gles_replay_ui"] = "1"
+    if getattr(args, "ui_layer", False):
+        knobs["gles_replay_uimatte"] = "1"
+    if getattr(args, "dynamic_mask", False):
+        knobs["gles_replay_char_mask"] = "1"
+    if getattr(args, "camera_pose", False):
+        knobs["gles_replay_ue4_cam"] = "1"
+    return knobs
 MAX_STAGE_CMD_BYTES = 28000
 # Safe right-half camera pan band: strictly > 0.50w so camera drag registers,
 # <= 0.69w so neither endpoint hits the right-edge 4-line quest tracker
@@ -394,9 +420,9 @@ def parse_raw_full(name):
         raise ValueError(f"unexpected Roco raw filename: {name!r}")
     fnum, stage, att, w_s, h_s = m.groups()
     key = stage + att
-    if key not in ATTACHMENT_ROLES:
+    if key not in ALL_ATTACHMENT_ROLES:
         raise ValueError(f"unexpected Roco attachment role {key!r} in {name!r}")
-    return int(fnum), key, ATTACHMENT_ROLES[key], int(w_s), int(h_s)
+    return int(fnum), key, ALL_ATTACHMENT_ROLES[key], int(w_s), int(h_s)
 
 
 def parse_raw_meta(name):
@@ -409,8 +435,11 @@ def check_raw(path, width, height, channel):
     if width <= 0 or height <= 0:
         raise ValueError(f"{path.name}: invalid dimensions {width}x{height}")
     pixels = width * height
-    if path.stat().st_size != pixels * 4:
-        raise ValueError(f"{path.name}: expected {pixels * 4} bytes, got {path.stat().st_size}")
+    bpp = 1 if channel == "dynamic_mask" else 4
+    if path.stat().st_size != pixels * bpp:
+        raise ValueError(f"{path.name}: expected {pixels * bpp} bytes, got {path.stat().st_size}")
+    if channel in ("dynamic_mask", "ui_layer"):
+        return
     try:
         import numpy as np
     except ImportError:
@@ -438,9 +467,9 @@ def check_raw(path, width, height, channel):
             )
             if nonfinite:
                 raise ValueError(f"{path.name}: {nonfinite} nonfinite B10G11R11 HDR pixels")
-        elif channel == "tonemapped":
+        elif channel in ("tonemapped", "ui"):
             if not np.any(words) or int(words.min()) == int(words.max()):
-                raise ValueError(f"{path.name}: constant RGBA8 tonemapped color")
+                raise ValueError(f"{path.name}: constant RGBA8 {channel} color")
         return
 
     words = array("I")
@@ -464,9 +493,9 @@ def check_raw(path, width, height, channel):
         )
         if nonfinite:
             raise ValueError(f"{path.name}: {nonfinite} nonfinite B10G11R11 HDR pixels")
-    elif channel == "tonemapped":
+    elif channel in ("tonemapped", "ui"):
         if not any(words) or min(words) == max(words):
-            raise ValueError(f"{path.name}: constant RGBA8 tonemapped color")
+            raise ValueError(f"{path.name}: constant RGBA8 {channel} color")
 
 
 def preview_grid(path, width, height, channel):
@@ -481,6 +510,12 @@ def preview_grid(path, width, height, channel):
 
     with path.open("rb") as src, mmap.mmap(src.fileno(), 0, access=mmap.ACCESS_READ) as data:
         values = []
+        if channel == "dynamic_mask":
+            for j in range(58):
+                row = ((2 * j + 1) * height // 116) * width
+                for i in range(128):
+                    values.append(data[row + (2 * i + 1) * width // 256])
+            return values
         for j in range(58):
             row = ((2 * j + 1) * height // 116) * width
             for i in range(128):
@@ -553,7 +588,7 @@ def run_managed_action(ctrl, req_path, request_id, proc=None, timeout=180.0):
     return code, rec
 
 
-def validate_segment(segment, local, heights, compare_source, acquired_files=None):
+def validate_segment(segment, local, heights, compare_source, acquired_files=None, required_channels=None):
     """Validate replay.json, replay_summary.json, all requested tiers x channels, GL errors, and source compare."""
     if acquired_files is not None:
         for req_meta in ("replay.json", "replay_summary.json"):
@@ -590,7 +625,8 @@ def validate_segment(segment, local, heights, compare_source, acquired_files=Non
         seen_pairs.add((rh, ch))
         grids[(rh, ch)] = preview_grid(p, rw, rh, ch)
 
-    missing = [(h, ch) for h in heights for ch in REQUIRED_CHANNELS if (h, ch) not in seen_pairs]
+    req_ch = tuple(required_channels) if required_channels is not None else REQUIRED_CHANNELS
+    missing = [(h, ch) for h in heights for ch in req_ch if (h, ch) not in seen_pairs]
     if missing:
         desc = ", ".join(f"{h}p/{ch}" for h, ch in missing)
         raise RuntimeError(f"{segment}: missing requested tier/channel outputs: {desc}")
@@ -612,7 +648,7 @@ def validate_segment(segment, local, heights, compare_source, acquired_files=Non
             peak = 1.0 if ch == "depth" else 255.0
             rmse = math.sqrt(statistics.mean((a - b) ** 2 for a, b in zip(ref, g))) / peak
             alignment[f"{rh}_{ch}_rmse"] = round(rmse, 6)
-            offsets[f"{rh}_{ch}"] = list(best_grid_offset(ref, g, depth=(ch == "depth")))
+            offsets[f"{rh}_{ch}"] = list(best_grid_offset(ref, g, depth=(ch in ("depth", "dynamic_mask"))))
 
     entry = {
         "segment": segment,
@@ -642,7 +678,7 @@ def _capture_metadata(args):
     so_sha256 = _capture_sha256(Path(so_path))[1] if so_path and Path(so_path).is_file() else None
     burst = int(getattr(args, "burst", 0) or 0)
     burst_motion = (getattr(args, "burst_motion", "pan") or "pan") if burst > 0 else None
-    return {
+    meta = {
         "scene": args.scene,
         "heights": list(heights),
         "sig": DEFAULT_SIG,
@@ -651,6 +687,10 @@ def _capture_metadata(args):
         "burst": burst,
         "burst_motion": burst_motion,
     }
+    for flag in ("ui", "ui_layer", "dynamic_mask", "camera_pose"):
+        if getattr(args, flag, False):
+            meta[flag] = True
+    return meta
 
 
 def capture(args, out):
@@ -743,6 +783,9 @@ def capture(args, out):
     base = run.device_base
     heights = (720,) if args.compare_source else args.heights
     ctrl = str(ctrl_path)
+    active_roles = _active_attachment_roles(args)
+    active_channels = tuple(active_roles.values())
+    opt_knobs = _opt_in_knobs(args)
 
     props = {
         "debug.knobs.gles_target": PACKAGE,
@@ -755,6 +798,8 @@ def capture(args, out):
         "debug.knobs.gles_replay_trace": "0",
         "debug.knobs.gles_replay_ext_msaa": "1",
     }
+    for k, v in opt_knobs.items():
+        props["debug.knobs." + k] = v
     if burst > 0:
         props["debug.knobs.gles_replay_burst"] = str(burst)
         props["debug.knobs.gles_replay_stop"] = ""
@@ -772,7 +817,7 @@ def capture(args, out):
         "api": "gles",
         "samples": 4,
         "row_order": "top_first",
-        "attachment_roles": dict(ATTACHMENT_ROLES),
+        "attachment_roles": dict(active_roles),
         "compare_source": args.compare_source,
         "heights": list(heights),
         "height_tiers": list(heights),
@@ -904,6 +949,8 @@ def capture(args, out):
                         "--knob", "gles_replay_trace=0",
                         "--knob", "gles_replay_ext_msaa=1",
                     ]
+                for k, v in opt_knobs.items():
+                    sess_cmd.extend(["--knob", f"{k}={v}"])
                 if args.so:
                     sess_cmd.extend(["--so", args.so])
                 proc = subprocess.Popen(
@@ -1208,7 +1255,7 @@ def capture(args, out):
             expected_manifests = [f"f{fnum:010d}.replay.json" for fnum in expected_frames]
             pull_files_staged(serial, bdir, local, expected_manifests)
 
-            want_pairs = {(role_k, h) for role_k in ATTACHMENT_ROLES for h in heights}
+            want_pairs = {(role_k, h) for role_k in active_roles for h in heights}
             parsed_frames = []
             expected_raw_names = set()
             for idx, row in enumerate(rows):
@@ -1322,7 +1369,7 @@ def capture(args, out):
                     check_raw(p, rw, rh, ch)
                     sz = p.stat().st_size
                     g = preview_grid(p, rw, rh, ch)
-                    if min(g) == max(g):
+                    if ch not in ("dynamic_mask", "ui_layer") and min(g) == max(g):
                         raise RuntimeError(f"{name}: constant preview grid")
                     grids[(rh, ch)] = g
                     file_digests[name] = {"bytes": sz, "sha256": sha256_file(p)}
@@ -1334,7 +1381,7 @@ def capture(args, out):
                         peak = 1.0 if ch == "depth" else 255.0
                         rmse = math.sqrt(statistics.mean((a - b) ** 2 for a, b in zip(ref, g))) / peak
                         alignment[f"{rh}_{ch}_rmse"] = round(rmse, 6)
-                        offsets[f"{rh}_{ch}"] = list(best_grid_offset(ref, g, depth=(ch == "depth")))
+                        offsets[f"{rh}_{ch}"] = list(best_grid_offset(ref, g, depth=(ch in ("depth", "dynamic_mask"))))
                     elif (rh, ch) in previous:
                         adjacent[ch] = round(statistics.mean(abs(a - b) for a, b in zip(g, previous[(rh, ch)])), 4)
                 previous = grids
@@ -1467,9 +1514,16 @@ def capture(args, out):
 
                     acquired_files = pull_files(serial, seg_dir, local, files)
 
-                entry = validate_segment(segment, local, heights, args.compare_source, acquired_files=acquired_files)
+                entry = validate_segment(
+                    segment, local, heights, args.compare_source,
+                    acquired_files=acquired_files, required_channels=active_channels,
+                )
                 raw_names = sorted(entry["files"])
-                expected_sizes = {n: entry["checks"][n]["w"] * entry["checks"][n]["h"] * 4 for n in raw_names}
+                expected_sizes = {
+                    n: entry["checks"][n]["w"] * entry["checks"][n]["h"]
+                    * (1 if entry["checks"][n]["channel"] == "dynamic_mask" else 4)
+                    for n in raw_names
+                }
                 if not use_session:
                     verify_names = list(dict.fromkeys(
                         raw_names + [n for n in ("replay.json", "replay_summary.json") if n in files]
@@ -1605,6 +1659,10 @@ def main():
     ap.add_argument("--pre-walk", type=int, default=0, help="Joystick walk steps to reposition before capture")
     ap.add_argument("--interval", type=float, default=4.0, help="Seconds between segments")
     ap.add_argument("--walk", action="store_true", help="Gentle movement/pan between segments in novice area")
+    ap.add_argument("--ui", action="store_true", help="Opt-in: capture composited UI channel (u_a0, gles_replay_ui=1)")
+    ap.add_argument("--ui-layer", action="store_true", help="Opt-in: capture independent transparent UI matte layer (h_a0, gles_replay_uimatte=1)")
+    ap.add_argument("--dynamic-mask", action="store_true", help="Opt-in: capture UE4 skeletal dynamic instance mask (s_a0, R8_UNORM, gles_replay_char_mask=1)")
+    ap.add_argument("--camera-pose", action="store_true", help="Opt-in: extract UE4 camera view/proj/vp/pos and engine_time_s (gles_replay_ue4_cam=1)")
     ap.add_argument("--session-seconds", type=int, default=360, help="Managed gray-layer session timeout")
     ap.add_argument("--out", default=None, help="Output root directory (defaults to PF_JOB_OUT); creates exclusive roco_replay_<run_id>")
     ap.add_argument("--run-dir", default=None, help="Explicit exclusive run directory (refused if it already exists unless --resume is set)")

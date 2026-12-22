@@ -1077,7 +1077,7 @@ def pull_tar(serial, seg, members, directory, timeout):
 
 def beauty_frame_means(channels, heights):
     from beauty_batch import EXPECT_BYTES
-    optional = {"normal", "material", "right_tonemapped", "right_depth", "right_lit_hdr",
+    optional = {"normal", "material", "dynamic_mask", "right_tonemapped", "right_depth", "right_lit_hdr",
                 "right_albedo", "right_normal", "right_material"}
     sizes = sorted(channels.get("tonemapped", {}), key=lambda size: size[1])
     if [h for w, h in sizes] != heights:

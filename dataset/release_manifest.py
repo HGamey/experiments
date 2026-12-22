@@ -54,6 +54,9 @@ CHANNEL_ENCODINGS = {
                 "as a plain over blend (a glow clipped part way on white), RGB and A are fitted so the composite over this "
                 "tier's tonemapped equals ui (counted in limitations); composite over tonemapped S: "
                 "out = RGB + round(S*(255-A)/255)",
+    "dynamic_mask": "Dynamic skeletal mesh instance mask s_a0 (R8_UNORM, top_first, 1 byte/px): "
+                    "0=static scene/background, 1..255=dynamic skinned character/pet draw instance ID "
+                    "(depth-tested against main 3D scene depth buffer)",
 }
 DEPTH_CONVENTIONS = {
     "standard_z_gles": (
@@ -288,8 +291,8 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_
         if check and int(height) not in heights:
             continue
         key = (stage or "") + att
-        if stage == "u" and "ui" not in channels:
-            # Older forward captures include the native presentation check as a sidecar.
+        if (stage == "u" and "ui" not in channels) or (stage == "s" and "dynamic_mask" not in channels):
+            # Older forward captures (u) and UE5 source-compare captures (s) include sidecars not in channels.
             continue
         channel = active_roles.get(key)
         w, h = int(width), int(height)
@@ -301,7 +304,8 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_
         sha = beauty.sha256_of(source)
         if require_evidence and (evidence is None or name not in evidence):
             raise ValueError(f"{source}: raw file is not listed in capture manifest")
-        if size != w * h * 4 or (
+        expected_size = w * h * beauty.EXPECT_BYTES.get(channel, 4)
+        if size != expected_size or (
             evidence is not None and evidence.get(name) != {"bytes": size, "sha256": sha}
         ):
             raise ValueError(f"{source}: raw size or capture digest mismatch")
@@ -332,7 +336,7 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_
         if not beauty_pass and package == YH_PACKAGE and channel in UE5_GBUF_ENCODINGS:
             members[channel]["encoding"] = UE5_GBUF_ENCODINGS[channel]
         elif (beauty_pass and channel in ("normal", "material", "ui_layer", "right_normal", "right_material", "right_albedo")) or (
-            not beauty_pass and channel in ("normal", "material", "ui_layer")
+            not beauty_pass and channel in ("normal", "material", "ui_layer", "dynamic_mask")
         ):
             members[channel]["encoding"] = CHANNEL_ENCODINGS[channel]
         elif channel in ("depth", "right_depth") and depth_convention:
@@ -340,7 +344,7 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_
             members[channel]["encoding"] = DEPTH_CONVENTIONS[depth_convention]
         elif channel == "motion_vectors" and fmt.startswith("R16G16_UNORM"):
             members[channel]["encoding"] = UE5_MV_ENCODING
-        if (channel in ("ui", "ui_layer")) or (display_color and not explicit_row_order) or top_first:
+        if (channel in ("ui", "ui_layer", "dynamic_mask")) or (display_color and not explicit_row_order) or top_first:
             # Top-first offscreen renderers (e.g. UE5) and final presentation passes do not need vertical flip;
             # an explicit report row_order (e.g. bottom_first) is respected for offscreen tonemapped channels.
             members[channel]["row_order"] = "top_first"
@@ -1201,11 +1205,19 @@ def make_manifest(args):
             for t in f["tiers"].values()
             for a in t.values()
         )
-        raw_layout = (
-            "4 字节/像素，小端紧密打包，行序自上而下（top_first）。"
-            if all_top_first
-            else "4 字节/像素，小端紧密打包，预览时垂直翻正。"
-        )
+        has_1bpp = "dynamic_mask" in formats
+        if has_1bpp:
+            raw_layout = (
+                "dynamic_mask 为 1 字节/像素（R8_UNORM），其余 4 字节/像素，小端紧密打包，行序自上而下（top_first）。"
+                if all_top_first
+                else "dynamic_mask 为 1 字节/像素（R8_UNORM），其余 4 字节/像素，小端紧密打包，预览时垂直翻正。"
+            )
+        else:
+            raw_layout = (
+                "4 字节/像素，小端紧密打包，行序自上而下（top_first）。"
+                if all_top_first
+                else "4 字节/像素，小端紧密打包，预览时垂直翻正。"
+            )
         doc["render"] = {**render, "raw_layout": raw_layout}
     if clocks:
         max_gap_s = getattr(args, "max_gap_s", translucent_qc.DEFAULT_MAX_GAP_S)
