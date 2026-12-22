@@ -58,6 +58,8 @@ YH_CHANNEL_FORMATS = {
     "depth": "D24_UNORM_S8_UINT(129) depth aspect",
     "tonemapped": "R8G8B8A8_UNORM(37)",
     "motion_vectors": "R16G16_UNORM(77)",
+    "ui": "R8G8B8A8_UNORM(37)",
+    "ui_layer": "R8G8B8A8_UNORM(37)",
 }
 GRID_CH_NAMES = {
     "lit_hdr": "hdr",
@@ -66,6 +68,7 @@ GRID_CH_NAMES = {
     "albedo": "albedo",
     "depth": "depth",
     "tonemapped": "tone",
+    "ui": "ui",
 }
 RAW_RE = re.compile(r"^f(\d+)_replay_(?:([sVTtvgluh])_)?a(\d+)_(\d+)x(\d+)\.raw$")
 MANAGED_KNOBS = frozenset({
@@ -86,6 +89,9 @@ MANAGED_KNOBS = frozenset({
     "framedump_replay_mv",
     "framedump_replay_taa",
     "framedump_replay_tone",
+    "framedump_replay_ui",
+    "framedump_replay_ui_matte",
+    "framedump_replay_ui_passes",
     "framedump_forward_tone",
     "framedump_att",
 })
@@ -551,10 +557,14 @@ def check_raw(path, width, height, depth=False, channel=None):
             d = words & np.uint32(0xFFFFFF)
             if int(d.min()) == int(d.max()):
                 raise ValueError(f"{path.name}: constant D24 depth {int(d[0])}")
-        elif ch in ("tonemapped", "albedo", "material"):
+        elif ch in ("tonemapped", "albedo", "material", "ui"):
             rgb = words & np.uint32(0xFFFFFF)
             if not np.any(rgb) or int(rgb.min()) == int(rgb.max()):
                 raise ValueError(f"{path.name}: constant RGBA8 {ch} color")
+        elif ch == "ui_layer":
+            first = int(words[0])
+            if first != 0 and int(words.min()) == int(words.max()):
+                raise ValueError(f"{path.name}: constant non-zero RGBA8 ui_layer {first:#x}")
         elif ch == "normal":
             rgb10 = words & np.uint32(0x3FFFFFFF)
             if not np.any(rgb10) or int(rgb10.min()) == int(rgb10.max()):
@@ -585,10 +595,14 @@ def check_raw(path, width, height, depth=False, channel=None):
         first = words[0] & 0xFFFFFF
         if all((v & 0xFFFFFF) == first for v in words):
             raise ValueError(f"{path.name}: constant D24 depth {first}")
-    elif ch in ("tonemapped", "albedo", "material"):
+    elif ch in ("tonemapped", "albedo", "material", "ui"):
         first = words[0] & 0xFFFFFF
         if not any(v & 0xFFFFFF for v in words) or all((v & 0xFFFFFF) == first for v in words):
             raise ValueError(f"{path.name}: constant RGBA8 {ch} color")
+    elif ch == "ui_layer":
+        first = words[0]
+        if first != 0 and all(v == first for v in words):
+            raise ValueError(f"{path.name}: constant non-zero RGBA8 ui_layer {first:#x}")
     elif ch == "normal":
         first = words[0] & 0x3FFFFFFF
         if not any(v & 0x3FFFFFFF for v in words) or all((v & 0x3FFFFFFF) == first for v in words):
@@ -646,7 +660,7 @@ def preview_grid(path, width, height, depth=False, channel=None):
                 pixel = struct.unpack_from("<I", data, pos)[0]
                 if ch == "depth":
                     values.append((pixel & 0xFFFFFF) / 0xFFFFFF)
-                elif ch in ("tonemapped", "albedo", "material"):
+                elif ch in ("tonemapped", "albedo", "material", "ui"):
                     values.extend((pixel & 0xFF, (pixel >> 8) & 0xFF, (pixel >> 16) & 0xFF))
                 elif ch == "normal":
                     values.extend((
@@ -703,12 +717,14 @@ def _effective_heights(args):
     return tuple(args.heights)
 
 
-def _chain_dict(chain_mv, chain_taa, chain_tone, chain_decal="", chain_light=""):
+def _chain_dict(chain_mv, chain_taa, chain_tone, chain_decal="", chain_light="", chain_ui=""):
     d = {"mv": chain_mv, "taa": chain_taa, "tone": chain_tone}
     if chain_decal:
         d["decal"] = chain_decal
     if chain_light:
         d["light"] = chain_light
+    if chain_ui:
+        d["ui"] = chain_ui
     return d
 
 
@@ -722,8 +738,10 @@ def _capture_metadata(args):
     chain_mv = (getattr(args, "chain_mv", "") or (DEFAULT_CHAIN_MV if ue5_chain else "")).strip()
     chain_taa = (getattr(args, "chain_taa", "") or (DEFAULT_CHAIN_TAA if ue5_chain else "")).strip()
     chain_tone = (getattr(args, "chain_tone", "") or (DEFAULT_CHAIN_TONE if ue5_chain else "")).strip()
+    chain_ui = (getattr(args, "chain_ui", "") or "").strip()
+    ui_matte = bool(chain_ui) and not bool(getattr(args, "no_ui_matte", False))
     extra_knobs = _parse_extra_knobs(getattr(args, "knob", []) or [])
-    return {
+    meta = {
         "scene": args.scene,
         "heights": list(heights),
         "atts": args.atts,
@@ -731,9 +749,12 @@ def _capture_metadata(args):
         "so_sha256": so_sha256,
         "mode": "burst" if args.burst else ("probe" if args.probe else "segment"),
         "compare_source": bool(args.compare_source),
-        "chain": _chain_dict(chain_mv, chain_taa, chain_tone, chain_decal, chain_light),
+        "chain": _chain_dict(chain_mv, chain_taa, chain_tone, chain_decal, chain_light, chain_ui),
         "extra_knobs": dict(sorted(extra_knobs.items())),
     }
+    if chain_ui:
+        meta["ui_matte"] = ui_matte
+    return meta
 
 
 def capture(args, out):
@@ -767,17 +788,22 @@ def capture(args, out):
     chain_mv = (getattr(args, "chain_mv", "") or (DEFAULT_CHAIN_MV if ue5_chain else "")).strip()
     chain_taa = (getattr(args, "chain_taa", "") or (DEFAULT_CHAIN_TAA if ue5_chain else "")).strip()
     chain_tone = (getattr(args, "chain_tone", "") or (DEFAULT_CHAIN_TONE if ue5_chain else "")).strip()
+    chain_ui = (getattr(args, "chain_ui", "") or "").strip()
+    ui_matte = bool(chain_ui) and not bool(getattr(args, "no_ui_matte", False))
     for cname, cval in (
         ("chain-decal", chain_decal),
         ("chain-light", chain_light),
         ("chain-mv", chain_mv),
         ("chain-taa", chain_taa),
         ("chain-tone", chain_tone),
+        ("chain-ui", chain_ui),
     ):
         if cval and not SIG_VALUE_RE.fullmatch(cval):
             raise ValueError(f"invalid --{cname} value: {cval!r}")
     if chain_taa and not chain_tone:
         raise ValueError("--chain-taa requires --chain-tone (or --ue5-chain)")
+    if chain_ui and not chain_tone:
+        raise ValueError("--chain-ui requires --chain-tone (or --ue5-chain)")
     extra_knobs = _parse_extra_knobs(getattr(args, "knob", []) or [])
 
     att_roles = {}
@@ -793,6 +819,10 @@ def capture(args, out):
         att_roles["t0"] = "tonemapped"
     if chain_mv:
         att_roles["v0"] = "motion_vectors"
+    if chain_ui:
+        att_roles["u0"] = "ui"
+        if ui_matte:
+            att_roles["h0"] = "ui_layer"
 
     base = run.device_base
     heights = _effective_heights(args)
@@ -816,6 +846,9 @@ def capture(args, out):
         "framedump_replay_mv": chain_mv,
         "framedump_replay_taa": chain_taa,
         "framedump_replay_tone": chain_tone,
+        "framedump_replay_ui": chain_ui,
+        "framedump_replay_ui_matte": "1" if ui_matte else "0",
+        "framedump_replay_ui_passes": "0",
         "framedump_forward_tone": "0",
         "framedump_att": "",
     }
@@ -861,8 +894,8 @@ def capture(args, out):
     }
     if run.metadata and run.metadata.get("so_sha256") is not None:
         report["so_sha256"] = run.metadata["so_sha256"]
-    if chain_decal or chain_light or chain_mv or chain_taa or chain_tone:
-        report["chain"] = _chain_dict(chain_mv, chain_taa, chain_tone, chain_decal, chain_light)
+    if chain_decal or chain_light or chain_mv or chain_taa or chain_tone or chain_ui:
+        report["chain"] = _chain_dict(chain_mv, chain_taa, chain_tone, chain_decal, chain_light, chain_ui)
     if extra_knobs:
         report["extra_knobs"] = dict(extra_knobs)
     if diagnostic_tone_override:
@@ -1630,6 +1663,8 @@ def main():
     ap.add_argument("--chain-mv", default="", help="Velocity/MV pass signature prefix (outputs v_a0 R16G16_UNORM)")
     ap.add_argument("--chain-taa", default="", help="Intermediate TAA pass signature prefix for multi-pass chain")
     ap.add_argument("--chain-tone", default="", help="Tonemap UI-free pass signature prefix (outputs t_a0 R8G8B8A8_UNORM)")
+    ap.add_argument("--chain-ui", default="", help="Optional independent Slate UI pass signature prefix (outputs u_a0 ui and h_a0 ui_layer)")
+    ap.add_argument("--no-ui-matte", action="store_true", help="When --chain-ui is set, skip black/white matte h_a0 and emit composited u_a0 only")
     ap.add_argument("--knob", action="append", default=[], metavar="NAME=VALUE", help="Extra debug.knobs.<NAME> property (repeatable, restored on exit)")
     ap.add_argument("--probe", action="store_true", help="Read-only command-stream probe without injecting replay")
     ap.add_argument("--compare-source", action="store_true", help="Replay at native height and compare with same-frame source HDR")
@@ -1673,14 +1708,18 @@ def main():
             ("chain-mv", args.chain_mv),
             ("chain-taa", args.chain_taa),
             ("chain-tone", args.chain_tone),
+            ("chain-ui", args.chain_ui),
         ):
             if cval and not SIG_VALUE_RE.fullmatch(cval):
                 raise ValueError(f"invalid --{cname} value: {cval!r}")
         eff_mv = args.chain_mv.strip() or (DEFAULT_CHAIN_MV if args.ue5_chain else "")
         eff_taa = args.chain_taa.strip() or (DEFAULT_CHAIN_TAA if args.ue5_chain else "")
         eff_tone = args.chain_tone.strip() or (DEFAULT_CHAIN_TONE if args.ue5_chain else "")
+        eff_ui = args.chain_ui.strip()
         if eff_taa and not eff_tone:
             raise ValueError("--chain-taa requires --chain-tone (or --ue5-chain)")
+        if eff_ui and not eff_tone:
+            raise ValueError("--chain-ui requires --chain-tone (or --ue5-chain)")
         if not args.probe:
             att_tokens = [a.strip() for a in args.atts.split(",") if a.strip()]
             if not att_tokens:

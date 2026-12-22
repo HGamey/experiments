@@ -694,7 +694,11 @@ def _evaluate_reproj_pair_worker(task):
     ct = cm["tiers"][tier]
     d_ch = _read_exr_from_source(curr_rec["source"], PurePosixPath(ct["depth"]["file"]).as_posix())
     depth_curr = d_ch["Y"] if "Y" in d_ch else next(iter(d_ch.values()))
-    mv_ch = _read_exr_from_source(curr_rec["source"], PurePosixPath(ct["motion_vectors"]["file"]).as_posix())
+    mv_meta = ct["motion_vectors"]
+    raw_mv_fmt = ((mv_meta.get("raw") or {}).get("format") or "")
+    mv_meaning = mv_meta.get("meaning") or ""
+    ue5_dynamic_only_mv = raw_mv_fmt.startswith("R16G16_UNORM") or ("SceneVelocity" in mv_meaning)
+    mv_ch = _read_exr_from_source(curr_rec["source"], PurePosixPath(mv_meta["file"]).as_posix())
     mv_curr = np.dstack([mv_ch["R"], mv_ch["G"]]).astype(np.float32)
     if "B" in mv_ch:
         dyn_mask = mv_ch["B"] >= 0.5
@@ -720,40 +724,47 @@ def _evaluate_reproj_pair_worker(task):
     arrays = ev.pop("_arrays", None)
 
     reasons = []
-    if not ev.get("ok"):
-        med = ev.get("err_med_px")
-        rel = ev.get("rel_err")
-        if med is None:
+    if ue5_dynamic_only_mv:
+        # UE5 SceneVelocity (R16G16_UNORM) writes (0,0) sentinel on static background pixels by engine design;
+        # verify finite depth+camera static reprojection coverage and (when cv2 is available) SIFT vs reprojection.
+        ev["mv_mode"] = "ue5_dynamic_only"
+        if ev.get("n_static_px", 0) < 50:
             reasons.append(ev.get("reason", "reproj_eval_failed"))
+    else:
+        if not ev.get("ok"):
+            med = ev.get("err_med_px")
+            rel = ev.get("rel_err")
+            if med is None:
+                reasons.append(ev.get("reason", "reproj_eval_failed"))
+            else:
+                ok_custom = (med < cfg["max_reproj_med_px"]) or (
+                    rel is not None and rel < cfg["max_reproj_rel_err"] and med < cfg["max_reproj_large_med_px"]
+                )
+                if not ok_custom:
+                    reasons.append(f"err_med_px={med} rel_err={rel}")
         else:
+            med = ev.get("err_med_px")
+            rel = ev.get("rel_err")
             ok_custom = (med < cfg["max_reproj_med_px"]) or (
                 rel is not None and rel < cfg["max_reproj_rel_err"] and med < cfg["max_reproj_large_med_px"]
             )
             if not ok_custom:
                 reasons.append(f"err_med_px={med} rel_err={rel}")
-    else:
-        med = ev.get("err_med_px")
-        rel = ev.get("rel_err")
-        ok_custom = (med < cfg["max_reproj_med_px"]) or (
-            rel is not None and rel < cfg["max_reproj_rel_err"] and med < cfg["max_reproj_large_med_px"]
-        )
-        if not ok_custom:
-            reasons.append(f"err_med_px={med} rel_err={rel}")
 
-    # Check axis correlation when there is real pixel flow variance on that axis
-    if arrays is not None:
-        mv_c, mv_p, _, smask = arrays
-        if float(np.std(mv_c[smask, 0])) > 0.5 and ev.get("corr_x") is not None:
-            if ev["corr_x"] < cfg["min_reproj_corr"]:
-                reasons.append(f"corr_x={ev['corr_x']} < {cfg['min_reproj_corr']}")
-        if float(np.std(mv_c[smask, 1])) > 0.5 and ev.get("corr_y") is not None:
-            if ev["corr_y"] < cfg["min_reproj_corr"]:
-                reasons.append(f"corr_y={ev['corr_y']} < {cfg['min_reproj_corr']}")
+        # Check axis correlation when there is real pixel flow variance on that axis
+        if arrays is not None:
+            mv_c, mv_p, _, smask = arrays
+            if float(np.std(mv_c[smask, 0])) > 0.5 and ev.get("corr_x") is not None:
+                if ev["corr_x"] < cfg["min_reproj_corr"]:
+                    reasons.append(f"corr_x={ev['corr_x']} < {cfg['min_reproj_corr']}")
+            if float(np.std(mv_c[smask, 1])) > 0.5 and ev.get("corr_y") is not None:
+                if ev["corr_y"] < cfg["min_reproj_corr"]:
+                    reasons.append(f"corr_y={ev['corr_y']} < {cfg['min_reproj_corr']}")
 
-    alt_med = ev.get("alt_y_flip_err_med_px")
-    med_err = ev.get("err_med_px")
-    if alt_med is not None and med_err is not None and med_err > 1.0 and alt_med < 0.5 * med_err:
-        reasons.append(f"ndc_y_flip_suspected(canonical={med_err}, alt={alt_med})")
+        alt_med = ev.get("alt_y_flip_err_med_px")
+        med_err = ev.get("err_med_px")
+        if alt_med is not None and med_err is not None and med_err > 1.0 and alt_med < 0.5 * med_err:
+            reasons.append(f"ndc_y_flip_suspected(canonical={med_err}, alt={alt_med})")
 
     sift_res = None
     if run_sift and arrays is not None:
@@ -785,7 +796,7 @@ def _evaluate_reproj_pair_worker(task):
                 source_channel=sift_ch,
             )
             if sift_res.get("status") == "OK":
-                if sift_res["sift_vs_mv_med_px"] > cfg["max_sift_med_px"]:
+                if not ue5_dynamic_only_mv and sift_res["sift_vs_mv_med_px"] > cfg["max_sift_med_px"]:
                     reasons.append(f"sift_vs_mv_med_px={sift_res['sift_vs_mv_med_px']} > {cfg['max_sift_med_px']}")
                 if sift_res["sift_vs_reproj_med_px"] > cfg["max_sift_med_px"]:
                     reasons.append(f"sift_vs_reproj_med_px={sift_res['sift_vs_reproj_med_px']} > {cfg['max_sift_med_px']}")

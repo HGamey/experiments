@@ -629,6 +629,27 @@ class TestDeliveryAudit(unittest.TestCase):
         self.assertTrue(seen_channels)
         self.assertTrue(all(ch == "albedo" for ch in seen_channels), seen_channels)
 
+    @unittest.skipIf(da.OpenEXR is None, "OpenEXR not installed locally")
+    def test_gate3_ue5_dynamic_only_scenevelocity_passes(self):
+        ds_ue5 = self.work / "ue5_dyn_mv"
+
+        def zero_static_mv(st):
+            st["mv_curr"] = np.zeros_like(st["mv_curr"])
+
+        _build_clean_compact_dataset(ds_ue5, include_camera_mv=True, mutate_fn=zero_static_mv)
+        for fj in sorted(ds_ue5.rglob("frame.json")):
+            doc = json.loads(fj.read_text(encoding="utf-8"))
+            for t in doc["tiers"].values():
+                if "motion_vectors" in t:
+                    t["motion_vectors"]["meaning"] = "UE5 SceneVelocity 动态物体运动矢量 (R16G16_UNORM 解码)"
+                    t["motion_vectors"]["raw"] = {"format": "R16G16_UNORM(77)"}
+            fj.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+
+        rep = da.run_audit([ds_ue5], workers=1)
+        self.assertEqual(rep["verdict"], "PASS", rep)
+        self.assertEqual(rep["gates"]["camera_reproj_vs_mv"]["status"], "PASS")
+        self.assertGreaterEqual(rep["gates"]["camera_reproj_vs_mv"]["pairs_evaluated"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
