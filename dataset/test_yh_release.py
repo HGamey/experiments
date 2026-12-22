@@ -2324,6 +2324,134 @@ class YhReleasePipelineTests(unittest.TestCase):
             self.assertIn("UE5 GBufferB", t32["material"]["encoding"])
             self.assertIn("UE5 GBufferC", t32["albedo"]["encoding"])
 
+    def test_ue5_9ch_chain_ui_and_top_first_ui_layer_qc(self):
+        """--chain-ui emits u0(ui) + h0(ui_layer) and release_manifest checks top_first ui_layer without Y-flip."""
+        import yh_replay
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            job = root / "deadbeef9012"
+            seg = job / "yh_replay" / "seg_1"
+            seg.mkdir(parents=True)
+            tiers = [(32, 16), (64, 32)]
+            fnum = 700
+            rfiles, digests = [], {}
+            for w, h in tiers:
+                # Top-bright vs bottom-dark tonemapped (top_first) so a wrong Y-flip immediately breaks recomposition!
+                tm = bytearray(w * h * 4)
+                ui = bytearray(w * h * 4)
+                lay = bytearray(w * h * 4)
+                for y in range(h):
+                    bg = 220 if y < h // 2 else 20
+                    for x in range(w):
+                        o = (y * w + x) * 4
+                        tm[o:o + 4] = bytes([bg, bg, bg, 0])
+                        if y < h // 2:
+                            # 50% translucent UI overlay on top half: premul=(40,50,60), alpha=128
+                            a = 128
+                            lay[o:o + 4] = bytes([40, 50, 60, a])
+                            ui[o:o + 4] = bytes([
+                                40 + (bg * (255 - a) + 127) // 255,
+                                50 + (bg * (255 - a) + 127) // 255,
+                                60 + (bg * (255 - a) + 127) // 255,
+                                255,
+                            ])
+                        else:
+                            lay[o:o + 4] = bytes([0, 0, 0, 0])
+                            ui[o:o + 4] = bytes([bg, bg, bg, 255])
+                payloads = {
+                    f"f{fnum:010d}_replay_a0_{w}x{h}.raw": _make_top_bright_hdr(w, h),
+                    f"f{fnum:010d}_replay_a1_{w}x{h}.raw": _make_top_bright_hdr(w, h),
+                    f"f{fnum:010d}_replay_a2_{w}x{h}.raw": bytes(tm),
+                    f"f{fnum:010d}_replay_a3_{w}x{h}.raw": bytes(tm),
+                    f"f{fnum:010d}_replay_a4_{w}x{h}.raw": _make_top_near_depth(w, h),
+                    f"f{fnum:010d}_replay_v_a0_{w}x{h}.raw": b"\x00" * (w * h * 4),
+                    f"f{fnum:010d}_replay_t_a0_{w}x{h}.raw": bytes(tm),
+                    f"f{fnum:010d}_replay_u_a0_{w}x{h}.raw": bytes(ui),
+                    f"f{fnum:010d}_replay_h_a0_{w}x{h}.raw": bytes(lay),
+                }
+                for fn, data in payloads.items():
+                    (seg / fn).write_bytes(data)
+                    rfiles.append(fn)
+                    digests[fn] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+                    # Verify yh_replay.check_raw accepts both ui and ui_layer cleanly
+                    if "_u_a0_" in fn:
+                        yh_replay.check_raw(seg / fn, w, h, channel="ui")
+                    elif "_h_a0_" in fn:
+                        yh_replay.check_raw(seg / fn, w, h, channel="ui_layer")
+            rdoc = {
+                "frame": fnum,
+                "fence_ok": True,
+                "files": rfiles,
+                "ui_matte": {
+                    f"f{fnum:010d}_replay_h_a0_{w}x{h}.raw": {"translucent": w * h // 2, "white_clipped": 0, "from_ui": 0, "fitted": 0}
+                    for w, h in tiers
+                },
+            }
+            (seg / "replay.json").write_text(json.dumps(rdoc), encoding="utf-8")
+            report = {
+                "package": "com.hottagames.yh.laohu",
+                "sig": "d300b134e0a16b0f",
+                "pass_signature": "d300b134e0a16b0f",
+                "samples": 1,
+                "row_order": "top_first",
+                "attachment_roles": {
+                    "0": "lit_hdr", "1": "normal", "2": "material", "3": "albedo", "4": "depth",
+                    "v0": "motion_vectors", "t0": "tonemapped", "u0": "ui", "h0": "ui_layer",
+                },
+                "channel_formats": dict(yh_replay.YH_CHANNEL_FORMATS),
+                "height_tiers": [16, 32],
+                "heights": [16, 32],
+                "atts": "0,1,2,3,4",
+                "scene": "通衢越巷9通道",
+                "restored": True,
+                "frames": [{"segment": "seg_1", "frame": fnum, "files": digests}],
+            }
+            (job / "yh_replay" / "report.json").write_text(json.dumps(report), encoding="utf-8")
+            tpl = self._template(root)
+            mf_path = root / "pub9" / "dataset-manifest.json"
+            done = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(job), "--keep-composited-ui", "--out", str(mf_path),
+            ], capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            doc = json.loads(mf_path.read_text(encoding="utf-8"))
+            t32 = doc["frames"][0]["tiers"]["64x32"]
+            self.assertEqual(
+                set(t32.keys()),
+                {"tonemapped", "lit_hdr", "depth", "motion_vectors", "normal", "material", "albedo", "ui", "ui_layer"},
+            )
+            self.assertEqual(t32["ui_layer"]["row_order"], "top_first")
+            qc_ui = doc["frames"][0]["qc"]["ui_layer"]["64x32"]
+            self.assertEqual(qc_ui["translucent_max_diff"], 0)
+            self.assertEqual(qc_ui["max_diff"], 0)
+            self.assertEqual(qc_ui["no_ui_differs"], 0)
+            self.assertEqual(qc_ui["exact"], 64 * 32)
+            self.assertEqual(qc_ui["fitted"], 0)
+            self.assertTrue(doc["frames"][0]["qc"]["keep"])
+            self.assertEqual(doc["frames"][0]["qc"]["reasons"], [])
+            self.assertIn("ui_layer", doc)
+
+            # Verify --dedupe and --exclude do not KeyError on non-beauty ui_layer frames
+            done_dd = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(job), "--keep-composited-ui",
+                "--dedupe", "1.0", "--out", str(root / "pub9_dd" / "dataset-manifest.json"),
+            ], capture_output=True, text=True)
+            self.assertEqual(done_dd.returncode, 0, done_dd.stderr)
+
+            excl_path = root / "exclude.json"
+            excl_path.write_text(json.dumps({f"{job.name}:{fnum}": "smoke_exclude"}), encoding="utf-8")
+            mf_ex = root / "pub9_ex" / "dataset-manifest.json"
+            done_ex = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(job), "--keep-composited-ui",
+                "--exclude", str(excl_path), "--include-rejected", "--out", str(mf_ex),
+            ], capture_output=True, text=True)
+            self.assertEqual(done_ex.returncode, 0, done_ex.stderr)
+            doc_ex = json.loads(mf_ex.read_text(encoding="utf-8"))
+            self.assertFalse(doc_ex["frames"][0]["qc"]["keep"])
+            self.assertIn("excluded: smoke_exclude", doc_ex["frames"][0]["qc"]["reasons"])
+
 
 if __name__ == "__main__":
     unittest.main()

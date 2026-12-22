@@ -351,6 +351,22 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_
     return {f"{w}x{h}": {c: tiers[f"{w}x{h}"][c] for c in channels} for w, h in sizes}, paths
 
 
+def _ui_layer_qc(replay, paths, top_first=False):
+    layer = {}
+    for w, h in sorted(paths.get("ui_layer", {}), key=lambda wh: wh[1]):   # 界面层贴回本档成品和带界面的比 (只记数, 不拿来不收帧)
+        if (w, h) in paths.get("tonemapped", {}) and (w, h) in paths.get("ui", {}):
+            load = lambda c: ui_matte.load(paths[c][w, h], w, h)
+            tone = load("tonemapped") if top_first else load("tonemapped")[::-1]
+            layer[f"{w}x{h}"] = ui_matte.check_tier(tone, load("ui"), load("ui_layer"))
+            # 层记下的 A 怎么测的 (replay.json 的 ui_matte, 新版层才有): 白底三个通道均达到 255 的 (被夹的上限, 纯白
+            # 半透明界面也算在内)、A 取自 ui 反推的、按 ui 拟合的 (internal #11 第一版不拟合, 没记 fitted, 就是 0)
+            measured = (replay.get("ui_matte") or {}).get(paths["ui_layer"][w, h].name)
+            if measured:
+                layer[f"{w}x{h}"].update(white_clipped=measured["white_clipped"], from_ui=measured["from_ui"],
+                                         fitted=measured.get("fitted", 0))
+    return layer
+
+
 def beauty_qc(path, replay, paths, heights, burst=False, warmup=False, segment_first=False):
     keep, stats, _ = beauty.qc_frame(str(replay["frame"]), paths, len(heights))
     skipped = beauty.unreplayed_draws(replay)
@@ -388,17 +404,7 @@ def beauty_qc(path, replay, paths, heights, burst=False, warmup=False, segment_f
                 stats["reasons"].append(
                     f"{translucent_qc.TAG_TRANSLUCENT}: lap_frac_005={t_res['lap_frac_005']:.4f} >= {translucent_qc.DEFAULT_THRESHOLD:g}"
                 )
-    layer = {}
-    for w, h in sorted(paths.get("ui_layer", {}), key=lambda wh: wh[1]):   # 界面层贴回本档成品和带界面的比 (只记数, 不拿来不收帧)
-        if (w, h) in paths.get("tonemapped", {}) and (w, h) in paths.get("ui", {}):
-            load = lambda c: ui_matte.load(paths[c][w, h], w, h)
-            layer[f"{w}x{h}"] = ui_matte.check_tier(load("tonemapped")[::-1], load("ui"), load("ui_layer"))
-            # 层记下的 A 怎么测的 (replay.json 的 ui_matte, 新版层才有): 白底三个通道均达到 255 的 (被夹的上限, 纯白
-            # 半透明界面也算在内)、A 取自 ui 反推的、按 ui 拟合的 (internal #11 第一版不拟合, 没记 fitted, 就是 0)
-            measured = (replay.get("ui_matte") or {}).get(paths["ui_layer"][w, h].name)
-            if measured:
-                layer[f"{w}x{h}"].update(white_clipped=measured["white_clipped"], from_ui=measured["from_ui"],
-                                         fitted=measured.get("fitted", 0))
+    layer = _ui_layer_qc(replay, paths, top_first=False)
     out = {
         **stats,
         "keep": keep and not stats["reasons"],
@@ -587,6 +593,14 @@ def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst
         if "tags" in frame["qc"]:
             frame["tags"] = list(frame["qc"]["tags"])
         decision = {**frame["qc"], "job": job, "frame": number}
+    elif "ui_layer" in paths and "tonemapped" in paths and "ui" in paths:
+        tone_top = any(
+            (m.get("tonemapped") or {}).get("row_order") == "top_first"
+            for m in tiers.values()
+        )
+        layer = _ui_layer_qc(replay, paths, top_first=tone_top)
+        if layer:
+            frame["qc"] = {"keep": True, "reasons": [], "ui_layer": layer}
     return frame, decision
 
 
@@ -1119,7 +1133,7 @@ def make_manifest(args):
         for item, key in [(f["qc"], f"{f['job']}:{int(f['frame'])}") for f in frames if "qc" in f] + [(d, f"{d['job']}:{int(d['frame'])}") for d in qc]:
             if key in excluded:
                 item["keep"] = False
-                item["reasons"] = [*item["reasons"], f"excluded: {excluded[key]}"]
+                item["reasons"] = [*item.get("reasons", []), f"excluded: {excluded[key]}"]
         frames = [f for f in frames if f.get("qc", {}).get("keep", True) or args.include_rejected]
     if args.dedupe:
         dropped = near_duplicates([f for f in frames if f.get("qc", {}).get("keep", True) and "previous_of" not in f],
@@ -1128,10 +1142,10 @@ def make_manifest(args):
             if key in dropped:
                 job, number, diff = dropped[key]
                 item["keep"] = False
-                item["reasons"] = [*item["reasons"], f"near_duplicate of {job} f{number}: mean diff {diff} < {args.dedupe:g}"]
+                item["reasons"] = [*item.get("reasons", []), f"near_duplicate of {job} f{number}: mean diff {diff} < {args.dedupe:g}"]
         frames = [
             f for f in frames
-            if (f["qc"]["keep"] if "qc" in f else (f["job"], f["frame"]) not in dropped) or args.include_rejected
+            if (f["qc"].get("keep", True) if "qc" in f else (f["job"], f["frame"]) not in dropped) or args.include_rejected
         ]
     reject_unpaired_previous(frames, qc)
     frames = [f for f in frames if f.get("qc", {}).get("keep", True) or args.include_rejected]
