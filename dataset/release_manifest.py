@@ -600,7 +600,7 @@ def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst
         )
         layer = _ui_layer_qc(replay, paths, top_first=tone_top)
         if layer:
-            frame["qc"] = {"ui_layer": layer}
+            frame["qc"] = {"keep": True, "reasons": [], "ui_layer": layer}
     return frame, decision
 
 
@@ -1133,7 +1133,7 @@ def make_manifest(args):
         for item, key in [(f["qc"], f"{f['job']}:{int(f['frame'])}") for f in frames if "qc" in f] + [(d, f"{d['job']}:{int(d['frame'])}") for d in qc]:
             if key in excluded:
                 item["keep"] = False
-                item["reasons"] = [*item["reasons"], f"excluded: {excluded[key]}"]
+                item["reasons"] = [*item.get("reasons", []), f"excluded: {excluded[key]}"]
         frames = [f for f in frames if f.get("qc", {}).get("keep", True) or args.include_rejected]
     if args.dedupe:
         dropped = near_duplicates([f for f in frames if f.get("qc", {}).get("keep", True) and "previous_of" not in f],
@@ -1142,10 +1142,10 @@ def make_manifest(args):
             if key in dropped:
                 job, number, diff = dropped[key]
                 item["keep"] = False
-                item["reasons"] = [*item["reasons"], f"near_duplicate of {job} f{number}: mean diff {diff} < {args.dedupe:g}"]
+                item["reasons"] = [*item.get("reasons", []), f"near_duplicate of {job} f{number}: mean diff {diff} < {args.dedupe:g}"]
         frames = [
             f for f in frames
-            if (f["qc"]["keep"] if "qc" in f else (f["job"], f["frame"]) not in dropped) or args.include_rejected
+            if (f["qc"].get("keep", True) if "qc" in f else (f["job"], f["frame"]) not in dropped) or args.include_rejected
         ]
     reject_unpaired_previous(frames, qc)
     frames = [f for f in frames if f.get("qc", {}).get("keep", True) or args.include_rejected]

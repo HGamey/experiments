@@ -2427,7 +2427,30 @@ class YhReleasePipelineTests(unittest.TestCase):
             self.assertEqual(qc_ui["no_ui_differs"], 0)
             self.assertEqual(qc_ui["exact"], 64 * 32)
             self.assertEqual(qc_ui["fitted"], 0)
+            self.assertTrue(doc["frames"][0]["qc"]["keep"])
+            self.assertEqual(doc["frames"][0]["qc"]["reasons"], [])
             self.assertIn("ui_layer", doc)
+
+            # Verify --dedupe and --exclude do not KeyError on non-beauty ui_layer frames
+            done_dd = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(job), "--keep-composited-ui",
+                "--dedupe", "1.0", "--out", str(root / "pub9_dd" / "dataset-manifest.json"),
+            ], capture_output=True, text=True)
+            self.assertEqual(done_dd.returncode, 0, done_dd.stderr)
+
+            excl_path = root / "exclude.json"
+            excl_path.write_text(json.dumps({f"{job.name}:{fnum}": "smoke_exclude"}), encoding="utf-8")
+            mf_ex = root / "pub9_ex" / "dataset-manifest.json"
+            done_ex = subprocess.run([
+                sys.executable, str(HERE / "release.py"), "manifest",
+                "--template", str(tpl), "--job", str(job), "--keep-composited-ui",
+                "--exclude", str(excl_path), "--include-rejected", "--out", str(mf_ex),
+            ], capture_output=True, text=True)
+            self.assertEqual(done_ex.returncode, 0, done_ex.stderr)
+            doc_ex = json.loads(mf_ex.read_text(encoding="utf-8"))
+            self.assertFalse(doc_ex["frames"][0]["qc"]["keep"])
+            self.assertIn("excluded: smoke_exclude", doc_ex["frames"][0]["qc"]["reasons"])
 
 
 if __name__ == "__main__":
