@@ -88,6 +88,7 @@ MANAGED_KNOBS = frozenset({
     "framedump_replay_light",
     "framedump_replay_mv",
     "framedump_replay_taa",
+    "framedump_replay_pretone",
     "framedump_replay_tone",
     "framedump_replay_ui",
     "framedump_replay_ui_matte",
@@ -717,12 +718,14 @@ def _effective_heights(args):
     return tuple(args.heights)
 
 
-def _chain_dict(chain_mv, chain_taa, chain_tone, chain_decal="", chain_light="", chain_ui=""):
+def _chain_dict(chain_mv, chain_taa, chain_tone, chain_decal="", chain_light="", chain_ui="", chain_pretone=""):
     d = {"mv": chain_mv, "taa": chain_taa, "tone": chain_tone}
     if chain_decal:
         d["decal"] = chain_decal
     if chain_light:
         d["light"] = chain_light
+    if chain_pretone:
+        d["pretone"] = chain_pretone
     if chain_ui:
         d["ui"] = chain_ui
     return d
@@ -737,6 +740,7 @@ def _capture_metadata(args):
     chain_light = (getattr(args, "chain_light", "") or "").strip()
     chain_mv = (getattr(args, "chain_mv", "") or (DEFAULT_CHAIN_MV if ue5_chain else "")).strip()
     chain_taa = (getattr(args, "chain_taa", "") or (DEFAULT_CHAIN_TAA if ue5_chain else "")).strip()
+    chain_pretone = (getattr(args, "chain_pretone", "") or "").strip()
     chain_tone = (getattr(args, "chain_tone", "") or (DEFAULT_CHAIN_TONE if ue5_chain else "")).strip()
     chain_ui = (getattr(args, "chain_ui", "") or "").strip()
     ui_matte = bool(chain_ui) and not bool(getattr(args, "no_ui_matte", False))
@@ -749,7 +753,7 @@ def _capture_metadata(args):
         "so_sha256": so_sha256,
         "mode": "burst" if args.burst else ("probe" if args.probe else "segment"),
         "compare_source": bool(args.compare_source),
-        "chain": _chain_dict(chain_mv, chain_taa, chain_tone, chain_decal, chain_light, chain_ui),
+        "chain": _chain_dict(chain_mv, chain_taa, chain_tone, chain_decal, chain_light, chain_ui, chain_pretone),
         "extra_knobs": dict(sorted(extra_knobs.items())),
     }
     if chain_ui:
@@ -787,6 +791,7 @@ def capture(args, out):
     chain_light = (getattr(args, "chain_light", "") or "").strip()
     chain_mv = (getattr(args, "chain_mv", "") or (DEFAULT_CHAIN_MV if ue5_chain else "")).strip()
     chain_taa = (getattr(args, "chain_taa", "") or (DEFAULT_CHAIN_TAA if ue5_chain else "")).strip()
+    chain_pretone = (getattr(args, "chain_pretone", "") or "").strip()
     chain_tone = (getattr(args, "chain_tone", "") or (DEFAULT_CHAIN_TONE if ue5_chain else "")).strip()
     chain_ui = (getattr(args, "chain_ui", "") or "").strip()
     ui_matte = bool(chain_ui) and not bool(getattr(args, "no_ui_matte", False))
@@ -795,6 +800,7 @@ def capture(args, out):
         ("chain-light", chain_light),
         ("chain-mv", chain_mv),
         ("chain-taa", chain_taa),
+        ("chain-pretone", chain_pretone),
         ("chain-tone", chain_tone),
         ("chain-ui", chain_ui),
     ):
@@ -802,6 +808,8 @@ def capture(args, out):
             raise ValueError(f"invalid --{cname} value: {cval!r}")
     if chain_taa and not chain_tone:
         raise ValueError("--chain-taa requires --chain-tone (or --ue5-chain)")
+    if chain_pretone and not chain_tone:
+        raise ValueError("--chain-pretone requires --chain-tone (or --ue5-chain)")
     if chain_ui and not chain_tone:
         raise ValueError("--chain-ui requires --chain-tone (or --ue5-chain)")
     extra_knobs = _parse_extra_knobs(getattr(args, "knob", []) or [])
@@ -845,6 +853,7 @@ def capture(args, out):
         "framedump_replay_light": chain_light,
         "framedump_replay_mv": chain_mv,
         "framedump_replay_taa": chain_taa,
+        "framedump_replay_pretone": chain_pretone,
         "framedump_replay_tone": chain_tone,
         "framedump_replay_ui": chain_ui,
         "framedump_replay_ui_matte": "1" if ui_matte else "0",
@@ -894,8 +903,8 @@ def capture(args, out):
     }
     if run.metadata and run.metadata.get("so_sha256") is not None:
         report["so_sha256"] = run.metadata["so_sha256"]
-    if chain_decal or chain_light or chain_mv or chain_taa or chain_tone or chain_ui:
-        report["chain"] = _chain_dict(chain_mv, chain_taa, chain_tone, chain_decal, chain_light, chain_ui)
+    if chain_decal or chain_light or chain_mv or chain_taa or chain_pretone or chain_tone or chain_ui:
+        report["chain"] = _chain_dict(chain_mv, chain_taa, chain_tone, chain_decal, chain_light, chain_ui, chain_pretone)
     if extra_knobs:
         report["extra_knobs"] = dict(extra_knobs)
     if diagnostic_tone_override:
@@ -1662,6 +1671,7 @@ def main():
     ap.add_argument("--chain-light", default="", help="Optional deferred lighting pass signature prefix (explicit multi-pass deferred)")
     ap.add_argument("--chain-mv", default="", help="Velocity/MV pass signature prefix (outputs v_a0 R16G16_UNORM)")
     ap.add_argument("--chain-taa", default="", help="Intermediate TAA pass signature prefix for multi-pass chain")
+    ap.add_argument("--chain-pretone", default="", help="Optional intermediate pre-tonemap / split tonemapper pass signature prefix (e.g. a830d7da before 58dd0f15)")
     ap.add_argument("--chain-tone", default="", help="Tonemap UI-free pass signature prefix (outputs t_a0 R8G8B8A8_UNORM)")
     ap.add_argument("--chain-ui", default="", help="Optional independent Slate UI pass signature prefix (outputs u_a0 ui and h_a0 ui_layer)")
     ap.add_argument("--no-ui-matte", action="store_true", help="When --chain-ui is set, skip black/white matte h_a0 and emit composited u_a0 only")
@@ -1707,6 +1717,7 @@ def main():
             ("chain-light", args.chain_light),
             ("chain-mv", args.chain_mv),
             ("chain-taa", args.chain_taa),
+            ("chain-pretone", args.chain_pretone),
             ("chain-tone", args.chain_tone),
             ("chain-ui", args.chain_ui),
         ):
@@ -1714,10 +1725,13 @@ def main():
                 raise ValueError(f"invalid --{cname} value: {cval!r}")
         eff_mv = args.chain_mv.strip() or (DEFAULT_CHAIN_MV if args.ue5_chain else "")
         eff_taa = args.chain_taa.strip() or (DEFAULT_CHAIN_TAA if args.ue5_chain else "")
+        eff_pretone = args.chain_pretone.strip()
         eff_tone = args.chain_tone.strip() or (DEFAULT_CHAIN_TONE if args.ue5_chain else "")
         eff_ui = args.chain_ui.strip()
         if eff_taa and not eff_tone:
             raise ValueError("--chain-taa requires --chain-tone (or --ue5-chain)")
+        if eff_pretone and not eff_tone:
+            raise ValueError("--chain-pretone requires --chain-tone (or --ue5-chain)")
         if eff_ui and not eff_tone:
             raise ValueError("--chain-ui requires --chain-tone (or --ue5-chain)")
         if not args.probe:

@@ -650,6 +650,41 @@ class TestDeliveryAudit(unittest.TestCase):
         self.assertEqual(rep["gates"]["camera_reproj_vs_mv"]["status"], "PASS")
         self.assertGreaterEqual(rep["gates"]["camera_reproj_vs_mv"]["pairs_evaluated"], 1)
 
+    def test_gate4_nearest_neighbor_2x_upscale_intercepted_and_odd_dims_safe(self):
+        # 1. Pure 2x nearest-neighbor upscaling of tm_lo into tm_hi fools naive 3x3 Laplacian
+        #    (sharp step edges at odd->even boundaries), but must FAIL Gate 4 via parity check.
+        ds_nn = self.work / "fault_nn2x"
+
+        def make_nn2x(st):
+            lo = st["tm_lo"]
+            hi_h, hi_w = st["tm_hi"].shape[:2]
+            nn = np.asarray(Image.fromarray(lo).resize((hi_w, hi_h), Image.NEAREST))
+            st["tm_hi"] = nn
+
+        _build_clean_compact_dataset(ds_nn, include_camera_mv=False, mutate_fn=make_nn2x)
+        rep = da.run_audit([ds_nn], workers=1)
+        self.assertEqual(rep["verdict"], "FAIL", rep)
+        self.assertIn("first_frame_sharpness", rep["failed_gates"])
+        g4 = rep["gates"]["first_frame_sharpness"]
+        self.assertTrue(any(v.get("kind") == "nearest_neighbor_upscale" for v in g4["violations"]), g4)
+        self.assertLess(g4["segments"][0]["parity_h_ratio_min"], 0.05)
+        self.assertLess(g4["segments"][0]["parity_v_ratio_min"], 0.05)
+
+        # 2. 1-pixel phase-shifted 2x nearest-neighbor and odd dimensions are also caught safely.
+        base_odd = _sharp_pattern(33, 19, seed=7)
+        nn_shift = np.repeat(np.repeat(base_odd, 2, axis=0), 2, axis=1)
+        nn_shift = np.roll(nn_shift, 1, axis=1)[:-1, :-1]  # odd dims 37x65 + 1px horizontal phase shift
+        pm_bad = da._adjacent_parity_metrics(nn_shift)
+        self.assertIsNotNone(pm_bad)
+        self.assertLess(pm_bad["h_ratio"], 0.05)
+        self.assertLess(pm_bad["v_ratio"], 0.05)
+
+        # 3. Genuine native high-res pattern has parity ratio near 1.0 on both axes.
+        pm_ok = da._adjacent_parity_metrics(_sharp_pattern(129, 65, seed=9))
+        self.assertIsNotNone(pm_ok)
+        self.assertGreater(pm_ok["h_ratio"], 0.85)
+        self.assertGreater(pm_ok["v_ratio"], 0.85)
+
 
 if __name__ == "__main__":
     unittest.main()

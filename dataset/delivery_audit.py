@@ -71,6 +71,8 @@ DEFAULT_MIN_FIRST_TM_ALB_RATIO = 0.55
 DEFAULT_MIN_FIRST_LAP_RATIO = 0.50
 DEFAULT_MIN_FIRST_NATIVE_REL = 0.65
 DEFAULT_MIN_ABS_NATIVE_RATIO = 2.0
+DEFAULT_MIN_PARITY_RATIO = 0.35
+DEFAULT_PARITY_MIN_EDGE_MAE = 0.5
 DEFAULT_VISION_CONCURRENCY = 4
 DEFAULT_VISION_TIMEOUT_S = 60.0
 
@@ -285,6 +287,39 @@ def _decode_png_bytes(raw_bytes):
     return mode, arr
 
 
+def _adjacent_parity_metrics(rgb):
+    """检测最高档图像的 2× 最近邻放大伪影（如 720p nearest-sampled 到 1440p 时 even-odd≈0、odd-even>0）。
+
+    对水平和垂直方向分别计算偶数→奇数邻像素与奇数→偶数邻像素的平均绝对差，并取
+    min(eo, oe) / max(eo, oe)（自动兼容 1px 相位偏移）。真原生高分辨率图的奇偶比接近 1.0；
+    2× 最近邻块（即便叠加微弱抖动/噪点）会显著跌破 0.35，避免骗过 3×3 Laplacian 方差检测。
+    """
+    h, w = rgb.shape[:2]
+    h_even = (h // 2) * 2
+    w_even = (w // 2) * 2
+    if h_even < 4 or w_even < 4:
+        return None
+    a = rgb[:h_even, :w_even].astype(np.float32)
+    h_eo = float(np.abs(a[:, 0::2] - a[:, 1::2]).mean())
+    h_oe = float(np.abs(a[:, 1:-1:2] - a[:, 2::2]).mean())
+    v_eo = float(np.abs(a[0::2, :] - a[1::2, :]).mean())
+    v_oe = float(np.abs(a[1:-1:2, :] - a[2::2, :]).mean())
+    h_max = max(h_eo, h_oe)
+    v_max = max(v_eo, v_oe)
+    h_ratio = (min(h_eo, h_oe) / h_max) if h_max > 1e-6 else 1.0
+    v_ratio = (min(v_eo, v_oe) / v_max) if v_max > 1e-6 else 1.0
+    return {
+        "h_eo": round(h_eo, 4),
+        "h_oe": round(h_oe, 4),
+        "h_max": round(h_max, 4),
+        "h_ratio": round(h_ratio, 4),
+        "v_eo": round(v_eo, 4),
+        "v_oe": round(v_oe, 4),
+        "v_max": round(v_max, 4),
+        "v_ratio": round(v_ratio, 4),
+    }
+
+
 # ── Gate 1 & Gate 4 per-frame worker ──
 
 def _audit_single_frame(task):
@@ -441,11 +476,13 @@ def _audit_single_frame(task):
         "lap_alb_hi": None,
         "tm_over_alb": None,
         "hi_over_up_lo": None,
+        "tm_hi_parity": None,
     }
     if hi_tier and (hi_tier, "tonemapped") in rgb_cache:
         tm_hi = rgb_cache[(hi_tier, "tonemapped")]
         lap_tm = beauty_batch.lap_var(tm_hi)
         sharp["lap_tm_hi"] = round(lap_tm, 4)
+        sharp["tm_hi_parity"] = _adjacent_parity_metrics(tm_hi)
         if (hi_tier, "albedo") in rgb_cache:
             lap_alb = beauty_batch.lap_var(rgb_cache[(hi_tier, "albedo")])
             sharp["lap_alb_hi"] = round(lap_alb, 4)
@@ -943,6 +980,33 @@ def _evaluate_gate4_sharpness(sharp_rows, cfg):
                         "threshold": cfg["min_abs_native_ratio"],
                     })
 
+        # Check adjacent-pixel even/odd parity on highest-tier tonemapped (catches 2x nearest-neighbor upscaling
+        # that fools 3x3 Laplacian variance with step edges where even-odd ~= 0 and odd-even > 0)
+        parity_rows = [r for r in rows if r.get("tm_hi_parity") is not None]
+        if parity_rows:
+            h_ratios = [r["tm_hi_parity"]["h_ratio"] for r in parity_rows]
+            v_ratios = [r["tm_hi_parity"]["v_ratio"] for r in parity_rows]
+            seg_rep["parity_h_ratio_min"] = round(float(min(h_ratios)), 4)
+            seg_rep["parity_v_ratio_min"] = round(float(min(v_ratios)), 4)
+            min_pr = cfg["min_parity_ratio"]
+            min_edge = cfg["parity_min_edge_mae"]
+            for r in parity_rows:
+                pm = r["tm_hi_parity"]
+                bad_h = pm["h_max"] >= min_edge and pm["h_ratio"] < min_pr
+                bad_v = pm["v_max"] >= min_edge and pm["v_ratio"] < min_pr
+                if bad_h or bad_v:
+                    seg_rep["status"] = "FAIL"
+                    violations.append({
+                        "segment": seg,
+                        "job": job,
+                        "kind": "nearest_neighbor_upscale",
+                        "frame": r["frame"],
+                        "name": r["name"],
+                        "hi_tier": r["hi_tier"],
+                        "parity": pm,
+                        "threshold": min_pr,
+                    })
+
         if len(rows) >= 6:
             steady = rows[5:]
             st_laps = [r["lap_tm_hi"] for r in steady if r["lap_tm_hi"] is not None]
@@ -1250,6 +1314,8 @@ def run_audit(
         "min_first_lap_ratio": DEFAULT_MIN_FIRST_LAP_RATIO,
         "min_first_native_rel": DEFAULT_MIN_FIRST_NATIVE_REL,
         "min_abs_native_ratio": DEFAULT_MIN_ABS_NATIVE_RATIO,
+        "min_parity_ratio": DEFAULT_MIN_PARITY_RATIO,
+        "parity_min_edge_mae": DEFAULT_PARITY_MIN_EDGE_MAE,
     }
     if cfg_overrides:
         cfg.update(cfg_overrides)
