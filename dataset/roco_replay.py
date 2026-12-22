@@ -827,6 +827,9 @@ def capture(args, out):
     }
     if run.metadata and run.metadata.get("so_sha256") is not None:
         report["so_sha256"] = run.metadata["so_sha256"]
+    for flag in ("ui", "ui_layer", "dynamic_mask", "camera_pose"):
+        if getattr(args, flag, False):
+            report[flag] = True
     if burst > 0:
         report["burst"] = burst
     if run.resumed_count > 0 and (out / "report.json").is_file():

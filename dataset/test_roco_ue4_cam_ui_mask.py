@@ -16,6 +16,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import capture_run  # noqa: E402
 import delivery_audit  # noqa: E402
 import export_compact  # noqa: E402
 import read_frame  # noqa: E402
@@ -384,6 +385,52 @@ class RocoUe4CamUiMaskTest(unittest.TestCase):
                 self.assertEqual(audit_res["gates"]["time_proj_consistency"]["status"], "PASS")
                 self.assertEqual(audit_res["gates"]["camera_reproj_vs_mv"]["status"], "SKIP")
                 self.assertEqual(audit_res["gates"]["first_frame_sharpness"]["status"], "PASS")
+
+    def test_capture_run_ui_meta_infers_from_attachment_roles(self):
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td) / "roco_replay_ui_meta"
+            run = capture_run.CaptureRun.open(
+                run_dir=run_dir,
+                prefix="roco_replay",
+                script="roco_replay.py",
+                package=roco_replay.PACKAGE,
+                device_parent="/data/data/com.tencent.nrc/files",
+                device_prefix="rb",
+                allow_empty_dir=True,
+                metadata={"scene": "波罗斯之家", "heights": [16], "sig": roco_replay.DEFAULT_SIG, "ui": True},
+            )
+            seg = run.reserve_segment_dir("seg_1")
+            tone = _make_tonemapped_a0(32, 16)
+            ui, _ = _make_ui_pair(tone, 32, 16)
+            p_t = seg / "f0000001001_replay_t_a0_32x16.raw"
+            p_u = seg / "f0000001001_replay_u_a0_32x16.raw"
+            p_r = seg / "replay.json"
+            p_t.write_bytes(tone)
+            p_u.write_bytes(ui)
+            p_r.write_text(json.dumps({"frame": 1001, "fence_ok": True, "files": [p_t.name, p_u.name]}))
+            ev = run.record_frame(1001, segment="seg_1", replay_path=p_r, raw_paths=[p_t, p_u])
+            run.finalize(ok=True)
+            report = {
+                "run_id": run.run_id,
+                "package": roco_replay.PACKAGE,
+                "sig": roco_replay.DEFAULT_SIG,
+                "heights": [16],
+                "scene": "波罗斯之家",
+                "attachment_roles": {"t0": "tonemapped", "u0": "ui"},
+                "restored": True,
+                "frames": [{"frame": 1001, "files": ev}],
+            }
+            run.write_report(report)
+            run.close()
+
+            # Passes when attachment_roles includes "ui" even without explicit top-level report["ui"]
+            loaded = capture_run.load_verified_run(run_dir)
+            self.assertIsNotNone(loaded)
+
+            # Fails closed when neither report["ui"] nor attachment_roles declares "ui"
+            bad_report = dict(report, attachment_roles={"t0": "tonemapped"})
+            with self.assertRaises(capture_run.CaptureRunError):
+                capture_run.load_verified_run(run_dir, report=bad_report)
 
 
 if __name__ == "__main__":

@@ -1909,10 +1909,16 @@ def load_verified_run(run_dir, report=None):
                         raise CaptureRunError(
                             f"{base}/report.json: prop {k}={rep_props.get(k)!r} differs from capture metadata {v!r}"
                         )
-            if "ui" in owner_meta and bool(report.get("ui")) != bool(owner_meta["ui"]):
-                raise CaptureRunError(
-                    f"{base}/report.json: ui {report.get('ui')!r} differs from capture metadata {owner_meta['ui']!r}"
+            if "ui" in owner_meta:
+                rep_ui = (
+                    bool(report.get("ui"))
+                    if "ui" in report
+                    else ("ui" in (report.get("attachment_roles") or {}).values())
                 )
+                if rep_ui != bool(owner_meta["ui"]):
+                    raise CaptureRunError(
+                        f"{base}/report.json: ui {report.get('ui')!r} differs from capture metadata {owner_meta['ui']!r}"
+                    )
             if "sig" in owner_meta and report.get("pass_signature", report.get("sig")) != owner_meta["sig"]:
                 raise CaptureRunError(
                     f"{base}/report.json: sig {report.get('pass_signature', report.get('sig'))!r} differs from capture metadata {owner_meta['sig']!r}"
