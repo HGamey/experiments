@@ -54,6 +54,9 @@ OHOS_KNOB_SUFFIXES = (
     "gles_replay_compare",
     "gles_replay_burst",
     "gles_replay_fmt",
+    "gles_replay_bypass_taa",
+    "gles_replay_ui",
+    "gles_replay_uimatte",
     "gles_replay_ext_msaa",
     "gles_replay_trace",
 )
@@ -69,9 +72,11 @@ CHANNEL_SPEC = {
     "albedo": ("g1", "albedo", "R8G8B8A8_SRGB"),
     "material": ("g2", "material", "R8G8B8A8_SRGB"),
     "depth": ("g3", "depth", "D24_UNORM_S8_UINT"),
+    "ui": ("u0", "ui", "R8G8B8A8_UNORM"),
+    "ui_layer": ("h0", "ui_layer", "R8G8B8A8_UNORM"),
 }
 ROLE_TO_CHANNEL = {role: ch for role, ch, _ in CHANNEL_SPEC.values()}
-RAW_RE = re.compile(r"^f(\d+)_replay_(t|l|v|g)_a(\d+)_(\d+)x(\d+)\.raw$")
+RAW_RE = re.compile(r"^f(\d+)_replay_(t|l|v|g|u|h)_a(\d+)_(\d+)x(\d+)\.raw$")
 REQUIRED_COMPARE_KEYS = (
     "gi_gbuf_c0",
     "gi_gbuf_c1",
@@ -114,6 +119,8 @@ def parse_channels(text):
                 raise ValueError(f"empty channel entry in {text!r}")
             if key == "light":
                 key = "hdr"
+            elif key == "uimatte":
+                key = "ui_layer"
             if key not in CHANNEL_SPEC:
                 raise ValueError(f"unknown deferred GLES channel {key!r} (valid: {', '.join(CHANNEL_SPEC)})")
             if key not in names:
@@ -189,8 +196,11 @@ def sample_preview_grid(path, w, h, channel, grid_w=32, grid_h=16):
     data = Path(path).read_bytes()
     vals = []
     for gy in range(grid_h):
-        # Bottom-first raw layout -> flip vertically when sampling
-        y = h - 1 - min(h - 1, int((gy + 0.5) * h / grid_h))
+        # Offscreen GLES channels are bottom_first (flip Y); ui / ui_layer are emitted top_first
+        if channel in ("ui", "ui_layer"):
+            y = min(h - 1, int((gy + 0.5) * h / grid_h))
+        else:
+            y = h - 1 - min(h - 1, int((gy + 0.5) * h / grid_h))
         row_off = y * w * 4
         for gx in range(grid_w):
             x = min(w - 1, int((gx + 0.5) * w / grid_w))

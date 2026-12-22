@@ -329,7 +329,7 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_
         if not beauty_pass and package == YH_PACKAGE and channel in UE5_GBUF_ENCODINGS:
             members[channel]["encoding"] = UE5_GBUF_ENCODINGS[channel]
         elif (beauty_pass and channel in ("normal", "material", "ui_layer")) or (
-            not beauty_pass and channel in ("normal", "material")
+            not beauty_pass and channel in ("normal", "material", "ui_layer")
         ):
             members[channel]["encoding"] = CHANNEL_ENCODINGS[channel]
         elif channel == "depth" and depth_convention:

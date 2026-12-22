@@ -157,6 +157,15 @@ class GiGlesReplayUnitTests(unittest.TestCase):
         light_names, _, _ = mod.parse_channels("tone,light,depth")
         self.assertEqual(light_names, ("tone", "hdr", "depth"))
 
+        ui_names, ui_roles, ui_fmts = mod.parse_channels("tone,depth,ui,uimatte")
+        self.assertEqual(ui_names, ("tone", "depth", "ui", "ui_layer"))
+        self.assertEqual(ui_roles["u0"], "ui")
+        self.assertEqual(ui_roles["h0"], "ui_layer")
+        self.assertEqual(ui_fmts["ui_layer"], "R8G8B8A8_UNORM")
+        # Default and 'all' keep ui/ui_layer opt-in
+        self.assertNotIn("ui", all_names)
+        self.assertNotIn("ui_layer", all_names)
+
         with self.assertRaises(ValueError):
             mod.parse_channels("depth,mv")
         with self.assertRaises(ValueError):
@@ -170,6 +179,14 @@ class GiGlesReplayUnitTests(unittest.TestCase):
         self.assertEqual(
             mod.parse_raw_name("f0000002046_replay_g_a3_3216x1440.raw"),
             (2046, "g3", "depth", 3216, 1440),
+        )
+        self.assertEqual(
+            mod.parse_raw_name("f0000002046_replay_u_a0_3216x1440.raw"),
+            (2046, "u0", "ui", 3216, 1440),
+        )
+        self.assertEqual(
+            mod.parse_raw_name("f0000002046_replay_h_a0_3216x1440.raw"),
+            (2046, "h0", "ui_layer", 3216, 1440),
         )
         with self.assertRaises(ValueError):
             mod.parse_raw_name("f0000002046_replay_m_a0_1206x540.raw")
