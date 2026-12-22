@@ -46,6 +46,9 @@ CHANNEL_ENCODINGS = {
     "normal": "G-buffer g_a0 (R8G8B8A8_UNORM): RGB=world unit normal (N*0.5+0.5, decode N=RGB/255*2-1), A=smoothness (0..255)",
     "material": "G-buffer g_a2 (R8G8B8A8_SRGB): RGB=specular F0 (terrain const 56~0.04 linear) / foliage tint / character lit toon color, A=discrete shading model ID (0=PBR terrain, 2=foliage, 4=character toon, 5=character outline)",
     "albedo": "G-buffer g_a1 (R8G8B8A8_SRGB): RGB=BaseColor/Albedo (sRGB), A=entity/material group tag (0=terrain, 1=foliage, 57..60=character)",
+    "right_normal": "Perturbed right-view G-buffer q_a0 (R8G8B8A8_UNORM): RGB=world unit normal (N*0.5+0.5), A=smoothness (0..255)",
+    "right_material": "Perturbed right-view G-buffer q_a2 (R8G8B8A8_SRGB): RGB=specular F0 / toon tint, A=discrete shading model ID",
+    "right_albedo": "Perturbed right-view G-buffer q_a1 (R8G8B8A8_SRGB): RGB=BaseColor/Albedo (sRGB), A=entity/material group tag",
     "ui_layer": "UI only (R8G8B8A8_UNORM, top_first): RGB = UI colour premultiplied by alpha (the UI over transparent black), "
                 "A = UI opacity (measured against a redraw over opaque white); where the UI does not lie over what is under it "
                 "as a plain over blend (a glow clipped part way on white), RGB and A are fitted so the composite over this "
@@ -328,11 +331,11 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_
         }
         if not beauty_pass and package == YH_PACKAGE and channel in UE5_GBUF_ENCODINGS:
             members[channel]["encoding"] = UE5_GBUF_ENCODINGS[channel]
-        elif (beauty_pass and channel in ("normal", "material", "ui_layer")) or (
+        elif (beauty_pass and channel in ("normal", "material", "ui_layer", "right_normal", "right_material", "right_albedo")) or (
             not beauty_pass and channel in ("normal", "material", "ui_layer")
         ):
             members[channel]["encoding"] = CHANNEL_ENCODINGS[channel]
-        elif channel == "depth" and depth_convention:
+        elif channel in ("depth", "right_depth") and depth_convention:
             members[channel]["depth_convention"] = depth_convention
             members[channel]["encoding"] = DEPTH_CONVENTIONS[depth_convention]
         elif channel == "motion_vectors" and fmt.startswith("R16G16_UNORM"):
@@ -551,6 +554,30 @@ def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst
             for k in ("convention", "ubo_layout", "reverse_z", "camera_relative", "match_mode", "vp_err", "aspect", "jitter", "has_jitter")
             if k in cam_meta
         }
+    cam_delta = replay.get("cam_delta")
+    if isinstance(cam_delta, dict) and cam_delta.get("applied") is True:
+        cd_out = {
+            "mode": str(cam_delta.get("mode", "pair")),
+            "applied": True,
+        }
+        for k in ("dx", "dy", "dz", "yaw_deg", "pitch_deg"):
+            v = cam_delta.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+                cd_out[k] = float(v)
+        for k, length in (
+            ("perturbed_view", 16),
+            ("perturbed_proj", 16),
+            ("perturbed_vp", 16),
+            ("perturbed_pos", 3),
+        ):
+            arr = cam_delta.get(k)
+            if (
+                isinstance(arr, list)
+                and len(arr) == length
+                and all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in arr)
+            ):
+                cd_out[k] = [float(x) for x in arr]
+        frame["cam_delta"] = cd_out
     decision = None
     if is_beauty:
         frame["qc"] = beauty_qc(source, replay, paths, heights, burst,

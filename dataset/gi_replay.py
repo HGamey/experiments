@@ -1077,7 +1077,8 @@ def pull_tar(serial, seg, members, directory, timeout):
 
 def beauty_frame_means(channels, heights):
     from beauty_batch import EXPECT_BYTES
-    optional = {"normal", "material"}
+    optional = {"normal", "material", "right_tonemapped", "right_depth", "right_lit_hdr",
+                "right_albedo", "right_normal", "right_material"}
     sizes = sorted(channels.get("tonemapped", {}), key=lambda size: size[1])
     if [h for w, h in sizes] != heights:
         raise ValueError(f"成品色档位 {sizes} 与要求 {heights} 不符")
@@ -1802,7 +1803,13 @@ def burst_finish(a, out, bur, step, *, run=None, dev=None):
     heights = sorted(int(h) for h in str(a.heights).split(",") if h.strip())   # 每帧要有的档位和通道 (层按 --burst-read 读回)
     channels = None
     try:
-        channels = read_channels(a.burst_read)
+        eff_props = {"debug.knobs.framedump_beauty_read": a.burst_read}
+        for item in getattr(a, "knob", []) or []:
+            if "=" in item:
+                k, v = item.split("=", 1)
+                bare = k[len("debug.knobs."):] if k.startswith("debug.knobs.") else k
+                eff_props[f"debug.knobs.{bare}"] = v
+        channels = set(beauty_channels(eff_props))
     except ValueError as exc:
         problems.append(str(exc))
     for path in sorted(glob.glob(os.path.join(local, "f*.replay.json"))):
