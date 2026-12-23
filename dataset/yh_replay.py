@@ -98,6 +98,35 @@ MANAGED_KNOBS = frozenset({
 })
 KNOB_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
 SIG_VALUE_RE = re.compile(r"^[A-Za-z0-9_:,.-]+$")
+TONE_FORMAT_RE = re.compile(r"^(?:R8G8B8A8_|B8G8R8A8_)[A-Za-z0-9_()]+$")
+
+
+def _parse_pre_taps(specs):
+    taps = []
+    for raw in specs or ():
+        s = str(raw).strip()
+        if not s:
+            continue
+        wait = 2.0
+        if ":" in s:
+            coord_part, wait_part = s.rsplit(":", 1)
+            try:
+                wait = float(wait_part)
+            except ValueError as exc:
+                raise ValueError(f"invalid --pre-tap wait in {raw!r}") from exc
+        else:
+            coord_part = s
+        if "," not in coord_part:
+            raise ValueError(f"invalid --pre-tap coordinate (expected X,Y[:WAIT]): {raw!r}")
+        xs, ys = coord_part.split(",", 1)
+        try:
+            x, y = float(xs), float(ys)
+        except ValueError as exc:
+            raise ValueError(f"invalid --pre-tap coordinate in {raw!r}") from exc
+        if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0 and 0.0 <= wait <= 60.0):
+            raise ValueError(f"--pre-tap out of range (0<=X,Y<=1, 0<=WAIT<=60): {raw!r}")
+        taps.append((x, y, wait))
+    return taps
 
 
 def adb(serial, *args, binary=False, timeout=90):
@@ -744,6 +773,10 @@ def _capture_metadata(args):
     chain_tone = (getattr(args, "chain_tone", "") or (DEFAULT_CHAIN_TONE if ue5_chain else "")).strip()
     chain_ui = (getattr(args, "chain_ui", "") or "").strip()
     ui_matte = bool(chain_ui) and not bool(getattr(args, "no_ui_matte", False))
+    tone_format = (getattr(args, "tone_format", "") or "").strip()
+    if tone_format and not TONE_FORMAT_RE.fullmatch(tone_format):
+        raise ValueError(f"invalid --tone-format value: {tone_format!r}")
+    pre_taps = _parse_pre_taps(getattr(args, "pre_tap", []) or [])
     extra_knobs = _parse_extra_knobs(getattr(args, "knob", []) or [])
     meta = {
         "scene": args.scene,
@@ -812,6 +845,10 @@ def capture(args, out):
         raise ValueError("--chain-pretone requires --chain-tone (or --ue5-chain)")
     if chain_ui and not chain_tone:
         raise ValueError("--chain-ui requires --chain-tone (or --ue5-chain)")
+    tone_format = (getattr(args, "tone_format", "") or "").strip()
+    if tone_format and not TONE_FORMAT_RE.fullmatch(tone_format):
+        raise ValueError(f"invalid --tone-format value: {tone_format!r}")
+    pre_taps = _parse_pre_taps(getattr(args, "pre_tap", []) or [])
     extra_knobs = _parse_extra_knobs(getattr(args, "knob", []) or [])
 
     att_roles = {}
@@ -883,6 +920,8 @@ def capture(args, out):
             prior_steps = list(prior_report.get("steps") or [])
     prior_frame_count = len(prior_frames)
     channel_formats = {ch: YH_CHANNEL_FORMATS[ch] for ch in att_roles.values() if ch in YH_CHANNEL_FORMATS}
+    if tone_format and "tonemapped" in channel_formats:
+        channel_formats["tonemapped"] = tone_format
     report = {
         "run_id": run.run_id,
         "package": PACKAGE,
@@ -1013,6 +1052,17 @@ def capture(args, out):
             (out / "ingame.png").write_bytes(adb(serial, "exec-out", "screencap -p", binary=True))
             step("in-game screen captured")
 
+        if pre_taps:
+            w, h = landscape_size(serial)
+            for idx, (txf, tyf, wait_s) in enumerate(pre_taps):
+                tx, ty = int(w * txf), int(h * tyf)
+                shell(f"input tap {tx} {ty}")
+                step(f"pre-tap #{idx + 1} at ({tx}, {ty}) wait={wait_s:.1f}s")
+                if wait_s > 0:
+                    time.sleep(wait_s)
+            (out / "pre_tap.png").write_bytes(adb(serial, "exec-out", "screencap -p", binary=True))
+            step("post pre-tap screen captured")
+
         if args.pre_walk > 0:
             w, h = landscape_size(serial)
             jx, jy = int(w * 0.185), int(h * 0.75)
@@ -1065,6 +1115,9 @@ def capture(args, out):
                                 shell(f"input swipe {a} {py} {b} {py} 650", timeout=10)
                             else:
                                 shell(f"input tap {int(mw * 0.795)} {int(mh * 0.77)}", timeout=10)
+                        elif args.burst_motion == "rotate":
+                            rx0, rx1, ry = int(mw * 0.35), int(mw * 0.55), int(mh * 0.50)
+                            shell(f"input swipe {rx0} {ry} {rx1} {ry} 600", timeout=10)
                         act_end = time.monotonic()
                         action_windows.append((act_start, act_end))
                         k += 1
@@ -1673,6 +1726,7 @@ def main():
     ap.add_argument("--chain-taa", default="", help="Intermediate TAA pass signature prefix for multi-pass chain")
     ap.add_argument("--chain-pretone", default="", help="Optional intermediate pre-tonemap / split tonemapper pass signature prefix (e.g. a830d7da before 58dd0f15)")
     ap.add_argument("--chain-tone", default="", help="Tonemap UI-free pass signature prefix (outputs t_a0 R8G8B8A8_UNORM)")
+    ap.add_argument("--tone-format", default="", help="Override tonemapped VkFormat label (e.g. B8G8R8A8_SRGB(50) for 3D character menu af0b5498)")
     ap.add_argument("--chain-ui", default="", help="Optional independent Slate UI pass signature prefix (outputs u_a0 ui and h_a0 ui_layer)")
     ap.add_argument("--no-ui-matte", action="store_true", help="When --chain-ui is set, skip black/white matte h_a0 and emit composited u_a0 only")
     ap.add_argument("--knob", action="append", default=[], metavar="NAME=VALUE", help="Extra debug.knobs.<NAME> property (repeatable, restored on exit)")
@@ -1685,7 +1739,8 @@ def main():
     ap.add_argument("--ingame-wait", type=float, default=22.0, help="Seconds to wait after tapping Enter Game")
     ap.add_argument("--frames", type=int, default=1, help="Number of replay segments to capture (non-burst mode)")
     ap.add_argument("--burst", type=int, default=0, help="Capture N consecutive frames in one continuous burst")
-    ap.add_argument("--burst-motion", choices=["pan", "walk", "combat", "static"], default="pan", help="Touch motion profile during continuous burst")
+    ap.add_argument("--burst-motion", choices=["pan", "walk", "combat", "rotate", "static"], default="pan", help="Touch motion profile during continuous burst")
+    ap.add_argument("--pre-tap", action="append", default=[], metavar="X,Y[:WAIT]", help="Fractional landscape tap(s) after entering world (repeatable, e.g. 0.878,0.067:4.5 for 3D character menu)")
     ap.add_argument("--pre-walk", type=int, default=0, help="Joystick walk steps to reposition before capture")
     ap.add_argument("--interval", type=float, default=6.0, help="Seconds between segments")
     ap.add_argument("--walk", action="store_true", help="Short joystick move between segments")
@@ -1712,6 +1767,9 @@ def main():
         ap.error("--burst cannot be combined with --probe or --compare-source")
     try:
         _parse_extra_knobs(args.knob)
+        _parse_pre_taps(args.pre_tap)
+        if args.tone_format and not TONE_FORMAT_RE.fullmatch(args.tone_format.strip()):
+            raise ValueError(f"invalid --tone-format value: {args.tone_format!r}")
         for cname, cval in (
             ("chain-decal", args.chain_decal),
             ("chain-light", args.chain_light),

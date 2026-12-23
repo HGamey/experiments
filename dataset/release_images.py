@@ -158,10 +158,16 @@ def display(tiers, read, hide=None):
             elif array or top_first:
                 if array:
                     decoded[tier][channel] = Image.fromarray(data[..., :3] if data.ndim == 3 and data.shape[-1] == 4 else data)
+                elif artifact.get("format", "").startswith("B8G8R8A8_"):
+                    arr = np.frombuffer(data, np.uint8).reshape(h, w, 4)[..., [2, 1, 0]].copy()
+                    decoded[tier][channel] = Image.fromarray(arr)
                 else:
                     decoded[tier][channel] = Image.frombytes("RGBA", (w, h), data).convert("RGB")
             else:
-                decoded[tier][channel] = Image.fromarray(decode_rgba8(data, w, h))
+                rgb = decode_rgba8(data, w, h)
+                if artifact.get("format", "").startswith("B8G8R8A8_"):
+                    rgb = rgb[..., ::-1].copy()
+                decoded[tier][channel] = Image.fromarray(rgb)
             if channel in HUD_CHANNELS and hide:
                 x0, y0, x1, y1 = hide
                 ImageDraw.Draw(decoded[tier][channel]).rectangle(
