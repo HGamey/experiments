@@ -60,7 +60,8 @@ FORMATS = {"tonemapped": "R8G8B8A8_", "albedo": "R8G8B8A8_", "normal": ("R8G8B8A
            "motion_vectors": ("A2R10G10B10_UNORM", "R16G16_UNORM"),
            "right_tonemapped": "R8G8B8A8_", "right_albedo": "R8G8B8A8_",
            "right_normal": ("R8G8B8A8_", "A2B10G10R10_UNORM"), "right_material": "R8G8B8A8_",
-           "right_lit_hdr": "B10G11R11_UFLOAT", "right_depth": "D24_UNORM_S8_UINT"}
+           "right_lit_hdr": "B10G11R11_UFLOAT", "right_depth": "D24_UNORM_S8_UINT",
+           "right_dynamic_mask": "R8_UNORM"}
 RGBA8_KEEP_ALPHA = ("normal", "material", "ui_layer", "right_normal", "right_material")
 
 
@@ -103,11 +104,11 @@ def decode(channel, item, data):
     fmt = item.get("format", "")
     if not fmt.startswith(FORMATS.get(channel, "\0")):
         raise ValueError(f"不认识的通道或格式: {channel} {fmt!r}")
-    bpp = 1 if channel == "dynamic_mask" else 4
+    bpp = 1 if channel in ("dynamic_mask", "right_dynamic_mask") else 4
     if len(data) != w * h * bpp:
         raise ValueError(f"{channel}: {len(data)} 字节, {w}x{h} 应是 {w * h * bpp}")
     top_first = item.get("row_order") == "top_first"
-    if channel == "dynamic_mask":
+    if channel in ("dynamic_mask", "right_dynamic_mask"):
         arr = np.frombuffer(data, np.uint8).reshape(h, w)
         return (arr if top_first else arr[::-1]).copy()
     if channel in ("depth", "right_depth"):
@@ -149,7 +150,7 @@ def read_file(channel, item, path):
     if suffix == ".png":
         with Image.open(path) as image:
             arr = np.asarray(image)
-            if channel == "dynamic_mask":
+            if channel in ("dynamic_mask", "right_dynamic_mask"):
                 return arr.copy()
             return arr.copy() if channel in RGBA8_KEEP_ALPHA else arr[..., :3].copy()
     if suffix != ".exr":

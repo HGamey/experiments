@@ -63,6 +63,7 @@ WHAT = {
                 "界面在底上不是普通叠加的像素 (比如发光在白底上中途被夹), RGB 和 A 按 ui 拟合, 贴回本档成品正好是 ui (数目见清单的 "
                 "limitations); 贴回 out=RGB+round(tonemapped*(255-A)/255)",
     "dynamic_mask": "动态骨骼实例掩码 (s_a0, R8_UNORM): 0=静态场景/背景, 1-255=动态骨骼角色/精灵绘制实例 ID (经主场景深度遮挡测试)",
+    "right_dynamic_mask": "右视角动态骨骼实例掩码 (同一冻结帧外参微扰 z_a0, R8_UNORM): 0=静态场景/背景, 1-255=动态骨骼角色/精灵绘制实例 ID (经右视角主场景深度遮挡测试)",
 }
 UI_ROW = "| ui.png | 带界面的画面，8 位 RGBA，A 是 raw 的 alpha 原样 |\n"
 DYNAMIC_MASK_ROW = "| dynamic_mask.png | 动态骨骼实例掩码（`s_a0`），8 位灰度 PNG：`0` 为静态背景/场景，`1–255` 为动态骨骼角色/精灵绘制实例 ID（经主场景深度遮挡测试，多档原生逐像素对齐） |\n"
@@ -158,7 +159,7 @@ CAM_DELTA_STEREO_SECTION = """
 本数据集在**同一冻结帧**（`Δt = 0.00 ms`，角色动画、粒子、阴影与光照完全静止同刻）同时输出基线左视角与外参微扰右视角：
 
 - **左视角（基线）**：`tonemapped.png` / `albedo.png` / `normal.png` / `material.png` / `depth.exr`（及可选 `lit_hdr.exr`），相机位姿为 `frame.json` 的 `camera_view`、`camera_proj`、`camera_vp`、`camera_pos`。
-- **右视角（微扰）**：`right_tonemapped.png` / `right_albedo.png` / `right_normal.png` / `right_material.png` / `right_depth.exr`（及可选 `right_lit_hdr.exr`），精确位姿与相机局部坐标系微扰量（`dx/dy/dz` 米，Unity 相机空间 `+右/+上/+前`；`yaw_deg` 右转、`pitch_deg` 抬头）记录在 `frame.json["cam_delta"]`（`perturbed_view`、`perturbed_proj`、`perturbed_vp`、`perturbed_pos`）。
+- **右视角（微扰）**：`right_tonemapped.png` / `right_albedo.png` / `right_normal.png` / `right_material.png` / `right_depth.exr`（及可选 `right_lit_hdr.exr` / `right_dynamic_mask.png`），精确位姿与相机局部坐标系微扰量（`dx/dy/dz` 米，Unity 相机空间 `+右/+上/+前`；`yaw_deg` 右转、`pitch_deg` 抬头）记录在 `frame.json["cam_delta"]`（`perturbed_view`、`perturbed_proj`、`perturbed_vp`、`perturbed_pos`）。
 - **左→右跨视角深度重投影**：将 `VP_left = P_left @ V_left` 与 `VP_right = np.array(meta["cam_delta"]["perturbed_vp"]).reshape(4, 4)` 代入 `T = VP_right @ np.linalg.inv(VP_left)`，按上方 NDC 约定（Vulkan `P[1, 1] < 0`）即可逐像素将左视角深度精确重投影至右视角。
 """
 
@@ -407,10 +408,10 @@ def export_file(channel, item, data, folder):
     w, h = item["size"]
     alpha_omitted_constant = None
     is_normal_10bit = channel == "normal" and item.get("format", "").startswith("A2B10G10R10_UNORM")
-    if channel == "dynamic_mask":
+    if channel in ("dynamic_mask", "right_dynamic_mask"):
         pixels = decode(channel, item, data)
         fmt = "PNG 8 位灰度"
-        what = item.get("encoding") or WHAT["dynamic_mask"]
+        what = item.get("encoding") or WHAT[channel]
         meaning = f"{what}; 值是 raw 的 R8 字节原样 (0=静态, 1-255=动态实例 ID)"
         out = rel.with_suffix(".png")
         (folder / out).parent.mkdir(parents=True, exist_ok=True)

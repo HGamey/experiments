@@ -143,7 +143,7 @@ def display(tiers, read, hide=None):
             elif channel == "ui_layer":
                 layer = data if array else np.frombuffer(data, np.uint8).reshape(h, w, 4)
                 decoded[tier][channel] = Image.fromarray(composite(layer, checker(h, w)))
-            elif channel == "dynamic_mask":
+            elif channel in ("dynamic_mask", "right_dynamic_mask"):
                 mask = data if array else np.frombuffer(data, np.uint8).reshape(h, w)
                 if not array and not top_first:
                     mask = mask[::-1]

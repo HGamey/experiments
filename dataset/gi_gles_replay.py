@@ -77,12 +77,12 @@ CHANNEL_SPEC = {
     "ui_layer": ("h0", "ui_layer", "R8G8B8A8_UNORM"),
 }
 DELTA_CHANNEL_SPEC = {
-    "tone": ("p0", "tonemapped_delta", "R8G8B8A8_UNORM"),
-    "hdr": ("k0", "lit_hdr_delta", "B10G11R11_UFLOAT"),
-    "normal": ("q0", "normal_delta", "R8G8B8A8_UNORM"),
-    "albedo": ("q1", "albedo_delta", "R8G8B8A8_SRGB"),
-    "material": ("q2", "material_delta", "R8G8B8A8_SRGB"),
-    "depth": ("q3", "depth_delta", "D24_UNORM_S8_UINT"),
+    "tone": ("p0", "right_tonemapped", "R8G8B8A8_UNORM"),
+    "hdr": ("k0", "right_lit_hdr", "B10G11R11_UFLOAT"),
+    "normal": ("q0", "right_normal", "R8G8B8A8_UNORM"),
+    "albedo": ("q1", "right_albedo", "R8G8B8A8_SRGB"),
+    "material": ("q2", "right_material", "R8G8B8A8_SRGB"),
+    "depth": ("q3", "right_depth", "D24_UNORM_S8_UINT"),
 }
 ROLE_TO_CHANNEL = {
     **{role: ch for role, ch, _ in CHANNEL_SPEC.values()},
@@ -147,7 +147,7 @@ def parse_channels(text):
 def apply_cam_delta_roles(chan_names, roles, formats, cam_delta):
     """Expand attachment roles & formats for pair-mode frozen-frame delta-V (p/k/q)."""
     spec = str(cam_delta or "").strip()
-    if not spec or spec.endswith(",replace"):
+    if not spec or any(tok.strip() == "replace" for tok in spec.split(",")):
         return dict(roles), dict(formats)
     out_roles = dict(roles)
     out_fmts = dict(formats)
@@ -220,7 +220,7 @@ def check_raw_size(path, w, h):
 
 def sample_preview_grid(path, w, h, channel, grid_w=32, grid_h=16):
     """Fast stdlib 32x16 thumbnail grid for constant-frame & cross-tier alignment checks."""
-    base_ch = channel[:-6] if channel.endswith("_delta") else channel
+    base_ch = channel.removeprefix("right_")
     data = Path(path).read_bytes()
     vals = []
     for gy in range(grid_h):
@@ -254,7 +254,7 @@ def sample_preview_grid(path, w, h, channel, grid_w=32, grid_h=16):
 
 
 def grid_rmse(ref, cur, channel):
-    base_ch = channel[:-6] if channel.endswith("_delta") else channel
+    base_ch = channel.removeprefix("right_")
     peak = 1.0 if base_ch in ("depth", "lit_hdr", "motion_vectors") else 255.0
     return math.sqrt(statistics.mean((a - b) ** 2 for a, b in zip(ref, cur))) / peak
 
@@ -1358,7 +1358,7 @@ def main(argv=None):
         min_h = min(heights)
         non_const_channels = {
             "tonemapped", "albedo", "normal", "depth", "lit_hdr",
-            "tonemapped_delta", "albedo_delta", "normal_delta", "depth_delta", "lit_hdr_delta",
+            "right_tonemapped", "right_albedo", "right_normal", "right_depth", "right_lit_hdr",
         }
         pull_t0 = time.monotonic()
         for idx, (fnum, ts, dt, wall_ns, raw_files, parsed_meta) in enumerate(parsed_frames):

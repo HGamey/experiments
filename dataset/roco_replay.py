@@ -44,22 +44,36 @@ OPTIONAL_ATTACHMENT_ROLES = {
     "u0": "ui",
     "h0": "ui_layer",
     "s0": "dynamic_mask",
-    "p0": "tonemapped_delta",
-    "k0": "lit_hdr_delta",
-    "q3": "depth_delta",
-    "z0": "dynamic_mask_delta",
+    "p0": "right_tonemapped",
+    "k0": "right_lit_hdr",
+    "q3": "right_depth",
+    "z0": "right_dynamic_mask",
 }
 ALL_ATTACHMENT_ROLES = {**ATTACHMENT_ROLES, **OPTIONAL_ATTACHMENT_ROLES}
 REQUIRED_CHANNELS = ("tonemapped", "lit_hdr", "depth")
+DEPTH_CHANNELS = ("depth", "right_depth")
+HDR_CHANNELS = ("lit_hdr", "right_lit_hdr")
+COLOR_CHANNELS = ("tonemapped", "right_tonemapped", "ui")
+MASK_CHANNELS = ("dynamic_mask", "right_dynamic_mask")
+SCALAR_GRID_CHANNELS = (*DEPTH_CHANNELS, *MASK_CHANNELS)
+ALLOW_CONST_CHANNELS = (*MASK_CHANNELS, "ui_layer")
 REQUIRED_COMPARE_KEYS = ("p02_c0", "p02_c1", "p06_c0", "p22_c0")
 RAW_RE = re.compile(r"^f(\d+)_replay_(t|l|g|u|h|s|p|k|q|z)_a(\d+)_(\d+)x(\d+)\.raw$")
+
+
+def _cam_delta_spec_is_replace(spec):
+    return any(tok.strip() == "replace" for tok in str(spec or "").split(","))
 
 
 def _parse_cam_delta_specs(raw):
     text = str(raw or "").strip()
     if not text:
         return []
-    return [part.strip() for part in text.split(";") if part.strip()]
+    specs = [part.strip() for part in text.split(";") if part.strip()]
+    modes = {_cam_delta_spec_is_replace(s) for s in specs}
+    if len(modes) > 1:
+        raise ValueError(f"--cam-delta cannot mix pair and replace modes in one run: {raw!r}")
+    return specs
 
 
 def _active_attachment_roles(args):
@@ -71,12 +85,12 @@ def _active_attachment_roles(args):
     if getattr(args, "dynamic_mask", False):
         roles["s0"] = "dynamic_mask"
     delta_specs = _parse_cam_delta_specs(getattr(args, "cam_delta", None))
-    if delta_specs and not all(s.endswith(",replace") for s in delta_specs):
-        roles["p0"] = "tonemapped_delta"
-        roles["k0"] = "lit_hdr_delta"
-        roles["q3"] = "depth_delta"
+    if delta_specs and not _cam_delta_spec_is_replace(delta_specs[0]):
+        roles["p0"] = "right_tonemapped"
+        roles["k0"] = "right_lit_hdr"
+        roles["q3"] = "right_depth"
         if getattr(args, "dynamic_mask", False):
-            roles["z0"] = "dynamic_mask_delta"
+            roles["z0"] = "right_dynamic_mask"
     return roles
 
 
@@ -460,10 +474,10 @@ def check_raw(path, width, height, channel):
     if width <= 0 or height <= 0:
         raise ValueError(f"{path.name}: invalid dimensions {width}x{height}")
     pixels = width * height
-    bpp = 1 if channel in ("dynamic_mask", "dynamic_mask_delta") else 4
+    bpp = 1 if channel in MASK_CHANNELS else 4
     if path.stat().st_size != pixels * bpp:
         raise ValueError(f"{path.name}: expected {pixels * bpp} bytes, got {path.stat().st_size}")
-    if channel in ("dynamic_mask", "dynamic_mask_delta", "ui_layer"):
+    if channel in ALLOW_CONST_CHANNELS:
         return
     try:
         import numpy as np
@@ -473,14 +487,14 @@ def check_raw(path, width, height, channel):
         words = np.fromfile(path, dtype="<u4")
         if words.size != pixels:
             raise ValueError(f"{path.name}: expected {pixels} pixels, got {words.size}")
-        if channel in ("depth", "depth_delta"):
+        if channel in DEPTH_CHANNELS:
             d = words & np.uint32(0xFFFFFF)
             if int(d.min()) == int(d.max()):
                 raise ValueError(f"{path.name}: constant D24 depth {int(d[0])}")
             nonzero_stencil = int(np.count_nonzero(words >> np.uint32(24)))
             if nonzero_stencil:
                 raise ValueError(f"{path.name}: {nonzero_stencil} nonzero stencil pixels")
-        elif channel in ("lit_hdr", "lit_hdr_delta"):
+        elif channel in HDR_CHANNELS:
             if not np.any(words) or int(words.min()) == int(words.max()):
                 raise ValueError(f"{path.name}: constant HDR color")
             nonfinite = int(
@@ -492,7 +506,7 @@ def check_raw(path, width, height, channel):
             )
             if nonfinite:
                 raise ValueError(f"{path.name}: {nonfinite} nonfinite B10G11R11 HDR pixels")
-        elif channel in ("tonemapped", "tonemapped_delta", "ui"):
+        elif channel in COLOR_CHANNELS:
             if not np.any(words) or int(words.min()) == int(words.max()):
                 raise ValueError(f"{path.name}: constant RGBA8 {channel} color")
         return
@@ -502,14 +516,14 @@ def check_raw(path, width, height, channel):
         words.fromfile(raw, pixels)
     if sys.byteorder != "little":
         words.byteswap()
-    if channel in ("depth", "depth_delta"):
+    if channel in DEPTH_CHANNELS:
         first = words[0] & 0xFFFFFF
         if all((v & 0xFFFFFF) == first for v in words):
             raise ValueError(f"{path.name}: constant D24 depth {first}")
         nonzero_stencil = sum(1 for v in words if (v >> 24) != 0)
         if nonzero_stencil:
             raise ValueError(f"{path.name}: {nonzero_stencil} nonzero stencil pixels")
-    elif channel in ("lit_hdr", "lit_hdr_delta"):
+    elif channel in HDR_CHANNELS:
         if not any(words) or min(words) == max(words):
             raise ValueError(f"{path.name}: constant HDR color")
         nonfinite = sum(
@@ -518,7 +532,7 @@ def check_raw(path, width, height, channel):
         )
         if nonfinite:
             raise ValueError(f"{path.name}: {nonfinite} nonfinite B10G11R11 HDR pixels")
-    elif channel in ("tonemapped", "tonemapped_delta", "ui"):
+    elif channel in COLOR_CHANNELS:
         if not any(words) or min(words) == max(words):
             raise ValueError(f"{path.name}: constant RGBA8 {channel} color")
 
@@ -535,7 +549,7 @@ def preview_grid(path, width, height, channel):
 
     with path.open("rb") as src, mmap.mmap(src.fileno(), 0, access=mmap.ACCESS_READ) as data:
         values = []
-        if channel in ("dynamic_mask", "dynamic_mask_delta"):
+        if channel in MASK_CHANNELS:
             for j in range(58):
                 row = ((2 * j + 1) * height // 116) * width
                 for i in range(128):
@@ -546,9 +560,9 @@ def preview_grid(path, width, height, channel):
             for i in range(128):
                 pos = 4 * (row + (2 * i + 1) * width // 256)
                 pixel = struct.unpack_from("<I", data, pos)[0]
-                if channel in ("depth", "depth_delta"):
+                if channel in DEPTH_CHANNELS:
                     values.append((pixel & 0xFFFFFF) / 0xFFFFFF)
-                elif channel in ("lit_hdr", "lit_hdr_delta"):
+                elif channel in HDR_CHANNELS:
                     values.extend((
                         tone(pixel & 2047, 6),
                         tone((pixel >> 11) & 2047, 6),
@@ -670,11 +684,11 @@ def validate_segment(segment, local, heights, compare_source, acquired_files=Non
     for (rh, ch), g in grids.items():
         if rh != min_h and (min_h, ch) in grids:
             ref = grids[(min_h, ch)]
-            peak = 1.0 if ch in ("depth", "depth_delta") else 255.0
+            peak = 1.0 if ch in DEPTH_CHANNELS else 255.0
             rmse = math.sqrt(statistics.mean((a - b) ** 2 for a, b in zip(ref, g))) / peak
             alignment[f"{rh}_{ch}_rmse"] = round(rmse, 6)
             offsets[f"{rh}_{ch}"] = list(
-                best_grid_offset(ref, g, depth=(ch in ("depth", "depth_delta", "dynamic_mask", "dynamic_mask_delta")))
+                best_grid_offset(ref, g, depth=(ch in SCALAR_GRID_CHANNELS))
             )
 
     entry = {
@@ -717,6 +731,8 @@ def _capture_metadata(args):
     for flag in ("ui", "ui_layer", "dynamic_mask", "camera_pose"):
         if getattr(args, flag, False):
             meta[flag] = True
+    if getattr(args, "cam_delta", None):
+        meta["cam_delta"] = str(args.cam_delta).strip()
     return meta
 
 
@@ -857,6 +873,8 @@ def capture(args, out):
     for flag in ("ui", "ui_layer", "dynamic_mask", "camera_pose"):
         if getattr(args, flag, False):
             report[flag] = True
+    if getattr(args, "cam_delta", None):
+        report["cam_delta"] = str(args.cam_delta).strip()
     if burst > 0:
         report["burst"] = burst
     if run.resumed_count > 0 and (out / "report.json").is_file():
@@ -1399,7 +1417,7 @@ def capture(args, out):
                     check_raw(p, rw, rh, ch)
                     sz = p.stat().st_size
                     g = preview_grid(p, rw, rh, ch)
-                    if ch not in ("dynamic_mask", "ui_layer") and min(g) == max(g):
+                    if ch not in ALLOW_CONST_CHANNELS and min(g) == max(g):
                         raise RuntimeError(f"{name}: constant preview grid")
                     grids[(rh, ch)] = g
                     file_digests[name] = {"bytes": sz, "sha256": sha256_file(p)}
@@ -1408,10 +1426,10 @@ def capture(args, out):
                 for (rh, ch), g in grids.items():
                     if rh != min_h and (min_h, ch) in grids:
                         ref = grids[(min_h, ch)]
-                        peak = 1.0 if ch == "depth" else 255.0
+                        peak = 1.0 if ch in DEPTH_CHANNELS else 255.0
                         rmse = math.sqrt(statistics.mean((a - b) ** 2 for a, b in zip(ref, g))) / peak
                         alignment[f"{rh}_{ch}_rmse"] = round(rmse, 6)
-                        offsets[f"{rh}_{ch}"] = list(best_grid_offset(ref, g, depth=(ch in ("depth", "dynamic_mask"))))
+                        offsets[f"{rh}_{ch}"] = list(best_grid_offset(ref, g, depth=(ch in SCALAR_GRID_CHANNELS)))
                     elif (rh, ch) in previous:
                         adjacent[ch] = round(statistics.mean(abs(a - b) for a, b in zip(g, previous[(rh, ch)])), 4)
                 previous = grids
@@ -1555,7 +1573,7 @@ def capture(args, out):
                 raw_names = sorted(entry["files"])
                 expected_sizes = {
                     n: entry["checks"][n]["w"] * entry["checks"][n]["h"]
-                    * (1 if entry["checks"][n]["channel"] in ("dynamic_mask", "dynamic_mask_delta") else 4)
+                    * (1 if entry["checks"][n]["channel"] in MASK_CHANNELS else 4)
                     for n in raw_names
                 }
                 if not use_session:

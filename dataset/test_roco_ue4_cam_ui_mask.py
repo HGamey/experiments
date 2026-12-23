@@ -446,17 +446,17 @@ class RocoUe4CamUiMaskTest(unittest.TestCase):
             roles,
             {
                 "t0": "tonemapped", "l0": "lit_hdr", "g3": "depth", "s0": "dynamic_mask",
-                "p0": "tonemapped_delta", "k0": "lit_hdr_delta", "q3": "depth_delta", "z0": "dynamic_mask_delta",
+                "p0": "right_tonemapped", "k0": "right_lit_hdr", "q3": "right_depth", "z0": "right_dynamic_mask",
             },
         )
         self.assertEqual(roco_replay._opt_in_knobs(pair_args)["gles_replay_cam_delta"], "0.15,0,0,0,pair")
         self.assertEqual(
             roco_replay.parse_raw_full("f0000001306_replay_z_a0_32x16.raw"),
-            (1306, "z0", "dynamic_mask_delta", 32, 16),
+            (1306, "z0", "right_dynamic_mask", 32, 16),
         )
         self.assertEqual(
             roco_replay.parse_raw_full("f0000001306_replay_p_a0_32x16.raw"),
-            (1306, "p0", "tonemapped_delta", 32, 16),
+            (1306, "p0", "right_tonemapped", 32, 16),
         )
 
         # replace mode must NOT add extra pair attachment roles
@@ -469,22 +469,36 @@ class RocoUe4CamUiMaskTest(unittest.TestCase):
             {"t0": "tonemapped", "l0": "lit_hdr", "g3": "depth", "s0": "dynamic_mask"},
         )
 
-        # Validate segment with paired p0/k0/q3/z0 files
+        # mixing pair and replace modes in a single run must fail closed
+        with self.assertRaises(ValueError):
+            roco_replay._parse_cam_delta_specs("0.15,0,0,0,pair;0.15,0,0,0,replace")
+        with self.assertRaises(ValueError):
+            roco_replay._active_attachment_roles(SimpleNamespace(
+                ui=False, ui_layer=False, dynamic_mask=False, camera_pose=False,
+                cam_delta="0.15,0,0,0;0.15,0,0,0,replace",
+            ))
+
+        # Validate segment with paired p0/k0/q3/z0 files (including all-zero static mask + burst scalar grid checks)
         with tempfile.TemporaryDirectory() as td:
             seg = Path(td)
             files = []
+            grids_by_tier = {}
             for w, h in ((32, 16), (64, 32)):
                 tone = _make_tonemapped_a0(w, h)
                 hdr = _make_lit_hdr(w, h)
                 dep = _make_depth(w, h)
                 msk = _make_dynamic_mask(w, h)
+                zero_msk = bytes(w * h)
                 for code, payload in (
                     ("t_a0", tone), ("l_a0", hdr), ("g_a3", dep), ("s_a0", msk),
-                    ("p_a0", tone), ("k_a0", hdr), ("q_a3", dep), ("z_a0", msk),
+                    ("p_a0", tone), ("k_a0", hdr), ("q_a3", dep), ("z_a0", zero_msk),
                 ):
                     fname = f"f0000001306_replay_{code}_{w}x{h}.raw"
-                    (seg / fname).write_bytes(payload)
+                    p = seg / fname
+                    p.write_bytes(payload)
                     files.append(fname)
+                    ch, rw, rh = roco_replay.parse_raw_meta(fname)
+                    grids_by_tier[(rh, ch)] = roco_replay.preview_grid(p, rw, rh, ch)
             (seg / "replay.json").write_text(json.dumps({"frame": 1306, "fence_ok": True, "files": files}))
             (seg / "replay_summary.json").write_text(json.dumps({"gl_errors": 0}))
             entry = roco_replay.validate_segment(
@@ -493,7 +507,169 @@ class RocoUe4CamUiMaskTest(unittest.TestCase):
                 required_channels=tuple(roles.values()),
             )
             self.assertEqual(entry["checks"]["f0000001306_replay_z_a0_64x32.raw"]["bytes"], 64 * 32)
-            self.assertEqual(entry["best_grid_offset_xy"]["32_dynamic_mask_delta"], [0, 0])
+            self.assertEqual(
+                entry["best_grid_offset_xy"]["32_right_depth"],
+                entry["best_grid_offset_xy"]["32_depth"],
+            )
+            self.assertEqual(entry["best_grid_offset_xy"]["32_right_dynamic_mask"], [0, 0])
+
+            # Mirror burst-loop checks: constant mask exempted, right_depth peak=1.0, scalar grid offset no IndexError
+            for ch in ("right_depth", "right_dynamic_mask"):
+                ref = grids_by_tier[(16, ch)]
+                obs = grids_by_tier[(32, ch)]
+                self.assertIn(ch, roco_replay.SCALAR_GRID_CHANNELS)
+                if ch == "right_dynamic_mask":
+                    self.assertEqual(min(obs), max(obs))
+                    self.assertIn(ch, roco_replay.ALLOW_CONST_CHANNELS)
+                got_off = list(roco_replay.best_grid_offset(ref, obs, depth=(ch in roco_replay.SCALAR_GRID_CHANNELS)))
+                self.assertEqual(got_off, entry["best_grid_offset_xy"][f"32_{ch}"])
+
+    def test_roco_cam_delta_pair_release_manifest_and_export_compact(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            jid = "b2c3d4e5f601"
+            job_dir = root / jid
+            run_dir = job_dir / "roco_delta_test"
+            seg_dir = run_dir / "seg_1"
+            seg_dir.mkdir(parents=True)
+
+            tiers_wh = ((32, 16), (64, 32))
+            roles = {
+                "t0": "tonemapped",
+                "l0": "lit_hdr",
+                "g3": "depth",
+                "s0": "dynamic_mask",
+                "p0": "right_tonemapped",
+                "k0": "right_lit_hdr",
+                "q3": "right_depth",
+                "z0": "right_dynamic_mask",
+            }
+            fnum = 1306
+            files = []
+            file_ev = {}
+            for w, h in tiers_wh:
+                tone = _make_tonemapped_a0(w, h, seed=1)
+                rtone = _make_tonemapped_a0(w, h, seed=2)
+                hdr = _make_lit_hdr(w, h)
+                dep = _make_depth(w, h)
+                msk = _make_dynamic_mask(w, h)
+                for code, payload in (
+                    ("t_a0", tone), ("l_a0", hdr), ("g_a3", dep), ("s_a0", msk),
+                    ("p_a0", rtone), ("k_a0", hdr), ("q_a3", dep), ("z_a0", msk),
+                ):
+                    fname = f"f{fnum:010d}_replay_{code}_{w}x{h}.raw"
+                    (seg_dir / fname).write_bytes(payload)
+                    files.append(fname)
+                    file_ev[fname] = {"bytes": len(payload), "sha256": _sha(payload)}
+
+            cam = _ue4_cam_meta(64, 32, 0)
+            manifest_doc = {
+                "frame": fnum,
+                "fence_ok": True,
+                "row_order": "top_first",
+                "gl_errors": 0,
+                "files": files,
+                **cam,
+                "cam_delta": {
+                    "mode": "pair",
+                    "applied": True,
+                    "dx": 0.15,
+                    "dy": 0.0,
+                    "dz": 0.0,
+                    "yaw_deg": 0.0,
+                    "pitch_deg": 0.0,
+                    "perturbed_view": cam["camera_view"],
+                    "perturbed_proj": cam["camera_proj"],
+                    "perturbed_vp": cam["camera_vp"],
+                    "perturbed_pos": [cam["camera_pos"][0] + 0.15, cam["camera_pos"][1], cam["camera_pos"][2]],
+                },
+            }
+            (seg_dir / "replay.json").write_text(json.dumps(manifest_doc), encoding="utf-8")
+            (seg_dir / "replay_summary.json").write_text(json.dumps({"gl_errors": 0}), encoding="utf-8")
+            report_doc = {
+                "package": roco_replay.PACKAGE,
+                "sig": roco_replay.DEFAULT_SIG,
+                "api": "gles",
+                "samples": 4,
+                "row_order": "top_first",
+                "attachment_roles": roles,
+                "cam_delta": "0.15,0,0,0,pair",
+                "heights": [16, 32],
+                "height_tiers": [16, 32],
+                "scene": "波罗斯广场",
+                "restored": True,
+                "frames": [{"segment": "seg_1", "frame": fnum, "files": file_ev}],
+            }
+            (run_dir / "report.json").write_text(json.dumps(report_doc), encoding="utf-8")
+
+            tpl_path = root / "template.json"
+            tpl_path.write_text(json.dumps({
+                "dataset": {"name": "roco-delta-sample", "version": "1"},
+                "labels": {"game_id": roco_replay.PACKAGE},
+                "limitations": [],
+            }))
+            out_manifest = root / "release" / "dataset-manifest.json"
+            release_manifest.make_manifest(SimpleNamespace(
+                template=tpl_path,
+                job=[str(job_dir)],
+                run_ids=None,
+                scene=None,
+                include_rejected=False,
+                workers=1,
+                exclude=None,
+                dedupe=None,
+                render_description="UE4 GLES stereo cam_delta sample",
+                max_gap_s=1.0,
+                keep_composited_ui=True,
+                out=out_manifest,
+            ))
+
+            doc = json.loads(out_manifest.read_text(encoding="utf-8"))
+            self.assertEqual(len(doc["frames"]), 1)
+            self.assertEqual(set(doc["channels"]), set(roles.values()))
+            self.assertEqual(doc["channels"]["right_dynamic_mask"], "R8_UNORM(9)")
+            self.assertIn("right_dynamic_mask", doc["render"]["raw_layout"])
+            fr0 = doc["frames"][0]
+            self.assertTrue(fr0["cam_delta"]["applied"])
+            self.assertEqual(fr0["cam_delta"]["dx"], 0.15)
+            self.assertEqual(fr0["tiers"]["64x32"]["right_dynamic_mask"]["row_order"], "top_first")
+
+            pics = release_images.pictures(fr0, {jid: job_dir})
+            self.assertEqual(pics["64x32"]["right_tonemapped"].size, (64, 32))
+            self.assertEqual(pics["64x32"]["right_dynamic_mask"].size, (64, 32))
+
+            raw_dl = root / "dl_raw"
+            fdir = raw_dl / f"{jid[:8]}-{fnum}"
+            fmeta = {k: v for k, v in fr0.items() if k != "tiers"}
+            fmeta["tiers"] = {}
+            for tier, members in fr0["tiers"].items():
+                fmeta["tiers"][tier] = {}
+                for ch, art in members.items():
+                    _, _, rel = art["path"].split(":", 2)
+                    dst = fdir / tier / f"{ch}.raw"
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_bytes((job_dir / rel).read_bytes())
+                    item = dict(art)
+                    item["file"] = f"{tier}/{ch}.raw"
+                    fmeta["tiers"][tier][ch] = item
+            (fdir / "frame.json").write_text(json.dumps(fmeta), encoding="utf-8")
+
+            loaded_raw = read_frame.load_frame(fdir, check=True)
+            self.assertEqual(loaded_raw["64x32"]["right_dynamic_mask"].shape, (32, 64))
+            self.assertEqual(loaded_raw["64x32"]["right_dynamic_mask"].dtype, np.uint8)
+
+            if export_compact.OpenEXR is not None:
+                compact_out = root / "compact_out"
+                rc = export_compact.main([str(raw_dl), "--out", str(compact_out), "--workers", "1"])
+                self.assertEqual(rc, 0)
+                loaded_cmp = read_frame.load_frame(compact_out / f"{jid[:8]}-{fnum}", check=True)
+                self.assertTrue(np.array_equal(loaded_raw["64x32"]["right_dynamic_mask"], loaded_cmp["64x32"]["right_dynamic_mask"]))
+                with Image.open(compact_out / f"{jid[:8]}-{fnum}" / "64x32" / "right_tonemapped.png") as im:
+                    self.assertEqual(im.mode, "RGB")
+                with Image.open(compact_out / f"{jid[:8]}-{fnum}" / "64x32" / "right_dynamic_mask.png") as im:
+                    self.assertEqual(im.mode, "L")
+                readme_txt = (compact_out / "README.md").read_text(encoding="utf-8")
+                self.assertIn("right_dynamic_mask.png", readme_txt)
 
 
 if __name__ == "__main__":
