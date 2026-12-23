@@ -303,8 +303,9 @@ def lit_hdr(item, data, channel="lit_hdr"):
     with np.errstate(over="ignore"):   # 超出 half 的值变成 inf, 下面的比较就不相等
         exact = np.array_equal(lit.astype(np.float16).astype(np.float32).view(np.uint32), lit.view(np.uint32))
     kind = "half" if exact else "float32 (有 half 表示不了的值)"
+    src_fmt = "R16G16B16A16_SFLOAT" if item.get("format", "").startswith("R16G16B16A16_SFLOAT") else "B10G11R11_UFLOAT"
     return ({c: lit[..., k] for k, c in enumerate("RGB")}, np.float16 if exact else np.float32,
-            (f"OpenEXR ZIP, R G B {kind}", "光照, 线性 RGB, 没有 tonemap; B10G11R11_UFLOAT 的原值"))
+            (f"OpenEXR ZIP, R G B {kind}", f"光照, 线性 RGB, 没有 tonemap; {src_fmt} 的原值"))
 
 
 def depth(item, data, channel="depth"):
