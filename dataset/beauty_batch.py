@@ -235,7 +235,7 @@ def decode_rgba8_full(raw, w, h):
     return np.frombuffer(raw, np.uint8).reshape(h, w, 4)[::-1].copy()
 
 
-def qc_gbuffer_channels(chans, depth_arr, tiers):
+def qc_gbuffer_channels(chans, depth_arr, tiers, *, min_normal_unit_frac=0.90):
     """可选 G-buffer 通道质检（仅在对应通道存在时执行）：
     1) normal (g_a0): 非天空区法线单位长度（||RGB/255*2-1|| ≈ 1.0）；
     2) material (g_a2): 非天空区着色模型 ID (A) 仅取已知离散值；
@@ -262,7 +262,7 @@ def qc_gbuffer_channels(chans, depth_arr, tiers):
             "unit_frac": round(unit_frac, 4),
             "smoothness_med": round(float(np.median(n_rgba[non_sky, 3])), 1),
         }
-        if unit_frac < 0.90 or abs(float(med) - 1.0) > 0.05:
+        if unit_frac < min_normal_unit_frac or abs(float(med) - 1.0) > 0.05:
             reasons.append(f"normal@{w}x{h} 非单位法线 (med={med:.3f} unit_frac={unit_frac:.3f})")
     if "material" in chans and ref in chans["material"]:
         m_rgba = decode_rgba8_full(open(chans["material"][ref], "rb").read(), w, h)
@@ -329,7 +329,7 @@ def native_shortfall(ratios):
     return [c for c in shaded if ratios[c] < NATIVE_SHARE * ratios["albedo"]]
 
 
-def qc_frame(fr, chans, expect_tiers):
+def qc_frame(fr, chans, expect_tiers, *, min_depth_nz=0.5, min_normal_unit_frac=0.90):
     """单帧 QC。返回 (keep: bool, info: dict, tone_tiers: {(w,h)->rgb} 用于跨帧比较/抽检)。"""
     info = {"frame": f"f{fr}", "reasons": []}
     # 档位集合: 以 tonemapped 的档为准
@@ -372,7 +372,7 @@ def qc_frame(fr, chans, expect_tiers):
         dstats.append({"wh": f"{w}x{h}", "nonzero": round(dnz, 4), "min": round(float(d.min()), 5),
                        "max": round(float(d.max()), 5)})
         # reverse-Z: 0=远平面/天空(合法), 近处→1。合法范围 [0,1); 退化情形=几乎无几何(dnz 过低)或近端饱和(max≥1)/全远(max≤0)
-        if dnz < 0.5 or d.max() >= 1.0 or d.max() <= 0.0:
+        if dnz < min_depth_nz or d.max() >= 1.0 or d.max() <= 0.0:
             info["reasons"].append(f"depth@{w}x{h} 异常 (nz={dnz:.2f} min={d.min():.3f} max={d.max():.3f})")
     info["tonemapped_stats"] = tstats
     info["depth_stats"] = dstats
@@ -387,7 +387,9 @@ def qc_frame(fr, chans, expect_tiers):
     if native_shortfall(ratios):
         info["reasons"].append(f"光照/成品不是按档原生 (Laplacian 方差比 {ratios}, 低于物体本色的 {NATIVE_SHARE:g})")
     # 5) 可选 G-buffer 通道质检（法线单位长度、着色模型 ID 合法性、材质分组统计）
-    gbuf_stats, gbuf_reasons = qc_gbuffer_channels(chans, depth_arr, tiers)
+    gbuf_stats, gbuf_reasons = qc_gbuffer_channels(
+        chans, depth_arr, tiers, min_normal_unit_frac=min_normal_unit_frac
+    )
     if gbuf_stats:
         info["gbuffer_qc"] = gbuf_stats
     info["reasons"].extend(gbuf_reasons)

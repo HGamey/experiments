@@ -375,8 +375,17 @@ def _ui_layer_qc(replay, paths, top_first=False):
     return layer
 
 
-def beauty_qc(path, replay, paths, heights, burst=False, warmup=False, segment_first=False):
-    keep, stats, _ = beauty.qc_frame(str(replay["frame"]), paths, len(heights))
+def beauty_qc(path, replay, paths, heights, burst=False, warmup=False, segment_first=False, sparse_3d_menu=False):
+    if sparse_3d_menu:
+        keep, stats, _ = beauty.qc_frame(
+            str(replay["frame"]),
+            paths,
+            len(heights),
+            min_depth_nz=0.01,
+            min_normal_unit_frac=0.80,
+        )
+    else:
+        keep, stats, _ = beauty.qc_frame(str(replay["frame"]), paths, len(heights))
     skipped = beauty.unreplayed_draws(replay)
     history = beauty.native_history(replay)
     diagnostic = bool((replay.get("passes") or {}).get("tone_check"))
@@ -512,7 +521,7 @@ def burst_times(base, captured, count, *, csv_path=None):
         raise ValueError(str(exc)) from exc
 
 
-def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst, scene, times, first, job_id=None, roles=None, top_first=False, samples=None, require_evidence=False, channel_formats=None, explicit_row_order=False, depth_convention=None, package=None):
+def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst, scene, times, first, job_id=None, roles=None, top_first=False, samples=None, require_evidence=False, channel_formats=None, explicit_row_order=False, depth_convention=None, package=None, sparse_3d_menu=False):
     """One replay record: inventory (sizes and digests) and, for beauty, the per-frame QC decision."""
     job, number = job_id or root.name, replay["frame"]
     if replay.get("fence_ok") is not True:
@@ -595,7 +604,8 @@ def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst
     decision = None
     if is_beauty:
         frame["qc"] = beauty_qc(source, replay, paths, heights, burst,
-                                "warmup_of" in entry, bool(entry.get("segment_first")))
+                                "warmup_of" in entry, bool(entry.get("segment_first")),
+                                sparse_3d_menu=sparse_3d_menu)
         if "previous_of" in entry:
             frame["previous_of"] = entry["previous_of"]
         if "tags" in frame["qc"]:
@@ -765,7 +775,7 @@ def _select_capture_report(root, run_id=None, run_dir_name=None):
     return report_file, report
 
 
-def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None, run_id=None, keep_composited_ui=False):
+def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None, run_id=None, keep_composited_ui=False, sparse_3d_menu=False):
     root = Path(root).resolve()
     job = job_id or root.name
     report_file, report = _select_capture_report(root, run_id=run_id)
@@ -1015,7 +1025,7 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None,
                 require_present=any_tone_draws,
             )
     work = [
-        (root, path, replay, reported.get(replay["frame"], {}), channels, heights, is_beauty, burst, scene, times, first, job, roles, top_first, samples, require_evidence, channel_formats, explicit_row_order, depth_convention, package)
+        (root, path, replay, reported.get(replay["frame"], {}), channels, heights, is_beauty, burst, scene, times, first, job, roles, top_first, samples, require_evidence, channel_formats, explicit_row_order, depth_convention, package, sparse_3d_menu)
         for replay, path in records
     ]
     if workers > 1:   # 长连拍上千帧: 逐帧核对 sha 和 QC 分到多个进程, 结果按帧号顺序
@@ -1126,6 +1136,7 @@ def make_manifest(args):
             root, template["labels"]["game_id"], args.scene, args.include_rejected, args.workers,
             job_id=job, run_id=selected_runs.get(job),
             keep_composited_ui=bool(getattr(args, "keep_composited_ui", False)),
+            sparse_3d_menu=bool(getattr(args, "sparse_3d_menu", False)),
         )
         packages.add(package)
         if len(packages) != 1:

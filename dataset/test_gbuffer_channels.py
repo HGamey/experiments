@@ -187,6 +187,70 @@ class TestGbufferChannels(unittest.TestCase):
             means2 = gi_replay.beauty_frame_means(chans, [16, 32])
             self.assertEqual(means2, means)
 
+    def test_sparse_3d_menu_qc_gate(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            job_dir = root / "abcdef012345"
+            burst = job_dir / "gi_replay_test" / "burst"
+            burst.mkdir(parents=True)
+            files = []
+            for h, w in ((16, 32), (32, 64)):
+                tone = _make_textured_rgba(h, w, alpha_val=255)
+                albedo = _make_textured_rgba(h, w, alpha_val=0)
+                # Sparse foreground character (~4% of pixels non-zero depth)
+                d = np.zeros((h, w), dtype=np.float32)
+                d[h // 4 : (3 * h) // 4, (7 * w) // 16 : (9 * w) // 16] = 0.055
+                d_raw = np.rint(d * 0xFFFFFF).astype("<u4")[::-1].tobytes()
+                norm = _make_unit_normal_rgba(h, w)
+                # Simulate ~12% silhouette edge non-unit normals (unit_frac ~0.88, med ~1.0)
+                non_sky_ys, non_sky_xs = np.where(d > 1e-6)
+                n_edge = max(1, len(non_sky_ys) // 8)
+                norm[non_sky_ys[:n_edge], non_sky_xs[:n_edge], :3] = 128
+                mat = _make_material_rgba(h, w)
+                mapping = {
+                    f"f0000000010_replay_t_a0_{w}x{h}.raw": tone[::-1].tobytes(),
+                    f"f0000000010_replay_g_a3_{w}x{h}.raw": d_raw,
+                    f"f0000000010_replay_g_a1_{w}x{h}.raw": albedo[::-1].tobytes(),
+                    f"f0000000010_replay_g_a0_{w}x{h}.raw": norm[::-1].tobytes(),
+                    f"f0000000010_replay_g_a2_{w}x{h}.raw": mat[::-1].tobytes(),
+                }
+                for name, raw in mapping.items():
+                    (burst / name).write_bytes(raw)
+                    files.append(name)
+            replay = {
+                "frame": 10, "fence_ok": True, "present_ns": 1000000, "interval_ns": 16666666,
+                "files": files, "reads": [], "passes": {},
+            }
+            rpath = burst / "f0000000010.replay.json"
+            rpath.write_text(json.dumps(replay), encoding="utf-8")
+            chans = ("tonemapped", "depth", "albedo", "normal", "material")
+
+            # Default (open-world) must reject sparse depth and unit_frac<0.90
+            _, dec_default = rm.capture_frame(
+                job_dir, rpath, replay, {}, chans, [16, 32], True, True, "charmenu", {}, None,
+                sparse_3d_menu=False,
+            )
+            self.assertFalse(dec_default["keep"])
+            self.assertTrue(any("depth@" in r for r in dec_default["reasons"]))
+            self.assertTrue(any("非单位法线" in r for r in dec_default["reasons"]))
+
+            # Opt-in sparse_3d_menu=True accepts valid sparse character silhouette
+            _, dec_sparse = rm.capture_frame(
+                job_dir, rpath, replay, {}, chans, [16, 32], True, True, "charmenu", {}, None,
+                sparse_3d_menu=True,
+            )
+            self.assertTrue(dec_sparse["keep"], dec_sparse["reasons"])
+
+            # Even with sparse_3d_menu=True, completely zero depth must still be rejected
+            for h, w in ((16, 32), (32, 64)):
+                (burst / f"f0000000010_replay_g_a3_{w}x{h}.raw").write_bytes(b"\x00" * (w * h * 4))
+            _, dec_empty = rm.capture_frame(
+                job_dir, rpath, replay, {}, chans, [16, 32], True, True, "charmenu", {}, None,
+                sparse_3d_menu=True,
+            )
+            self.assertFalse(dec_empty["keep"])
+            self.assertTrue(any("depth@" in r for r in dec_empty["reasons"]))
+
 
 if __name__ == "__main__":
     unittest.main()

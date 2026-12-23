@@ -366,6 +366,7 @@ def center_publish(args):
         dedupe=args.dedupe,
         run_ids=getattr(args, "run_ids", None),
         keep_composited_ui=getattr(args, "keep_composited_ui", False),
+        sparse_3d_menu=getattr(args, "sparse_3d_menu", False),
     )
     make_manifest(m_args)
     p_args = argparse.Namespace(
@@ -418,6 +419,11 @@ def main():
         type=float,
         default=DEFAULT_MAX_GAP_S,
         help=f"连拍按时间停顿断开连续段的阈值（秒，默认 {DEFAULT_MAX_GAP_S}；设 0 表示仅按帧号连续）",
+    )
+    m.add_argument(
+        "--sparse-3d-menu",
+        action="store_true",
+        help="非实机 3D 角色菜单（单角色前景、无地形背景）：允许稀疏非零深度（>=1%%）及轮廓抗锯齿法线 unit_frac>=0.80（仍强制 norm_med≈1.0 与原生锐度）",
     )
     m.add_argument(
         "--keep-composited-ui",
@@ -522,6 +528,11 @@ def main():
         "--keep-composited-ui",
         action="store_true",
         help="存在 ui_layer 时仍保留合成版 ui 通道（默认只留无 UI tonemapped + 独立透明 ui_layer）",
+    )
+    cp.add_argument(
+        "--sparse-3d-menu",
+        action="store_true",
+        help="非实机 3D 角色菜单（单角色前景、无地形背景）：允许稀疏非零深度（>=1%%）及轮廓抗锯齿法线 unit_frac>=0.80（仍强制 norm_med≈1.0 与原生锐度）",
     )
     cp.add_argument("--out-dir", type=Path, required=True, help="输出目录（中心作业传 @out）")
     cp.set_defaults(run=center_publish, legacy_previews=True)
