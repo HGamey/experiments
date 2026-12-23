@@ -53,12 +53,12 @@ except ImportError:
     OpenEXR = None
 
 # 每个通道的 raw 格式 (frame.json 的 format 以它开头); dynamic_mask 每像素 1 字节, 其余每像素 4 字节
-FORMATS = {"tonemapped": "R8G8B8A8_", "albedo": "R8G8B8A8_", "normal": ("R8G8B8A8_", "A2B10G10R10_UNORM"),
+FORMATS = {"tonemapped": ("R8G8B8A8_", "B8G8R8A8_"), "albedo": "R8G8B8A8_", "normal": ("R8G8B8A8_", "A2B10G10R10_UNORM"),
            "material": "R8G8B8A8_", "ui": "R8G8B8A8_", "ui_layer": "R8G8B8A8_",
            "dynamic_mask": "R8_UNORM",
            "lit_hdr": "B10G11R11_UFLOAT", "depth": "D24_UNORM_S8_UINT",
            "motion_vectors": ("A2R10G10B10_UNORM", "R16G16_UNORM"),
-           "right_tonemapped": "R8G8B8A8_", "right_albedo": "R8G8B8A8_",
+           "right_tonemapped": ("R8G8B8A8_", "B8G8R8A8_"), "right_albedo": "R8G8B8A8_",
            "right_normal": ("R8G8B8A8_", "A2B10G10R10_UNORM"), "right_material": "R8G8B8A8_",
            "right_lit_hdr": "B10G11R11_UFLOAT", "right_depth": "D24_UNORM_S8_UINT",
            "right_dynamic_mask": "R8_UNORM"}
@@ -129,12 +129,17 @@ def decode(channel, item, data):
         return mv_pixels(data, w, h).astype(np.float32)
     if channel == "normal" and fmt.startswith("A2B10G10R10_UNORM"):
         return decode_a2b10g10r10(data, w, h, top_first=top_first)
+    bgra = fmt.startswith("B8G8R8A8_")
     if channel in RGBA8_KEEP_ALPHA:
         arr = np.frombuffer(data, np.uint8).reshape(h, w, 4)
+        if bgra:
+            arr = arr[..., [2, 1, 0, 3]]
         return (arr if top_first else arr[::-1]).copy()
     if top_first:
-        return np.frombuffer(data, np.uint8).reshape(h, w, 4)[..., :3].copy()
-    return decode_rgba8(data, w, h)
+        arr = np.frombuffer(data, np.uint8).reshape(h, w, 4)
+        return (arr[..., [2, 1, 0]] if bgra else arr[..., :3]).copy()
+    rgb = decode_rgba8(data, w, h)
+    return rgb[..., ::-1].copy() if bgra else rgb
 
 
 def compact(item):

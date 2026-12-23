@@ -2468,6 +2468,96 @@ class YhReleasePipelineTests(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("--chain-pretone requires --chain-tone", done.stderr + done.stdout)
 
+    def test_bgra8_tonemapped_decode_display_and_compact(self):
+        import export_compact
+        import read_frame
+        import release_images
+
+        w, h = 4, 2
+        # BGRA raw bytes: pixel (0,0) has B=10, G=20, R=200, A=255 -> RGB=(200, 20, 10)
+        bgra = np.zeros((h, w, 4), dtype=np.uint8)
+        bgra[..., 3] = 255
+        bgra[0, 0] = [10, 20, 200, 255]
+        bgra[1, 3] = [30, 40, 210, 255]
+        raw_bytes = bgra.tobytes()
+
+        item_top = {"size": [w, h], "format": "B8G8R8A8_SRGB(50)", "row_order": "top_first"}
+        rgb_top = read_frame.decode("tonemapped", item_top, raw_bytes)
+        self.assertEqual(tuple(rgb_top[0, 0]), (200, 20, 10))
+        self.assertEqual(tuple(rgb_top[1, 3]), (210, 40, 30))
+
+        item_bot = {"size": [w, h], "format": "B8G8R8A8_UNORM(44)", "row_order": "bottom_first"}
+        rgb_bot = read_frame.decode("tonemapped", item_bot, raw_bytes)
+        self.assertEqual(tuple(rgb_bot[1, 0]), (200, 20, 10))
+        self.assertEqual(tuple(rgb_bot[0, 3]), (210, 40, 30))
+
+        # release_images.display swaps B<->R for raw BGRA and keeps compact RGB intact
+        tiers = {"4x2": {"tonemapped": item_top}}
+        disp_raw = release_images.display(tiers, lambda t, c: raw_bytes)["4x2"]["tonemapped"]
+        self.assertEqual(disp_raw.getpixel((0, 0)), (200, 20, 10))
+        disp_arr = release_images.display(tiers, lambda t, c: rgb_top)["4x2"]["tonemapped"]
+        self.assertEqual(disp_arr.getpixel((0, 0)), (200, 20, 10))
+
+        # export_compact._rgba8_with_meta and export_file() full roundtrip (const-255, const-0, bottom_first, varying alpha)
+        px, (fmt, _), const_a = export_compact._rgba8_with_meta("tonemapped", item_top, raw_bytes)
+        self.assertEqual(fmt, "PNG 8 位 RGB")
+        self.assertEqual(const_a, 255)
+        self.assertTrue(np.array_equal(px, rgb_top))
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            item_top_file = {**item_top, "file": "4x2/tonemapped.raw"}
+            res_top = export_compact.export_file("tonemapped", item_top_file, raw_bytes, out_dir)
+            self.assertEqual(res_top["format"], "PNG 8 位 RGB")
+            back_top = read_frame.read_file("tonemapped", res_top, out_dir / res_top["file"])
+            self.assertTrue(np.array_equal(back_top, rgb_top))
+
+            bgra_a0 = bgra.copy()
+            bgra_a0[..., 3] = 0
+            item_bot_a0 = {"file": "4x2/tonemapped_bot.raw", "size": [w, h], "format": "B8G8R8A8_UNORM(44)", "row_order": "bottom_first"}
+            res_bot = export_compact.export_file("tonemapped", item_bot_a0, bgra_a0.tobytes(), out_dir)
+            self.assertEqual(res_bot["format"], "PNG 8 位 RGB")
+            self.assertEqual(res_bot["alpha_omitted_constant"], 0)
+            back_bot = read_frame.read_file("tonemapped", res_bot, out_dir / res_bot["file"])
+            self.assertTrue(np.array_equal(back_bot, rgb_bot))
+
+            bgra_var = bgra.copy()
+            bgra_var[0, 0, 3] = 128
+            item_var = {**item_top, "file": "4x2/tonemapped_var.raw"}
+            res_var = export_compact.export_file("tonemapped", item_var, bgra_var.tobytes(), out_dir)
+            self.assertEqual(res_var["format"], "PNG 8 位 RGBA")
+            back_var = read_frame.read_file("tonemapped", res_var, out_dir / res_var["file"])
+            self.assertTrue(np.array_equal(back_var, rgb_top))
+
+    def test_yh_replay_pre_tap_tone_format_and_rotate_validation(self):
+        import yh_replay
+
+        self.assertEqual(
+            yh_replay._parse_pre_taps(["0.878,0.067:4.5", "0.5,0.5"]),
+            [(0.878, 0.067, 4.5), (0.5, 0.5, 2.0)],
+        )
+        for bad in ("0.5", "1.2,0.5:1.0", "0.5,0.5:-1", "0.5,0.5:99"):
+            with self.assertRaises(ValueError):
+                yh_replay._parse_pre_taps([bad])
+        self.assertTrue(yh_replay.TONE_FORMAT_RE.fullmatch("B8G8R8A8_SRGB(50)"))
+        self.assertFalse(yh_replay.TONE_FORMAT_RE.fullmatch("BOGUS_FMT(99)"))
+
+        # Invalid --tone-format rejected at CLI parse time
+        done = subprocess.run([
+            sys.executable, str(HERE / "yh_replay.py"),
+            "FAKE", "--scene", "s", "--out", "/tmp/unused_tonefmt_test",
+            "--tone-format", "BOGUS_FMT(99)",
+        ], capture_output=True, text=True)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("invalid --tone-format", done.stderr + done.stdout)
+
+        # --help lists --tone-format, --pre-tap, and rotate burst motion
+        hlp = subprocess.run([sys.executable, str(HERE / "yh_replay.py"), "--help"], capture_output=True, text=True)
+        self.assertEqual(hlp.returncode, 0)
+        self.assertIn("--tone-format", hlp.stdout)
+        self.assertIn("--pre-tap", hlp.stdout)
+        self.assertIn("rotate", hlp.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
