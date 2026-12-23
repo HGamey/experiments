@@ -57,6 +57,9 @@ CHANNEL_ENCODINGS = {
     "dynamic_mask": "Dynamic skeletal mesh instance mask s_a0 (R8_UNORM, top_first, 1 byte/px): "
                     "0=static scene/background, 1..255=dynamic skinned character/pet draw instance ID "
                     "(depth-tested against main 3D scene depth buffer)",
+    "right_dynamic_mask": "Perturbed right-view dynamic skeletal mesh instance mask z_a0 (R8_UNORM, top_first, 1 byte/px): "
+                          "0=static scene/background, 1..255=dynamic skinned character/pet draw instance ID "
+                          "(depth-tested against perturbed 3D scene depth buffer)",
 }
 DEPTH_CONVENTIONS = {
     "standard_z_gles": (
@@ -312,7 +315,7 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_
         members = tiers.setdefault(tier, {})
         if channel in members:
             raise ValueError(f"{path}: duplicate {tier}/{channel}")
-        display_color = channel in ("ui", "ui_layer") or (not beauty_pass and channel == "tonemapped")
+        display_color = channel in ("ui", "ui_layer") or (not beauty_pass and channel in ("tonemapped", "right_tonemapped"))
         if channel_formats and channel in channel_formats:
             fmt = channel_formats[channel]
         elif beauty_pass and channel in ("ui", "ui_layer"):
@@ -336,7 +339,7 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_
         if not beauty_pass and package == YH_PACKAGE and channel in UE5_GBUF_ENCODINGS:
             members[channel]["encoding"] = UE5_GBUF_ENCODINGS[channel]
         elif (beauty_pass and channel in ("normal", "material", "ui_layer", "right_normal", "right_material", "right_albedo")) or (
-            not beauty_pass and channel in ("normal", "material", "ui_layer", "dynamic_mask")
+            not beauty_pass and channel in ("normal", "material", "ui_layer", "dynamic_mask", "right_normal", "right_material", "right_albedo", "right_dynamic_mask")
         ):
             members[channel]["encoding"] = CHANNEL_ENCODINGS[channel]
         elif channel in ("depth", "right_depth") and depth_convention:
@@ -344,7 +347,7 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_
             members[channel]["encoding"] = DEPTH_CONVENTIONS[depth_convention]
         elif channel == "motion_vectors" and fmt.startswith("R16G16_UNORM"):
             members[channel]["encoding"] = UE5_MV_ENCODING
-        if (channel in ("ui", "ui_layer", "dynamic_mask")) or (display_color and not explicit_row_order) or top_first:
+        if (channel in ("ui", "ui_layer", "dynamic_mask", "right_dynamic_mask")) or (display_color and not explicit_row_order) or top_first:
             # Top-first offscreen renderers (e.g. UE5) and final presentation passes do not need vertical flip;
             # an explicit report row_order (e.g. bottom_first) is respected for offscreen tonemapped channels.
             members[channel]["row_order"] = "top_first"
@@ -1205,12 +1208,13 @@ def make_manifest(args):
             for t in f["tiers"].values()
             for a in t.values()
         )
-        has_1bpp = "dynamic_mask" in formats
-        if has_1bpp:
+        mask_1bpp = [c for c in ("dynamic_mask", "right_dynamic_mask") if c in formats]
+        if mask_1bpp:
+            mask_label = "/".join(mask_1bpp)
             raw_layout = (
-                "dynamic_mask 为 1 字节/像素（R8_UNORM），其余 4 字节/像素，小端紧密打包，行序自上而下（top_first）。"
+                f"{mask_label} 为 1 字节/像素（R8_UNORM），其余 4 字节/像素，小端紧密打包，行序自上而下（top_first）。"
                 if all_top_first
-                else "dynamic_mask 为 1 字节/像素（R8_UNORM），其余 4 字节/像素，小端紧密打包，预览时垂直翻正。"
+                else f"{mask_label} 为 1 字节/像素（R8_UNORM），其余 4 字节/像素，小端紧密打包，预览时垂直翻正。"
             )
         else:
             raw_layout = (

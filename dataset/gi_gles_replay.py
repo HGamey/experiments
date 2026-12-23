@@ -58,6 +58,7 @@ OHOS_KNOB_SUFFIXES = (
     "gles_replay_ui",
     "gles_replay_uimatte",
     "gles_replay_ext_msaa",
+    "gles_replay_cam_delta",
     "gles_replay_trace",
 )
 DEFAULT_SIG = "gles32_deferred_gbuf_light_mv_post_tone"
@@ -75,8 +76,19 @@ CHANNEL_SPEC = {
     "ui": ("u0", "ui", "R8G8B8A8_UNORM"),
     "ui_layer": ("h0", "ui_layer", "R8G8B8A8_UNORM"),
 }
-ROLE_TO_CHANNEL = {role: ch for role, ch, _ in CHANNEL_SPEC.values()}
-RAW_RE = re.compile(r"^f(\d+)_replay_(t|l|v|g|u|h)_a(\d+)_(\d+)x(\d+)\.raw$")
+DELTA_CHANNEL_SPEC = {
+    "tone": ("p0", "right_tonemapped", "R8G8B8A8_UNORM"),
+    "hdr": ("k0", "right_lit_hdr", "B10G11R11_UFLOAT"),
+    "normal": ("q0", "right_normal", "R8G8B8A8_UNORM"),
+    "albedo": ("q1", "right_albedo", "R8G8B8A8_SRGB"),
+    "material": ("q2", "right_material", "R8G8B8A8_SRGB"),
+    "depth": ("q3", "right_depth", "D24_UNORM_S8_UINT"),
+}
+ROLE_TO_CHANNEL = {
+    **{role: ch for role, ch, _ in CHANNEL_SPEC.values()},
+    **{role: ch for role, ch, _ in DELTA_CHANNEL_SPEC.values()},
+}
+RAW_RE = re.compile(r"^f(\d+)_replay_(t|l|v|g|u|h|p|k|q)_a(\d+)_(\d+)x(\d+)\.raw$")
 REQUIRED_COMPARE_KEYS = (
     "gi_gbuf_c0",
     "gi_gbuf_c1",
@@ -130,6 +142,21 @@ def parse_channels(text):
     roles = {CHANNEL_SPEC[k][0]: CHANNEL_SPEC[k][1] for k in names}
     formats = {CHANNEL_SPEC[k][1]: CHANNEL_SPEC[k][2] for k in names}
     return tuple(names), roles, formats
+
+
+def apply_cam_delta_roles(chan_names, roles, formats, cam_delta):
+    """Expand attachment roles & formats for pair-mode frozen-frame delta-V (p/k/q)."""
+    spec = str(cam_delta or "").strip()
+    if not spec or any(tok.strip() == "replace" for tok in spec.split(",")):
+        return dict(roles), dict(formats)
+    out_roles = dict(roles)
+    out_fmts = dict(formats)
+    for k in chan_names:
+        if k in DELTA_CHANNEL_SPEC:
+            rkey, ch, fmt = DELTA_CHANNEL_SPEC[k]
+            out_roles[rkey] = ch
+            out_fmts[ch] = fmt
+    return out_roles, out_fmts
 
 
 def parse_raw_name(name):
@@ -193,11 +220,12 @@ def check_raw_size(path, w, h):
 
 def sample_preview_grid(path, w, h, channel, grid_w=32, grid_h=16):
     """Fast stdlib 32x16 thumbnail grid for constant-frame & cross-tier alignment checks."""
+    base_ch = channel.removeprefix("right_")
     data = Path(path).read_bytes()
     vals = []
     for gy in range(grid_h):
         # Offscreen GLES channels are bottom_first (flip Y); ui / ui_layer are emitted top_first
-        if channel in ("ui", "ui_layer"):
+        if base_ch in ("ui", "ui_layer"):
             y = min(h - 1, int((gy + 0.5) * h / grid_h))
         else:
             y = h - 1 - min(h - 1, int((gy + 0.5) * h / grid_h))
@@ -205,15 +233,15 @@ def sample_preview_grid(path, w, h, channel, grid_w=32, grid_h=16):
         for gx in range(grid_w):
             x = min(w - 1, int((gx + 0.5) * w / grid_w))
             off = row_off + x * 4
-            if channel == "depth":
+            if base_ch == "depth":
                 word = struct.unpack_from("<I", data, off)[0] & 0xFFFFFF
                 vals.append(word / 16777215.0)
-            elif channel == "motion_vectors":
+            elif base_ch == "motion_vectors":
                 word = struct.unpack_from("<I", data, off)[0]
                 cr = ((word >> 20) & 1023) - 509.0
                 cg = ((word >> 10) & 1023) - 509.0
                 vals.append(math.hypot(cr, cg) / 511.5)
-            elif channel == "lit_hdr":
+            elif base_ch == "lit_hdr":
                 word = struct.unpack_from("<I", data, off)[0]
                 r = (word & 0x7FF) / 2047.0
                 g = ((word >> 11) & 0x7FF) / 2047.0
@@ -226,7 +254,8 @@ def sample_preview_grid(path, w, h, channel, grid_w=32, grid_h=16):
 
 
 def grid_rmse(ref, cur, channel):
-    peak = 1.0 if channel in ("depth", "lit_hdr", "motion_vectors") else 255.0
+    base_ch = channel.removeprefix("right_")
+    peak = 1.0 if base_ch in ("depth", "lit_hdr", "motion_vectors") else 255.0
     return math.sqrt(statistics.mean((a - b) ** 2 for a, b in zip(ref, cur))) / peak
 
 
@@ -825,6 +854,11 @@ def build_parser():
         action="store_true",
         help="Bypass the fail-closed preflight check requiring playerprefs entryType=11 index=0 (diagnostics only)",
     )
+    ap.add_argument(
+        "--cam-delta",
+        default=None,
+        help="Opt-in: frozen-frame camera delta-V spec (dx,dy,dz,yaw[,pitch][,pair|replace])",
+    )
     return ap
 
 
@@ -836,6 +870,9 @@ def main(argv=None):
         raise SystemExit("--burst 1 requires --motion static (motion burst needs --burst >= 2)")
     heights = parse_heights(args.heights)
     chan_names, roles, chan_formats = parse_channels(args.channels)
+    cam_delta = str(args.cam_delta or "").strip()
+    if cam_delta:
+        roles, chan_formats = apply_cam_delta_roles(chan_names, roles, chan_formats, cam_delta)
 
     if argv is None and not gi_replay.lock_fds():
         os.execv(
@@ -877,6 +914,8 @@ def main(argv=None):
         "restored": False,
         "error": None,
     }
+    if cam_delta:
+        report["cam_delta"] = cam_delta
 
     def stop_session():
         nonlocal proc
@@ -1113,6 +1152,8 @@ def main(argv=None):
         set_knob(serial, "gles_replay_channels", ",".join(chan_names))
         set_knob(serial, "gles_replay_compare", 0)
         set_knob(serial, "gles_replay_burst", args.burst)
+        if cam_delta:
+            set_knob(serial, "gles_replay_cam_delta", cam_delta)
 
         action_windows = []
         stop_motion = threading.Event()
@@ -1315,7 +1356,10 @@ def main(argv=None):
 
         raw_bytes = 0
         min_h = min(heights)
-        non_const_channels = {"tonemapped", "albedo", "normal", "depth", "lit_hdr"}
+        non_const_channels = {
+            "tonemapped", "albedo", "normal", "depth", "lit_hdr",
+            "right_tonemapped", "right_albedo", "right_normal", "right_depth", "right_lit_hdr",
+        }
         pull_t0 = time.monotonic()
         for idx, (fnum, ts, dt, wall_ns, raw_files, parsed_meta) in enumerate(parsed_frames):
             pull_files_staged(serial, bdir, local, raw_files)

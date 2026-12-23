@@ -1073,6 +1073,131 @@ class GiGlesHdcTests(unittest.TestCase):
                     self.assertEqual(cmp_tags_seen, ["cmp_nat"])
                     self.assertEqual(cmp_heights_history, ["688,860"])
 
+    def test_opt_in_cam_delta_roles_and_ohos_knob_suffix(self):
+        self.assertIn("gles_replay_cam_delta", mod.OHOS_KNOB_SUFFIXES)
+        names, roles, fmts = mod.parse_channels("tone,depth,mv,albedo,normal,material")
+        p_roles, p_fmts = mod.apply_cam_delta_roles(names, roles, fmts, "0.15,0,0,0,pair")
+        # mv is skipped on pair-extra delta tiers; tone/depth/albedo/normal/material expand to right_*
+        self.assertEqual(p_roles["p0"], "right_tonemapped")
+        self.assertEqual(p_roles["q0"], "right_normal")
+        self.assertEqual(p_roles["q1"], "right_albedo")
+        self.assertEqual(p_roles["q2"], "right_material")
+        self.assertEqual(p_roles["q3"], "right_depth")
+        self.assertEqual(p_fmts["right_depth"], "D24_UNORM_S8_UINT")
+        self.assertEqual(len(p_roles), len(roles) + 5)
+
+        # replace mode leaves attachment roles untouched
+        r_roles, _ = mod.apply_cam_delta_roles(names, roles, fmts, "0.15,0,0,0,replace")
+        self.assertEqual(r_roles, roles)
+
+        # RAW_RE & preview grid work on right_* channels
+        self.assertEqual(
+            mod.parse_raw_name("f0000000100_replay_p_a0_64x32.raw"),
+            (100, "p0", "right_tonemapped", 64, 32),
+        )
+        self.assertEqual(
+            mod.parse_raw_name("f0000000100_replay_q_a3_64x32.raw"),
+            (100, "q3", "right_depth", 64, 32),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "f0000000100_replay_q_a3_64x32.raw"
+            p.write_bytes(_make_raw(64, 32, "depth", seed=5))
+            g = mod.sample_preview_grid(p, 64, 32, "right_depth")
+            self.assertEqual(mod.grid_rmse(g, g, "right_depth"), 0.0)
+
+        # End-to-end release_manifest.make_manifest() accepts gi_gles_replay pair output cleanly
+        import hashlib
+        import release_manifest
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            jid = "c3d4e5f60123"
+            job_dir = root / jid
+            run_dir = job_dir / "gi_gles_delta"
+            bdir = run_dir / "burst"
+            bdir.mkdir(parents=True)
+            names2, roles2, fmts2 = mod.parse_channels("tone,depth,albedo,normal,material")
+            p_roles2, p_fmts2 = mod.apply_cam_delta_roles(names2, roles2, fmts2, "0.15,0,0,0,pair")
+            fnum = 100
+            files = []
+            file_ev = {}
+            for w, h in ((32, 16), (64, 32)):
+                for rkey, ch in p_roles2.items():
+                    stage, att = rkey[0], rkey[1:]
+                    base_ch = ch.removeprefix("right_")
+                    payload = _make_raw(w, h, base_ch, seed=7)
+                    fname = f"f{fnum:010d}_replay_{stage}_a{att}_{w}x{h}.raw"
+                    (bdir / fname).write_bytes(payload)
+                    files.append(fname)
+                    file_ev[fname] = {"bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+            mname = f"f{fnum:010d}.replay.json"
+            (bdir / mname).write_text(json.dumps({
+                "frame": fnum,
+                "present_ns": 1_000_000_000,
+                "interval_ns": 33_333_333,
+                "wall_ns": 1_766_400_000_000_000_000,
+                "fence_ok": True,
+                "gl_errors": 0,
+                "files": files,
+                "cam_delta": {
+                    "mode": "pair",
+                    "applied": True,
+                    "dx": 0.15,
+                    "dy": 0.0,
+                    "dz": 0.0,
+                    "yaw_deg": 0.0,
+                    "pitch_deg": 0.0,
+                },
+            }), encoding="utf-8")
+            (bdir / "index.csv").write_text(
+                f"seq,frame,t_ns,dt_ns,gap_before,file,write_us\n1,{fnum},1000000000,33333333,0,{mname},1000\n",
+                encoding="utf-8",
+            )
+            (run_dir / "report.json").write_text(json.dumps({
+                "package": mod.PACKAGE,
+                "sig": mod.DEFAULT_SIG,
+                "api": "gles",
+                "samples": 1,
+                "row_order": "bottom_first",
+                "depth_convention": "standard_z_gles",
+                "attachment_roles": p_roles2,
+                "channel_formats": p_fmts2,
+                "cam_delta": "0.15,0,0,0,pair",
+                "heights": [16, 32],
+                "height_tiers": [16, 32],
+                "scene": "liyue-harbor",
+                "burst": 1,
+                "restored": True,
+                "frames": [{"frame": fnum, "present_ns": 1_000_000_000, "interval_ns": 33_333_333, "files": file_ev}],
+            }), encoding="utf-8")
+            tpl = root / "tpl.json"
+            tpl.write_text(json.dumps({
+                "dataset": {"name": "gi-gles-delta", "version": "1"},
+                "labels": {"game_id": mod.PACKAGE},
+                "limitations": [],
+            }))
+            out_m = root / "release" / "dataset-manifest.json"
+            release_manifest.make_manifest(SimpleNamespace(
+                template=tpl,
+                job=[str(job_dir)],
+                run_ids=None,
+                scene=None,
+                include_rejected=False,
+                workers=1,
+                exclude=None,
+                dedupe=None,
+                render_description="GI GLES stereo pair",
+                max_gap_s=1.0,
+                keep_composited_ui=False,
+                out=out_m,
+            ))
+            doc = json.loads(out_m.read_text(encoding="utf-8"))
+            self.assertEqual(set(doc["channels"]), set(p_roles2.values()))
+            self.assertTrue(doc["frames"][0]["cam_delta"]["applied"])
+            self.assertIn("encoding", doc["frames"][0]["tiers"]["64x32"]["right_normal"])
+            self.assertEqual(doc["frames"][0]["tiers"]["64x32"]["right_depth"]["depth_convention"], "standard_z_gles")
+
 
 if __name__ == "__main__":
     unittest.main()
