@@ -2872,7 +2872,7 @@ def main():
     if a.keep_composited_ui and not a.ui_layer:
         ap.error("--keep-composited-ui 需配合 --ui-layer 使用")
     try:
-        pre_taps = _parse_pre_taps(a.pre_tap)
+        _parse_pre_taps(a.pre_tap)
     except ValueError as exc:
         ap.error(str(exc))
     a.ui = a.ui or a.ui_layer
@@ -3173,6 +3173,7 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
             rec["zoom_in"] = zoom_in(a.serial, a.zoom_in, out)
             step(f"镜头先推到最远, 再双指张开拉近 {a.zoom_in} 步 ({rec['zoom_in']['device']})")
             time.sleep(2)
+        pre_taps = _parse_pre_taps(getattr(a, "pre_tap", None))
         if pre_taps:
             w_, h_ = LAND
             rec["pre_taps"] = []
