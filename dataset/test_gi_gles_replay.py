@@ -1198,6 +1198,49 @@ class GiGlesHdcTests(unittest.TestCase):
             self.assertIn("encoding", doc["frames"][0]["tiers"]["64x32"]["right_normal"])
             self.assertEqual(doc["frames"][0]["tiers"]["64x32"]["right_depth"]["depth_convention"], "standard_z_gles")
 
+    def test_ohos_set_knob_falls_back_to_knobs_cfg_on_param_fail_and_restore_cleans(self):
+        cmds = []
+
+        def fake_dev_shell(_serial, cmd, timeout=30):
+            cmds.append(cmd)
+            if "gles_replay_cam_delta" in cmd and cmd.startswith("param set "):
+                return "Set parameter debug.graphic.knobs.gles_replay_cam_delta 0.15,0,0,0,pair fail! errNum is:103!\n"
+            if cmd.startswith("param set "):
+                return "Set parameter success\n"
+            return ""
+
+        with patch.object(mod, "dev_shell", side_effect=fake_dev_shell):
+            mod.set_knob("hdc:TEST_OHOS", "gles_replay_heights", "720,1080")
+            self.assertEqual(len(cmds), 1)
+            mod.set_knob("hdc:TEST_OHOS", "gles_replay_cam_delta", "0.15,0,0,0,pair")
+            self.assertEqual(len(cmds), 3)
+            self.assertIn(mod.OHOS_KNOBS_CFG_PATH, cmds[2])
+            self.assertIn("debug.graphic.knobs.gles_replay_cam_delta=0.15,0,0,0,pair", cmds[2])
+            mod.clear_gles_knobs("hdc:TEST_OHOS")
+            self.assertIn(f"rm -f {mod.OHOS_KNOBS_CFG_PATH}", cmds[-1])
+
+        # Residual gles_knobs.cfg on device must fail closed in restore_device_clean
+        def fake_cfg_left(_serial, cmd, timeout=30):
+            if mod.OHOS_KNOBS_CFG_PATH in cmd and "PRESENT" in cmd:
+                return "PRESENT\n"
+            if "echo __ABSENT__" in cmd:
+                return "__ABSENT__\n"
+            if "echo __KNOBS_OK__" in cmd:
+                lines = [
+                    f'debug.graphic.knobs.{k}=Get parameter "debug.graphic.knobs.{k}" fail! errNum is:106!'
+                    for k in mod.OHOS_KNOB_SUFFIXES
+                ]
+                lines.append("__KNOBS_OK__")
+                return "\n".join(lines) + "\n"
+            if cmd.startswith("param get "):
+                return 'Get parameter "x" fail! errNum is:106!\n'
+            return ""
+
+        with patch.object(mod, "dev_shell", side_effect=fake_cfg_left), patch("time.sleep"):
+            res = mod.restore_device_clean("hdc:TEST_OHOS")
+        self.assertFalse(res["ok"])
+        self.assertTrue(any("gles_knobs.cfg" in item for item in res["knobs_left"]))
+
 
 if __name__ == "__main__":
     unittest.main()
