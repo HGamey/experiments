@@ -99,6 +99,11 @@ MANAGED_KNOBS = frozenset({
 KNOB_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
 SIG_VALUE_RE = re.compile(r"^[A-Za-z0-9_:,.-]+$")
 TONE_FORMAT_RE = re.compile(r"^(?:R8G8B8A8_|B8G8R8A8_)[A-Za-z0-9_()]+$")
+LIT_FORMAT_RE = re.compile(r"^(?:B10G11R11_UFLOAT|R16G16B16A16_SFLOAT)[A-Za-z0-9_()]*$")
+
+
+def _channel_bpp(channel, fmt=""):
+    return 8 if channel == "lit_hdr" and (fmt or "").startswith("R16G16B16A16_SFLOAT") else 4
 
 
 def _parse_pre_taps(specs):
@@ -568,17 +573,49 @@ def _parse_extra_knobs(items):
     return parsed
 
 
-def check_raw(path, width, height, depth=False, channel=None):
+def check_raw(path, width, height, depth=False, channel=None, fmt=""):
     if width <= 0 or height <= 0:
         raise ValueError(f"{path.name}: invalid dimensions {width}x{height}")
     ch = channel or ("depth" if depth else "lit_hdr")
+    is_rgba16f = ch == "lit_hdr" and (fmt or "").startswith("R16G16B16A16_SFLOAT")
+    bpp = 8 if is_rgba16f else 4
     pixels = width * height
-    if path.stat().st_size != pixels * 4:
-        raise ValueError(f"{path.name}: expected {pixels*4} bytes, got {path.stat().st_size}")
+    if path.stat().st_size != pixels * bpp:
+        raise ValueError(f"{path.name}: expected {pixels*bpp} bytes, got {path.stat().st_size}")
     try:
         import numpy as np
     except ImportError:
         np = None
+    if is_rgba16f:
+        if np is not None:
+            vals = np.fromfile(path, dtype="<f2")
+            if vals.size != pixels * 4:
+                raise ValueError(f"{path.name}: expected {pixels * 4} half values, got {vals.size}")
+            rgb = vals.reshape(pixels, 4)[:, :3]
+            nonfinite = int(np.count_nonzero(~np.isfinite(rgb)))
+            if nonfinite:
+                raise ValueError(f"{path.name}: {nonfinite} nonfinite R16G16B16A16_SFLOAT HDR pixels")
+            if not np.any(rgb) or float(rgb.min()) == float(rgb.max()):
+                raise ValueError(f"{path.name}: constant RGBA16F HDR color")
+            return
+        raw_bytes = path.read_bytes()
+        lo = float("inf")
+        hi = float("-inf")
+        any_nz = False
+        for r, g, b, _ in struct.iter_unpack("<eeee", raw_bytes):
+            if not (math.isfinite(r) and math.isfinite(g) and math.isfinite(b)):
+                raise ValueError(f"{path.name}: nonfinite R16G16B16A16_SFLOAT HDR pixel")
+            if r or g or b:
+                any_nz = True
+            mn = min(r, g, b)
+            mx = max(r, g, b)
+            if mn < lo:
+                lo = mn
+            if mx > hi:
+                hi = mx
+        if not any_nz or lo == hi:
+            raise ValueError(f"{path.name}: constant RGBA16F HDR color")
+        return
     if np is not None:
         words = np.fromfile(path, dtype="<u4")
         if words.size != pixels:
@@ -669,23 +706,35 @@ def mv_dynamic_frac(path, width, height):
     return sum(1 for v in words if v) / float(pixels) if pixels else 0.0
 
 
-def preview_grid(path, width, height, depth=False, channel=None):
+def preview_grid(path, width, height, depth=False, channel=None, fmt=""):
     """Sample a 128x58 normalized pixel grid (Reinhard+sRGB for HDR, direct RGB for tonemapped)."""
     ch = channel or ("depth" if depth else "lit_hdr")
+    is_rgba16f = ch == "lit_hdr" and (fmt or "").startswith("R16G16B16A16_SFLOAT")
+
+    def tone_f(linear):
+        if not math.isfinite(linear):
+            return 255
+        x = max(0.0, float(linear))
+        x = x / (1.0 + x)
+        return round(255 * (12.92 * x if x <= 0.0031308 else 1.055 * (x ** (1.0 / 2.4)) - 0.055))
 
     def tone(bits, mantissa):
         power, frac = bits >> mantissa, bits & ((1 << mantissa) - 1)
         if power == 31:
             return 255
         linear = math.ldexp(int(power != 0) + frac / (1 << mantissa), max(power, 1) - 15)
-        x = linear / (1.0 + linear)
-        return round(255 * (12.92 * x if x <= 0.0031308 else 1.055 * (x ** (1.0 / 2.4)) - 0.055))
+        return tone_f(linear)
 
     with path.open("rb") as src, mmap.mmap(src.fileno(), 0, access=mmap.ACCESS_READ) as data:
         values = []
         for j in range(58):
             row = ((2 * j + 1) * height // 116) * width
             for i in range(128):
+                if is_rgba16f:
+                    pos = 8 * (row + (2 * i + 1) * width // 256)
+                    r, g, b = struct.unpack_from("<eee", data, pos)
+                    values.extend((tone_f(r), tone_f(g), tone_f(b)))
+                    continue
                 pos = 4 * (row + (2 * i + 1) * width // 256)
                 pixel = struct.unpack_from("<I", data, pos)[0]
                 if ch == "depth":
@@ -776,6 +825,9 @@ def _capture_metadata(args):
     tone_format = (getattr(args, "tone_format", "") or "").strip()
     if tone_format and not TONE_FORMAT_RE.fullmatch(tone_format):
         raise ValueError(f"invalid --tone-format value: {tone_format!r}")
+    lit_format = (getattr(args, "lit_format", "") or "").strip()
+    if lit_format and not LIT_FORMAT_RE.fullmatch(lit_format):
+        raise ValueError(f"invalid --lit-format value: {lit_format!r}")
     pre_taps = _parse_pre_taps(getattr(args, "pre_tap", []) or [])
     extra_knobs = _parse_extra_knobs(getattr(args, "knob", []) or [])
     meta = {
@@ -848,6 +900,9 @@ def capture(args, out):
     tone_format = (getattr(args, "tone_format", "") or "").strip()
     if tone_format and not TONE_FORMAT_RE.fullmatch(tone_format):
         raise ValueError(f"invalid --tone-format value: {tone_format!r}")
+    lit_format = (getattr(args, "lit_format", "") or "").strip()
+    if lit_format and not LIT_FORMAT_RE.fullmatch(lit_format):
+        raise ValueError(f"invalid --lit-format value: {lit_format!r}")
     pre_taps = _parse_pre_taps(getattr(args, "pre_tap", []) or [])
     extra_knobs = _parse_extra_knobs(getattr(args, "knob", []) or [])
 
@@ -922,6 +977,8 @@ def capture(args, out):
     channel_formats = {ch: YH_CHANNEL_FORMATS[ch] for ch in att_roles.values() if ch in YH_CHANNEL_FORMATS}
     if tone_format and "tonemapped" in channel_formats:
         channel_formats["tonemapped"] = tone_format
+    if lit_format and "lit_hdr" in channel_formats:
+        channel_formats["lit_hdr"] = lit_format
     report = {
         "run_id": run.run_id,
         "package": PACKAGE,
@@ -1303,7 +1360,13 @@ def capture(args, out):
             pull_t0 = time.monotonic()
             for idx, (fnum, ts, dt, mpath, raw_files, parsed_meta, tone_draws) in enumerate(prepared_frames):
                 pulled_raw = pull_files(serial, bdir, local, raw_files)
-                expected_sizes = {name: parsed_meta[name][1] * parsed_meta[name][2] * 4 for name in raw_files}
+                expected_sizes = {
+                    name: parsed_meta[name][1] * parsed_meta[name][2] * _channel_bpp(
+                        att_roles[parsed_meta[name][0]],
+                        channel_formats.get(att_roles[parsed_meta[name][0]], ""),
+                    )
+                    for name in raw_files
+                }
                 raw_sha = (
                     pulled_raw
                     if isinstance(pulled_raw, dict) and set(raw_files).issubset(pulled_raw)
@@ -1315,11 +1378,12 @@ def capture(args, out):
                 for name in raw_files:
                     rkey, rw, rh = parsed_meta[name]
                     ch = att_roles[rkey]
+                    ch_fmt = channel_formats.get(ch, "")
                     p = local / name
-                    check_raw(p, rw, rh, channel=ch)
+                    check_raw(p, rw, rh, channel=ch, fmt=ch_fmt)
                     sz = p.stat().st_size
                     if ch in GRID_CH_NAMES:
-                        g = preview_grid(p, rw, rh, channel=ch)
+                        g = preview_grid(p, rw, rh, channel=ch, fmt=ch_fmt)
                         if min(g) == max(g):
                             raise RuntimeError(f"{name}: constant preview grid")
                         grids[(rh, GRID_CH_NAMES[ch])] = g
@@ -1499,7 +1563,11 @@ def capture(args, out):
                     if not raw_files:
                         raise RuntimeError(f"{segment}: replay.json listed no raw files: {manifest}")
 
-                    expected_sizes = {name: parse_raw_dims(name)[0] * parse_raw_dims(name)[1] * 4 for name in raw_files}
+                    expected_sizes = {}
+                    for name in raw_files:
+                        _, _, rkey, rw, rh = parse_raw_meta(name)
+                        ch = att_roles.get(rkey, "")
+                        expected_sizes[name] = rw * rh * _channel_bpp(ch, channel_formats.get(ch, ""))
                     verify_names = list(dict.fromkeys(
                         raw_files + ["replay.json", "summary.json"] + (["index.csv"] if "index.csv" in want_pull else [])
                     ))
@@ -1555,10 +1623,11 @@ def capture(args, out):
                             seen_pairs.add((rkey, rh))
                             rep_files[(rkey, rh)] = (name, rw, rh)
                         p = local / name
-                        check_raw(p, rw, rh, channel=ch)
+                        ch_fmt = channel_formats.get(ch, "")
+                        check_raw(p, rw, rh, channel=ch, fmt=ch_fmt)
                         if not is_src:
                             if ch in GRID_CH_NAMES:
-                                g = preview_grid(p, rw, rh, channel=ch)
+                                g = preview_grid(p, rw, rh, channel=ch, fmt=ch_fmt)
                                 if min(g) == max(g):
                                     raise RuntimeError(f"{name}: constant preview grid")
                                 grids[(rh, GRID_CH_NAMES[ch])] = g
@@ -1605,8 +1674,9 @@ def capture(args, out):
                             exact = (b_src == b_rep)
                             cmp_entry = {"source": sname, "replay": rname, "byte_identical": exact}
                             if ch in GRID_CH_NAMES:
-                                g_src = preview_grid(local / sname, sw, sh, channel=ch)
-                                g_rep = preview_grid(local / rname, rw, rh2, channel=ch)
+                                ch_fmt = channel_formats.get(ch, "")
+                                g_src = preview_grid(local / sname, sw, sh, channel=ch, fmt=ch_fmt)
+                                g_rep = preview_grid(local / rname, rw, rh2, channel=ch, fmt=ch_fmt)
                                 peak = 1.0 if ch == "depth" else 255.0
                                 rmse = math.sqrt(statistics.mean((a - b) ** 2 for a, b in zip(g_src, g_rep))) / peak
                                 cmp_entry["normalized_rmse"] = round(rmse, 6)
@@ -1727,6 +1797,7 @@ def main():
     ap.add_argument("--chain-pretone", default="", help="Optional intermediate pre-tonemap / split tonemapper pass signature prefix (e.g. a830d7da before 58dd0f15)")
     ap.add_argument("--chain-tone", default="", help="Tonemap UI-free pass signature prefix (outputs t_a0 R8G8B8A8_UNORM)")
     ap.add_argument("--tone-format", default="", help="Override tonemapped VkFormat label (e.g. B8G8R8A8_SRGB(50) for 3D character menu af0b5498)")
+    ap.add_argument("--lit-format", default="", help="Override lit_hdr VkFormat label (e.g. R16G16B16A16_SFLOAT(97) for 3D character menu e257b35c)")
     ap.add_argument("--chain-ui", default="", help="Optional independent Slate UI pass signature prefix (outputs u_a0 ui and h_a0 ui_layer)")
     ap.add_argument("--no-ui-matte", action="store_true", help="When --chain-ui is set, skip black/white matte h_a0 and emit composited u_a0 only")
     ap.add_argument("--knob", action="append", default=[], metavar="NAME=VALUE", help="Extra debug.knobs.<NAME> property (repeatable, restored on exit)")
@@ -1770,6 +1841,8 @@ def main():
         _parse_pre_taps(args.pre_tap)
         if args.tone_format and not TONE_FORMAT_RE.fullmatch(args.tone_format.strip()):
             raise ValueError(f"invalid --tone-format value: {args.tone_format!r}")
+        if args.lit_format and not LIT_FORMAT_RE.fullmatch(args.lit_format.strip()):
+            raise ValueError(f"invalid --lit-format value: {args.lit_format!r}")
         for cname, cval in (
             ("chain-decal", args.chain_decal),
             ("chain-light", args.chain_light),

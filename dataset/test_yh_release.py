@@ -2551,12 +2551,119 @@ class YhReleasePipelineTests(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("invalid --tone-format", done.stderr + done.stdout)
 
-        # --help lists --tone-format, --pre-tap, and rotate burst motion
+        # --help lists --tone-format, --lit-format, --pre-tap, and rotate burst motion
         hlp = subprocess.run([sys.executable, str(HERE / "yh_replay.py"), "--help"], capture_output=True, text=True)
         self.assertEqual(hlp.returncode, 0)
         self.assertIn("--tone-format", hlp.stdout)
+        self.assertIn("--lit-format", hlp.stdout)
         self.assertIn("--pre-tap", hlp.stdout)
         self.assertIn("rotate", hlp.stdout)
+
+    def test_rgba16f_lit_hdr_full_pipeline_and_yh_replay(self):
+        import export_compact
+        import read_frame
+        import release_images
+        import release_manifest as rm
+        import yh_replay
+        from unittest import mock
+
+        w, h = 4, 2
+        rgba16 = np.zeros((h, w, 4), dtype="<f2")
+        rgba16[0, 0] = [1.0, 2.0, 0.5, 1.0]
+        rgba16[0, 1] = [0.25, 0.75, 4.0, 1.0]
+        rgba16[1, 0] = [0.0, 1.5, 0.125, 1.0]
+        rgba16[1, 3] = [3.0, 0.5, 2.0, 1.0]
+        raw_bytes = rgba16.tobytes()
+        expected_top = rgba16[..., :3].astype(np.float32)
+        expected_bot = expected_top[::-1].copy()
+
+        item_top = {"size": [w, h], "format": "R16G16B16A16_SFLOAT(97)", "row_order": "top_first"}
+        item_bot = {"size": [w, h], "format": "R16G16B16A16_SFLOAT(97)", "row_order": "bottom_first"}
+        self.assertTrue(np.array_equal(read_frame.decode("lit_hdr", item_top, raw_bytes), expected_top))
+        self.assertTrue(np.array_equal(read_frame.decode("lit_hdr", item_bot, raw_bytes), expected_bot))
+        self.assertTrue(np.array_equal(read_frame.decode("right_lit_hdr", item_top, raw_bytes), expected_top))
+
+        # release_images.display matches tonemap_png on decoded RGB
+        tiers = {"4x2": {"lit_hdr": item_top}}
+        disp_raw = release_images.display(tiers, lambda t, c: raw_bytes)["4x2"]["lit_hdr"]
+        disp_arr = release_images.display(tiers, lambda t, c: expected_top)["4x2"]["lit_hdr"]
+        self.assertTrue(np.array_equal(np.asarray(disp_raw), np.asarray(disp_arr)))
+
+        # export_compact.lit_hdr yields half EXR channels bit-identical to float16 RGB
+        chans, dtype, (fmt_desc, meaning) = export_compact.lit_hdr(item_top, raw_bytes)
+        self.assertEqual(dtype, np.float16)
+        self.assertIn("half", fmt_desc)
+        self.assertIn("R16G16B16A16_SFLOAT", meaning)
+        self.assertTrue(np.array_equal(chans["R"], expected_top[..., 0]))
+        self.assertTrue(np.array_equal(chans["G"], expected_top[..., 1]))
+        self.assertTrue(np.array_equal(chans["B"], expected_top[..., 2]))
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            raw_path = td_path / "f0000000001_replay_a0_4x2.raw"
+            raw_path.write_bytes(raw_bytes)
+
+            # read_frame._native_view handles raw R16G16B16A16_SFLOAT cleanly
+            nv = read_frame._native_view("lit_hdr", {**item_top, "file": raw_path.name}, raw_path)
+            self.assertEqual(nv.shape, (h, w, 3))
+            self.assertEqual(nv.dtype, np.uint8)
+            self.assertTrue(np.array_equal(nv, np.asarray(disp_raw)))
+
+            # yh_replay check_raw (numpy + pure-Python fallback), preview_grid, _channel_bpp
+            self.assertEqual(yh_replay._channel_bpp("lit_hdr", "R16G16B16A16_SFLOAT(97)"), 8)
+            self.assertEqual(yh_replay._channel_bpp("lit_hdr", "B10G11R11_UFLOAT_PACK32(122)"), 4)
+            self.assertEqual(yh_replay._channel_bpp("albedo", "R8G8B8A8_SRGB(43)"), 4)
+            yh_replay.check_raw(raw_path, w, h, channel="lit_hdr", fmt="R16G16B16A16_SFLOAT(97)")
+            with mock.patch.dict(sys.modules, {"numpy": None}):
+                yh_replay.check_raw(raw_path, w, h, channel="lit_hdr", fmt="R16G16B16A16_SFLOAT(97)")
+            grid = yh_replay.preview_grid(raw_path, w, h, channel="lit_hdr", fmt="R16G16B16A16_SFLOAT(97)")
+            self.assertEqual(len(grid), 128 * 58 * 3)
+            self.assertGreater(max(grid), min(grid))
+
+            # Non-finite rejection (numpy and pure-Python fallback)
+            bad_f16 = rgba16.copy()
+            bad_f16[0, 0, 0] = np.float16("nan")
+            bad_path = td_path / "bad_nan.raw"
+            bad_path.write_bytes(bad_f16.tobytes())
+            with self.assertRaisesRegex(ValueError, "nonfinite R16G16B16A16_SFLOAT"):
+                yh_replay.check_raw(bad_path, w, h, channel="lit_hdr", fmt="R16G16B16A16_SFLOAT(97)")
+            with mock.patch.dict(sys.modules, {"numpy": None}):
+                with self.assertRaisesRegex(ValueError, "nonfinite R16G16B16A16_SFLOAT"):
+                    yh_replay.check_raw(bad_path, w, h, channel="lit_hdr", fmt="R16G16B16A16_SFLOAT(97)")
+
+            # release_manifest.inventory accepts 8-bpp R16G16B16A16_SFLOAT lit_hdr & dedupe decodes it
+            replay_json = td_path / "f0000000001_replay.json"
+            replay_data = {"frame": 1, "files": [raw_path.name]}
+            replay_json.write_text(json.dumps(replay_data), encoding="utf-8")
+            tiers_inv, _ = rm.inventory(
+                td_path,
+                replay_json,
+                replay_data,
+                ["lit_hdr"],
+                [h],
+                False,
+                None,
+                job_id="job1",
+                roles={"0": "lit_hdr"},
+                top_first=True,
+                channel_formats={"lit_hdr": "R16G16B16A16_SFLOAT(97)"},
+                package=rm.YH_PACKAGE,
+            )
+            self.assertEqual(tiers_inv["4x2"]["lit_hdr"]["bytes"], w * h * 8)
+            self.assertEqual(tiers_inv["4x2"]["lit_hdr"]["format"], "R16G16B16A16_SFLOAT(97)")
+            f1 = {"job": "job1", "frame": 1, "tiers": tiers_inv}
+            f2 = {"job": "job1", "frame": 2, "tiers": tiers_inv}
+            dropped = rm.near_duplicates([f1, f2], {"job1": td_path}, threshold=1.0)
+            self.assertIn(("job1", 2), dropped)
+
+        # Invalid --lit-format rejected at CLI parse time
+        done = subprocess.run([
+            sys.executable, str(HERE / "yh_replay.py"),
+            "FAKE", "--scene", "s", "--out", "/tmp/unused_litfmt_test",
+            "--lit-format", "BOGUS_LIT(99)",
+        ], capture_output=True, text=True)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("invalid --lit-format", done.stderr + done.stdout)
 
 
 if __name__ == "__main__":

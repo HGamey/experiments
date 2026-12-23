@@ -43,7 +43,7 @@ from pathlib import Path, PurePosixPath
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import numpy as np  # noqa: E402
 from beauty_batch import (NATIVE_SHARE, NATIVE_VIEWS, decode_depth, decode_lit, decode_rgba8,  # noqa: E402
-                          native_ratio, native_shortfall, sha256_of, tonemap_png)
+                          decode_rgba16f, native_ratio, native_shortfall, sha256_of, tonemap_png)
 from gi_mv_check import mv_pixels  # noqa: E402
 from PIL import Image  # noqa: E402
 
@@ -56,11 +56,11 @@ except ImportError:
 FORMATS = {"tonemapped": ("R8G8B8A8_", "B8G8R8A8_"), "albedo": "R8G8B8A8_", "normal": ("R8G8B8A8_", "A2B10G10R10_UNORM"),
            "material": "R8G8B8A8_", "ui": "R8G8B8A8_", "ui_layer": "R8G8B8A8_",
            "dynamic_mask": "R8_UNORM",
-           "lit_hdr": "B10G11R11_UFLOAT", "depth": "D24_UNORM_S8_UINT",
+           "lit_hdr": ("B10G11R11_UFLOAT", "R16G16B16A16_SFLOAT"), "depth": "D24_UNORM_S8_UINT",
            "motion_vectors": ("A2R10G10B10_UNORM", "R16G16_UNORM"),
            "right_tonemapped": ("R8G8B8A8_", "B8G8R8A8_"), "right_albedo": "R8G8B8A8_",
            "right_normal": ("R8G8B8A8_", "A2B10G10R10_UNORM"), "right_material": "R8G8B8A8_",
-           "right_lit_hdr": "B10G11R11_UFLOAT", "right_depth": "D24_UNORM_S8_UINT",
+           "right_lit_hdr": ("B10G11R11_UFLOAT", "R16G16B16A16_SFLOAT"), "right_depth": "D24_UNORM_S8_UINT",
            "right_dynamic_mask": "R8_UNORM"}
 RGBA8_KEEP_ALPHA = ("normal", "material", "ui_layer", "right_normal", "right_material")
 
@@ -104,7 +104,7 @@ def decode(channel, item, data):
     fmt = item.get("format", "")
     if not fmt.startswith(FORMATS.get(channel, "\0")):
         raise ValueError(f"不认识的通道或格式: {channel} {fmt!r}")
-    bpp = 1 if channel in ("dynamic_mask", "right_dynamic_mask") else 4
+    bpp = 1 if channel in ("dynamic_mask", "right_dynamic_mask") else (8 if fmt.startswith("R16G16B16A16_SFLOAT") else 4)
     if len(data) != w * h * bpp:
         raise ValueError(f"{channel}: {len(data)} 字节, {w}x{h} 应是 {w * h * bpp}")
     top_first = item.get("row_order") == "top_first"
@@ -117,7 +117,7 @@ def decode(channel, item, data):
             return (words.astype(np.float64) / float(0x00FFFFFF)).astype(np.float32)
         return decode_depth(data, w, h).astype(np.float32)
     if channel in ("lit_hdr", "right_lit_hdr"):
-        lit = decode_lit(data, w, h)
+        lit = decode_rgba16f(data, w, h) if fmt.startswith("R16G16B16A16_SFLOAT") else decode_lit(data, w, h)
         return (lit if top_first else lit[::-1]).astype(np.float32).copy()
     if channel == "motion_vectors":
         if fmt.startswith("R16G16_UNORM"):
@@ -329,7 +329,8 @@ def native_report(meta, locate):
 
 def _native_view(channel, item, path):
     """平台质检比的图 (beauty_batch.NATIVE_VIEWS): raw 照它解码; 转好的文件从数组得到同样的图。"""
-    if not compact(item):
+    fmt = item.get("format", "")
+    if not compact(item) and not fmt.startswith(("R16G16B16A16_SFLOAT", "B8G8R8A8_")):
         return NATIVE_VIEWS[channel](Path(path).read_bytes(), *item["size"])
     array = read_file(channel, item, path)
     return tonemap_png(array[::-1].astype(np.float64)) if channel == "lit_hdr" else array

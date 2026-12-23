@@ -307,14 +307,6 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_
         sha = beauty.sha256_of(source)
         if require_evidence and (evidence is None or name not in evidence):
             raise ValueError(f"{source}: raw file is not listed in capture manifest")
-        expected_size = w * h * beauty.EXPECT_BYTES.get(channel, 4)
-        if size != expected_size or (
-            evidence is not None and evidence.get(name) != {"bytes": size, "sha256": sha}
-        ):
-            raise ValueError(f"{source}: raw size or capture digest mismatch")
-        members = tiers.setdefault(tier, {})
-        if channel in members:
-            raise ValueError(f"{path}: duplicate {tier}/{channel}")
         display_color = channel in ("ui", "ui_layer") or (not beauty_pass and channel in ("tonemapped", "right_tonemapped"))
         if channel_formats and channel in channel_formats:
             fmt = channel_formats[channel]
@@ -322,6 +314,15 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_
             fmt = beauty.TONE_FMT  # Genshin presents the tonemapped RGBA8 UNORM image
         else:
             fmt = "R8G8B8A8_SRGB(43)" if display_color else beauty.CHAN_FMT[channel]
+        bpp = 8 if fmt.startswith("R16G16B16A16_SFLOAT") else beauty.EXPECT_BYTES.get(channel, 4)
+        expected_size = w * h * bpp
+        if size != expected_size or (
+            evidence is not None and evidence.get(name) != {"bytes": size, "sha256": sha}
+        ):
+            raise ValueError(f"{source}: raw size or capture digest mismatch")
+        members = tiers.setdefault(tier, {})
+        if channel in members:
+            raise ValueError(f"{path}: duplicate {tier}/{channel}")
         if not beauty_pass and channel == "depth" and (samples is None or samples > 1) and ", sample 0" not in fmt:
             fmt += ", sample 0"
         if channel == "motion_vectors":
@@ -1068,7 +1069,7 @@ def near_duplicates(frames, roots, threshold):
             arr = np.frombuffer(raw, np.uint8).reshape(h, w, 4)
             rgb = arr if art.get("row_order") == "top_first" else arr[::-1]
         else:
-            lit = beauty.decode_lit(raw, w, h)
+            lit = beauty.decode_rgba16f(raw, w, h) if art.get("format", "").startswith("R16G16B16A16_SFLOAT") else beauty.decode_lit(raw, w, h)
             rgb = beauty.tonemap_png(lit[::-1] if art.get("row_order") == "top_first" else lit)
         image = dedupe_image(rgb)
         if small:

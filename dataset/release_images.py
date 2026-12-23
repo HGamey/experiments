@@ -5,7 +5,7 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
-from beauty_batch import decode_lit, decode_rgba8, tonemap_png
+from beauty_batch import decode_lit, decode_rgba8, decode_rgba16f, tonemap_png
 from gi_mv_check import mv_pixels
 from read_frame import decode_a2b10g10r10, ue5_mv_pixels
 from PIL import Image, ImageDraw
@@ -123,7 +123,11 @@ def display(tiers, read, hide=None):
                 if array:
                     lit = data[::-1].astype(np.float64)
                 else:
-                    raw_lit = decode_lit(data, w, h)
+                    raw_lit = (
+                        decode_rgba16f(data, w, h)
+                        if artifact.get("format", "").startswith("R16G16B16A16_SFLOAT")
+                        else decode_lit(data, w, h)
+                    )
                     lit = raw_lit[::-1] if top_first else raw_lit
                 decoded[tier][channel] = Image.fromarray(tonemap_png(lit))
             elif channel == "motion_vectors":

@@ -81,6 +81,14 @@ def decode_lit(raw, w, h):
     return np.stack([f11(u & 0x7FF), f11((u >> 11) & 0x7FF), f10((u >> 22) & 0x3FF)], -1)
 
 
+def decode_rgba16f(raw, w, h):
+    """R16G16B16A16_SFLOAT -> linear float RGB (h,w,3) in raw row order."""
+    arr = np.frombuffer(raw, dtype="<f2")
+    if arr.size != w * h * 4:
+        return None
+    return arr.reshape(h, w, 4)[:, :, :3].astype(np.float64)
+
+
 def decode_rgba8(raw, w, h):
     arr = np.frombuffer(raw, np.uint8)
     if arr.size != w * h * 4:
