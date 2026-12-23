@@ -76,6 +76,36 @@ CLIMB_PITCH_MAX = 0.45
 CLIMB_SWEEP_MIN_S = 0.8
 
 
+def _parse_pre_taps(specs):
+    """Parse repeatable --pre-tap X,Y[:WAIT] specs (0<=X,Y<=1, 0<=WAIT<=60, default WAIT=2.0s)."""
+    taps = []
+    for raw in specs or ():
+        s = str(raw).strip()
+        if not s:
+            continue
+        if ":" in s:
+            coord_part, wait_part = s.rsplit(":", 1)
+            try:
+                wait = float(wait_part)
+            except ValueError as exc:
+                raise ValueError(f"invalid --pre-tap wait in {raw!r}") from exc
+        else:
+            coord_part, wait = s, 2.0
+        if "," not in coord_part:
+            raise ValueError(f"invalid --pre-tap coordinate (expected X,Y[:WAIT]): {raw!r}")
+        xs, ys = coord_part.split(",", 1)
+        try:
+            x, y = float(xs), float(ys)
+        except ValueError as exc:
+            raise ValueError(f"invalid --pre-tap coordinate in {raw!r}") from exc
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(wait)):
+            raise ValueError(f"non-finite --pre-tap value in {raw!r}")
+        if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0 and 0.0 <= wait <= 60.0):
+            raise ValueError(f"--pre-tap out of range (0<=X,Y<=1, 0<=WAIT<=60): {raw!r}")
+        taps.append((x, y, wait))
+    return taps
+
+
 class _BatchDone(Exception):
     """批量采集完成, 带退出码跳到收尾 (不是错误)。"""
     def __init__(self, result):
@@ -2808,6 +2838,8 @@ def main():
     ap.add_argument("--nav-run-prob", type=float, default=0.4,
                     help="随机变机位时每段短跑的概率 (0=只转镜头和俯仰, 人物站在崖边等不宜跑的地方用)")
     ap.add_argument("--zoom-in", type=int, default=0, help="进世界后、采集前先把镜头推到最远, 再双指张开拉近这么多小步 (人物放大; 0=不动镜头)")
+    ap.add_argument("--pre-tap", action="append", default=[], metavar="X,Y[:秒]",
+                    help="进世界并 settle 后、开拍前按顺序执行的归一化点击（可重复，0<=X,Y<=1，可选 :等待秒数默认 2s，供 3D 角色菜单等界面切换）")
     ap.add_argument("--fan", action="store_true", help="采集期间开红魔散热风扇 (/sys/kernel/fan/fan_enable), 收尾还原")
     ap.add_argument("--scene", default="", help="场景标签 (写进 report, 供登记归类)")
     ap.add_argument("--qc", action="store_true", help="批量: 收尾后在节点上逐帧 QC + 生成登记清单 (beauty_batch, 需 numpy/PIL)")
@@ -2839,6 +2871,10 @@ def main():
                  f"0 <= --burst-pan <= {CLIMB_PAN_MAX:g}（不同时为 0）且 --burst-pan-s >= {CLIMB_SWEEP_MIN_S:g}")
     if a.keep_composited_ui and not a.ui_layer:
         ap.error("--keep-composited-ui 需配合 --ui-layer 使用")
+    try:
+        _parse_pre_taps(a.pre_tap)
+    except ValueError as exc:
+        ap.error(str(exc))
     a.ui = a.ui or a.ui_layer
     if a.ui and (not a.beauty or a.beauty_stage != "full" or a.probe):
         ap.error("--ui 要 --beauty (full), 不和探针一起用")
@@ -3137,6 +3173,20 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
             rec["zoom_in"] = zoom_in(a.serial, a.zoom_in, out)
             step(f"镜头先推到最远, 再双指张开拉近 {a.zoom_in} 步 ({rec['zoom_in']['device']})")
             time.sleep(2)
+        pre_taps = _parse_pre_taps(getattr(a, "pre_tap", None))
+        if pre_taps:
+            w_, h_ = LAND
+            rec["pre_taps"] = []
+            for fx, fy, wait_s in pre_taps:
+                tx, ty = int(fx * w_), int(fy * h_)
+                subprocess.run(
+                    ["adb", "-s", a.serial, "shell", f"input tap {tx} {ty}"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=lock_fds(), timeout=30,
+                )
+                rec["pre_taps"].append({"fx": fx, "fy": fy, "x": tx, "y": ty, "wait_s": wait_s})
+                step(f"采前点击 ({fx:.3f}, {fy:.3f}) -> ({tx}, {ty}), 等待 {wait_s:g}s")
+                if wait_s > 0:
+                    time.sleep(wait_s)
         gi_enter.save_png(a.serial, os.path.join(out, "shot.png"))
         if a.batch > 1:
             result = run_batch(a, dev, out, base, step, rec, run=run)

@@ -1729,3 +1729,127 @@ class BurstClimbTests(unittest.TestCase):
         rc, bur = run_case(12, missing_reads_frames=(105,))
         self.assertEqual(rc, 1)
         self.assertTrue(any("缺少 reads" in p for p in bur.get("problems", [])))
+
+    def test_parse_pre_taps(self):
+        self.assertEqual(gi_replay._parse_pre_taps([]), [])
+        self.assertEqual(
+            gi_replay._parse_pre_taps(["0.903,0.068", "0.50,0.45:3.5"]),
+            [(0.903, 0.068, 2.0), (0.5, 0.45, 3.5)],
+        )
+        for bad in ("0.5", "1.2,0.5", "-0.1,0.5", "0.5,0.5:99", "0.5,0.5:abc", "nan,0.5"):
+            with self.assertRaises(ValueError, msg=bad):
+                gi_replay._parse_pre_taps([bad])
+
+    def test_main_with_run_pre_taps_default_and_enabled(self):
+        import threading
+        from unittest import mock
+
+        class FakeProc:
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                pass
+
+        class FakeRun:
+            device_base = "/data/data/com.miHoYo.Yuanshen/files/i3d_test"
+            resumed_count = 0
+            has_deferred_unwritten_segments = False
+            has_incomplete_device_segments = False
+            should_preserve_device_base = False
+            has_new_attempt_frames = False
+
+            def write_report(self, _rec):
+                pass
+
+            def reconcile_deferred_unwritten_segments(self, *_args, **_kw):
+                pass
+
+            def has_preserved_device_segments(self):
+                return False
+
+        class FakeDev:
+            def shell(self, cmd, **_kw):
+                if "versionName" in cmd:
+                    return "versionName=7.3.0"
+                if cmd == "wm size":
+                    return "Physical size: 1216x2688"
+                if "dumpsys power" in cmd:
+                    return "mWakefulness=Awake"
+                return ""
+
+            def prop(self, _k):
+                return ""
+
+            def su(self, cmd, **_kw):
+                if "test ! -e" in cmd:
+                    return "absent"
+                if "ls -d /data/app" in cmd:
+                    return "/data/app/x/com.miHoYo.Yuanshen-1/lib/arm64"
+                if "rmdir" in cmd:
+                    return gi_replay._RM_OK_TOKEN
+                return ""
+
+        def invoke(pre_tap_arg):
+            with tempfile.TemporaryDirectory() as td:
+                a = types.SimpleNamespace(
+                    serial="SERIAL", pkg=gi_replay.GENSHIN_PKG, so="/tmp/fake.so",
+                    human_play=False, allow_motion_blur=True, fan=False,
+                    batch=1, burst=12, sessions=0, enter_timeout=10, settle=0,
+                    zoom_in=0, pre_nav=0, probe=False, beauty=True,
+                    heights="540", burst_read="tone", burst_check=0, move="none", n=1,
+                    qc=False, pre_tap=pre_tap_arg,
+                )
+                rec = {"steps": []}
+                events = []
+
+                def fake_subproc_run(cmd, **_kw):
+                    events.append(("tap", cmd))
+                    return types.SimpleNamespace(returncode=0)
+
+                def fake_save_png(_serial, path):
+                    events.append(("save_png", path))
+
+                def fake_run_burst(*_args, **_kw):
+                    events.append(("run_burst",))
+                    return 0
+
+                with mock.patch.object(gi_replay.subprocess, "Popen", return_value=FakeProc()), \
+                     mock.patch.object(gi_replay.subprocess, "run", side_effect=fake_subproc_run), \
+                     mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                     mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
+                     mock.patch.object(gi_replay.gi_enter, "enter_world", return_value=(True, 1.0, 0)), \
+                     mock.patch.object(gi_replay.gi_enter, "save_png", side_effect=fake_save_png), \
+                     mock.patch.object(gi_replay.gi_enter, "focus", return_value="QuickstepLauncher"), \
+                     mock.patch.object(gi_replay, "run_burst", side_effect=fake_run_burst), \
+                     mock.patch.object(gi_replay, "burst_finish", return_value=0), \
+                     mock.patch.object(gi_replay, "burst_pull"), \
+                     mock.patch.object(gi_replay, "Answered", side_effect=lambda d: d), \
+                     mock.patch.object(gi_replay, "lock_fds", return_value=()), \
+                     mock.patch.object(gi_replay.time, "sleep"):
+                    rc = gi_replay._main_with_run(
+                        a, FakeRun(), FakeDev(), td, rec, threading.Event(),
+                        lambda base: {"debug.knobs.framedump_dir": base},
+                        lambda ok, post_commit=None: None,
+                    )
+                return rc, rec, events
+
+        # Default empty --pre-tap: no NameError, no tap commands, reaches run_burst cleanly
+        rc0, rec0, ev0 = invoke([])
+        self.assertEqual(rc0, 0)
+        self.assertNotIn("pre_taps", rec0)
+        self.assertEqual([e[0] for e in ev0], ["save_png", "run_burst"])
+
+        # Populated --pre-tap: executes normalized taps before save_png & run_burst
+        rc1, rec1, ev1 = invoke(["0.903,0.068:0", "0.50,0.45:0"])
+        self.assertEqual(rc1, 0)
+        self.assertEqual([e[0] for e in ev1], ["tap", "tap", "save_png", "run_burst"])
+        self.assertEqual(ev1[0][1], ["adb", "-s", "SERIAL", "shell", "input tap 2427 82"])
+        self.assertEqual(ev1[1][1], ["adb", "-s", "SERIAL", "shell", "input tap 1344 547"])
+        self.assertEqual(len(rec1["pre_taps"]), 2)
