@@ -1729,3 +1729,13 @@ class BurstClimbTests(unittest.TestCase):
         rc, bur = run_case(12, missing_reads_frames=(105,))
         self.assertEqual(rc, 1)
         self.assertTrue(any("缺少 reads" in p for p in bur.get("problems", [])))
+
+    def test_parse_pre_taps(self):
+        self.assertEqual(gi_replay._parse_pre_taps([]), [])
+        self.assertEqual(
+            gi_replay._parse_pre_taps(["0.903,0.068", "0.50,0.45:3.5"]),
+            [(0.903, 0.068, 2.0), (0.5, 0.45, 3.5)],
+        )
+        for bad in ("0.5", "1.2,0.5", "-0.1,0.5", "0.5,0.5:99", "0.5,0.5:abc", "nan,0.5"):
+            with self.assertRaises(ValueError, msg=bad):
+                gi_replay._parse_pre_taps([bad])
