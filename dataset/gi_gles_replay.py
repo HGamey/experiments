@@ -36,6 +36,7 @@ GLES_SO_NAME = "libGLES_layer_refknobs.so"
 OHOS_SYS_SO_PATH = f"/system/lib64/{GLES_SO_NAME}"
 OHOS_HOST_FILES_DIR = f"/data/app/el2/100/base/{PACKAGE}/haps/entry/files"
 OHOS_SANDBOX_FILES_DIR = "/data/storage/el2/base/haps/entry/files"
+OHOS_KNOBS_CFG_PATH = f"{OHOS_HOST_FILES_DIR}/gles_knobs.cfg"
 OHOS_KNOB_SUFFIXES = (
     "gles_target",
     "target",
@@ -489,9 +490,23 @@ def read_device_prefs_xml(serial):
 
 def set_knob(serial, suffix, value, timeout=15):
     if is_hdc(serial):
-        return dev_shell(
-            serial, f"param set {shlex.quote('debug.graphic.knobs.' + suffix)} {shlex.quote(str(value))}", timeout=timeout
+        key = f"debug.graphic.knobs.{suffix}"
+        val = str(value)
+        out = dev_shell(
+            serial, f"param set {shlex.quote(key)} {shlex.quote(val)}", timeout=timeout
         )
+        if "fail!" in (out or "").lower():
+            # OpenHarmony `param set` rejects certain keys/values (e.g. errNum is:103 on
+            # gles_replay_cam_delta) while still exiting 0; fall back to the sandbox
+            # gles_knobs.cfg file supported by gles_platform.h::read_knobs_cfg_cached.
+            cfg_q = shlex.quote(OHOS_KNOBS_CFG_PATH)
+            line_q = shlex.quote(f"{key}={val}")
+            dev_shell(
+                serial,
+                f"printf '%s\\n' {line_q} >> {cfg_q} && chmod 644 {cfg_q}",
+                timeout=timeout,
+            )
+        return out
     return roco_replay.adb(
         serial, "shell", f"setprop {shlex.quote('debug.knobs.' + suffix)} {shlex.quote(str(value))}", timeout=timeout
     )
@@ -500,7 +515,7 @@ def set_knob(serial, suffix, value, timeout=15):
 def clear_gles_knobs(serial):
     if is_hdc(serial):
         cmds = "; ".join(f"param set debug.graphic.knobs.{k} ''" for k in OHOS_KNOB_SUFFIXES)
-        dev_shell(serial, cmds, timeout=30)
+        dev_shell(serial, f"{cmds}; rm -f {shlex.quote(OHOS_KNOBS_CFG_PATH)}", timeout=30)
         return
     props_out = roco_replay.adb(serial, "shell", "getprop", timeout=20)
     for k in re.findall(r"^\[(debug\.knobs\.[^\]]+)\]: \[.+\]$", props_out, re.M):
@@ -657,6 +672,17 @@ def restore_device_clean(serial, device_base=None):
                     left_knobs.append(f"missing_keys:{','.join(missing_keys)}")
         except Exception as exc:
             left_knobs = [f"check_failed:{exc}"]
+
+        try:
+            chk_cfg = dev_shell(
+                serial,
+                f"if [ -e {shlex.quote(OHOS_KNOBS_CFG_PATH)} ]; then echo PRESENT; else echo __ABSENT__; fi",
+                timeout=15,
+            ).strip()
+            if chk_cfg != "__ABSENT__":
+                left_knobs.append(f"gles_knobs.cfg:{chk_cfg}")
+        except Exception as exc:
+            left_knobs.append(f"cfg_check_failed:{exc}")
 
         dbg_layer = ""
         dbg_hap = ""
