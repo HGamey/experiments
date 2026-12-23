@@ -58,6 +58,7 @@ OHOS_KNOB_SUFFIXES = (
     "gles_replay_ui",
     "gles_replay_uimatte",
     "gles_replay_ext_msaa",
+    "gles_replay_cam_delta",
     "gles_replay_trace",
 )
 DEFAULT_SIG = "gles32_deferred_gbuf_light_mv_post_tone"

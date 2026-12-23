@@ -40,11 +40,26 @@ GLES_STATE = "/data/local/tmp/gles_layer_state"
 DEFAULT_SIG = "gles_ue4_forward"
 DEFAULT_HEIGHTS = (540, 720, 1080, 1440)
 ATTACHMENT_ROLES = {"t0": "tonemapped", "l0": "lit_hdr", "g3": "depth"}
-OPTIONAL_ATTACHMENT_ROLES = {"u0": "ui", "h0": "ui_layer", "s0": "dynamic_mask"}
+OPTIONAL_ATTACHMENT_ROLES = {
+    "u0": "ui",
+    "h0": "ui_layer",
+    "s0": "dynamic_mask",
+    "p0": "tonemapped_delta",
+    "k0": "lit_hdr_delta",
+    "q3": "depth_delta",
+    "z0": "dynamic_mask_delta",
+}
 ALL_ATTACHMENT_ROLES = {**ATTACHMENT_ROLES, **OPTIONAL_ATTACHMENT_ROLES}
 REQUIRED_CHANNELS = ("tonemapped", "lit_hdr", "depth")
 REQUIRED_COMPARE_KEYS = ("p02_c0", "p02_c1", "p06_c0", "p22_c0")
-RAW_RE = re.compile(r"^f(\d+)_replay_(t|l|g|u|h|s)_a(\d+)_(\d+)x(\d+)\.raw$")
+RAW_RE = re.compile(r"^f(\d+)_replay_(t|l|g|u|h|s|p|k|q|z)_a(\d+)_(\d+)x(\d+)\.raw$")
+
+
+def _parse_cam_delta_specs(raw):
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    return [part.strip() for part in text.split(";") if part.strip()]
 
 
 def _active_attachment_roles(args):
@@ -55,6 +70,13 @@ def _active_attachment_roles(args):
         roles["h0"] = "ui_layer"
     if getattr(args, "dynamic_mask", False):
         roles["s0"] = "dynamic_mask"
+    delta_specs = _parse_cam_delta_specs(getattr(args, "cam_delta", None))
+    if delta_specs and not all(s.endswith(",replace") for s in delta_specs):
+        roles["p0"] = "tonemapped_delta"
+        roles["k0"] = "lit_hdr_delta"
+        roles["q3"] = "depth_delta"
+        if getattr(args, "dynamic_mask", False):
+            roles["z0"] = "dynamic_mask_delta"
     return roles
 
 
@@ -68,6 +90,9 @@ def _opt_in_knobs(args):
         knobs["gles_replay_char_mask"] = "1"
     if getattr(args, "camera_pose", False):
         knobs["gles_replay_ue4_cam"] = "1"
+    delta_specs = _parse_cam_delta_specs(getattr(args, "cam_delta", None))
+    if delta_specs:
+        knobs["gles_replay_cam_delta"] = delta_specs[0]
     return knobs
 MAX_STAGE_CMD_BYTES = 28000
 # Safe right-half camera pan band: strictly > 0.50w so camera drag registers,
@@ -435,10 +460,10 @@ def check_raw(path, width, height, channel):
     if width <= 0 or height <= 0:
         raise ValueError(f"{path.name}: invalid dimensions {width}x{height}")
     pixels = width * height
-    bpp = 1 if channel == "dynamic_mask" else 4
+    bpp = 1 if channel in ("dynamic_mask", "dynamic_mask_delta") else 4
     if path.stat().st_size != pixels * bpp:
         raise ValueError(f"{path.name}: expected {pixels * bpp} bytes, got {path.stat().st_size}")
-    if channel in ("dynamic_mask", "ui_layer"):
+    if channel in ("dynamic_mask", "dynamic_mask_delta", "ui_layer"):
         return
     try:
         import numpy as np
@@ -448,14 +473,14 @@ def check_raw(path, width, height, channel):
         words = np.fromfile(path, dtype="<u4")
         if words.size != pixels:
             raise ValueError(f"{path.name}: expected {pixels} pixels, got {words.size}")
-        if channel == "depth":
+        if channel in ("depth", "depth_delta"):
             d = words & np.uint32(0xFFFFFF)
             if int(d.min()) == int(d.max()):
                 raise ValueError(f"{path.name}: constant D24 depth {int(d[0])}")
             nonzero_stencil = int(np.count_nonzero(words >> np.uint32(24)))
             if nonzero_stencil:
                 raise ValueError(f"{path.name}: {nonzero_stencil} nonzero stencil pixels")
-        elif channel == "lit_hdr":
+        elif channel in ("lit_hdr", "lit_hdr_delta"):
             if not np.any(words) or int(words.min()) == int(words.max()):
                 raise ValueError(f"{path.name}: constant HDR color")
             nonfinite = int(
@@ -467,7 +492,7 @@ def check_raw(path, width, height, channel):
             )
             if nonfinite:
                 raise ValueError(f"{path.name}: {nonfinite} nonfinite B10G11R11 HDR pixels")
-        elif channel in ("tonemapped", "ui"):
+        elif channel in ("tonemapped", "tonemapped_delta", "ui"):
             if not np.any(words) or int(words.min()) == int(words.max()):
                 raise ValueError(f"{path.name}: constant RGBA8 {channel} color")
         return
@@ -510,7 +535,7 @@ def preview_grid(path, width, height, channel):
 
     with path.open("rb") as src, mmap.mmap(src.fileno(), 0, access=mmap.ACCESS_READ) as data:
         values = []
-        if channel == "dynamic_mask":
+        if channel in ("dynamic_mask", "dynamic_mask_delta"):
             for j in range(58):
                 row = ((2 * j + 1) * height // 116) * width
                 for i in range(128):
@@ -521,9 +546,9 @@ def preview_grid(path, width, height, channel):
             for i in range(128):
                 pos = 4 * (row + (2 * i + 1) * width // 256)
                 pixel = struct.unpack_from("<I", data, pos)[0]
-                if channel == "depth":
+                if channel in ("depth", "depth_delta"):
                     values.append((pixel & 0xFFFFFF) / 0xFFFFFF)
-                elif channel == "lit_hdr":
+                elif channel in ("lit_hdr", "lit_hdr_delta"):
                     values.extend((
                         tone(pixel & 2047, 6),
                         tone((pixel >> 11) & 2047, 6),
@@ -645,10 +670,12 @@ def validate_segment(segment, local, heights, compare_source, acquired_files=Non
     for (rh, ch), g in grids.items():
         if rh != min_h and (min_h, ch) in grids:
             ref = grids[(min_h, ch)]
-            peak = 1.0 if ch == "depth" else 255.0
+            peak = 1.0 if ch in ("depth", "depth_delta") else 255.0
             rmse = math.sqrt(statistics.mean((a - b) ** 2 for a, b in zip(ref, g))) / peak
             alignment[f"{rh}_{ch}_rmse"] = round(rmse, 6)
-            offsets[f"{rh}_{ch}"] = list(best_grid_offset(ref, g, depth=(ch in ("depth", "dynamic_mask"))))
+            offsets[f"{rh}_{ch}"] = list(
+                best_grid_offset(ref, g, depth=(ch in ("depth", "depth_delta", "dynamic_mask", "dynamic_mask_delta")))
+            )
 
     entry = {
         "segment": segment,
@@ -1462,6 +1489,10 @@ def capture(args, out):
                 segment = f"seg_{seg_base_idx + i + 1}"
                 dev_label = run.device_segment_label(segment)
                 local = run.reserve_segment_dir(segment)
+                delta_specs = _parse_cam_delta_specs(getattr(args, "cam_delta", None))
+                if delta_specs:
+                    seg_delta = delta_specs[i % len(delta_specs)]
+                    shell(f"setprop debug.knobs.gles_replay_cam_delta {shlex.quote(seg_delta)}")
                 acquired_files = set()
                 if use_session:
                     req_path = ctrl_path / f"action_{dev_label}.json"
@@ -1524,7 +1555,7 @@ def capture(args, out):
                 raw_names = sorted(entry["files"])
                 expected_sizes = {
                     n: entry["checks"][n]["w"] * entry["checks"][n]["h"]
-                    * (1 if entry["checks"][n]["channel"] == "dynamic_mask" else 4)
+                    * (1 if entry["checks"][n]["channel"] in ("dynamic_mask", "dynamic_mask_delta") else 4)
                     for n in raw_names
                 }
                 if not use_session:
@@ -1666,6 +1697,7 @@ def main():
     ap.add_argument("--ui-layer", action="store_true", help="Opt-in: capture independent transparent UI matte layer (h_a0, gles_replay_uimatte=1)")
     ap.add_argument("--dynamic-mask", action="store_true", help="Opt-in: capture UE4 skeletal dynamic instance mask (s_a0, R8_UNORM, gles_replay_char_mask=1)")
     ap.add_argument("--camera-pose", action="store_true", help="Opt-in: extract UE4 camera view/proj/vp/pos and engine_time_s (gles_replay_ue4_cam=1)")
+    ap.add_argument("--cam-delta", default=None, help="Opt-in: frozen-frame camera delta-V spec(s) (dx,dy,dz,yaw[,pitch][,pair|replace]; semicolon-separated per segment)")
     ap.add_argument("--session-seconds", type=int, default=360, help="Managed gray-layer session timeout")
     ap.add_argument("--out", default=None, help="Output root directory (defaults to PF_JOB_OUT); creates exclusive roco_replay_<run_id>")
     ap.add_argument("--run-dir", default=None, help="Explicit exclusive run directory (refused if it already exists unless --resume is set)")
