@@ -2498,11 +2498,36 @@ class YhReleasePipelineTests(unittest.TestCase):
         disp_arr = release_images.display(tiers, lambda t, c: rgb_top)["4x2"]["tonemapped"]
         self.assertEqual(disp_arr.getpixel((0, 0)), (200, 20, 10))
 
-        # export_compact._rgba8_with_meta produces RGB PNG pixels matching read_frame.decode
+        # export_compact._rgba8_with_meta and export_file() full roundtrip (const-255, const-0, bottom_first, varying alpha)
         px, (fmt, _), const_a = export_compact._rgba8_with_meta("tonemapped", item_top, raw_bytes)
         self.assertEqual(fmt, "PNG 8 位 RGB")
         self.assertEqual(const_a, 255)
         self.assertTrue(np.array_equal(px, rgb_top))
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            item_top_file = {**item_top, "file": "4x2/tonemapped.raw"}
+            res_top = export_compact.export_file("tonemapped", item_top_file, raw_bytes, out_dir)
+            self.assertEqual(res_top["format"], "PNG 8 位 RGB")
+            back_top = read_frame.read_file("tonemapped", res_top, out_dir / res_top["file"])
+            self.assertTrue(np.array_equal(back_top, rgb_top))
+
+            bgra_a0 = bgra.copy()
+            bgra_a0[..., 3] = 0
+            item_bot_a0 = {"file": "4x2/tonemapped_bot.raw", "size": [w, h], "format": "B8G8R8A8_UNORM(44)", "row_order": "bottom_first"}
+            res_bot = export_compact.export_file("tonemapped", item_bot_a0, bgra_a0.tobytes(), out_dir)
+            self.assertEqual(res_bot["format"], "PNG 8 位 RGB")
+            self.assertEqual(res_bot["alpha_omitted_constant"], 0)
+            back_bot = read_frame.read_file("tonemapped", res_bot, out_dir / res_bot["file"])
+            self.assertTrue(np.array_equal(back_bot, rgb_bot))
+
+            bgra_var = bgra.copy()
+            bgra_var[0, 0, 3] = 128
+            item_var = {**item_top, "file": "4x2/tonemapped_var.raw"}
+            res_var = export_compact.export_file("tonemapped", item_var, bgra_var.tobytes(), out_dir)
+            self.assertEqual(res_var["format"], "PNG 8 位 RGBA")
+            back_var = read_frame.read_file("tonemapped", res_var, out_dir / res_var["file"])
+            self.assertTrue(np.array_equal(back_var, rgb_top))
 
     def test_yh_replay_pre_tap_tone_format_and_rotate_validation(self):
         import yh_replay

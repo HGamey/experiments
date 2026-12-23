@@ -422,7 +422,8 @@ def export_file(channel, item, data, folder):
         (folder / out).parent.mkdir(parents=True, exist_ok=True)
         back = write_png(folder / out, pixels)
         if alpha_omitted_constant is not None:
-            rebuilt = np.dstack([back, np.full((h, w), alpha_omitted_constant, np.uint8)])
+            rgb_for_raw = back[..., ::-1] if item.get("format", "").startswith("B8G8R8A8_") else back
+            rebuilt = np.dstack([rgb_for_raw, np.full((h, w), alpha_omitted_constant, np.uint8)])
             if item.get("row_order") != "top_first":
                 rebuilt = rebuilt[::-1]
             if rebuilt.tobytes() != data:
