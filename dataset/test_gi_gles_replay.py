@@ -1073,6 +1073,38 @@ class GiGlesHdcTests(unittest.TestCase):
                     self.assertEqual(cmp_tags_seen, ["cmp_nat"])
                     self.assertEqual(cmp_heights_history, ["688,860"])
 
+    def test_opt_in_cam_delta_roles_and_ohos_knob_suffix(self):
+        self.assertIn("gles_replay_cam_delta", mod.OHOS_KNOB_SUFFIXES)
+        names, roles, fmts = mod.parse_channels("tone,depth,mv,albedo,normal,material")
+        p_roles, p_fmts = mod.apply_cam_delta_roles(names, roles, fmts, "0.15,0,0,0,pair")
+        # mv is skipped on pair-extra delta tiers; tone/depth/albedo/normal/material expand to p0/q0..3
+        self.assertEqual(p_roles["p0"], "tonemapped_delta")
+        self.assertEqual(p_roles["q0"], "normal_delta")
+        self.assertEqual(p_roles["q1"], "albedo_delta")
+        self.assertEqual(p_roles["q2"], "material_delta")
+        self.assertEqual(p_roles["q3"], "depth_delta")
+        self.assertEqual(p_fmts["depth_delta"], "D24_UNORM_S8_UINT")
+        self.assertEqual(len(p_roles), len(roles) + 5)
+
+        # replace mode leaves attachment roles untouched
+        r_roles, _ = mod.apply_cam_delta_roles(names, roles, fmts, "0.15,0,0,0,replace")
+        self.assertEqual(r_roles, roles)
+
+        # RAW_RE & preview grid work on delta channels
+        self.assertEqual(
+            mod.parse_raw_name("f0000000100_replay_p_a0_64x32.raw"),
+            (100, "p0", "tonemapped_delta", 64, 32),
+        )
+        self.assertEqual(
+            mod.parse_raw_name("f0000000100_replay_q_a3_64x32.raw"),
+            (100, "q3", "depth_delta", 64, 32),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "f0000000100_replay_q_a3_64x32.raw"
+            p.write_bytes(_make_raw(64, 32, "depth", seed=5))
+            g = mod.sample_preview_grid(p, 64, 32, "depth_delta")
+            self.assertEqual(mod.grid_rmse(g, g, "depth_delta"), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

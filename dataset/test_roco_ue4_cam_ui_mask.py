@@ -432,6 +432,69 @@ class RocoUe4CamUiMaskTest(unittest.TestCase):
             with self.assertRaises(capture_run.CaptureRunError):
                 capture_run.load_verified_run(run_dir, report=bad_report)
 
+    def test_roco_replay_opt_in_cam_delta_pair_and_replace(self):
+        pair_args = SimpleNamespace(
+            ui=False, ui_layer=False, dynamic_mask=True, camera_pose=True,
+            cam_delta="0.15,0,0,0,pair;-0.15,0,0,0,pair",
+        )
+        self.assertEqual(
+            roco_replay._parse_cam_delta_specs(pair_args.cam_delta),
+            ["0.15,0,0,0,pair", "-0.15,0,0,0,pair"],
+        )
+        roles = roco_replay._active_attachment_roles(pair_args)
+        self.assertEqual(
+            roles,
+            {
+                "t0": "tonemapped", "l0": "lit_hdr", "g3": "depth", "s0": "dynamic_mask",
+                "p0": "tonemapped_delta", "k0": "lit_hdr_delta", "q3": "depth_delta", "z0": "dynamic_mask_delta",
+            },
+        )
+        self.assertEqual(roco_replay._opt_in_knobs(pair_args)["gles_replay_cam_delta"], "0.15,0,0,0,pair")
+        self.assertEqual(
+            roco_replay.parse_raw_full("f0000001306_replay_z_a0_32x16.raw"),
+            (1306, "z0", "dynamic_mask_delta", 32, 16),
+        )
+        self.assertEqual(
+            roco_replay.parse_raw_full("f0000001306_replay_p_a0_32x16.raw"),
+            (1306, "p0", "tonemapped_delta", 32, 16),
+        )
+
+        # replace mode must NOT add extra pair attachment roles
+        repl_args = SimpleNamespace(
+            ui=False, ui_layer=False, dynamic_mask=True, camera_pose=True,
+            cam_delta="0.15,0,0,0,replace",
+        )
+        self.assertEqual(
+            roco_replay._active_attachment_roles(repl_args),
+            {"t0": "tonemapped", "l0": "lit_hdr", "g3": "depth", "s0": "dynamic_mask"},
+        )
+
+        # Validate segment with paired p0/k0/q3/z0 files
+        with tempfile.TemporaryDirectory() as td:
+            seg = Path(td)
+            files = []
+            for w, h in ((32, 16), (64, 32)):
+                tone = _make_tonemapped_a0(w, h)
+                hdr = _make_lit_hdr(w, h)
+                dep = _make_depth(w, h)
+                msk = _make_dynamic_mask(w, h)
+                for code, payload in (
+                    ("t_a0", tone), ("l_a0", hdr), ("g_a3", dep), ("s_a0", msk),
+                    ("p_a0", tone), ("k_a0", hdr), ("q_a3", dep), ("z_a0", msk),
+                ):
+                    fname = f"f0000001306_replay_{code}_{w}x{h}.raw"
+                    (seg / fname).write_bytes(payload)
+                    files.append(fname)
+            (seg / "replay.json").write_text(json.dumps({"frame": 1306, "fence_ok": True, "files": files}))
+            (seg / "replay_summary.json").write_text(json.dumps({"gl_errors": 0}))
+            entry = roco_replay.validate_segment(
+                "seg_1", seg, (16, 32), False,
+                acquired_files={"replay.json", "replay_summary.json", *files},
+                required_channels=tuple(roles.values()),
+            )
+            self.assertEqual(entry["checks"]["f0000001306_replay_z_a0_64x32.raw"]["bytes"], 64 * 32)
+            self.assertEqual(entry["best_grid_offset_xy"]["32_dynamic_mask_delta"], [0, 0])
+
 
 if __name__ == "__main__":
     unittest.main()

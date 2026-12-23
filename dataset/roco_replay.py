@@ -502,14 +502,14 @@ def check_raw(path, width, height, channel):
         words.fromfile(raw, pixels)
     if sys.byteorder != "little":
         words.byteswap()
-    if channel == "depth":
+    if channel in ("depth", "depth_delta"):
         first = words[0] & 0xFFFFFF
         if all((v & 0xFFFFFF) == first for v in words):
             raise ValueError(f"{path.name}: constant D24 depth {first}")
         nonzero_stencil = sum(1 for v in words if (v >> 24) != 0)
         if nonzero_stencil:
             raise ValueError(f"{path.name}: {nonzero_stencil} nonzero stencil pixels")
-    elif channel == "lit_hdr":
+    elif channel in ("lit_hdr", "lit_hdr_delta"):
         if not any(words) or min(words) == max(words):
             raise ValueError(f"{path.name}: constant HDR color")
         nonfinite = sum(
@@ -518,7 +518,7 @@ def check_raw(path, width, height, channel):
         )
         if nonfinite:
             raise ValueError(f"{path.name}: {nonfinite} nonfinite B10G11R11 HDR pixels")
-    elif channel in ("tonemapped", "ui"):
+    elif channel in ("tonemapped", "tonemapped_delta", "ui"):
         if not any(words) or min(words) == max(words):
             raise ValueError(f"{path.name}: constant RGBA8 {channel} color")
 
