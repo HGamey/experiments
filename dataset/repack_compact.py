@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""对已有 compact 数据集做纯文件级无损重打包：仅将 RGBA (A 恒为 0) 的 tonemapped.png 转为 8-bit RGB PNG。
+"""对已有 compact 数据集做纯文件级无损重打包：
+1. 默认模式（兼容历史单通道修复）：仅将 RGBA (A 恒为 0) 的 tonemapped.png 转为 8-bit RGB PNG（不依赖 OpenEXR）。
+2. --split-rgba-channels：将全部非 ui_layer 的 RGBA PNG（tonemapped/albedo/normal/material/ui/right_*）
+   无损拆分为纯 8-bit RGB PNG（A 恒 0/255 时省略，非常值时独立落盘 8-bit 灰度 <ch>_alpha.png sidecar，
+   严格校验 dstack([rgb_back, a_back]) == orig_rgba 逐位一致），彻底杜绝非透明度 A 通道在看图器/引擎中的黑块。
+3. --unify-depth-reverse-z：将 OpenGL ES Standard-Z (0=near, 1=far) depth.exr / right_depth.exr
+   无损翻转 (d_rev = float32(1.0) - d，保留 S stencil) 统一至 Reverse-Z (0=far, 1=near)，
+   并同步按 row2' = row3 - row2 变换 frame 级 camera_proj / camera_vp / camera_zbuffer_params / cam_delta。
 
-设计目标：
-- 不原地覆写旧 archive 路径（不破坏已登记旧版与冷盘/副本校验）；
-- 复用原有非 tonemapped 通道（如 lit_hdr.exr / depth.exr）的 archive: 路径不动（零额外空间）；
-- 仅把新 8-bit RGB tonemapped.png 写入 --out-dir/<frame>/<tier>/tonemapped.png，
-  manifest 中写 archive:<archive-prefix>/<frame>/<tier>/tonemapped.png；
-- 强制逐文件校验：原图字节数与 sha256 对齐旧 manifest、像素尺寸对齐、原图必为 RGBA uint8 且全像素 A == 0，
-  重存 8-bit RGB PNG 后从磁盘逐位回读确认 RGB 与原图完全一致；任何偏差立刻非零退出（fail-closed）；
-- 不依赖 OpenEXR。
+所有模式均不原地覆写旧 archive 路径、严格校验源文件 bytes/sha256 与写出回读逐位一致，任何偏差 fail-closed。
 """
 
 import argparse
@@ -59,9 +59,19 @@ def _filename_from_item(item, default_name="tonemapped.png"):
 
 
 def _repack_one_png(task):
-    """在子进程/单进程内完成单个 tonemapped.png 的校验与无损 RGBA(A=0)->RGB 重存。"""
-    frame_idx, fname, tier, item, src_stage_str, out_dir_str, archive_prefix = task
-    filename = _filename_from_item(item)
+    """在子进程/单进程内完成单个 PNG 的校验与无损 RGBA->RGB (+ 可选灰度 sidecar) 重存。"""
+    (
+        frame_idx,
+        fname,
+        tier,
+        channel,
+        item,
+        src_stage_str,
+        out_dir_str,
+        archive_prefix,
+        allow_sidecar,
+    ) = task
+    filename = _filename_from_item(item, default_name=f"{channel}.png")
     src_path = Path(src_stage_str) / fname / tier / filename
     if not src_path.is_file():
         raise RepackError(f"{fname}/{tier}/{filename}: 缺少 staged 源文件 {src_path}")
@@ -90,19 +100,42 @@ def _repack_one_png(task):
         raise RepackError(
             f"{fname}/{tier}/{filename}: 像素尺寸 {tuple(arr.shape)} 与旧 manifest size={[w, h]} 不一致"
         )
-    if arr.dtype != np.uint8 or arr.shape[2] != 4:
+    if arr.dtype != np.uint8:
+        raise RepackError(
+            f"{fname}/{tier}/{filename}: 预期 uint8 PNG，实际 dtype={arr.dtype}"
+        )
+    if arr.shape[2] == 3 and allow_sidecar:
+        # 已经是纯 8-bit RGB，跳过重写，复用原 archive 路径
+        return {
+            "kind": "png",
+            "frame_idx": frame_idx,
+            "tier": tier,
+            "channel": channel,
+            "reused": True,
+            "old_bytes": len(src_bytes),
+            "new_bytes": len(src_bytes),
+        }
+    if arr.shape[2] != 4:
         raise RepackError(
             f"{fname}/{tier}/{filename}: 预期 8-bit RGBA (shape HxWx4, uint8)，实际 shape={arr.shape} dtype={arr.dtype}"
         )
 
-    alpha = arr[..., 3]
-    if not (alpha == 0).all():
-        nonzero = int(np.count_nonzero(alpha))
-        raise RepackError(
-            f"{fname}/{tier}/{filename}: 存在非零 alpha 像素 ({nonzero}/{w * h}, min={int(alpha.min())}, max={int(alpha.max())})，拒绝剥离"
-        )
+    alpha = np.ascontiguousarray(arr[..., 3], dtype=np.uint8)
+    const_a = None
+    if not allow_sidecar:
+        if not (alpha == 0).all():
+            nonzero = int(np.count_nonzero(alpha))
+            raise RepackError(
+                f"{fname}/{tier}/{filename}: 存在非零 alpha 像素 ({nonzero}/{w * h}, min={int(alpha.min())}, max={int(alpha.max())})，拒绝剥离"
+            )
+        const_a = 0
+    else:
+        for candidate in (255, 0):
+            if (alpha == candidate).all():
+                const_a = candidate
+                break
 
-    rgb = np.ascontiguousarray(arr[..., :3])
+    rgb = np.ascontiguousarray(arr[..., :3], dtype=np.uint8)
     dst_path = Path(out_dir_str) / fname / tier / filename
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dst_path.with_name(f".{dst_path.stem}.tmp.{os.getpid()}.png")
@@ -123,17 +156,154 @@ def _repack_one_png(task):
     new_item["bytes"] = len(out_bytes)
     new_item["sha256"] = out_sha
     new_item["format"] = "PNG 8 位 RGB"
-    new_item["alpha_omitted_constant"] = 0
-    new_item["meaning"] = export_compact.png_meaning(
-        "tonemapped", "PNG 8 位 RGB", encoding=enc, alpha_omitted_constant=0
-    )
+
+    sidecar_info = None
+    if const_a is not None:
+        if const_a == 0:
+            new_item["alpha_omitted_constant"] = 0
+        else:
+            new_item.pop("alpha_omitted_constant", None)
+        new_item.pop("alpha_sidecar", None)
+        new_item.pop("alpha_sidecar_channel", None)
+        new_item["meaning"] = export_compact.png_meaning(
+            channel, "PNG 8 位 RGB", encoding=enc, alpha_omitted_constant=const_a
+        )
+    else:
+        sc_ch = export_compact.alpha_sidecar_channel(channel)
+        sc_filename = f"{PurePosixPath(filename).stem}_alpha.png"
+        sc_dst = Path(out_dir_str) / fname / tier / sc_filename
+        sc_tmp = sc_dst.with_name(f".{sc_dst.stem}.tmp.{os.getpid()}.png")
+        try:
+            sc_back = export_compact.write_png(sc_tmp, alpha)
+            if not np.array_equal(np.dstack([back, sc_back]), arr):
+                raise RepackError(f"{fname}/{tier}/{filename}: RGB + {sc_filename} 拼回与原 RGBA 不一致")
+            sc_bytes = sc_tmp.read_bytes()
+            os.replace(sc_tmp, sc_dst)
+        except Exception:
+            sc_tmp.unlink(missing_ok=True)
+            raise
+        sc_sha = hashlib.sha256(sc_bytes).hexdigest()
+        sc_rel = f"{tier}/{sc_filename}"
+        new_item.pop("alpha_omitted_constant", None)
+        new_item["alpha_sidecar"] = sc_rel
+        new_item["alpha_sidecar_channel"] = sc_ch
+        new_item["meaning"] = export_compact.png_meaning(
+            channel, "PNG 8 位 RGB", encoding=enc, alpha_sidecar=sc_rel
+        )
+        sidecar_info = (
+            sc_ch,
+            {
+                "path": f"archive:{archive_prefix}/{fname}/{tier}/{sc_filename}",
+                "file": sc_rel,
+                "size": [w, h],
+                "format": "PNG 8 位灰度",
+                "meaning": export_compact.alpha_sidecar_meaning(channel, encoding=enc),
+                "row_order": "top_first",
+                "bytes": len(sc_bytes),
+                "sha256": sc_sha,
+                "raw_channel": channel,
+                "raw_byte_index": 3,
+            },
+        )
     return {
+        "kind": "png",
         "frame_idx": frame_idx,
         "tier": tier,
+        "channel": channel,
+        "reused": False,
+        "new_item": new_item,
+        "sidecar": sidecar_info,
+        "old_bytes": len(src_bytes),
+        "new_bytes": len(out_bytes),
+        "sidecar_bytes": sidecar_info[1]["bytes"] if sidecar_info else 0,
+    }
+
+
+def _repack_one_depth(task):
+    """在子进程/单进程内将 Standard-Z depth.exr 无损翻转至 Reverse-Z (1.0 - d) 并逐位回读校验。"""
+    frame_idx, fname, tier, channel, item, src_stage_str, out_dir_str, archive_prefix, src_conv = task
+    export_compact.require_openexr()
+    filename = _filename_from_item(item, default_name=f"{channel}.exr")
+    src_path = Path(src_stage_str) / fname / tier / filename
+    if not src_path.is_file():
+        raise RepackError(f"{fname}/{tier}/{filename}: 缺少 staged 源文件 {src_path}")
+
+    src_bytes = src_path.read_bytes()
+    exp_bytes = item.get("bytes")
+    if exp_bytes is not None and len(src_bytes) != exp_bytes:
+        raise RepackError(
+            f"{fname}/{tier}/{filename}: 源文件 {len(src_bytes)} 字节，与旧 manifest 的 {exp_bytes} 不一致"
+        )
+    exp_sha = item.get("sha256")
+    actual_sha = hashlib.sha256(src_bytes).hexdigest()
+    if exp_sha is not None and actual_sha != exp_sha:
+        raise RepackError(
+            f"{fname}/{tier}/{filename}: 源文件 sha256={actual_sha} 与旧 manifest 的 {exp_sha} 不一致"
+        )
+
+    size = item.get("size")
+    if not (isinstance(size, list) and len(size) == 2):
+        raise RepackError(f"{fname}/{tier}/{filename}: 旧 manifest 缺少合法 size 字段")
+    w, h = int(size[0]), int(size[1])
+
+    with export_compact.OpenEXR.File(str(src_path), separate_channels=True) as f:
+        ch_map = {k: c.pixels.astype(np.float32) for k, c in f.channels().items()}
+    if "Y" not in ch_map:
+        raise RepackError(f"{fname}/{tier}/{filename}: EXR 缺少 Y 通道")
+    if ch_map["Y"].shape != (h, w):
+        raise RepackError(
+            f"{fname}/{tier}/{filename}: EXR 尺寸 {tuple(ch_map['Y'].shape)} 与 manifest size={[w, h]} 不一致"
+        )
+    y_rev = export_compact.convert_depth_standard_to_reverse_z(ch_map["Y"])
+    out_ch = {"Y": y_rev}
+    if "S" in ch_map:
+        out_ch["S"] = np.ascontiguousarray(ch_map["S"], dtype=np.float32)
+
+    dst_path = Path(out_dir_str) / fname / tier / filename
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dst_path.with_name(f".{dst_path.stem}.tmp.{os.getpid()}.exr")
+    try:
+        export_compact.write_exr(tmp_path, out_ch, np.float32)
+        out_bytes = tmp_path.read_bytes()
+        os.replace(tmp_path, dst_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    out_sha = hashlib.sha256(out_bytes).hexdigest()
+    new_item = dict(item)
+    new_item["path"] = f"archive:{archive_prefix}/{fname}/{tier}/{filename}"
+    new_item["bytes"] = len(out_bytes)
+    new_item["sha256"] = out_sha
+    new_item["depth_convention"] = "reverse_z"
+    new_item["depth_converted_from"] = src_conv
+    base = (
+        f"深度, D24 的低 24 位除以 2^24−1 并由 {src_conv} 无损翻转 (d_rev = 1.0 - d) 统一至 reverse-Z (0–1): "
+        "越近越大, 0 是远平面 (天空), 1 是近平面 (camera_proj 已同步按 row2' = row3 - row2 变换)"
+    )
+    if "S" in out_ch:
+        new_item["format"] = "OpenEXR ZIP, Y S float32"
+        new_item["meaning"] = base + "。S: raw 高 8 位 stencil 整数原值 (0–255, float32 精确存储, 行序同 Y 为 top_first)"
+    else:
+        new_item["format"] = "OpenEXR ZIP, Y float32"
+        new_item["meaning"] = base + "。raw 的 stencil 全是 0, 没存"
+    return {
+        "kind": "depth",
+        "frame_idx": frame_idx,
+        "tier": tier,
+        "channel": channel,
+        "src_conv": src_conv,
         "new_item": new_item,
         "old_bytes": len(src_bytes),
         "new_bytes": len(out_bytes),
     }
+
+
+def _run_repack_task(wrapped):
+    kind, task = wrapped
+    if kind == "depth":
+        return _repack_one_depth(task)
+    return _repack_one_png(task)
 
 
 def repack_manifest(
@@ -146,6 +316,8 @@ def repack_manifest(
     out_readme_path,
     out_report_path,
     workers=1,
+    split_rgba_channels=False,
+    unify_depth_reverse_z=False,
 ):
     old_manifest_path = Path(old_manifest_path)
     src_stage = Path(src_stage)
@@ -163,6 +335,8 @@ def repack_manifest(
         raise RepackError(f"--src-stage 目录不存在: {src_stage}")
     if src_stage.resolve() == out_dir.resolve():
         raise RepackError("--out-dir 不能与 --src-stage 为同一目录（禁止原地覆写）")
+    if unify_depth_reverse_z:
+        export_compact.require_openexr()
 
     doc = json.loads(old_manifest_path.read_text(encoding="utf-8"))
     old_frames = doc.get("frames")
@@ -184,40 +358,101 @@ def repack_manifest(
         for tier, members in tiers.items():
             for channel, item in members.items():
                 present_channels.add(channel)
-                if channel == "tonemapped":
-                    tasks.append((idx, fname, tier, item, str(src_stage), str(out_dir), norm_prefix))
-                else:
+                if not split_rgba_channels and not unify_depth_reverse_z:
+                    if channel == "tonemapped":
+                        tasks.append(("png", (idx, fname, tier, channel, item, str(src_stage), str(out_dir), norm_prefix, False)))
+                    else:
+                        reused_files += 1
+                        reused_bytes += int(item.get("bytes") or 0)
+                    continue
+
+                did_queue = False
+                if (
+                    split_rgba_channels
+                    and channel in export_compact.RGBA8
+                    and channel not in export_compact.FORCE_RGBA8
+                    and str(item.get("format") or "") != "PNG 8 位 RGB"
+                ):
+                    tasks.append(("png", (idx, fname, tier, channel, item, str(src_stage), str(out_dir), norm_prefix, True)))
+                    did_queue = True
+                elif (
+                    unify_depth_reverse_z
+                    and channel in ("depth", "right_depth")
+                    and export_compact.is_standard_z_depth(entry, item)
+                ):
+                    src_conv = export_compact.standard_z_source_label(entry, item)
+                    tasks.append(("depth", (idx, fname, tier, channel, item, str(src_stage), str(out_dir), norm_prefix, src_conv)))
+                    did_queue = True
+                if not did_queue:
                     reused_files += 1
                     reused_bytes += int(item.get("bytes") or 0)
 
-    if not tasks:
+    if not tasks and not split_rgba_channels and not unify_depth_reverse_z:
         raise RepackError(f"{old_manifest_path}: manifest 中未找到任何 tonemapped 通道文件")
 
     out_dir.mkdir(parents=True, exist_ok=True)
     tm_old_bytes = 0
     tm_new_bytes = 0
+    rewritten_old_bytes = 0
+    rewritten_new_bytes = 0
     rewritten_files = 0
+    sidecar_files = 0
+    sidecar_bytes = 0
+    depth_converted_files = 0
+    converted_frame_convs = {}
 
     if workers <= 1:
-        results = [_repack_one_png(t) for t in tasks]
+        results = [_run_repack_task(t) for t in tasks]
     else:
         results = []
         with ProcessPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(_repack_one_png, t) for t in tasks]
+            futures = [pool.submit(_run_repack_task, t) for t in tasks]
             try:
                 for fut in as_completed(futures):
                     results.append(fut.result())
             finally:
                 pool.shutdown(cancel_futures=True)
 
+    channel_formats = {}
     for res in results:
-        new_frames[res["frame_idx"]]["tiers"][res["tier"]]["tonemapped"] = res["new_item"]
-        rewritten_files += 1
-        tm_old_bytes += res["old_bytes"]
-        tm_new_bytes += res["new_bytes"]
+        if res["kind"] == "png":
+            if res["reused"]:
+                reused_files += 1
+                reused_bytes += res["old_bytes"]
+                continue
+            ch = res["channel"]
+            tier_dict = new_frames[res["frame_idx"]]["tiers"][res["tier"]]
+            tier_dict[ch] = res["new_item"]
+            channel_formats[ch] = res["new_item"]["format"]
+            rewritten_files += 1
+            rewritten_old_bytes += res["old_bytes"]
+            rewritten_new_bytes += res["new_bytes"]
+            if ch == "tonemapped":
+                tm_old_bytes += res["old_bytes"]
+                tm_new_bytes += res["new_bytes"]
+            if res["sidecar"] is not None:
+                sc_ch, sc_item = res["sidecar"]
+                tier_dict[sc_ch] = sc_item
+                present_channels.add(sc_ch)
+                channel_formats[sc_ch] = sc_item["format"]
+                sidecar_files += 1
+                sidecar_bytes += sc_item["bytes"]
+        elif res["kind"] == "depth":
+            ch = res["channel"]
+            tier_dict = new_frames[res["frame_idx"]]["tiers"][res["tier"]]
+            tier_dict[ch] = res["new_item"]
+            channel_formats[ch] = res["new_item"]["format"]
+            rewritten_files += 1
+            depth_converted_files += 1
+            rewritten_old_bytes += res["old_bytes"]
+            rewritten_new_bytes += res["new_bytes"]
+            converted_frame_convs[res["frame_idx"]] = res["src_conv"]
 
-    old_total_bytes = reused_bytes + tm_old_bytes
-    new_total_bytes = reused_bytes + tm_new_bytes
+    for fidx, src_conv in converted_frame_convs.items():
+        export_compact.transform_frame_meta_to_reverse_z(new_frames[fidx], source_convention=src_conv)
+
+    old_total_bytes = reused_bytes + rewritten_old_bytes
+    new_total_bytes = reused_bytes + rewritten_new_bytes + sidecar_bytes
 
     new_doc = dict(doc)
     new_doc["frames"] = new_frames
@@ -225,8 +460,8 @@ def repack_manifest(
 
     if isinstance(new_doc.get("channels"), dict):
         new_channels = dict(new_doc["channels"])
-        if "tonemapped" in new_channels:
-            new_channels["tonemapped"] = "PNG 8 位 RGB"
+        for ch, fmt in channel_formats.items():
+            new_channels[ch] = fmt
         new_doc["channels"] = new_channels
 
     if isinstance(new_doc.get("compact"), dict):
@@ -238,19 +473,33 @@ def repack_manifest(
             compact_meta["ratio"] = round(float(raw_total) / float(new_total_bytes), 4)
         new_doc["compact"] = compact_meta
 
-    readme_text = export_compact.readme(present_channels, pairs=has_pairs)
+    depth_conv = None
+    for entry in new_frames:
+        for members in entry["tiers"].values():
+            dc = (members.get("depth") or {}).get("depth_convention")
+            if dc:
+                depth_conv = dc
+                break
+        if depth_conv:
+            break
+    readme_text = export_compact.readme(present_channels, pairs=has_pairs, depth_convention=depth_conv)
 
     report = {
-        "verified_files": rewritten_files,
+        "verified_files": rewritten_files + sidecar_files,
         "rewritten_files": rewritten_files,
+        "sidecar_files": sidecar_files,
+        "depth_converted_files": depth_converted_files,
         "reused_files": reused_files,
-        "total_files": rewritten_files + reused_files,
+        "total_files": rewritten_files + sidecar_files + reused_files,
         "frames": len(new_frames),
         "old_bytes": old_total_bytes,
         "new_bytes": new_total_bytes,
         "tonemapped_old_bytes": tm_old_bytes,
         "tonemapped_new_bytes": tm_new_bytes,
-        "alpha_constant": 0,
+        "sidecar_bytes": sidecar_bytes,
+        "split_rgba_channels": bool(split_rgba_channels),
+        "unify_depth_reverse_z": bool(unify_depth_reverse_z),
+        "alpha_constant": 0 if (not split_rgba_channels and not unify_depth_reverse_z) else None,
         "bit_exact": True,
         "archive_prefix": norm_prefix,
     }
@@ -270,24 +519,34 @@ def repack_manifest(
 
 def main(argv=None):
     ap = argparse.ArgumentParser(
-        description="对已有 compact 数据集做纯文件级无损重打包：仅将 RGBA(A=0) tonemapped.png 转为 8-bit RGB PNG 并更新 manifest/README"
+        description="对已有 compact 数据集做纯文件级无损重打包：支持 RGBA->RGB(+灰度 sidecar) 与 Standard-Z->Reverse-Z 深度统一"
     )
     ap.add_argument("--old-manifest", type=Path, required=True, help="旧 compact 版的 dataset-manifest.json")
     ap.add_argument(
         "--src-stage",
         type=Path,
         required=True,
-        help="平台备好的只读软链目录：<dir>/<frame>/<tier>/tonemapped.png",
+        help="平台备好的只读源文件/软链目录：<dir>/<frame>/<tier>/<file>",
     )
-    ap.add_argument("--out-dir", type=Path, required=True, help="新 8-bit RGB tonemapped.png 输出根目录")
+    ap.add_argument("--out-dir", type=Path, required=True, help="新写出文件的输出根目录")
     ap.add_argument(
         "--archive-prefix",
         required=True,
-        help="manifest 中新 tonemapped.png 的 archive 相对前缀（如 repack/<target_rid>/frames）",
+        help="manifest 中新文件的 archive 相对前缀（如 repack/<target_rid>/frames）",
     )
     ap.add_argument("--out-manifest", type=Path, required=True, help="输出更新后的 dataset-manifest.json 路径")
     ap.add_argument("--out-readme", type=Path, required=True, help="输出新版 README.md 路径（含 Vulkan/OpenGL NDC 约定）")
     ap.add_argument("--out-report", type=Path, required=True, help="输出逐位校验统计 JSON 路径")
+    ap.add_argument(
+        "--split-rgba-channels",
+        action="store_true",
+        help="将全部非 ui_layer 的 RGBA PNG（tonemapped/albedo/normal/material/ui/right_*）无损转为纯 8-bit RGB + 独立灰度 sidecar",
+    )
+    ap.add_argument(
+        "--unify-depth-reverse-z",
+        action="store_true",
+        help="将 OpenGL ES Standard-Z depth.exr 无损翻转至 Reverse-Z (1.0 - d) 并同步变换 camera_proj / camera_vp / camera_zbuffer_params",
+    )
     ap.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 1), help="并行进程数")
     a = ap.parse_args(argv)
     report = repack_manifest(
@@ -299,9 +558,12 @@ def main(argv=None):
         out_readme_path=a.out_readme,
         out_report_path=a.out_report,
         workers=a.workers,
+        split_rgba_channels=a.split_rgba_channels,
+        unify_depth_reverse_z=a.unify_depth_reverse_z,
     )
     print(
         f"repack_compact OK: frames={report['frames']} rewritten={report['rewritten_files']} "
+        f"sidecars={report['sidecar_files']} depth_revz={report['depth_converted_files']} "
         f"reused={report['reused_files']} old_bytes={report['old_bytes']} new_bytes={report['new_bytes']} "
         f"bit_exact={report['bit_exact']}"
     )

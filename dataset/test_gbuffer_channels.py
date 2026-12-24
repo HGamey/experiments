@@ -130,10 +130,12 @@ class TestGbufferChannels(unittest.TestCase):
             self.assertEqual(loaded["64x32"]["normal"].shape, (32, 64, 4))
             self.assertEqual(loaded["64x32"]["material"].shape, (32, 64, 4))
             self.assertEqual(loaded["64x32"]["albedo"].shape, (32, 64, 3))
-            # On-disk albedo.png must preserve A=material_group losslessly!
+            # On-disk albedo.png must be pure 8-bit RGB, with A=material_group losslessly split into albedo_alpha.png!
             albedo_png = np.asarray(Image.open(compact_out / "f10" / "64x32" / "albedo.png"))
-            self.assertEqual(albedo_png.shape, (32, 64, 4))
-            self.assertIn(57, np.unique(albedo_png[..., 3]))
+            self.assertEqual(albedo_png.shape, (32, 64, 3))
+            albedo_alpha_png = np.asarray(Image.open(compact_out / "f10" / "64x32" / "albedo_alpha.png"))
+            self.assertEqual(albedo_alpha_png.shape, (32, 64))
+            self.assertIn(57, np.unique(albedo_alpha_png))
             # Previews must render cleanly without error
             disp = ri.display(json.loads((compact_out / "f10" / "frame.json").read_text())["tiers"],
                               lambda t, c: loaded[t][c])

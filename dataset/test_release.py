@@ -949,6 +949,13 @@ class CompactReleaseTests(unittest.TestCase):
                                      (raw["sha256"], raw["bytes"], raw["path"]))
                     self.assertTrue(item["format"].startswith("PNG") and item["meaning"])
                     total += len(body)
+                    sc_ch = item.get("alpha_sidecar_channel")
+                    if sc_ch:
+                        sc_item = after["tiers"][tier][sc_ch]
+                        sc_body = (self.root / sc_item["path"].removeprefix("archive:")).read_bytes()
+                        self.assertEqual((sc_item["bytes"], sc_item["sha256"]),
+                                         (len(sc_body), hashlib.sha256(sc_body).hexdigest()))
+                        total += len(sc_body)
         self.assertEqual(doc["size_bytes"], total)
 
     def test_a_frame_not_converted_or_from_other_raw_files_stops_it(self):

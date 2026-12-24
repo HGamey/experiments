@@ -101,6 +101,40 @@ class FrameExcludeTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(json.loads((d / "o2" / "filter-summary.json").read_text())["kept_frames"], 8)
 
+    def test_release_manifest_exclude_drops_non_beauty_frames_without_qc(self):
+        import tempfile
+        import release_manifest as rm
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            jid = "abcdef012345"
+            job_dir = d / jid
+            job_dir.mkdir()
+            tpl = d / "tpl.json"
+            tpl.write_text(json.dumps({
+                "dataset": {"name": "yh-nonbeauty-test", "version": "20261224"},
+                "labels": {"game_id": "com.hottagames.yh.laohu", "device": "HM43"},
+            }), encoding="utf-8")
+            excl = d / "excl.json"
+            excl.write_text(json.dumps({f"{jid}:2": "manual exclude"}), encoding="utf-8")
+            fake_frames = [
+                {"job": jid, "frame": 1, "scene": "s", "tiers": {"16x8": {"tonemapped": {"size": [16, 8], "format": "R8G8B8A8_UNORM(37)", "bytes": 512, "sha256": "a" * 64, "path": f"job:{jid}:a"}}}},
+                {"job": jid, "frame": 2, "scene": "s", "tiers": {"16x8": {"tonemapped": {"size": [16, 8], "format": "R8G8B8A8_UNORM(37)", "bytes": 512, "sha256": "b" * 64, "path": f"job:{jid}:b"}}}},
+            ]
+            out_m = d / "out" / "dataset-manifest.json"
+            out_m.parent.mkdir()
+            args = type("A", (), {
+                "job": [str(job_dir)], "run_ids": None, "template": tpl, "scene": None,
+                "include_rejected": False, "workers": 1, "keep_composited_ui": False,
+                "sparse_3d_menu": False, "exclude": excl, "dedupe": 0.0, "out": out_m,
+                "previous": None, "supersedes": None, "notes": None,
+            })()
+            with patch.object(rm, "capture", return_value=(fake_frames, [], None, None, "com.hottagames.yh.laohu")):
+                rm.make_manifest(args)
+            doc = json.loads(out_m.read_text(encoding="utf-8"))
+            self.assertEqual([f["frame"] for f in doc["frames"]], [1])
+
 
 if __name__ == "__main__":
     unittest.main()

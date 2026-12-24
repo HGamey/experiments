@@ -330,7 +330,7 @@ class CompactTests(unittest.TestCase):
         raw = self.raw_frame(("tonemapped", "albedo", "ui"))
         compact = self.converted(raw)
         self.assertEqual(sorted(p.name for p in (compact / "96x48").iterdir()),
-                         ["albedo.png", "tonemapped.png", "ui.png"])
+                         ["albedo.png", "albedo_alpha.png", "tonemapped.png", "ui.png", "ui_alpha.png"])
         with patch.object(read_frame, "OpenEXR", None):
             self.assert_same_arrays(raw, compact)
 
@@ -349,7 +349,7 @@ class CompactTests(unittest.TestCase):
         with tarfile.open(tar, "w") as archive:
             archive.add(compact, "ds-test-123456ab-40")
         self.assert_same_arrays(raw, tar)
-        self.assertEqual(run(compact, "--check"), (0, "123456ab-40: 2 档 64x32, 96x48\n  sha256 核对通过: 12 个文件\n"))
+        self.assertEqual(run(compact, "--check"), (0, "123456ab-40: 2 档 64x32, 96x48\n  sha256 核对通过: 16 个文件\n"))
         self.assertEqual(run(compact)[1], run(raw)[1])
         with patch.object(read_frame, "OpenEXR", None):
             with self.assertRaisesRegex(ValueError, "pip install OpenEXR"):

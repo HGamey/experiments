@@ -259,9 +259,19 @@ def compact_tiers(folder, root):
                 raise ValueError(f"{folder / item['file']}: {size} bytes, frame.json says {item['bytes']}")
             entry = {
                 "path": f"archive:{(at / item['file']).as_posix()}",
-                **{k: item[k] for k in ("bytes", "sha256", "format", "size", "row_order", "meaning", "raw")},
+                **{k: item[k] for k in ("bytes", "sha256", "format", "size", "row_order", "meaning")},
             }
-            for opt in ("alpha_omitted_constant", "depth_convention"):
+            if "raw" in item:
+                entry["raw"] = item["raw"]
+            for opt in (
+                "alpha_omitted_constant",
+                "alpha_sidecar",
+                "alpha_sidecar_channel",
+                "raw_channel",
+                "raw_byte_index",
+                "depth_convention",
+                "depth_converted_from",
+            ):
                 if opt in item:
                     entry[opt] = item[opt]
             tiers.setdefault(tier, {})[channel] = entry
@@ -277,14 +287,36 @@ def compact_manifest(args):
         folder = root / "frames" / name
         if not (folder / "frame.json").is_file():
             raise ValueError(f"{name}: not converted, no {folder / 'frame.json'}")
-        _, tiers = compact_tiers(folder, root)
-        # --old 可以是已经压缩过的清单 (在压缩版上再追加帧): 那里每个文件原 raw 的 sha256 在 raw 字段
-        old = {(t, c): item.get("raw", item)["sha256"] for t, members in entry["tiers"].items() for c, item in members.items()}
-        new = {(t, c): item["raw"].get("sha256") for t, members in tiers.items() for c, item in members.items()}
+        meta, tiers = compact_tiers(folder, root)
+        # --old 可以是已经压缩过的清单 (在压缩版上再追加帧): 那里每个文件原 raw 的 sha256 在 raw 字段 (忽略拆出的 *_alpha sidecar)
+        old = {
+            (t, c): item.get("raw", item)["sha256"]
+            for t, members in entry["tiers"].items()
+            for c, item in members.items()
+            if not item.get("raw_channel")
+        }
+        new = {
+            (t, c): item["raw"].get("sha256")
+            for t, members in tiers.items()
+            for c, item in members.items()
+            if not item.get("raw_channel")
+        }
         if new != old:
             differ = sorted(f"{t}/{c}" for t, c in old.keys() | new.keys() if old.get((t, c)) != new.get((t, c)))
             raise ValueError(f"{name}: converted from other raw files than the old manifest's ({', '.join(differ)})")
-        frames.append({**entry, "tiers": tiers})
+        merged = {**entry, "tiers": tiers}
+        if meta.get("depth_converted_from"):
+            for k in (
+                "camera_proj",
+                "camera_vp",
+                "camera_zbuffer_params",
+                "cam_delta",
+                "depth_convention",
+                "depth_converted_from",
+            ):
+                if k in meta:
+                    merged[k] = meta[k]
+        frames.append(merged)
     for folder in args.add_frames:
         meta, tiers = compact_tiers(folder, root)
         # dataset and name come from the platform download, export from export_compact: not manifest entry fields.
@@ -314,14 +346,14 @@ def compact_manifest(args):
             "formats": "PNG / OpenEXR",
             "lossless": "每个文件由 raw 无损转换，读回后和 raw 解码的数组逐位相同",
             "row_order": "top_first",
-            "raw_size_bytes": sum(a["raw"]["bytes"] for f in frames for t in f["tiers"].values() for a in t.values()),
+            "raw_size_bytes": sum(a["raw"]["bytes"] for f in frames for t in f["tiers"].values() for a in t.values() if "raw" in a),
             "files": "frames 里每个文件记转换后的格式、数值含义、字节数和 sha256，"
             "原 raw 的格式、字节数、sha256、位置记在 raw 里",
         },
     )
     # 追加的帧可能带旧版没有的通道 (比如界面层): 通道目录 (旧清单可以没有) 和界面层实测都按这一版的帧
     if "channels" in doc:
-        present = {c: item["raw"]["format"] for f in frames for t in f["tiers"].values() for c, item in t.items()}
+        present = {c: item["raw"]["format"] for f in frames for t in f["tiers"].values() for c, item in t.items() if "raw" in item}
         doc["channels"] = {c: doc["channels"].get(c, present.get(c)) for c in CHANNELS if c in doc["channels"] or c in present}
     note = ui_layer_note(frames)
     doc["limitations"] = with_ui_layer_note(doc.get("limitations", []), note)

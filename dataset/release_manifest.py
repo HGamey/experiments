@@ -1162,7 +1162,11 @@ def make_manifest(args):
             if key in excluded:
                 item["keep"] = False
                 item["reasons"] = [*item.get("reasons", []), f"excluded: {excluded[key]}"]
-        frames = [f for f in frames if f.get("qc", {}).get("keep", True) or args.include_rejected]
+        frames = [
+            f for f in frames
+            if (f["qc"].get("keep", True) if "qc" in f else f"{f['job']}:{int(f['frame'])}" not in excluded)
+            or args.include_rejected
+        ]
     if args.dedupe:
         dropped = near_duplicates([f for f in frames if f.get("qc", {}).get("keep", True) and "previous_of" not in f],
                                   roots, args.dedupe)

@@ -255,6 +255,146 @@ class TestRepackCompact(unittest.TestCase):
                 workers=1,
             )
 
+    def test_split_rgba_channels_and_unify_depth_reverse_z(self):
+        import camera_pose_qc
+
+        w, h = 24, 12
+        job = "b4d4b5f4d3a2"
+        fname = f"{job[:8]}-3311"
+        tier = f"{w}x{h}"
+        src_stage = self.work / "stage_full"
+        tdir = src_stage / fname / tier
+        tdir.mkdir(parents=True, exist_ok=True)
+
+        alb = self.rng.integers(0, 256, (h, w, 4), dtype=np.uint8)
+        alb[..., 3] = self.rng.choice([0, 1, 57], (h, w))
+        norm = self.rng.integers(0, 256, (h, w, 4), dtype=np.uint8)
+        mat = self.rng.integers(0, 256, (h, w, 4), dtype=np.uint8)
+        mat[..., 3] = self.rng.choice([0, 2, 4, 5], (h, w))
+        ui_layer = self.rng.integers(0, 256, (h, w, 4), dtype=np.uint8)
+        tm_rgb = self.rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+
+        items = {}
+        for ch, arr, mode in [
+            ("tonemapped", tm_rgb, "RGB"),
+            ("albedo", alb, "RGBA"),
+            ("normal", norm, "RGBA"),
+            ("material", mat, "RGBA"),
+            ("ui_layer", ui_layer, "RGBA"),
+        ]:
+            b = _save_png_bytes(arr, mode)
+            (tdir / f"{ch}.png").write_bytes(b)
+            items[ch] = {
+                "path": f"archive:frames/{fname}/{tier}/{ch}.png",
+                "file": f"{tier}/{ch}.png",
+                "bytes": len(b),
+                "sha256": hashlib.sha256(b).hexdigest(),
+                "format": f"PNG 8 位 {mode}",
+                "size": [w, h],
+                "row_order": "top_first",
+                "meaning": ch,
+                "raw": {"format": "R8G8B8A8_UNORM(37)", "bytes": w * h * 4, "sha256": "a" * 64, "row_order": "top_first"},
+            }
+
+        n_near, f_far = 0.25, 6000.0
+        P_std = np.array([
+            [2.41 / (w / float(h)), 0.0, 0.0, 0.0],
+            [0.0, 2.41, 0.0, 0.0],
+            [0.0, 0.0, -f_far / (f_far - n_near), -f_far * n_near / (f_far - n_near)],
+            [0.0, 0.0, -1.0, 0.0],
+        ], dtype=np.float64)
+        V = np.eye(4, dtype=np.float64)
+
+        has_exr = export_compact.OpenEXR is not None
+        d_std = np.linspace(0.85, 0.998, w * h, dtype=np.float32).reshape(h, w)
+        if has_exr:
+            export_compact.write_exr(tdir / "depth.exr", {"Y": d_std}, np.float32)
+            db = (tdir / "depth.exr").read_bytes()
+            items["depth"] = {
+                "path": f"archive:frames/{fname}/{tier}/depth.exr",
+                "file": f"{tier}/depth.exr",
+                "bytes": len(db),
+                "sha256": hashlib.sha256(db).hexdigest(),
+                "format": "OpenEXR ZIP, Y float32",
+                "size": [w, h],
+                "row_order": "top_first",
+                "depth_convention": "standard_z_gles",
+                "meaning": "standard-Z",
+                "raw": {"format": "D24_UNORM_S8_UINT(129)", "bytes": w * h * 4, "sha256": "d" * 64, "row_order": "top_first"},
+            }
+
+        old_manifest = {
+            "schema": "phonefarm/dataset-manifest@1",
+            "dataset": "hm71-test",
+            "version": "20261224",
+            "channels": {ch: it["format"] for ch, it in items.items()},
+            "size_bytes": sum(it["bytes"] for it in items.values()),
+            "compact": {"by": "HGamey/experiments dataset/export_compact.py", "raw_size_bytes": w * h * 4 * len(items)},
+            "frames": [{
+                "job": job,
+                "frame": 3311,
+                "scene": "chinju-forest",
+                "segment": "burst-01",
+                "camera_view": [float(x) for x in V.reshape(16)],
+                "camera_proj": [float(x) for x in P_std.reshape(16)],
+                "camera_vp": [float(x) for x in (P_std @ V).reshape(16)],
+                "camera_zbuffer_params": [1.0 - f_far / n_near, f_far / n_near, (1.0 - f_far / n_near) / f_far, 1.0 / n_near],
+                "tiers": {tier: items},
+            }],
+        }
+        old_m = self.work / "old_hm71.json"
+        old_m.write_text(json.dumps(old_manifest, ensure_ascii=False), encoding="utf-8")
+
+        out_dir = self.work / "repacked_full"
+        out_m = self.work / "out_full" / "dataset-manifest.json"
+        out_r = self.work / "out_full" / "README.md"
+        out_rep = self.work / "out_full" / "repack-report.json"
+        prefix = "repack/hm71-v3/frames"
+
+        report = repack_compact.repack_manifest(
+            old_manifest_path=old_m,
+            src_stage=src_stage,
+            out_dir=out_dir,
+            archive_prefix=prefix,
+            out_manifest_path=out_m,
+            out_readme_path=out_r,
+            out_report_path=out_rep,
+            workers=2,
+            split_rgba_channels=True,
+            unify_depth_reverse_z=has_exr,
+        )
+        self.assertTrue(report["bit_exact"])
+        self.assertEqual(report["sidecar_files"], 3)
+        doc = json.loads(out_m.read_text(encoding="utf-8"))
+        fr = doc["frames"][0]
+        t_out = fr["tiers"][tier]
+        # tonemapped (already RGB) and ui_layer (genuine RGBA) untouched
+        self.assertEqual(t_out["tonemapped"]["path"], f"archive:frames/{fname}/{tier}/tonemapped.png")
+        self.assertEqual(t_out["ui_layer"]["path"], f"archive:frames/{fname}/{tier}/ui_layer.png")
+        for ch, orig in [("albedo", alb), ("normal", norm), ("material", mat)]:
+            self.assertEqual(t_out[ch]["format"], "PNG 8 位 RGB")
+            self.assertEqual(t_out[ch]["path"], f"archive:{prefix}/{fname}/{tier}/{ch}.png")
+            self.assertEqual(t_out[ch]["alpha_sidecar"], f"{tier}/{ch}_alpha.png")
+            sc = t_out[f"{ch}_alpha"]
+            self.assertEqual(sc["format"], "PNG 8 位灰度")
+            self.assertEqual(sc["raw_channel"], ch)
+            self.assertEqual(sc["path"], f"archive:{prefix}/{fname}/{tier}/{ch}_alpha.png")
+            with Image.open(out_dir / fname / tier / f"{ch}.png") as im_rgb:
+                self.assertEqual(im_rgb.mode, "RGB")
+                rgb_arr = np.asarray(im_rgb)
+            with Image.open(out_dir / fname / tier / f"{ch}_alpha.png") as im_a:
+                self.assertEqual(im_a.mode, "L")
+                a_arr = np.asarray(im_a)
+            np.testing.assert_array_equal(np.dstack([rgb_arr, a_arr]), orig)
+        if has_exr:
+            self.assertEqual(report["depth_converted_files"], 1)
+            self.assertEqual(fr["depth_convention"], "reverse_z")
+            self.assertEqual(fr["depth_converted_from"], "standard_z_gles")
+            self.assertEqual(t_out["depth"]["depth_convention"], "reverse_z")
+            self.assertTrue(camera_pose_qc.check_pose_algebra(fr, width=w, height=h)["ok"])
+            with export_compact.OpenEXR.File(str(out_dir / fname / tier / "depth.exr"), separate_channels=True) as exr:
+                np.testing.assert_array_equal(exr.channels()["Y"].pixels, (np.float32(1.0) - d_std).astype(np.float32))
+
 
 if __name__ == "__main__":
     unittest.main()

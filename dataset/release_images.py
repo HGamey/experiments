@@ -109,6 +109,8 @@ def display(tiers, read, hide=None):
     for tier, members in tiers.items():
         decoded[tier] = {}
         for channel, artifact in members.items():
+            if artifact.get("raw_channel"):
+                continue
             w, h = artifact["size"]
             data = read(tier, channel)
             array = isinstance(data, np.ndarray)   # 行序已是从上往下
