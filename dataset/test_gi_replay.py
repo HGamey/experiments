@@ -1730,6 +1730,66 @@ class BurstClimbTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertTrue(any("缺少 reads" in p for p in bur.get("problems", [])))
 
+    def test_burst_finish_fails_closed_on_non_first_native_history(self):
+        import json as jsonlib
+        import types
+
+        clean_reads = [{"height": 16, "tonemap": [{"draw": 0, "reads": [
+            {"binding": 0, "w": 32, "h": 16, "kind": "tier", "fmt": 122},
+        ]}], "between": []}]
+        nh_reads = [{"height": 16, "tonemap": [{"draw": 0, "reads": [
+            {"binding": 0, "w": 32, "h": 16, "kind": "tier", "fmt": 122},
+        ]}], "between": [{"post": 1, "w": 32, "h": 16, "draws": [{"draw": 0, "reads": [
+            {"binding": 1, "w": 2140, "h": 968, "kind": "native", "fmt": 122},
+        ]}]}]}]
+
+        def run_nh(nh_frames, allow_nh=False):
+            with tempfile.TemporaryDirectory() as tmp:
+                broot = Path(tmp) / "run"
+                bdir = broot / "burst"
+                bdir.mkdir(parents=True)
+                rows = ["seq,frame,t_ns,dt_ns,gap_before"]
+                for i in range(4):
+                    fnum = 200 + i
+                    raw_name = f"f{fnum:010d}_replay_t_a0_32x16.raw"
+                    (bdir / raw_name).write_bytes(b"\x00" * (32 * 16 * 4))
+                    doc = {
+                        "frame": fnum, "fence_ok": True, "err": "", "files": [raw_name],
+                        "present_ns": 1000 + i * 100, "interval_ns": 100,
+                        "passes": {"gbuffer": [{"w": 2140, "h": 968, "fmt": 37}], "tonemap": [{"w": 2140, "h": 968, "fmt": 37}]},
+                        "reads": nh_reads if fnum in nh_frames else clean_reads,
+                    }
+                    (bdir / f"f{fnum:010d}.replay.json").write_text(jsonlib.dumps(doc) + "\n", encoding="utf-8")
+                    rows.append(f"{i},{fnum},{1000 + i * 100},100,0")
+                (bdir / "index.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+                (bdir / "summary.json").write_text(
+                    jsonlib.dumps({"first_frame": 200, "last_frame": 203, "err": ""}) + "\n",
+                    encoding="utf-8",
+                )
+                a = types.SimpleNamespace(
+                    serial="SERIAL", pkg=gi_replay.GENSHIN_PKG, beauty=True,
+                    allow_motion_blur=False, allow_native_history=allow_nh,
+                    burst=4, heights="16", burst_read="tone",
+                )
+                bur = {"summary": {"first_frame": 200, "last_frame": 203, "err": ""}, "pid_changed": False}
+                rc = gi_replay.burst_finish(a, str(broot), bur, lambda _m: None)
+                return rc, bur
+
+        # Frame 0 only (segment start before tier history exists) -> allowed
+        rc0, bur0 = run_nh((200,))
+        self.assertEqual(rc0, 0, bur0.get("problems"))
+        self.assertEqual(bur0["non_first_native_history_frames"], 0)
+
+        # Mid-burst frame 202 with native_history (TAA leak!) -> fail-closed rc=1
+        rc1, bur1 = run_nh((202,))
+        self.assertEqual(rc1, 1)
+        self.assertEqual(bur1["non_first_native_history_list"], [202])
+        self.assertTrue(any("native_history" in p for p in bur1["problems"]))
+
+        # Explicit opt-in --allow-native-history overrides for diagnostics only
+        rc2, bur2 = run_nh((202,), allow_nh=True)
+        self.assertEqual(rc2, 0, bur2.get("problems"))
+
     def test_parse_pre_taps(self):
         self.assertEqual(gi_replay._parse_pre_taps([]), [])
         self.assertEqual(

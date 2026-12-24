@@ -147,17 +147,40 @@ def compact(item):
     return PurePosixPath(item["file"]).suffix in (".png", ".exr")
 
 
-def read_file(channel, item, path):
+def read_file(channel, item, path, sidecar_path=None):
     """frame.json 里的一个文件 -> 数组 (见模块说明)。raw 用 decode; 转好的 PNG / EXR 直接读, 得到的数组和 decode 读原 raw
-    的逐位相同: PNG 是 RGB(A) 字节, 去掉 alpha; EXR 的深度是 Y, 光照是 R G B (half 换成 float32), 运动矢量是 R G
-    (B、A 是 raw 里 decode 不读的分量)。"""
+    的逐位相同: PNG 是 RGB(A) 字节 (RGBA8_KEEP_ALPHA 在落盘为纯 RGB + 独立灰度 sidecar 时自动无损拼回 4 通道 RGBA);
+    EXR 的深度是 Y, 光照是 R G B (half 换成 float32), 运动矢量是 R G (B、A 是 raw 里 decode 不读的分量)。"""
     suffix = PurePosixPath(item["file"]).suffix
     if suffix == ".png":
         with Image.open(path) as image:
             arr = np.asarray(image)
-            if channel in ("dynamic_mask", "right_dynamic_mask"):
+            if channel in ("dynamic_mask", "right_dynamic_mask") or item.get("raw_channel") or channel.endswith("_alpha"):
                 return arr.copy()
-            return arr.copy() if channel in RGBA8_KEEP_ALPHA else arr[..., :3].copy()
+            if channel in RGBA8_KEEP_ALPHA:
+                if arr.ndim == 3 and arr.shape[2] == 4:
+                    return arr.copy()
+                if arr.ndim == 3 and arr.shape[2] == 3:
+                    sc_ref = item.get("alpha_sidecar")
+                    if sc_ref:
+                        sc_p = Path(sidecar_path) if sidecar_path is not None else (
+                            Path(path).parent / PurePosixPath(sc_ref).name
+                        )
+                        if not sc_p.is_file():
+                            raise FileNotFoundError(
+                                f"{path}: frame.json 声明了 alpha_sidecar={sc_ref!r}，但 sidecar 文件缺失: {sc_p}"
+                            )
+                        with Image.open(sc_p) as sc_im:
+                            alpha = np.asarray(sc_im)
+                        if alpha.ndim == 3:
+                            alpha = alpha[..., 0]
+                        if alpha.shape != arr.shape[:2] or alpha.dtype != np.uint8:
+                            raise ValueError(f"{sc_p}: alpha sidecar 尺寸/类型 {alpha.shape}/{alpha.dtype} 与 {arr.shape[:2]} 不一致")
+                        return np.dstack([arr, alpha]).copy()
+                    const_a = int(item.get("alpha_omitted_constant", 255))
+                    return np.dstack([arr, np.full(arr.shape[:2], const_a, np.uint8)]).copy()
+                return arr.copy()
+            return arr[..., :3].copy()
     if suffix != ".exr":
         return decode(channel, item, Path(path).read_bytes())
     if OpenEXR is None:
@@ -283,13 +306,22 @@ def verify(meta, locate):
     return problems
 
 
-def read_tiers(meta, locate, check=False):
+def read_tiers(meta, locate, check=False, include_sidecars=False):
     if check:
         problems = verify(meta, locate)
         if problems:
             raise ValueError(f"{meta.get('name', '?')}: " + "; ".join(problems))
-    return {tier: {channel: read_file(channel, item, locate(item["file"])) for channel, item in members.items()}
-            for tier, members in meta["tiers"].items()}
+    out = {}
+    for tier, members in meta["tiers"].items():
+        tier_out = {}
+        for channel, item in members.items():
+            if not include_sidecars and item.get("raw_channel"):
+                continue
+            sc_ref = item.get("alpha_sidecar")
+            sc_path = locate(sc_ref) if sc_ref else None
+            tier_out[channel] = read_file(channel, item, locate(item["file"]), sidecar_path=sc_path)
+        out[tier] = tier_out
+    return out
 
 
 def frames(path, check=False):

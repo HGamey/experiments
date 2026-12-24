@@ -330,9 +330,28 @@ class CompactTests(unittest.TestCase):
         raw = self.raw_frame(("tonemapped", "albedo", "ui"))
         compact = self.converted(raw)
         self.assertEqual(sorted(p.name for p in (compact / "96x48").iterdir()),
-                         ["albedo.png", "tonemapped.png", "ui.png"])
+                         ["albedo.png", "albedo_alpha.png", "tonemapped.png", "ui.png", "ui_alpha.png"])
         with patch.object(read_frame, "OpenEXR", None):
             self.assert_same_arrays(raw, compact)
+
+    def test_missing_declared_alpha_sidecar_fails_closed(self):
+        """P0 #2: If frame.json declares alpha_sidecar but the file is missing, read_file MUST raise FileNotFoundError
+        instead of silently fabricating an all-255 alpha channel."""
+        w, h = 8, 4
+        tdir = self.work / "missing_sc" / f"{w}x{h}"
+        tdir.mkdir(parents=True)
+        rgb = np.full((h, w, 3), 120, dtype=np.uint8)
+        png_path = tdir / "material.png"
+        Image.fromarray(rgb).save(png_path, format="PNG")
+        item = {
+            "file": f"{w}x{h}/material.png",
+            "size": [w, h],
+            "format": "PNG 8 位 RGB",
+            "alpha_sidecar": f"{w}x{h}/material_alpha.png",
+            "alpha_sidecar_channel": "material_alpha",
+        }
+        with self.assertRaises(FileNotFoundError):
+            read_frame.read_file("material", item, png_path)
 
     @unittest.skipIf(OpenEXR is None, export_compact.NO_OPENEXR)
     def test_every_channel_reads_as_the_raw_arrays(self):
@@ -349,7 +368,7 @@ class CompactTests(unittest.TestCase):
         with tarfile.open(tar, "w") as archive:
             archive.add(compact, "ds-test-123456ab-40")
         self.assert_same_arrays(raw, tar)
-        self.assertEqual(run(compact, "--check"), (0, "123456ab-40: 2 档 64x32, 96x48\n  sha256 核对通过: 12 个文件\n"))
+        self.assertEqual(run(compact, "--check"), (0, "123456ab-40: 2 档 64x32, 96x48\n  sha256 核对通过: 16 个文件\n"))
         self.assertEqual(run(compact)[1], run(raw)[1])
         with patch.object(read_frame, "OpenEXR", None):
             with self.assertRaisesRegex(ValueError, "pip install OpenEXR"):

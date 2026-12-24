@@ -2525,7 +2525,8 @@ class YhReleasePipelineTests(unittest.TestCase):
             bgra_var[0, 0, 3] = 128
             item_var = {**item_top, "file": "4x2/tonemapped_var.raw"}
             res_var = export_compact.export_file("tonemapped", item_var, bgra_var.tobytes(), out_dir)
-            self.assertEqual(res_var["format"], "PNG 8 位 RGBA")
+            self.assertEqual(res_var["format"], "PNG 8 位 RGB")
+            self.assertEqual(res_var["alpha_sidecar"], "4x2/tonemapped_var_alpha.png")
             back_var = read_frame.read_file("tonemapped", res_var, out_dir / res_var["file"])
             self.assertTrue(np.array_equal(back_var, rgb_top))
 

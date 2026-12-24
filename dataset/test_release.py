@@ -949,6 +949,13 @@ class CompactReleaseTests(unittest.TestCase):
                                      (raw["sha256"], raw["bytes"], raw["path"]))
                     self.assertTrue(item["format"].startswith("PNG") and item["meaning"])
                     total += len(body)
+                    sc_ch = item.get("alpha_sidecar_channel")
+                    if sc_ch:
+                        sc_item = after["tiers"][tier][sc_ch]
+                        sc_body = (self.root / sc_item["path"].removeprefix("archive:")).read_bytes()
+                        self.assertEqual((sc_item["bytes"], sc_item["sha256"]),
+                                         (len(sc_body), hashlib.sha256(sc_body).hexdigest()))
+                        total += len(sc_body)
         self.assertEqual(doc["size_bytes"], total)
 
     def test_a_frame_not_converted_or_from_other_raw_files_stops_it(self):
@@ -1140,6 +1147,98 @@ class CompactReleaseTests(unittest.TestCase):
         )
         self.assertEqual(both.returncode, 2, both.stderr)
         self.assertFalse(out_both.exists())
+
+    def test_burst_beauty_qc_rejects_non_first_native_history(self):
+        from release_manifest import beauty_qc
+        replay = {
+            "frame": 42,
+            "fence_ok": True,
+            "passes": {"gbuffer": [{"w": 32, "h": 16}]},
+            "reads": [{"light": [{"reads": [{"kind": "native", "w": 32, "h": 16}]}]}],
+        }
+        with patch("release_manifest.beauty.qc_frame", side_effect=lambda *args, **kw: (True, {"reasons": []}, {})):
+            mid_burst = beauty_qc("job:x:f42.replay.json", replay, {}, [16], burst=True, segment_first=False)
+            seg_first = beauty_qc("job:x:f42.replay.json", replay, {}, [16], burst=True, segment_first=True)
+        self.assertFalse(mid_burst["keep"])
+        self.assertIn("native_history", mid_burst["reasons"])
+        self.assertTrue(seg_first["keep"])
+        self.assertEqual(seg_first["reasons"], [])
+
+    def test_compact_manifest_syncs_camera_meta_and_render_depth_convention(self):
+        """P0 #3: compact_manifest must propagate camera_meta, update top-level render.depth_convention to
+        reverse_z, and strip stale STANDARD_Z_LIMITATION when frames were converted from standard_z_gles."""
+        from release import compact_manifest
+        root = self.work / "archive_revz"
+        fname = f"{JOB[:8]}-40"
+        fdir = root / "frames" / fname
+        tdir = fdir / "16x8"
+        tdir.mkdir(parents=True)
+        dbytes = b"EXR_DEPTH_REVZ"
+        (tdir / "depth.exr").write_bytes(dbytes)
+        dsha = hashlib.sha256(dbytes).hexdigest()
+        raw_sha = "e" * 64
+        frame_meta = {
+            "job": JOB,
+            "frame": 40,
+            "scene": "chinju",
+            "depth_convention": "reverse_z",
+            "depth_converted_from": "standard_z_gles",
+            "camera_proj": [1.0] * 16,
+            "camera_vp": [2.0] * 16,
+            "camera_zbuffer_params": [-1.0, 2.0, -0.01, 0.02],
+            "camera_meta": {"reverse_z": True, "source": "gles"},
+            "tiers": {
+                "16x8": {
+                    "depth": {
+                        "file": "16x8/depth.exr",
+                        "size": [16, 8],
+                        "format": "OpenEXR ZIP, Y float32",
+                        "meaning": "reverse-Z",
+                        "row_order": "top_first",
+                        "depth_convention": "reverse_z",
+                        "depth_converted_from": "standard_z_gles",
+                        "bytes": len(dbytes),
+                        "sha256": dsha,
+                        "raw": {"format": "D24_UNORM_S8_UINT(129)", "bytes": 512, "sha256": raw_sha, "row_order": "top_first"},
+                    }
+                }
+            },
+        }
+        save(fdir / "frame.json", frame_meta)
+        old_m = self.work / "old_stdz.json"
+        save(
+            old_m,
+            {
+                "dataset": "hm71",
+                "version": "v1",
+                "render": {"depth_convention": "standard_z_gles"},
+                "limitations": [
+                    "深度通道采用 OpenGL ES Standard-Z 约定（depth_convention=standard_z_gles）：0.0 为近平面。",
+                    "保留这条说明",
+                ],
+                "frames": [
+                    {
+                        "job": JOB,
+                        "frame": 40,
+                        "scene": "chinju",
+                        "camera_meta": {"reverse_z": False, "source": "gles"},
+                        "tiers": {
+                            "16x8": {
+                                "depth": {"sha256": raw_sha, "bytes": 512, "format": "D24_UNORM_S8_UINT(129)"}
+                            }
+                        },
+                    }
+                ],
+            },
+        )
+        out_m = self.work / "new_revz.json"
+        compact_manifest(SimpleNamespace(old=old_m, root=root, add_frames=[], out=out_m))
+        doc = read(out_m)
+        self.assertEqual(doc["render"]["depth_convention"], "reverse_z")
+        self.assertEqual(doc["render"]["depth_converted_from"], "standard_z_gles")
+        self.assertEqual(doc["limitations"], ["保留这条说明"])
+        self.assertTrue(doc["frames"][0]["camera_meta"]["reverse_z"])
+        self.assertEqual(doc["frames"][0]["depth_convention"], "reverse_z")
 
     def test_cli_entrypoints_import_cleanly_in_fresh_subprocess(self):
         import subprocess

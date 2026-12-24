@@ -64,9 +64,14 @@ def rebuild_raw(entry, folder):
     if path.suffix == ".png":
         with Image.open(path) as image:
             px = np.asarray(image)
-        if px.shape[2] == 3:
-            const_a = entry.get("alpha_omitted_constant", 255)
-            px = np.dstack([px, np.full((h, w), const_a, np.uint8)])
+        if px.ndim == 3 and px.shape[2] == 3:
+            if entry.get("alpha_sidecar"):
+                with Image.open(folder / entry["alpha_sidecar"]) as sc_im:
+                    alpha = np.asarray(sc_im)
+                px = np.dstack([px, alpha])
+            else:
+                const_a = entry.get("alpha_omitted_constant", 255)
+                px = np.dstack([px, np.full((h, w), const_a, np.uint8)])
         return (px[::-1] if bottom_first else px).tobytes()
     with OpenEXR.File(str(path), separate_channels=True) as f:
         ch = {name: c.pixels.astype(np.float32) for name, c in f.channels().items()}
@@ -125,6 +130,10 @@ class ExportTests(unittest.TestCase):
         for tier, channels in entry["tiers"].items():
             for channel, item in channels.items():
                 self.assertEqual(item["row_order"], "top_first")
+                if export_compact.is_alpha_sidecar_channel(channel, item):
+                    with Image.open(out_folder / item["file"]) as sc_img:
+                        self.assertEqual(sc_img.mode, "L")
+                    continue
                 original = (source / tier / f"{channel}.raw").read_bytes()
                 self.assertEqual(rebuild_raw(item, out_folder), original, f"{tier}/{channel}")
                 path = out_folder / item["file"]
@@ -148,10 +157,18 @@ class ExportTests(unittest.TestCase):
         self.assert_lossless(frame, folder, entry)
         tier = entry["tiers"]["96x48"]
         self.assertEqual({c: (i["file"], i["format"]) for c, i in tier.items()}, {
-            "tonemapped": ("96x48/tonemapped.png", "PNG 8 位 RGB"), "albedo": ("96x48/albedo.png", "PNG 8 位 RGBA"),
-            "ui": ("96x48/ui.png", "PNG 8 位 RGBA"), "lit_hdr": ("96x48/lit_hdr.exr", "OpenEXR ZIP, R G B half"),
+            "tonemapped": ("96x48/tonemapped.png", "PNG 8 位 RGB"),
+            "albedo": ("96x48/albedo.png", "PNG 8 位 RGB"),
+            "albedo_alpha": ("96x48/albedo_alpha.png", "PNG 8 位灰度"),
+            "ui": ("96x48/ui.png", "PNG 8 位 RGB"),
+            "ui_alpha": ("96x48/ui_alpha.png", "PNG 8 位灰度"),
+            "lit_hdr": ("96x48/lit_hdr.exr", "OpenEXR ZIP, R G B half"),
             "depth": ("96x48/depth.exr", "OpenEXR ZIP, Y float32"),
             "motion_vectors": ("96x48/motion_vectors.exr", "OpenEXR ZIP, R G B float32")})
+        self.assertEqual(tier["albedo"]["alpha_sidecar"], "96x48/albedo_alpha.png")
+        self.assertEqual(tier["albedo_alpha"]["raw_channel"], "albedo")
+        self.assertEqual(tier["ui"]["alpha_sidecar"], "96x48/ui_alpha.png")
+        self.assertEqual(tier["ui_alpha"]["raw_channel"], "ui")
         self.assertEqual(entry["name"], "123456ab-40")
         self.assertEqual(tier["depth"]["size"], [96, 48])
         self.assertIn("reverse-Z", tier["depth"]["meaning"])
@@ -529,9 +546,10 @@ class ExportTests(unittest.TestCase):
             self.assertEqual(im.mode, "RGB")
             np.testing.assert_array_equal(np.asarray(im), tm_a0[..., :3])
         self.assertEqual(rebuild_raw(tier["tonemapped"], folder), tm_a0.tobytes())
-        # FORCE_RGBA8 channels must keep RGBA even when alpha is all 0
-        self.assertEqual(tier["albedo"]["format"], "PNG 8 位 RGBA")
-        self.assertNotIn("alpha_omitted_constant", tier["albedo"])
+        # Only ui_layer keeps RGBA; albedo with constant A=0 exports pure 8-bit RGB (zero black-patch trap)
+        self.assertEqual(tier["albedo"]["format"], "PNG 8 位 RGB")
+        self.assertEqual(tier["albedo"]["alpha_omitted_constant"], 0)
+        self.assertEqual(rebuild_raw(tier["albedo"], folder), alb_a0.tobytes())
         self.assertEqual(tier["ui_layer"]["format"], "PNG 8 位 RGBA")
         self.assertNotIn("alpha_omitted_constant", tier["ui_layer"])
         # refresh_meanings preserves the alpha=0 description on rerun
@@ -540,12 +558,15 @@ class ExportTests(unittest.TestCase):
         self.assertIn("alpha 全是 0", refreshed["meaning"])
         self.assertEqual(refreshed["alpha_omitted_constant"], 0)
 
-        # Mixed alpha on tonemapped must remain RGBA
+        # Mixed alpha on tonemapped exports pure 8-bit RGB + lossless 8-bit grayscale sidecar
         frame_mix = write_frame(self.work / "in" / "roco-mix", {(w, h): {"tonemapped": tm_mixed.tobytes()}}, "roco-mix")
         self.assertEqual(run(frame_mix, "--out", out, "--workers", 1)[0], 0)
-        _, entry_mix = exported(out, "roco-mix")
-        self.assertEqual(entry_mix["tiers"][f"{w}x{h}"]["tonemapped"]["format"], "PNG 8 位 RGBA")
-        self.assertNotIn("alpha_omitted_constant", entry_mix["tiers"][f"{w}x{h}"]["tonemapped"])
+        folder_mix, entry_mix = exported(out, "roco-mix")
+        tm_mix_item = entry_mix["tiers"][f"{w}x{h}"]["tonemapped"]
+        self.assertEqual(tm_mix_item["format"], "PNG 8 位 RGB")
+        self.assertEqual(tm_mix_item["alpha_sidecar"], f"{w}x{h}/tonemapped_alpha.png")
+        self.assertNotIn("alpha_omitted_constant", tm_mix_item)
+        self.assertEqual(rebuild_raw(tm_mix_item, folder_mix), tm_mixed.tobytes())
 
     def test_repack_compact_converts_alpha0_rgba_to_rgb_losslessly(self):
         w, h = 16, 8
@@ -620,9 +641,10 @@ class ExportTests(unittest.TestCase):
             self.assertEqual(im.mode, "RGB")
             np.testing.assert_array_equal(np.asarray(im), tm_a0[..., :3])
         self.assertEqual(rebuild_raw(tier["tonemapped"], folder), tm_a0.tobytes())
-        # albedo stays RGBA, depth copied bit-exact
-        self.assertEqual(tier["albedo"]["format"], "PNG 8 位 RGBA")
-        self.assertEqual((folder / tier["albedo"]["file"]).read_bytes(), alb_path.read_bytes())
+        # albedo with constant A=0 is also converted to pure 8-bit RGB, depth copied bit-exact
+        self.assertEqual(tier["albedo"]["format"], "PNG 8 位 RGB")
+        self.assertEqual(tier["albedo"]["alpha_omitted_constant"], 0)
+        self.assertEqual(rebuild_raw(tier["albedo"], folder), alb_a0.tobytes())
         self.assertEqual((folder / tier["depth"]["file"]).read_bytes(), depth_fake)
         # README includes NDC formulas
         readme = (new_root / "README.md").read_text(encoding="utf-8")
@@ -649,6 +671,199 @@ class ExportTests(unittest.TestCase):
         self.assertIn("2.0 * (v + 0.5) / H - 1.0", rm_text)
         self.assertIn("1.0 - 2.0 * (v + 0.5) / H", rm_text)
         self.assertIn("alpha_omitted_constant", rm_text)
+        self.assertIn("albedo_alpha.png", rm_text)
+        self.assertIn("normal_alpha.png", rm_text)
+        self.assertIn("material_alpha.png", rm_text)
+
+    def test_repack_compact_splits_gbuffer_rgba_and_unifies_standard_z_depth_with_pose_invariance(self):
+        import camera_pose_qc
+
+        w, h = 48, 24
+        old_root = self.work / "old_hm71"
+        n_near, f_far = 0.25, 6000.0
+        # OpenGL ES [0,1]-normalized standard-Z projection (P[1,1]>0, P[2,2]=-f/(f-n), P[2,3]=-f*n/(f-n))
+        P_std = np.array([
+            [2.41 / (w / float(h)), 0.0, 0.0, 0.0],
+            [0.0, 2.41, 0.0, 0.0],
+            [0.0, 0.0, -f_far / (f_far - n_near), -f_far * n_near / (f_far - n_near)],
+            [0.0, 0.0, -1.0, 0.0],
+        ], dtype=np.float64)
+        V0 = np.eye(4, dtype=np.float64)
+        V1 = np.eye(4, dtype=np.float64)
+        V1[0, 3] = 0.15  # 15 cm horizontal camera shift
+
+        # Synthetic 3D plane at z_eye = -5.0 m -> standard-Z depth in [0.85, 0.99]
+        z_eye = np.linspace(-3.0, -25.0, w, dtype=np.float64)[None, :].repeat(h, axis=0)
+        d_std = ((-f_far / (f_far - n_near)) * z_eye - f_far * n_near / (f_far - n_near)) / (-z_eye)
+        d_std = d_std.astype(np.float32)
+        stencil = np.zeros((h, w), dtype=np.float32)
+        stencil[2, 3] = 7.0
+
+        # Ground-truth static MV under Standard-Z
+        mv_gt, valid_gt = camera_pose_qc.predict_static_mv_from_depth(d_std, V1, P_std, V0, P_std)
+        self.assertTrue(valid_gt.all())
+
+        alb = self.rgba(w, h, self.rng.choice([0, 1, 57], (h, w)))
+        norm = self.rgba(w, h, self.rng.integers(0, 256, (h, w)))
+        mat = self.rgba(w, h, self.rng.choice([0, 2, 4, 5], (h, w)))
+        ui_l = self.rgba(w, h, self.rng.integers(0, 256, (h, w)))
+
+        for idx, (fname, V) in enumerate([("f0001", V0), ("f0002", V1)]):
+            fdir = old_root / fname
+            tdir = fdir / f"{w}x{h}"
+            tdir.mkdir(parents=True)
+            tiers = {}
+            for ch, arr in [("albedo", alb), ("normal", norm), ("material", mat), ("ui_layer", ui_l)]:
+                p = tdir / f"{ch}.png"
+                Image.fromarray(arr, "RGBA").save(p, format="PNG")
+                b = p.read_bytes()
+                tiers[ch] = {
+                    "file": f"{w}x{h}/{ch}.png",
+                    "size": [w, h],
+                    "format": "PNG 8 位 RGBA",
+                    "meaning": ch,
+                    "row_order": "top_first",
+                    "bytes": len(b),
+                    "sha256": hashlib.sha256(b).hexdigest(),
+                    "raw": {"format": "R8G8B8A8_UNORM(37)", "bytes": arr.size, "sha256": hashlib.sha256(arr.tobytes()).hexdigest(), "row_order": "top_first"},
+                }
+            dp = tdir / "depth.exr"
+            export_compact.write_exr(dp, {"Y": d_std, "S": stencil}, np.float32)
+            db = dp.read_bytes()
+            tiers["depth"] = {
+                "file": f"{w}x{h}/depth.exr",
+                "size": [w, h],
+                "format": "OpenEXR ZIP, Y S float32",
+                "meaning": "standard-Z",
+                "row_order": "top_first",
+                "depth_convention": "standard_z_gles",
+                "bytes": len(db),
+                "sha256": hashlib.sha256(db).hexdigest(),
+                "raw": {"format": "D24_UNORM_S8_UINT(129)", "bytes": w * h * 4, "sha256": "1" * 64, "row_order": "top_first"},
+            }
+            meta = {
+                "frame": 100 + idx,
+                "camera_view": [float(x) for x in V.reshape(16)],
+                "camera_proj": [float(x) for x in P_std.reshape(16)],
+                "camera_vp": [float(x) for x in (P_std @ V).reshape(16)],
+                "camera_zbuffer_params": [1.0 - f_far / n_near, f_far / n_near, (1.0 - f_far / n_near) / f_far, 1.0 / n_near],
+                "camera_meta": {"reverse_z": False},
+                "tiers": {f"{w}x{h}": tiers},
+            }
+            # Simulate RT6-02 (HM 7.1 stereo): frame 0 relies solely on camera_meta.reverse_z=False (no depth_convention)
+            if idx == 0:
+                tiers["depth"].pop("depth_convention", None)
+            (fdir / "frame.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+
+        new_root = self.work / "new_hm71_revz"
+        code, log = run(
+            "--repack-compact", "--unify-depth-reverse-z", "--png-compress-level", "3",
+            old_root, "--out", new_root, "--workers", 1,
+        )
+        self.assertEqual(code, 0, log)
+
+        # Verify pure RGB PNG + lossless grayscale sidecar + hardlink reuse + read_frame roundtrip (dir & tar)
+        f1_dir, e1 = exported(new_root, "f0001")
+        f2_dir, e2 = exported(new_root, "f0002")
+        t1 = e1["tiers"][f"{w}x{h}"]
+        t2 = e2["tiers"][f"{w}x{h}"]
+        # RT6-02: frame 0 had depth_convention=None & camera_meta.reverse_z=False -> must still convert & set reverse_z=True
+        self.assertEqual(e1["depth_convention"], "reverse_z")
+        self.assertTrue(e1["camera_meta"]["reverse_z"])
+        self.assertEqual(t1["depth"]["depth_convention"], "reverse_z")
+        # Unchanged ui_layer.png is hardlinked (zero extra NVMe blocks); rewritten albedo.png gets a fresh inode
+        self.assertEqual(
+            (old_root / "f0002" / f"{w}x{h}" / "ui_layer.png").stat().st_ino,
+            (f2_dir / t2["ui_layer"]["file"]).stat().st_ino,
+        )
+        self.assertNotEqual(
+            (old_root / "f0002" / f"{w}x{h}" / "albedo.png").stat().st_ino,
+            (f2_dir / t2["albedo"]["file"]).stat().st_ino,
+        )
+        readme_text = (new_root / "README.md").read_text(encoding="utf-8")
+        self.assertIn("无外层 frames/ 子目录", readme_text)
+        self.assertIn("standard_z_gles", readme_text)
+        self.assertIn("reverse-Z", readme_text)
+        for ch, orig in [("albedo", alb), ("normal", norm), ("material", mat)]:
+            self.assertEqual(t2[ch]["format"], "PNG 8 位 RGB")
+            self.assertEqual(t2[ch]["alpha_sidecar"], f"{w}x{h}/{ch}_alpha.png")
+            self.assertEqual(t2[f"{ch}_alpha"]["raw_channel"], ch)
+            with Image.open(f2_dir / t2[ch]["file"]) as im:
+                self.assertEqual(im.mode, "RGB")
+                np.testing.assert_array_equal(np.asarray(im), orig[..., :3])
+            with Image.open(f2_dir / t2[f"{ch}_alpha"]["file"]) as sc_im:
+                self.assertEqual(sc_im.mode, "L")
+                np.testing.assert_array_equal(np.asarray(sc_im), orig[..., 3])
+            self.assertEqual(rebuild_raw(t2[ch], f2_dir), orig.tobytes())
+        # ui_layer stays RGBA
+        self.assertEqual(t2["ui_layer"]["format"], "PNG 8 位 RGBA")
+        # load_frame reconstructs 4-ch normal/material & 3-ch albedo losslessly from dir AND tar!
+        loaded_dir = load_frame(f2_dir, check=True)[f"{w}x{h}"]
+        np.testing.assert_array_equal(loaded_dir["normal"], norm)
+        np.testing.assert_array_equal(loaded_dir["material"], mat)
+        np.testing.assert_array_equal(loaded_dir["albedo"], alb[..., :3])
+        tar_path = self.work / "f0002.tar"
+        with tarfile.open(tar_path, "w") as tar:
+            tar.add(f2_dir, "f0002")
+        loaded_tar = load_frame(tar_path, check=True)[f"{w}x{h}"]
+        np.testing.assert_array_equal(loaded_tar["normal"], norm)
+        np.testing.assert_array_equal(loaded_tar["material"], mat)
+
+        # Verify Reverse-Z depth + stencil preservation + exact camera reprojection invariance!
+        self.assertEqual(e2["depth_convention"], "reverse_z")
+        self.assertEqual(e2["depth_converted_from"], "standard_z_gles")
+        self.assertTrue(e2["camera_meta"]["reverse_z"])
+        self.assertEqual(t2["depth"]["depth_convention"], "reverse_z")
+        with OpenEXR.File(str(f2_dir / t2["depth"]["file"]), separate_channels=True) as exr:
+            y_rev = exr.channels()["Y"].pixels
+            s_rev = exr.channels()["S"].pixels
+        np.testing.assert_array_equal(y_rev, (np.float32(1.0) - d_std).astype(np.float32))
+        np.testing.assert_array_equal(s_rev, stencil)
+        self.assertLess(float(y_rev.max()), 0.2)
+        self.assertGreater(float(y_rev.min()), 0.0)
+
+        alg = camera_pose_qc.check_pose_algebra(e2, width=w, height=h)
+        self.assertTrue(alg["ok"], alg)
+        P_rev = np.array(e2["camera_proj"], dtype=np.float64).reshape(4, 4)
+        mv_rev, valid_rev = camera_pose_qc.predict_static_mv_from_depth(y_rev, V1, P_rev, V0, P_rev)
+        self.assertTrue(valid_rev.all())
+        max_mv_diff = float(np.max(np.abs(mv_rev - mv_gt)))
+        self.assertLess(max_mv_diff, 1e-4, f"Reverse-Z reprojection drift={max_mv_diff}")
+
+        # Idempotency + --no-hardlink-unchanged: repacking an already-converted reverse_z folder must NOT flip depth a second time!
+        new_root2 = self.work / "new_hm71_revz_again"
+        code2, log2 = run(
+            "--repack-compact", "--unify-depth-reverse-z", "--no-hardlink-unchanged",
+            new_root, "--out", new_root2, "--workers", 1,
+        )
+        self.assertEqual(code2, 0, log2)
+        self.assertNotEqual(
+            (f2_dir / t2["ui_layer"]["file"]).stat().st_ino,
+            (new_root2 / "f0002" / t2["ui_layer"]["file"]).stat().st_ino,
+        )
+
+        # --exclude-frames (JSON dict) skips excluded frame cleanly
+        excl_json = self.work / "excl.json"
+        excl_json.write_text(json.dumps({"f0001": "bad frame"}), encoding="utf-8")
+        new_root3 = self.work / "new_hm71_excl"
+        code3, log3 = run(
+            "--repack-compact", "--unify-depth-reverse-z", "--exclude-frames", excl_json,
+            old_root, "--out", new_root3, "--workers", 1,
+        )
+        self.assertEqual(code3, 0, log3)
+        self.assertFalse((new_root3 / "f0001").exists())
+        self.assertTrue((new_root3 / "f0002" / "frame.json").is_file())
+
+        # already_done_repack returns False if existing output still has legacy RGBA on a non-FORCE_RGBA8 channel
+        stale_meta = json.loads((new_root3 / "f0002" / "frame.json").read_text(encoding="utf-8"))
+        stale_meta["tiers"][f"{w}x{h}"]["albedo"]["format"] = "PNG 8 位 RGBA"
+        (new_root3 / "f0002" / "frame.json").write_text(json.dumps(stale_meta, ensure_ascii=False), encoding="utf-8")
+        old_meta_f2 = json.loads((old_root / "f0002" / "frame.json").read_text(encoding="utf-8"))
+        self.assertFalse(export_compact.already_done_repack(new_root3, "f0002", old_meta_f2, unify_depth_reverse_z=True))
+        f2_dir2, e2_again = exported(new_root2, "f0002")
+        self.assertEqual(e2_again["camera_proj"], e2["camera_proj"])
+        with OpenEXR.File(str(f2_dir2 / e2_again["tiers"][f"{w}x{h}"]["depth"]["file"]), separate_channels=True) as exr2:
+            np.testing.assert_array_equal(exr2.channels()["Y"].pixels, y_rev)
 
 
 if __name__ == "__main__":

@@ -350,8 +350,9 @@ def _audit_single_frame(task):
             rel = PurePosixPath(item["file"]).as_posix()
             is_png_gate = channel in PNG_GATE_CHANNELS and rel.lower().endswith(".png")
             has_aoc = "alpha_omitted_constant" in item
+            has_sidecar = bool(item.get("alpha_sidecar")) and rel.lower().endswith(".png")
             need_sharp = (tier, channel) in need_sharpness_keys and rel.lower().endswith(".png")
-            if not (is_png_gate or has_aoc or need_sharp):
+            if not (is_png_gate or has_aoc or has_sidecar or need_sharp):
                 continue
 
             raw_bytes = _read_member_bytes(source, rel)
@@ -376,7 +377,7 @@ def _audit_single_frame(task):
 
             mode, arr = _decode_png_bytes(raw_bytes)
 
-            if is_png_gate or has_aoc:
+            if is_png_gate or has_aoc or has_sidecar:
                 png_checked += 1
                 fmt_str = str(item.get("format") or "")
                 is_rgba = (arr.ndim == 3 and arr.shape[2] == 4)
@@ -458,6 +459,57 @@ def _audit_single_frame(task):
                             "channel": channel,
                             "kind": "alpha_omitted_meaning_mismatch",
                             "detail": "alpha_omitted_constant=0 但 meaning 仍声称 alpha 全是 255",
+                        })
+
+                if has_sidecar:
+                    if not is_rgb:
+                        png_violations.append({
+                            "frame": name,
+                            "tier": tier,
+                            "channel": channel,
+                            "kind": "alpha_sidecar_parent_not_rgb",
+                            "detail": f"声明了 alpha_sidecar={item.get('alpha_sidecar')!r} 但主图 mode={mode} 不是 RGB",
+                        })
+                    sc_rel = PurePosixPath(str(item["alpha_sidecar"])).as_posix()
+                    try:
+                        sc_bytes = _read_member_bytes(source, sc_rel)
+                        sc_ch_name = item.get("alpha_sidecar_channel") or f"{channel}_alpha"
+                        sc_meta = members.get(sc_ch_name) if isinstance(members, dict) else None
+                        if verify_sha256 and isinstance(sc_meta, dict):
+                            exp_sc_bytes = sc_meta.get("bytes")
+                            exp_sc_sha = sc_meta.get("sha256")
+                            if exp_sc_bytes is not None and len(sc_bytes) != int(exp_sc_bytes):
+                                png_violations.append({
+                                    "frame": name,
+                                    "tier": tier,
+                                    "channel": sc_ch_name,
+                                    "kind": "alpha_sidecar_bytes_mismatch",
+                                    "detail": f"sidecar {sc_rel} 实际 {len(sc_bytes)} B 与 manifest {exp_sc_bytes} B 不一致",
+                                })
+                            if exp_sc_sha and hashlib.sha256(sc_bytes).hexdigest() != exp_sc_sha:
+                                png_violations.append({
+                                    "frame": name,
+                                    "tier": tier,
+                                    "channel": sc_ch_name,
+                                    "kind": "alpha_sidecar_sha256_mismatch",
+                                    "detail": f"sidecar {sc_rel} sha256 与 manifest 不一致",
+                                })
+                        sc_mode, sc_arr = _decode_png_bytes(sc_bytes)
+                        if sc_mode != "L" or sc_arr.dtype != np.uint8 or sc_arr.ndim != 2 or sc_arr.shape != arr.shape[:2]:
+                            png_violations.append({
+                                "frame": name,
+                                "tier": tier,
+                                "channel": channel,
+                                "kind": "alpha_sidecar_shape_mismatch",
+                                "detail": f"sidecar {sc_rel} mode={sc_mode} dtype={sc_arr.dtype} shape={list(sc_arr.shape)} 预期 L/uint8/{list(arr.shape[:2])}",
+                            })
+                    except Exception as exc:
+                        png_violations.append({
+                            "frame": name,
+                            "tier": tier,
+                            "channel": channel,
+                            "kind": "alpha_sidecar_missing_or_corrupt",
+                            "detail": f"sidecar {sc_rel} 读取失败: {exc}",
                         })
 
             if need_sharp and arr.ndim == 3 and arr.shape[2] >= 3:
