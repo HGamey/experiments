@@ -475,7 +475,7 @@ def _audit_single_frame(task):
                         sc_bytes = _read_member_bytes(source, sc_rel)
                         sc_ch_name = item.get("alpha_sidecar_channel") or f"{channel}_alpha"
                         sc_meta = members.get(sc_ch_name) if isinstance(members, dict) else None
-                        if verify_sha256 and isinstance(sc_meta, dict):
+                        if verify_sha and isinstance(sc_meta, dict):
                             exp_sc_bytes = sc_meta.get("bytes")
                             exp_sc_sha = sc_meta.get("sha256")
                             if exp_sc_bytes is not None and len(sc_bytes) != int(exp_sc_bytes):

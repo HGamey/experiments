@@ -301,6 +301,48 @@ class TestDeliveryAudit(unittest.TestCase):
         kinds_m = {v["kind"] for v in rep_meta["gates"]["png_channel_blackscreen"]["violations"]}
         self.assertIn("alpha_omitted_constant_mismatch", kinds_m)
 
+    def test_gate1_verifies_alpha_sidecar_mode_and_sha256(self):
+        ds = self.work / "sidecar_ok"
+        _build_clean_compact_dataset(ds, n_frames=2, include_camera_mv=False)
+        fdir = sorted(p.parent for p in ds.glob("*/frame.json"))[0]
+        meta = json.loads((fdir / "frame.json").read_text(encoding="utf-8"))
+        hi_tier = sorted(meta["tiers"], key=lambda t: int(t.split("x")[1]))[-1]
+        alb_item = meta["tiers"][hi_tier]["albedo"]
+        w, h = alb_item["size"]
+        alb_path = fdir / hi_tier / "albedo.png"
+        with Image.open(alb_path) as im:
+            im.convert("RGB").save(alb_path, format="PNG")
+        alb_bytes = alb_path.read_bytes()
+        alb_item["format"] = "PNG 8 位 RGB"
+        alb_item["bytes"] = len(alb_bytes)
+        alb_item["sha256"] = hashlib.sha256(alb_bytes).hexdigest()
+        sc_arr = np.full((h, w), 57, dtype=np.uint8)
+        sc_path = fdir / hi_tier / "albedo_alpha.png"
+        Image.fromarray(sc_arr, mode="L").save(sc_path, format="PNG")
+        sc_bytes = sc_path.read_bytes()
+        alb_item["alpha_sidecar"] = f"{hi_tier}/albedo_alpha.png"
+        alb_item["alpha_sidecar_channel"] = "albedo_alpha"
+        meta["tiers"][hi_tier]["albedo_alpha"] = {
+            "file": f"{hi_tier}/albedo_alpha.png",
+            "size": [w, h],
+            "format": "PNG 8 位灰度",
+            "row_order": "top_first",
+            "bytes": len(sc_bytes),
+            "sha256": hashlib.sha256(sc_bytes).hexdigest(),
+            "raw_channel": "albedo",
+            "raw_byte_index": 3,
+        }
+        (fdir / "frame.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        rep_ok = da.run_audit([ds], workers=1, verify_sha256=True)
+        self.assertEqual(rep_ok["gates"]["png_channel_blackscreen"]["status"], "PASS", rep_ok["gates"]["png_channel_blackscreen"])
+        # Corrupt sidecar sha256 -> caught by Gate 1 when verify_sha256=True
+        meta["tiers"][hi_tier]["albedo_alpha"]["sha256"] = "0" * 64
+        (fdir / "frame.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        rep_bad = da.run_audit([ds], workers=1, verify_sha256=True)
+        self.assertEqual(rep_bad["gates"]["png_channel_blackscreen"]["status"], "FAIL")
+        kinds = {v["kind"] for v in rep_bad["gates"]["png_channel_blackscreen"]["violations"]}
+        self.assertIn("alpha_sidecar_sha256_mismatch", kinds)
+
     def test_gate2_catches_engine_time_regression_and_proj_sign_mismatch(self):
         # Fault 2A: engine_time_s regression (stale ring-buffer UBO bug)
         ds_time = self.work / "fault_time"
