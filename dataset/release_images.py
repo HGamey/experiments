@@ -152,7 +152,7 @@ def display(tiers, read, hide=None):
                 if not array and not top_first:
                     mask = mask[::-1]
                 decoded[tier][channel] = Image.fromarray(dynamic_mask_png(mask))
-            elif channel == "normal" and (
+            elif channel in ("normal", "right_normal") and (
                 (array and np.issubdtype(data.dtype, np.floating))
                 or (not array and artifact.get("format", "").startswith("A2B10G10R10_UNORM"))
             ):

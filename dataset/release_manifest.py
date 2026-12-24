@@ -31,11 +31,20 @@ YH_CHANNEL_FORMATS = {
     "depth": beauty.CHAN_FMT["depth"],
     "tonemapped": beauty.TONE_FMT,
     "motion_vectors": "R16G16_UNORM(77)",
+    "right_lit_hdr": beauty.CHAN_FMT["lit_hdr"],
+    "right_normal": "A2B10G10R10_UNORM_PACK32(64)",
+    "right_material": "R8G8B8A8_UNORM(37)",
+    "right_albedo": "R8G8B8A8_SRGB(43)",
+    "right_depth": beauty.CHAN_FMT["depth"],
+    "right_tonemapped": beauty.TONE_FMT,
 }
 UE5_GBUF_ENCODINGS = {
     "normal": "UE5 GBufferA a1 (A2B10G10R10_UNORM_PACK32, top_first): 10-bit RGB encoded world normal + 2-bit alpha (per-pixel 10/10/10/2 UNORM)",
     "material": "UE5 GBufferB a2 (R8G8B8A8_UNORM, top_first): R=Metallic, G=Specular, B=Roughness, A=ShadingModelID/material flags",
     "albedo": "UE5 GBufferC a3 (R8G8B8A8_SRGB, top_first): RGB=BaseColor/Albedo (sRGB), A=AO/GBufferC alpha",
+    "right_normal": "Perturbed right-view UE5 GBufferA q_a1 (A2B10G10R10_UNORM_PACK32, top_first): 10-bit RGB encoded world normal + 2-bit alpha (per-pixel 10/10/10/2 UNORM)",
+    "right_material": "Perturbed right-view UE5 GBufferB q_a2 (R8G8B8A8_UNORM, top_first): R=Metallic, G=Specular, B=Roughness, A=ShadingModelID/material flags",
+    "right_albedo": "Perturbed right-view UE5 GBufferC q_a3 (R8G8B8A8_SRGB, top_first): RGB=BaseColor/Albedo (sRGB), A=AO/GBufferC alpha",
 }
 UE5_MV_ENCODING = (
     "UE5 SceneVelocity v_a0 (R16G16_UNORM, top_first): (u,v)=(0,0) is static background sentinel; "
@@ -583,7 +592,7 @@ def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst
             "mode": str(cam_delta.get("mode", "pair")),
             "applied": True,
         }
-        for k in ("dx", "dy", "dz", "yaw_deg", "pitch_deg"):
+        for k in ("dx", "dy", "dz", "yaw_deg", "pitch_deg", "unit_scale"):
             v = cam_delta.get(k)
             if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
                 cd_out[k] = float(v)
