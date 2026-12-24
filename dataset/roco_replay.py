@@ -107,6 +107,9 @@ def _opt_in_knobs(args):
     delta_specs = _parse_cam_delta_specs(getattr(args, "cam_delta", None))
     if delta_specs:
         knobs["gles_replay_cam_delta"] = delta_specs[0]
+    force_samples = int(getattr(args, "force_samples", 0) or 0)
+    if force_samples > 0:
+        knobs["gles_replay_force_samples"] = str(force_samples)
     return knobs
 MAX_STAGE_CMD_BYTES = 28000
 # Safe right-half camera pan band: strictly > 0.50w so camera drag registers,
@@ -852,13 +855,14 @@ def capture(args, out):
     def apply(values):
         shell(" && ".join(f"setprop {k} {shlex.quote(v)}" for k, v in values.items()))
 
+    force_samples = int(getattr(args, "force_samples", 0) or 0)
     report = {
         "run_id": run.run_id,
         "package": PACKAGE,
         "sig": DEFAULT_SIG,
         "pass_signature": DEFAULT_SIG,
         "api": "gles",
-        "samples": 4,
+        "samples": force_samples if force_samples > 0 else 4,
         "row_order": "top_first",
         "attachment_roles": dict(active_roles),
         "compare_source": args.compare_source,
@@ -868,6 +872,8 @@ def capture(args, out):
         "frames": [],
         "steps": [],
     }
+    if force_samples > 0:
+        report["force_samples"] = force_samples
     if run.metadata and run.metadata.get("so_sha256") is not None:
         report["so_sha256"] = run.metadata["so_sha256"]
     for flag in ("ui", "ui_layer", "dynamic_mask", "camera_pose"):
@@ -1183,6 +1189,13 @@ def capture(args, out):
                                 cmd = f"input swipe {a} {py} {b} {py} 650"
                             else:
                                 cmd = f"input swipe {jx} {jy} {jx} {int(mh * 0.40)} 1050"
+                        elif burst_motion == "orbit":
+                            # Unidirectional camera orbit + diagonal walk steps (zero back-and-forth oscillation -> high unique_8)
+                            if k % 2 == 0:
+                                cmd = f"input swipe {px1} {py} {px0} {py} 850"
+                            else:
+                                dx = 0.06 if (k // 2) % 2 == 0 else -0.06
+                                cmd = f"input swipe {jx} {jy} {int(jx + mw * dx)} {int(mh * 0.44)} 900"
                         act_start_ns, act_end_ns = _timed_device_input(shell, cmd, timeout=15)
                         action_windows.append((act_start_ns, act_end_ns))
                         k += 1
@@ -1707,7 +1720,7 @@ def main():
     ap.add_argument("--ingame-wait", type=float, default=20.0, help="Seconds to wait after tapping Enter Game")
     ap.add_argument("--frames", type=int, default=1, help="Number of replay segments to capture (non-burst mode)")
     ap.add_argument("--burst", type=int, default=0, help="Capture N consecutive frames in one continuous zero-drop burst")
-    ap.add_argument("--burst-motion", choices=["pan", "walk", "run", "static"], default="pan", help="Touch motion profile during continuous burst")
+    ap.add_argument("--burst-motion", choices=["pan", "walk", "run", "orbit", "static"], default="pan", help="Touch motion profile during continuous burst")
     ap.add_argument("--pre-walk", type=int, default=0, help="Joystick walk steps to reposition before capture")
     ap.add_argument("--interval", type=float, default=4.0, help="Seconds between segments")
     ap.add_argument("--walk", action="store_true", help="Gentle movement/pan between segments in novice area")
@@ -1716,6 +1729,7 @@ def main():
     ap.add_argument("--dynamic-mask", action="store_true", help="Opt-in: capture UE4 skeletal dynamic instance mask (s_a0, R8_UNORM, gles_replay_char_mask=1)")
     ap.add_argument("--camera-pose", action="store_true", help="Opt-in: extract UE4 camera view/proj/vp/pos and engine_time_s (gles_replay_ue4_cam=1)")
     ap.add_argument("--cam-delta", default=None, help="Opt-in: frozen-frame camera delta-V spec(s) (dx,dy,dz,yaw[,pitch][,pair|replace]; semicolon-separated per segment)")
+    ap.add_argument("--force-samples", type=int, choices=(0, 1, 2, 4), default=0, help="Opt-in: override P02 MSAA sample count (gles_replay_force_samples; e.g. 1 disables 4x MSAA, 0=native)")
     ap.add_argument("--session-seconds", type=int, default=360, help="Managed gray-layer session timeout")
     ap.add_argument("--out", default=None, help="Output root directory (defaults to PF_JOB_OUT); creates exclusive roco_replay_<run_id>")
     ap.add_argument("--run-dir", default=None, help="Explicit exclusive run directory (refused if it already exists unless --resume is set)")

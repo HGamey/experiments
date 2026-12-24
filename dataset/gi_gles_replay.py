@@ -56,6 +56,9 @@ OHOS_KNOB_SUFFIXES = (
     "gles_replay_burst",
     "gles_replay_fmt",
     "gles_replay_bypass_taa",
+    "gles_replay_mid",
+    "gles_replay_mid_fullres",
+    "gles_replay_csm_scale",
     "gles_replay_ui",
     "gles_replay_uimatte",
     "gles_replay_ext_msaa",
@@ -856,7 +859,7 @@ def build_parser():
         help="Comma-separated deferred channels (or 'all' for 7 channels including hdr)",
     )
     ap.add_argument("--burst", type=int, default=30, help="Continuous burst frame count (>=1)")
-    ap.add_argument("--motion", choices=("pan", "roam", "static"), default="pan", help="In-burst camera/character motion")
+    ap.add_argument("--motion", choices=("pan", "roam", "explore", "static"), default="pan", help="In-burst camera/character motion")
     ap.add_argument("--scene", default="mondstadt-field", help="Scene label written into report.json")
     ap.add_argument(
         "--compare-native",
@@ -884,6 +887,23 @@ def build_parser():
         "--cam-delta",
         default=None,
         help="Opt-in: frozen-frame camera delta-V spec (dx,dy,dz,yaw[,pitch][,pair|replace])",
+    )
+    ap.add_argument(
+        "--csm-scale",
+        type=int,
+        choices=(1, 2, 4),
+        default=1,
+        help="Opt-in: upscale Deferred depth shadow maps (gles_replay_csm_scale=2|4; default 1=native)",
+    )
+    ap.add_argument(
+        "--mid-fullres",
+        action="store_true",
+        help="Opt-in: lift Deferred screen-space GiMid passes to full tier resolution (gles_replay_mid_fullres=1)",
+    )
+    ap.add_argument(
+        "--no-mid",
+        action="store_true",
+        help="Disable Deferred GiMid screen-space pass replay (gles_replay_mid=0; diagnostics only)",
     )
     return ap
 
@@ -942,6 +962,12 @@ def main(argv=None):
     }
     if cam_delta:
         report["cam_delta"] = cam_delta
+    if args.csm_scale > 1:
+        report["csm_scale"] = args.csm_scale
+    if args.mid_fullres:
+        report["mid_fullres"] = True
+    if args.no_mid:
+        report["mid_disabled"] = True
 
     def stop_session():
         nonlocal proc
@@ -1106,6 +1132,14 @@ def main(argv=None):
             raise RuntimeError("game pid missing after entering world")
         step(f"entered open world (pid={pid})")
 
+        def apply_shadow_knobs():
+            if args.no_mid:
+                set_knob(serial, "gles_replay_mid", 0)
+            if args.mid_fullres:
+                set_knob(serial, "gles_replay_mid_fullres", 1)
+            if args.csm_scale > 1:
+                set_knob(serial, "gles_replay_csm_scale", args.csm_scale)
+
         # 4. Optional native 1:1 8/8 self-comparison gate
         if args.compare_native:
             s_cmp = None
@@ -1120,6 +1154,7 @@ def main(argv=None):
                 set_knob(serial, "gles_replay_channels", "all")
                 set_knob(serial, "gles_replay_compare", 1)
                 set_knob(serial, "gles_replay_burst", 0)
+                apply_shadow_knobs()
                 set_knob(serial, "gles_replay_go", cmp_tag)
                 s_cmp = None
                 for _ in range(30):
@@ -1178,6 +1213,7 @@ def main(argv=None):
         set_knob(serial, "gles_replay_channels", ",".join(chan_names))
         set_knob(serial, "gles_replay_compare", 0)
         set_knob(serial, "gles_replay_burst", args.burst)
+        apply_shadow_knobs()
         if cam_delta:
             set_knob(serial, "gles_replay_cam_delta", cam_delta)
 
@@ -1219,6 +1255,26 @@ def main(argv=None):
                             y = int(0.50 * sh_px)
                             w0, w1 = roco_replay._timed_device_input(shell_fn, swipe_cmd(x0, y, x1, y, 900), timeout=10)
                             action_windows.append((w0, w1))
+                        elif args.motion == "explore":
+                            # Continuous forward run + smooth unidirectional camera sweep (zero back-and-forth oscillation,
+                            # high viewpoint diversity unique_8 >= 6/8 while keeping per-frame yaw smooth for SIFT/G3).
+                            jx, jy = int(0.18 * sw), int(0.76 * sh_px)
+                            sprint_x, sprint_y = int(0.90 * sw), int(0.84 * sh_px)
+                            if turn % 2 == 0:
+                                tap_cmd = (
+                                    f"uinput -T -c {sprint_x} {sprint_y} >/dev/null 2>&1; "
+                                    if is_hdc(serial)
+                                    else f"input tap {sprint_x} {sprint_y}; "
+                                )
+                                w0, w1 = roco_replay._timed_device_input(
+                                    shell_fn, tap_cmd + swipe_cmd(jx, jy, jx, int(0.50 * sh_px), 1400), timeout=10
+                                )
+                                action_windows.append((w0, w1))
+                            else:
+                                x0, x1 = int(0.68 * sw), int(0.44 * sw)
+                                y = int(0.50 * sh_px)
+                                w0, w1 = roco_replay._timed_device_input(shell_fn, swipe_cmd(x0, y, x1, y, 1200), timeout=10)
+                                action_windows.append((w0, w1))
                         turn += 1
                     except Exception:
                         break
