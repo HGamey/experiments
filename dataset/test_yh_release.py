@@ -2665,6 +2665,160 @@ class YhReleasePipelineTests(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("invalid --lit-format", done.stderr + done.stdout)
 
+    def test_ue5_stereo_cam_delta_full_pipeline_and_yh_replay(self):
+        import export_compact
+        import read_frame
+        import release_images
+        import release_manifest as rm
+        import yh_replay
+
+        # 1. _validate_cam_delta & CLI validation
+        self.assertEqual(yh_replay._validate_cam_delta("0.15, 0, 0, 0, 0, pair"), "0.15,0,0,0,0,pair")
+        self.assertEqual(yh_replay._validate_cam_delta("0,0,0,3,0,replace"), "0,0,0,3,0,replace")
+        self.assertEqual(yh_replay._validate_cam_delta(""), "")
+        for bad in ("0,0,0,0,0,pair", "nan,0,0,0,0,pair", "0.15,bogus", "0.15,pair,replace", "1,2,3,4,5,6"):
+            with self.assertRaises(ValueError):
+                yh_replay._validate_cam_delta(bad)
+        done = subprocess.run([
+            sys.executable, str(HERE / "yh_replay.py"),
+            "FAKE", "--scene", "s", "--out", "/tmp/unused_cd_test",
+            "--probe", "--cam-delta", "0.15,0,0,0,0,pair",
+        ], capture_output=True, text=True)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("--cam-delta cannot be combined with --probe", done.stderr + done.stdout)
+        hlp = subprocess.run([sys.executable, str(HERE / "yh_replay.py"), "--help"], capture_output=True, text=True)
+        self.assertEqual(hlp.returncode, 0)
+        self.assertIn("--cam-delta", hlp.stdout)
+
+        # 2. parse_raw_meta recognizes UE5 stereo q_a0..q_a4 and p_a0
+        self.assertEqual(yh_replay.parse_raw_meta("f0000005171_replay_q_a1_1608x720.raw"), (5171, False, "q1", 1608, 720))
+        self.assertEqual(yh_replay.parse_raw_meta("f0000005171_replay_p_a0_1608x720.raw"), (5171, False, "p0", 1608, 720))
+        self.assertEqual(yh_replay._channel_bpp("right_lit_hdr", "R16G16B16A16_SFLOAT(97)"), 8)
+        self.assertEqual(yh_replay._channel_bpp("right_lit_hdr", "B10G11R11_UFLOAT_PACK32(122)"), 4)
+
+        # 3. 10-bit right_normal decode, release_images.display, export_compact.normal_10bit
+        w, h = 4, 2
+        words = np.zeros((h, w), dtype="<u4")
+        words[0, 0] = (1023) | (512 << 10) | (256 << 20) | (2 << 30)
+        words[1, 3] = (128) | (1023 << 10) | (768 << 20) | (3 << 30)
+        norm_bytes = words.tobytes()
+        norm_item = {"size": [w, h], "format": "A2B10G10R10_UNORM_PACK32(64)", "row_order": "top_first"}
+        dec_n = read_frame.decode("right_normal", norm_item, norm_bytes)
+        self.assertEqual(dec_n.shape, (h, w, 4))
+        self.assertEqual(dec_n.dtype, np.float32)
+        self.assertAlmostEqual(float(dec_n[0, 0, 0]), 1.0, places=5)
+        self.assertAlmostEqual(float(dec_n[0, 0, 3]), 2.0 / 3.0, places=5)
+        disp_n = release_images.display({"4x2": {"right_normal": norm_item}}, lambda t, c: norm_bytes)["4x2"]["right_normal"]
+        self.assertEqual(disp_n.size, (w, h))
+        self.assertEqual(disp_n.getpixel((0, 0))[0], 255)
+        exr_ch, exr_dt, (exr_fmt, _) = export_compact.normal_10bit(norm_item, norm_bytes, channel="right_normal")
+        self.assertEqual(exr_dt, np.float32)
+        self.assertIn("R G B A float32", exr_fmt)
+        self.assertTrue(np.array_equal(exr_ch["R"], dec_n[..., 0]))
+
+        # 4. Full 13-channel UE5 stereo inventory + capture_frame (preserves unit_scale & UE5 right_* encodings)
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            rgba = np.zeros((h, w, 4), dtype=np.uint8)
+            rgba[0, 0] = [200, 100, 50, 22]
+            rgba[1, 3] = [40, 80, 120, 34]
+            rgba_bytes = rgba.tobytes()
+            lit_words = np.full((h, w), (15 << 6) | (15 << 17) | (15 << 27), dtype="<u4")
+            lit_words[1, 3] = (16 << 6) | (14 << 17) | (15 << 27)
+            lit_bytes = lit_words.tobytes()
+            depth_words = np.full((h, w), 0x100000, dtype="<u4")
+            depth_words[1, 3] = 0x800000
+            depth_bytes = depth_words.tobytes()
+            mv_words = np.zeros((h, w, 2), dtype="<u2")
+            mv_words[0, 0] = [32768, 32768]
+            mv_bytes = mv_words.tobytes()
+
+            file_map = {
+                "f0000000010_replay_a0_4x2.raw": lit_bytes,
+                "f0000000010_replay_a1_4x2.raw": norm_bytes,
+                "f0000000010_replay_a2_4x2.raw": rgba_bytes,
+                "f0000000010_replay_a3_4x2.raw": rgba_bytes,
+                "f0000000010_replay_a4_4x2.raw": depth_bytes,
+                "f0000000010_replay_v_a0_4x2.raw": mv_bytes,
+                "f0000000010_replay_t_a0_4x2.raw": rgba_bytes,
+                "f0000000010_replay_q_a0_4x2.raw": lit_bytes,
+                "f0000000010_replay_q_a1_4x2.raw": norm_bytes,
+                "f0000000010_replay_q_a2_4x2.raw": rgba_bytes,
+                "f0000000010_replay_q_a3_4x2.raw": rgba_bytes,
+                "f0000000010_replay_q_a4_4x2.raw": depth_bytes,
+                "f0000000010_replay_p_a0_4x2.raw": rgba_bytes,
+            }
+            for fn, blob in file_map.items():
+                (td_path / fn).write_bytes(blob)
+
+            roles = {
+                "0": "lit_hdr", "1": "normal", "2": "material", "3": "albedo", "4": "depth",
+                "v0": "motion_vectors", "t0": "tonemapped",
+                "q0": "right_lit_hdr", "q1": "right_normal", "q2": "right_material",
+                "q3": "right_albedo", "q4": "right_depth", "p0": "right_tonemapped",
+            }
+            # check_raw + preview_grid across all 6 right-view raw files
+            for fn in ("f0000000010_replay_q_a0_4x2.raw", "f0000000010_replay_q_a1_4x2.raw",
+                       "f0000000010_replay_q_a2_4x2.raw", "f0000000010_replay_q_a3_4x2.raw",
+                       "f0000000010_replay_q_a4_4x2.raw", "f0000000010_replay_p_a0_4x2.raw"):
+                _, _, rk, rw, rh = yh_replay.parse_raw_meta(fn)
+                ch = roles[rk]
+                yh_replay.check_raw(td_path / fn, rw, rh, channel=ch, fmt=yh_replay.YH_CHANNEL_FORMATS[ch])
+                g = yh_replay.preview_grid(td_path / fn, rw, rh, channel=ch, fmt=yh_replay.YH_CHANNEL_FORMATS[ch])
+                self.assertGreater(max(g), min(g))
+
+            replay_json = td_path / "f0000000010.replay.json"
+            replay_data = {
+                "frame": 10,
+                "present_ns": 1000,
+                "interval_ns": 16,
+                "fence_ok": True,
+                "files": list(file_map.keys()),
+                "cam_delta": {
+                    "mode": "pair",
+                    "applied": True,
+                    "unit_scale": 100,
+                    "dx": 0.15,
+                    "dy": 0.0,
+                    "dz": 0.0,
+                    "yaw_deg": 0.0,
+                    "pitch_deg": 0.0,
+                    "perturbed_view": [1.0 if i % 5 == 0 else 0.0 for i in range(16)],
+                    "perturbed_proj": [1.0 if i % 5 == 0 else 0.0 for i in range(16)],
+                    "perturbed_vp": [1.0 if i % 5 == 0 else 0.0 for i in range(16)],
+                    "perturbed_pos": [15.0, 0.0, 0.0],
+                },
+            }
+            replay_json.write_text(json.dumps(replay_data), encoding="utf-8")
+            channels = [c for c in rm.CHANNELS if c in set(roles.values())]
+            frame, _ = rm.capture_frame(
+                td_path, replay_json, replay_data, {"present_ns": 1000, "interval_ns": 16}, channels, [h],
+                False, True, "stereo", {10: (1000, 16)}, 1000,
+                job_id="job1", roles=roles, top_first=True,
+                channel_formats=dict(rm.YH_CHANNEL_FORMATS), package=rm.YH_PACKAGE,
+            )
+            self.assertEqual(len(frame["tiers"]["4x2"]), 13)
+            self.assertEqual(frame["cam_delta"]["unit_scale"], 100.0)
+            self.assertEqual(frame["cam_delta"]["dx"], 0.15)
+            self.assertIn("UE5 GBufferB q_a2", frame["tiers"]["4x2"]["right_material"]["encoding"])
+            self.assertIn("UE5 GBufferC q_a3", frame["tiers"]["4x2"]["right_albedo"]["encoding"])
+            self.assertIn("UE5 GBufferA q_a1", frame["tiers"]["4x2"]["right_normal"]["encoding"])
+
+            # 5. export_compact preserves UE5 right_material / right_albedo meaning across refresh_meanings
+            out_dir = td_path / "compact_out"
+            frame_dir = out_dir / "f10"
+            frame_dir.mkdir(parents=True)
+            rmat_item = {**frame["tiers"]["4x2"]["right_material"], "file": "4x2/right_material.raw"}
+            res_rmat = export_compact.export_file("right_material", rmat_item, rgba_bytes, frame_dir)
+            self.assertIn("UE5 GBufferB q_a2", res_rmat["meaning"])
+            (frame_dir / "frame.json").write_text(
+                json.dumps({"tiers": {"4x2": {"right_material": res_rmat}}}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            export_compact.refresh_meanings(out_dir, "f10")
+            refreshed = json.loads((frame_dir / "frame.json").read_text(encoding="utf-8"))
+            self.assertIn("UE5 GBufferB q_a2", refreshed["tiers"]["4x2"]["right_material"]["meaning"])
+
 
 if __name__ == "__main__":
     unittest.main()

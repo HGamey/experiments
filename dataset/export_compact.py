@@ -267,7 +267,7 @@ def read_raw(source, item):
 
 def png_meaning(channel, fmt, encoding=None, alpha_omitted_constant=None):
     """PNG 通道在 frame.json 里的说明: 由通道和存法定 (续导时已经转好的帧也按它更新, 见 refresh_meanings)。"""
-    what = encoding if (encoding and channel in ("albedo", "material")) else WHAT[channel]
+    what = encoding if (encoding and channel in ("albedo", "material", "right_albedo", "right_material")) else WHAT[channel]
     if fmt == "PNG 8 位 RGB":
         const_a = 255 if alpha_omitted_constant is None else int(alpha_omitted_constant)
         return f"{what}; 值是 raw 的 R G B 字节原样。raw 的 alpha 全是 {const_a}, 没存"
@@ -356,9 +356,9 @@ def motion_vectors(item, data):
     return (channels, np.float32, (f"OpenEXR ZIP, {' '.join(channels)} float32", meaning))
 
 
-def normal_10bit(item, data):
+def normal_10bit(item, data, channel="normal"):
     """UE5 A2B10G10R10_UNORM_PACK32 normal -> OpenEXR ZIP R G B A float32 (bit-exact lossless with read_frame)."""
-    norm = decode("normal", item, data)
+    norm = decode(channel, item, data)
     meaning = (item.get("encoding") or
                "世界空间法线与编码属性 (UE5 GBufferA A2B10G10R10_UNORM_PACK32): R/G/B 为 10 位量化值 / 1023, A 为 2 位量化值 / 3")
     return ({c: norm[..., k] for k, c in enumerate("RGBA")}, np.float32, ("OpenEXR ZIP, R G B A float32", meaning))
@@ -408,7 +408,7 @@ def export_file(channel, item, data, folder):
     rel = _relative(item["file"])
     w, h = item["size"]
     alpha_omitted_constant = None
-    is_normal_10bit = channel == "normal" and item.get("format", "").startswith("A2B10G10R10_UNORM")
+    is_normal_10bit = channel in ("normal", "right_normal") and item.get("format", "").startswith("A2B10G10R10_UNORM")
     if channel in ("dynamic_mask", "right_dynamic_mask"):
         pixels = decode(channel, item, data)
         fmt = "PNG 8 位灰度"
@@ -432,10 +432,12 @@ def export_file(channel, item, data, folder):
                     f"{folder / out}: PNG 读回加恒定 alpha={alpha_omitted_constant} 后与 raw 字节不一致"
                 )
     else:
-        exr_key = "normal_10bit" if is_normal_10bit else channel
-        if exr_key not in EXR_CHANNELS:
-            raise ExportError(f"{rel}: 不认识的通道 {channel}")
-        expected, dtype, (fmt, meaning) = EXR_CHANNELS[exr_key](item, data)
+        if is_normal_10bit:
+            expected, dtype, (fmt, meaning) = normal_10bit(item, data, channel=channel)
+        else:
+            if channel not in EXR_CHANNELS:
+                raise ExportError(f"{rel}: 不认识的通道 {channel}")
+            expected, dtype, (fmt, meaning) = EXR_CHANNELS[channel](item, data)
         out = rel.with_suffix(".exr")
         (folder / out).parent.mkdir(parents=True, exist_ok=True)
         write_exr(folder / out, expected, dtype)

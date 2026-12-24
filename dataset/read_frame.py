@@ -127,7 +127,7 @@ def decode(channel, item, data):
         if top_first:
             raise ValueError("motion_vectors 暂不支持 row_order=top_first（当前 A2R10G10B10 解码仅适用于 Unity 编码）")
         return mv_pixels(data, w, h).astype(np.float32)
-    if channel == "normal" and fmt.startswith("A2B10G10R10_UNORM"):
+    if channel in ("normal", "right_normal") and fmt.startswith("A2B10G10R10_UNORM"):
         return decode_a2b10g10r10(data, w, h, top_first=top_first)
     bgra = fmt.startswith("B8G8R8A8_")
     if channel in RGBA8_KEEP_ALPHA:

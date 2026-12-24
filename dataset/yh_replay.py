@@ -22,6 +22,7 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import adb_root  # noqa: E402
+from capture_checks import cam_delta_pair_active
 from capture_run import (
     CaptureRun,
     CaptureRunError,
@@ -60,6 +61,12 @@ YH_CHANNEL_FORMATS = {
     "motion_vectors": "R16G16_UNORM(77)",
     "ui": "R8G8B8A8_UNORM(37)",
     "ui_layer": "R8G8B8A8_UNORM(37)",
+    "right_lit_hdr": "B10G11R11_UFLOAT_PACK32(122)",
+    "right_normal": "A2B10G10R10_UNORM_PACK32(64)",
+    "right_material": "R8G8B8A8_UNORM(37)",
+    "right_albedo": "R8G8B8A8_SRGB(43)",
+    "right_depth": "D24_UNORM_S8_UINT(129) depth aspect",
+    "right_tonemapped": "R8G8B8A8_UNORM(37)",
 }
 GRID_CH_NAMES = {
     "lit_hdr": "hdr",
@@ -69,8 +76,14 @@ GRID_CH_NAMES = {
     "depth": "depth",
     "tonemapped": "tone",
     "ui": "ui",
+    "right_lit_hdr": "right_hdr",
+    "right_normal": "right_normal",
+    "right_material": "right_material",
+    "right_albedo": "right_albedo",
+    "right_depth": "right_depth",
+    "right_tonemapped": "right_tone",
 }
-RAW_RE = re.compile(r"^f(\d+)_replay_(?:([sVTtvgluh])_)?a(\d+)_(\d+)x(\d+)\.raw$")
+RAW_RE = re.compile(r"^f(\d+)_replay_(?:([sVTtvgluhpq])_)?a(\d+)_(\d+)x(\d+)\.raw$")
 MANAGED_KNOBS = frozenset({
     "framedump",
     "framedump_dir",
@@ -95,6 +108,7 @@ MANAGED_KNOBS = frozenset({
     "framedump_replay_ui_passes",
     "framedump_forward_tone",
     "framedump_att",
+    "framedump_cam_delta",
 })
 KNOB_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
 SIG_VALUE_RE = re.compile(r"^[A-Za-z0-9_:,.-]+$")
@@ -103,7 +117,36 @@ LIT_FORMAT_RE = re.compile(r"^(?:B10G11R11_UFLOAT|R16G16B16A16_SFLOAT)[A-Za-z0-9
 
 
 def _channel_bpp(channel, fmt=""):
-    return 8 if channel == "lit_hdr" and (fmt or "").startswith("R16G16B16A16_SFLOAT") else 4
+    return 8 if channel in ("lit_hdr", "right_lit_hdr") and (fmt or "").startswith("R16G16B16A16_SFLOAT") else 4
+
+
+def _validate_cam_delta(spec):
+    s = str(spec or "").strip()
+    if not s:
+        return ""
+    tokens = [t.strip() for t in s.split(",") if t.strip()]
+    if not tokens:
+        raise ValueError(f"invalid --cam-delta value: {spec!r}")
+    mode_seen = False
+    vals = []
+    for tok in tokens:
+        if tok in ("pair", "replace"):
+            if mode_seen:
+                raise ValueError(f"duplicate mode token in --cam-delta: {spec!r}")
+            mode_seen = True
+            continue
+        if len(vals) >= 5:
+            raise ValueError(f"too many numeric values in --cam-delta (expected <=5): {spec!r}")
+        try:
+            v = float(tok)
+        except ValueError as exc:
+            raise ValueError(f"invalid token {tok!r} in --cam-delta: {spec!r}") from exc
+        if not math.isfinite(v):
+            raise ValueError(f"non-finite value {tok!r} in --cam-delta: {spec!r}")
+        vals.append(v)
+    if not vals or sum(abs(v) for v in vals) <= 1.0e-7:
+        raise ValueError(f"--cam-delta perturbation must be non-zero: {spec!r}")
+    return ",".join(tokens)
 
 
 def _parse_pre_taps(specs):
@@ -577,6 +620,8 @@ def check_raw(path, width, height, depth=False, channel=None, fmt=""):
     if width <= 0 or height <= 0:
         raise ValueError(f"{path.name}: invalid dimensions {width}x{height}")
     ch = channel or ("depth" if depth else "lit_hdr")
+    if ch.startswith("right_"):
+        ch = ch[6:]
     is_rgba16f = ch == "lit_hdr" and (fmt or "").startswith("R16G16B16A16_SFLOAT")
     bpp = 8 if is_rgba16f else 4
     pixels = width * height
@@ -709,6 +754,8 @@ def mv_dynamic_frac(path, width, height):
 def preview_grid(path, width, height, depth=False, channel=None, fmt=""):
     """Sample a 128x58 normalized pixel grid (Reinhard+sRGB for HDR, direct RGB for tonemapped)."""
     ch = channel or ("depth" if depth else "lit_hdr")
+    if ch.startswith("right_"):
+        ch = ch[6:]
     is_rgba16f = ch == "lit_hdr" and (fmt or "").startswith("R16G16B16A16_SFLOAT")
 
     def tone_f(linear):
@@ -828,6 +875,7 @@ def _capture_metadata(args):
     lit_format = (getattr(args, "lit_format", "") or "").strip()
     if lit_format and not LIT_FORMAT_RE.fullmatch(lit_format):
         raise ValueError(f"invalid --lit-format value: {lit_format!r}")
+    cam_delta = _validate_cam_delta(getattr(args, "cam_delta", ""))
     pre_taps = _parse_pre_taps(getattr(args, "pre_tap", []) or [])
     extra_knobs = _parse_extra_knobs(getattr(args, "knob", []) or [])
     meta = {
@@ -843,6 +891,8 @@ def _capture_metadata(args):
     }
     if chain_ui:
         meta["ui_matte"] = ui_matte
+    if cam_delta:
+        meta["cam_delta"] = cam_delta
     return meta
 
 
@@ -903,6 +953,8 @@ def capture(args, out):
     lit_format = (getattr(args, "lit_format", "") or "").strip()
     if lit_format and not LIT_FORMAT_RE.fullmatch(lit_format):
         raise ValueError(f"invalid --lit-format value: {lit_format!r}")
+    cam_delta = _validate_cam_delta(getattr(args, "cam_delta", ""))
+    cam_delta_pair = bool(cam_delta) and cam_delta_pair_active({"debug.knobs.framedump_cam_delta": cam_delta})
     pre_taps = _parse_pre_taps(getattr(args, "pre_tap", []) or [])
     extra_knobs = _parse_extra_knobs(getattr(args, "knob", []) or [])
 
@@ -923,6 +975,12 @@ def capture(args, out):
         att_roles["u0"] = "ui"
         if ui_matte:
             att_roles["h0"] = "ui_layer"
+    if cam_delta_pair:
+        for tok in att_tokens:
+            if tok in YH_ATT_ROLES:
+                att_roles["q" + tok] = "right_" + YH_ATT_ROLES[tok]
+        if chain_tone:
+            att_roles["p0"] = "right_tonemapped"
 
     base = run.device_base
     heights = _effective_heights(args)
@@ -952,6 +1010,7 @@ def capture(args, out):
         "framedump_replay_ui_passes": "0",
         "framedump_forward_tone": "0",
         "framedump_att": "",
+        "framedump_cam_delta": cam_delta,
     }
     props.update(extra_knobs)
     props.setdefault("framedump_replay_tone_ui", "")
@@ -977,8 +1036,12 @@ def capture(args, out):
     channel_formats = {ch: YH_CHANNEL_FORMATS[ch] for ch in att_roles.values() if ch in YH_CHANNEL_FORMATS}
     if tone_format and "tonemapped" in channel_formats:
         channel_formats["tonemapped"] = tone_format
+    if tone_format and "right_tonemapped" in channel_formats:
+        channel_formats["right_tonemapped"] = tone_format
     if lit_format and "lit_hdr" in channel_formats:
         channel_formats["lit_hdr"] = lit_format
+    if lit_format and "right_lit_hdr" in channel_formats:
+        channel_formats["right_lit_hdr"] = lit_format
     report = {
         "run_id": run.run_id,
         "package": PACKAGE,
@@ -1007,6 +1070,8 @@ def capture(args, out):
         report["diagnostic_tone_override"] = True
     if args.burst:
         report["burst"] = args.burst
+    if cam_delta:
+        report["cam_delta"] = cam_delta
 
     def step(msg):
         report["steps"].append({"t": round(time.time(), 1), "msg": msg})
@@ -1309,6 +1374,8 @@ def capture(args, out):
                     or manifest.get("interval_ns") != dt
                 ):
                     raise RuntimeError(f"invalid burst replay manifest for frame {fnum}: {manifest}")
+                if cam_delta and not (manifest.get("cam_delta") or {}).get("applied"):
+                    raise RuntimeError(f"burst frame {fnum}: cam_delta requested ({cam_delta}) but not applied in manifest")
                 tone_draws = validate_tone_draws(
                     manifest,
                     chain_tone=bool(chain_tone),
@@ -1401,10 +1468,11 @@ def capture(args, out):
                 for (rh, ch), g in grids.items():
                     if rh != min_h and (min_h, ch) in grids:
                         ref = grids[(min_h, ch)]
-                        peak = 1.0 if ch == "depth" else 255.0
+                        is_d = ch in ("depth", "right_depth")
+                        peak = 1.0 if is_d else 255.0
                         rmse = math.sqrt(statistics.mean((a - b) ** 2 for a, b in zip(ref, g))) / peak
                         alignment[f"{rh}_{ch}_rmse"] = round(rmse, 6)
-                        offsets[f"{rh}_{ch}"] = list(best_grid_offset(ref, g, depth=(ch == "depth")))
+                        offsets[f"{rh}_{ch}"] = list(best_grid_offset(ref, g, depth=is_d))
                     elif (rh, ch) in previous:
                         adjacent[ch] = round(statistics.mean(abs(a - b) for a, b in zip(g, previous[(rh, ch)])), 4)
                 previous = grids
@@ -1543,6 +1611,8 @@ def capture(args, out):
                     entry["replay"] = manifest
                     if not manifest.get("fence_ok"):
                         raise RuntimeError(f"{segment}: fence_ok is false: {manifest}")
+                    if cam_delta and not (manifest.get("cam_delta") or {}).get("applied"):
+                        raise RuntimeError(f"{segment}: cam_delta requested ({cam_delta}) but not applied in manifest")
                     tone_draws = validate_tone_draws(
                         manifest,
                         chain_tone=bool(chain_tone),
@@ -1677,7 +1747,7 @@ def capture(args, out):
                                 ch_fmt = channel_formats.get(ch, "")
                                 g_src = preview_grid(local / sname, sw, sh, channel=ch, fmt=ch_fmt)
                                 g_rep = preview_grid(local / rname, rw, rh2, channel=ch, fmt=ch_fmt)
-                                peak = 1.0 if ch == "depth" else 255.0
+                                peak = 1.0 if ch in ("depth", "right_depth") else 255.0
                                 rmse = math.sqrt(statistics.mean((a - b) ** 2 for a, b in zip(g_src, g_rep))) / peak
                                 cmp_entry["normalized_rmse"] = round(rmse, 6)
                             compares[ch] = cmp_entry
@@ -1693,10 +1763,11 @@ def capture(args, out):
                     for (rh, ch), g in grids.items():
                         if rh != min_h and (min_h, ch) in grids:
                             ref = grids[(min_h, ch)]
-                            peak = 1.0 if ch == "depth" else 255.0
+                            is_d = ch in ("depth", "right_depth")
+                            peak = 1.0 if is_d else 255.0
                             rmse = math.sqrt(statistics.mean((a - b) ** 2 for a, b in zip(ref, g))) / peak
                             alignment[f"{rh}_{ch}_rmse"] = round(rmse, 6)
-                            offsets[f"{rh}_{ch}"] = list(best_grid_offset(ref, g, depth=(ch == "depth")))
+                            offsets[f"{rh}_{ch}"] = list(best_grid_offset(ref, g, depth=is_d))
                     entry["cross_tier_normalized_rmse"] = alignment
                     entry["best_grid_offset_xy"] = offsets
 
@@ -1800,6 +1871,7 @@ def main():
     ap.add_argument("--lit-format", default="", help="Override lit_hdr VkFormat label (e.g. R16G16B16A16_SFLOAT(97) for 3D character menu e257b35c)")
     ap.add_argument("--chain-ui", default="", help="Optional independent Slate UI pass signature prefix (outputs u_a0 ui and h_a0 ui_layer)")
     ap.add_argument("--no-ui-matte", action="store_true", help="When --chain-ui is set, skip black/white matte h_a0 and emit composited u_a0 only")
+    ap.add_argument("--cam-delta", default="", help="Opt-in frozen-frame camera perturbation knob framedump_cam_delta (e.g. 0.15,0,0,0,0,pair for 0.00ms UE5 stereo)")
     ap.add_argument("--knob", action="append", default=[], metavar="NAME=VALUE", help="Extra debug.knobs.<NAME> property (repeatable, restored on exit)")
     ap.add_argument("--probe", action="store_true", help="Read-only command-stream probe without injecting replay")
     ap.add_argument("--compare-source", action="store_true", help="Replay at native height and compare with same-frame source HDR")
@@ -1836,9 +1908,12 @@ def main():
         ap.error("invalid --burst count")
     if args.burst and (args.probe or args.compare_source):
         ap.error("--burst cannot be combined with --probe or --compare-source")
+    if args.cam_delta and args.probe:
+        ap.error("--cam-delta cannot be combined with --probe")
     try:
         _parse_extra_knobs(args.knob)
         _parse_pre_taps(args.pre_tap)
+        _validate_cam_delta(args.cam_delta)
         if args.tone_format and not TONE_FORMAT_RE.fullmatch(args.tone_format.strip()):
             raise ValueError(f"invalid --tone-format value: {args.tone_format!r}")
         if args.lit_format and not LIT_FORMAT_RE.fullmatch(args.lit_format.strip()):
