@@ -162,10 +162,14 @@ def read_file(channel, item, path, sidecar_path=None):
                     return arr.copy()
                 if arr.ndim == 3 and arr.shape[2] == 3:
                     sc_ref = item.get("alpha_sidecar")
-                    sc_p = Path(sidecar_path) if sidecar_path is not None else (
-                        Path(path).parent / PurePosixPath(sc_ref).name if sc_ref else None
-                    )
-                    if sc_p is not None and sc_p.is_file():
+                    if sc_ref:
+                        sc_p = Path(sidecar_path) if sidecar_path is not None else (
+                            Path(path).parent / PurePosixPath(sc_ref).name
+                        )
+                        if not sc_p.is_file():
+                            raise FileNotFoundError(
+                                f"{path}: frame.json 声明了 alpha_sidecar={sc_ref!r}，但 sidecar 文件缺失: {sc_p}"
+                            )
                         with Image.open(sc_p) as sc_im:
                             alpha = np.asarray(sc_im)
                         if alpha.ndim == 3:

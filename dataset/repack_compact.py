@@ -17,6 +17,7 @@ import io
 import json
 import os
 import sys
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path, PurePosixPath
 
@@ -331,6 +332,7 @@ def repack_manifest(
     split_rgba_channels=False,
     unify_depth_reverse_z=False,
     png_compress_level=export_compact.PNG_LEVEL,
+    exclude_frames=None,
 ):
     old_manifest_path = Path(old_manifest_path)
     src_stage = Path(src_stage)
@@ -345,6 +347,15 @@ def repack_manifest(
         png_compress_level = export_compact._validate_png_compress_level(png_compress_level)
     except export_compact.ExportError as exc:
         raise RepackError(str(exc)) from None
+    excludes = set()
+    if exclude_frames is not None:
+        if isinstance(exclude_frames, (str, os.PathLike)):
+            try:
+                excludes = export_compact.load_exclude_frames(exclude_frames)
+            except export_compact.ExportError as exc:
+                raise RepackError(str(exc)) from None
+        else:
+            excludes = {str(x).strip() for x in exclude_frames if str(x).strip()}
     norm_prefix = _normalize_archive_prefix(archive_prefix)
     if not old_manifest_path.is_file():
         raise RepackError(f"旧 manifest 不存在: {old_manifest_path}")
@@ -360,7 +371,15 @@ def repack_manifest(
     if not isinstance(old_frames, list) or not old_frames:
         raise RepackError(f"{old_manifest_path}: manifest 缺少非空 frames 列表")
 
-    new_frames = json.loads(json.dumps(old_frames))
+    raw_frames = json.loads(json.dumps(old_frames))
+    new_frames, excluded_names, cascaded_names = export_compact.filter_excluded_entries(
+        raw_frames,
+        excludes,
+        name_of=lambda e, i: frame_name(e, i + 1),
+        meta_of=lambda e: e,
+    )
+    if not new_frames:
+        raise RepackError(f"{old_manifest_path}: 按 --exclude-frames 剔除全部 {len(excluded_names)} 帧后无剩余帧")
     tasks = []
     reused_files = 0
     reused_bytes = 0
@@ -375,6 +394,8 @@ def repack_manifest(
         for tier, members in tiers.items():
             for channel, item in members.items():
                 present_channels.add(channel)
+                fname_item = _filename_from_item(item, default_name=f"{channel}.png")
+                fmt_str = str(item.get("format") or "")
                 if not split_rgba_channels and not unify_depth_reverse_z:
                     if channel == "tonemapped":
                         tasks.append(
@@ -393,7 +414,9 @@ def repack_manifest(
                     split_rgba_channels
                     and channel in export_compact.RGBA8
                     and channel not in export_compact.FORCE_RGBA8
-                    and str(item.get("format") or "") != "PNG 8 位 RGB"
+                    and fname_item.lower().endswith(".png")
+                    and fmt_str.startswith("PNG")
+                    and fmt_str != "PNG 8 位 RGB"
                 ):
                     tasks.append(
                         (
@@ -484,6 +507,19 @@ def repack_manifest(
     new_doc = dict(doc)
     new_doc["frames"] = new_frames
     new_doc["size_bytes"] = new_total_bytes
+    if excluded_names:
+        if "jobs" in new_doc:
+            new_doc["jobs"] = list(dict.fromkeys(f["job"] for f in new_frames if "job" in f))
+        if "scene_frame_counts" in new_doc or "scenes" in new_doc:
+            counts = Counter(f["scene"] for f in new_frames if "scene" in f)
+            if "scenes" in new_doc:
+                new_doc["scenes"] = list(counts)
+            if "scene_frame_counts" in new_doc:
+                new_doc["scene_frame_counts"] = dict(counts)
+        if isinstance(new_doc.get("previous_frames"), dict):
+            prev_meta = dict(new_doc["previous_frames"])
+            prev_meta["pairs"] = sum(1 for f in new_frames if "previous_of" in f)
+            new_doc["previous_frames"] = prev_meta
 
     if isinstance(new_doc.get("channels"), dict):
         new_channels = dict(new_doc["channels"])
@@ -495,6 +531,16 @@ def repack_manifest(
         compact_meta = dict(new_doc["compact"])
         compact_meta["repacked_by"] = "HGamey/experiments dataset/repack_compact.py"
         compact_meta["compact_size_bytes"] = new_total_bytes
+        if excluded_names:
+            raw_from_frames = sum(
+                int((item.get("raw") or {}).get("bytes") or 0)
+                for f in new_frames
+                for m in f["tiers"].values()
+                for item in m.values()
+                if isinstance(item.get("raw"), dict)
+            )
+            if raw_from_frames > 0:
+                compact_meta["raw_size_bytes"] = raw_from_frames
         raw_total = compact_meta.get("raw_size_bytes")
         if isinstance(raw_total, (int, float)) and raw_total > 0 and new_total_bytes > 0:
             compact_meta["ratio"] = round(float(raw_total) / float(new_total_bytes), 4)
@@ -542,6 +588,9 @@ def repack_manifest(
         "reused_files": reused_files,
         "total_files": rewritten_files + sidecar_files + reused_files,
         "frames": len(new_frames),
+        "excluded_frames": len(excluded_names),
+        "excluded_frame_names": excluded_names,
+        "excluded_pair_cascaded": cascaded_names,
         "old_bytes": old_total_bytes,
         "new_bytes": new_total_bytes,
         "tonemapped_old_bytes": tm_old_bytes,
@@ -604,6 +653,12 @@ def main(argv=None):
         default=export_compact.PNG_LEVEL,
         help="PNG zlib 压缩级别 0–9（默认 6；批量重压可选 3，速度约快 2.5 倍且逐位无损）",
     )
+    ap.add_argument(
+        "--exclude-frames",
+        type=Path,
+        default=None,
+        help="坏帧剔除名单路径（纯文本每行一帧名或 JSON list/dict）；命中的帧及其 previous/previous_of 成对帧将被剔除并同步更新清单统计",
+    )
     ap.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 1), help="并行进程数")
     a = ap.parse_args(argv)
     report = repack_manifest(
@@ -618,6 +673,7 @@ def main(argv=None):
         split_rgba_channels=a.split_rgba_channels,
         unify_depth_reverse_z=a.unify_depth_reverse_z,
         png_compress_level=a.png_compress_level,
+        exclude_frames=a.exclude_frames,
     )
     print(
         f"repack_compact OK: frames={report['frames']} rewritten={report['rewritten_files']} "

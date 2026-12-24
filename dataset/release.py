@@ -310,6 +310,7 @@ def compact_manifest(args):
                 "camera_proj",
                 "camera_vp",
                 "camera_zbuffer_params",
+                "camera_meta",
                 "cam_delta",
                 "depth_convention",
                 "depth_converted_from",
@@ -357,6 +358,24 @@ def compact_manifest(args):
         doc["channels"] = {c: doc["channels"].get(c, present.get(c)) for c in CHANNELS if c in doc["channels"] or c in present}
     note = ui_layer_note(frames)
     doc["limitations"] = with_ui_layer_note(doc.get("limitations", []), note)
+    converted_from = next((f.get("depth_converted_from") for f in frames if f.get("depth_converted_from")), None)
+    if converted_from and not any(
+        isinstance((m.get("depth") or {}).get("depth_convention"), str)
+        and m["depth"]["depth_convention"].lower().startswith("standard_z")
+        for f in frames
+        for m in f["tiers"].values()
+    ):
+        if isinstance(doc.get("render"), dict):
+            doc["render"] = {
+                **doc["render"],
+                "depth_convention": "reverse_z",
+                "depth_converted_from": converted_from,
+            }
+        if isinstance(doc.get("limitations"), list):
+            doc["limitations"] = [
+                lim for lim in doc["limitations"]
+                if not (isinstance(lim, str) and lim.startswith("深度通道采用 OpenGL ES Standard-Z 约定"))
+            ]
     if note:
         doc["ui_layer"] = note
     previous = link_previous(frames)

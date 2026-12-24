@@ -739,6 +739,8 @@ def convert_frame(job, out_root, *, unify_depth_reverse_z=False, png_compress_le
         if unify_depth_reverse_z and converted_std_z_label is not None:
             transform_frame_meta_to_reverse_z(entry, source_convention=converted_std_z_label)
         (partial / "frame.json").write_text(json.dumps(entry, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        if final.exists():
+            shutil.rmtree(final)
         partial.rename(final)
     except (ExportError, ValueError, OSError) as e:
         shutil.rmtree(partial, ignore_errors=True)
@@ -778,6 +780,13 @@ def already_done(out_root, name, meta, *, unify_depth_reverse_z=False):
         for (t, c), sig in wanted.items()
     ):
         raise ExportError(f"{path.parent}: 已经有这一帧的输出, 但和输入的不是同一份 raw; 换个 --out 或删掉它")
+    if any(
+        ch in RGBA8
+        and ch not in FORCE_RGBA8
+        and str(item.get("format") or "") == "PNG 8 位 RGBA"
+        for _, ch, item in _items(done_meta)
+    ):
+        return False
     if unify_depth_reverse_z:
         has_std = is_standard_z_depth(meta, None) or any(
             is_standard_z_depth(None, item)
@@ -812,6 +821,13 @@ def already_done_repack(out_root, name, meta, *, unify_depth_reverse_z=False):
         for (t, c), sig in wanted.items()
     ):
         raise ExportError(f"{path.parent}: 已经有这一帧的输出, 但和输入的不是同一份 raw; 换个 --out 或删掉它")
+    if any(
+        ch in RGBA8
+        and ch not in FORCE_RGBA8
+        and str(item.get("format") or "") == "PNG 8 位 RGBA"
+        for _, ch, item in _items(done_meta)
+    ):
+        return False
     if unify_depth_reverse_z:
         has_std = is_standard_z_depth(meta, None) or any(
             is_standard_z_depth(None, item)
@@ -1031,6 +1047,8 @@ def repack_compact_frame(
         if unify_depth_reverse_z and converted_std_z_label is not None:
             transform_frame_meta_to_reverse_z(entry, source_convention=converted_std_z_label)
         (partial / "frame.json").write_text(json.dumps(entry, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        if final.exists():
+            shutil.rmtree(final)
         partial.rename(final)
     except (ExportError, ValueError, OSError) as e:
         shutil.rmtree(partial, ignore_errors=True)
@@ -1094,6 +1112,104 @@ def _results(
             pool.shutdown(cancel_futures=True)
 
 
+def load_exclude_frames(path):
+    """读取坏帧剔除名单（支持纯文本每行一帧名/忽略空行与 # 注释，或 JSON list / dict）。
+    返回归一化集合，支持按 <frame_dir_name>、<job[:8]>-<frame>、<job>:<frame> 或整数帧号匹配。"""
+    p = Path(path)
+    if not p.is_file():
+        raise ExportError(f"--exclude-frames 文件不存在: {p}")
+    text = p.read_text(encoding="utf-8").strip()
+    if not text:
+        return set()
+    items = set()
+    if p.suffix.lower() == ".json" or text[0] in "[{":
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ExportError(f"--exclude-frames JSON 解析失败 ({p}): {exc}") from None
+        if isinstance(obj, list):
+            for v in obj:
+                s = str(v).strip()
+                if s:
+                    items.add(s)
+        elif isinstance(obj, dict):
+            if set(obj.keys()) <= {"exclude", "frames", "exclude_frames"} and any(
+                isinstance(v, list) for v in obj.values()
+            ):
+                for v in obj.values():
+                    if isinstance(v, list):
+                        for elem in v:
+                            s = str(elem).strip()
+                            if s:
+                                items.add(s)
+            else:
+                for k in obj:
+                    s = str(k).strip()
+                    if s:
+                        items.add(s)
+        else:
+            raise ExportError(f"--exclude-frames JSON 顶层须为 list 或 dict: {p}")
+        return items
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        items.add(line.split()[0])
+    return items
+
+
+def frame_matches_exclude(name, meta, excludes):
+    """判定一帧是否命中 --exclude-frames 名单。"""
+    if not excludes:
+        return False
+    candidates = {str(name)}
+    job = meta.get("job") if isinstance(meta, dict) else None
+    fnum = meta.get("frame") if isinstance(meta, dict) else None
+    if fnum is not None:
+        candidates.add(str(fnum))
+    if job and fnum is not None:
+        candidates.add(f"{job}:{fnum}")
+        candidates.add(f"{str(job)[:8]}-{fnum}")
+    return bool(candidates & excludes)
+
+
+def filter_excluded_entries(entries, excludes, *, name_of, meta_of):
+    """过滤命中黑名单的帧，并级联剔除与之通过 previous / previous_of 互链的成对帧，绝不留悬空引用。
+    返回 (kept_entries, excluded_names, cascaded_names)。"""
+    if not excludes:
+        return list(entries), [], []
+    direct_idx = {
+        i for i, e in enumerate(entries)
+        if frame_matches_exclude(name_of(e, i), meta_of(e), excludes)
+    }
+    if not direct_idx:
+        return list(entries), [], []
+    by_jf = {}
+    for i, e in enumerate(entries):
+        m = meta_of(e)
+        if isinstance(m, dict) and m.get("job") is not None and m.get("frame") is not None:
+            by_jf[(m["job"], m["frame"])] = i
+    drop_idx = set(direct_idx)
+    frontier = list(direct_idx)
+    while frontier:
+        cur = frontier.pop()
+        m = meta_of(entries[cur])
+        if not isinstance(m, dict) or m.get("job") is None:
+            continue
+        job = m["job"]
+        for link_key in ("previous", "previous_of"):
+            linked_f = m.get(link_key)
+            if linked_f is not None:
+                partner = by_jf.get((job, linked_f))
+                if partner is not None and partner not in drop_idx:
+                    drop_idx.add(partner)
+                    frontier.append(partner)
+    kept = [e for i, e in enumerate(entries) if i not in drop_idx]
+    excluded_names = [name_of(entries[i], i) for i in sorted(drop_idx)]
+    cascaded_names = [name_of(entries[i], i) for i in sorted(drop_idx - direct_idx)]
+    return kept, excluded_names, cascaded_names
+
+
 def _mb(n):
     return f"{n / 1e6:.1f} MB"
 
@@ -1125,10 +1241,17 @@ def main(argv=None):
         action="store_true",
         help="将 OpenGL ES Standard-Z (0=near, 1=far) depth.exr 无损翻转 (d_rev = 1.0 - d) 统一至 Reverse-Z (0=far, 1=near)，并同步变换 camera_proj / camera_vp / camera_zbuffer_params",
     )
+    ap.add_argument(
+        "--exclude-frames",
+        type=Path,
+        default=None,
+        help="坏帧剔除名单路径（纯文本每行一帧名或 JSON list/dict）；命中的帧及其 previous/previous_of 成对帧将被跳过",
+    )
     a = ap.parse_args(argv)
     _validate_png_compress_level(a.png_compress_level)
     if not a.repack_compact or a.unify_depth_reverse_z:
         require_openexr()
+    excludes = load_exclude_frames(a.exclude_frames) if a.exclude_frames is not None else set()
     jobs, seen = [], {}
     for path in a.inputs:
         for job in find_frames(path):
@@ -1136,6 +1259,15 @@ def main(argv=None):
                 raise ExportError(f"两份输入里有同名的帧 {job[0]} ({seen[job[0]]}, {path})")
             seen[job[0]] = path
             jobs.append(job)
+    if excludes:
+        jobs, excluded_names, cascaded_names = filter_excluded_entries(
+            jobs, excludes, name_of=lambda j, _i: j[0], meta_of=lambda j: j[1]
+        )
+        if excluded_names:
+            extra = f"（含成对级联剔除 {len(cascaded_names)} 帧）" if cascaded_names else ""
+            print(f"按 --exclude-frames 剔除 {len(excluded_names)} 帧{extra}: {excluded_names[:8]}")
+        if not jobs:
+            raise ExportError("按 --exclude-frames 剔除后无剩余可导出帧")
     a.out.mkdir(parents=True, exist_ok=True)
     if a.repack_compact:
         for job in jobs:

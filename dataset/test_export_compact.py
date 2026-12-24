@@ -841,6 +841,25 @@ class ExportTests(unittest.TestCase):
             (f2_dir / t2["ui_layer"]["file"]).stat().st_ino,
             (new_root2 / "f0002" / t2["ui_layer"]["file"]).stat().st_ino,
         )
+
+        # --exclude-frames (JSON dict) skips excluded frame cleanly
+        excl_json = self.work / "excl.json"
+        excl_json.write_text(json.dumps({"f0001": "bad frame"}), encoding="utf-8")
+        new_root3 = self.work / "new_hm71_excl"
+        code3, log3 = run(
+            "--repack-compact", "--unify-depth-reverse-z", "--exclude-frames", excl_json,
+            old_root, "--out", new_root3, "--workers", 1,
+        )
+        self.assertEqual(code3, 0, log3)
+        self.assertFalse((new_root3 / "f0001").exists())
+        self.assertTrue((new_root3 / "f0002" / "frame.json").is_file())
+
+        # already_done_repack returns False if existing output still has legacy RGBA on a non-FORCE_RGBA8 channel
+        stale_meta = json.loads((new_root3 / "f0002" / "frame.json").read_text(encoding="utf-8"))
+        stale_meta["tiers"][f"{w}x{h}"]["albedo"]["format"] = "PNG 8 位 RGBA"
+        (new_root3 / "f0002" / "frame.json").write_text(json.dumps(stale_meta, ensure_ascii=False), encoding="utf-8")
+        old_meta_f2 = json.loads((old_root / "f0002" / "frame.json").read_text(encoding="utf-8"))
+        self.assertFalse(export_compact.already_done_repack(new_root3, "f0002", old_meta_f2, unify_depth_reverse_z=True))
         f2_dir2, e2_again = exported(new_root2, "f0002")
         self.assertEqual(e2_again["camera_proj"], e2["camera_proj"])
         with OpenEXR.File(str(f2_dir2 / e2_again["tiers"][f"{w}x{h}"]["depth"]["file"]), separate_channels=True) as exr2:

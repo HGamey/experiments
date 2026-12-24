@@ -408,6 +408,170 @@ class TestRepackCompact(unittest.TestCase):
             with export_compact.OpenEXR.File(str(out_dir / fname / tier / "depth.exr"), separate_channels=True) as exr:
                 np.testing.assert_array_equal(exr.channels()["Y"].pixels, (np.float32(1.0) - d_std).astype(np.float32))
 
+    def test_ue5_10bit_normal_exr_and_skin_mask_and_exclude_frames_pair_cascade(self):
+        """P0 #1 & #4: UE5 10-bit normal.exr must NEVER enter PNG split; material GBufferB.a skin/hair/eye IDs
+        (22/16/18/6/34) preserved losslessly; Reverse-Z depth (Y+S) untouched; --exclude-frames cleanly drops
+        target + paired previous/previous_of frames and updates manifest totals & scene_frame_counts."""
+        has_exr = export_compact.OpenEXR is not None
+        rng = np.random.default_rng(77)
+        w, h = 16, 8
+        tier = f"{w}x{h}"
+        job = "deadbeef1234"
+        src_stage = self.work / "src_ue5"
+
+        def make_frame(fnum, scene, extra=None):
+            fname = f"{job[:8]}-{fnum}"
+            tdir = src_stage / fname / tier
+            tdir.mkdir(parents=True, exist_ok=True)
+            alb = rng.integers(0, 256, (h, w, 4), dtype=np.uint8)
+            alb[..., 3] = rng.choice([128, 200, 255], size=(h, w)).astype(np.uint8)
+            mat = rng.integers(0, 256, (h, w, 4), dtype=np.uint8)
+            # UE5 GBufferB.a ShadingModelID: face skin 22, body skin 16, neck 18, eye 6, hair 34
+            skin_ids = np.array([0, 1, 6, 16, 18, 22, 34, 38], dtype=np.uint8)
+            mat[..., 3] = skin_ids[np.arange(h * w) % len(skin_ids)].reshape(h, w)
+            ui = rng.integers(0, 256, (h, w, 4), dtype=np.uint8)
+            ui[..., 3] = 0
+            ui[0, 0, 3] = 255
+            uil = rng.integers(0, 256, (h, w, 4), dtype=np.uint8)
+            items = {}
+            for ch, arr in (("albedo", alb), ("material", mat), ("ui", ui), ("ui_layer", uil)):
+                p = tdir / f"{ch}.png"
+                Image.fromarray(arr).save(p, format="PNG")
+                b = p.read_bytes()
+                items[ch] = {
+                    "path": f"archive:frames/{fname}/{tier}/{ch}.png",
+                    "file": f"{tier}/{ch}.png",
+                    "bytes": len(b),
+                    "sha256": hashlib.sha256(b).hexdigest(),
+                    "format": "PNG 8 位 RGBA",
+                    "size": [w, h],
+                    "row_order": "top_first",
+                    "meaning": f"old {ch}",
+                    "raw": {"format": "R8G8B8A8_UNORM(37)", "bytes": w * h * 4, "sha256": "a" * 64, "row_order": "top_first"},
+                }
+            # UE5 10-bit normal.exr (format is OpenEXR, MUST NOT enter _repack_one_png!)
+            norm_path = tdir / "normal.exr"
+            if has_exr:
+                export_compact.write_exr(
+                    norm_path,
+                    {c: rng.uniform(0.0, 1.0, (h, w)).astype(np.float32) for c in "RGBA"},
+                    np.float32,
+                )
+            else:
+                norm_path.write_bytes(b"FAKE_EXR_NORMAL_10BIT")
+            nb = norm_path.read_bytes()
+            items["normal"] = {
+                "path": f"archive:frames/{fname}/{tier}/normal.exr",
+                "file": f"{tier}/normal.exr",
+                "bytes": len(nb),
+                "sha256": hashlib.sha256(nb).hexdigest(),
+                "format": "OpenEXR ZIP, R G B A float32",
+                "size": [w, h],
+                "row_order": "top_first",
+                "meaning": "UE5 10-bit GBufferA normal",
+                "raw": {"format": "A2B10G10R10_UNORM_PACK32(64)", "bytes": w * h * 4, "sha256": "b" * 64, "row_order": "top_first"},
+            }
+            # UE5 Reverse-Z depth.exr with stencil S (MUST stay untouched even with unify_depth_reverse_z=True)
+            depth_path = tdir / "depth.exr"
+            if has_exr:
+                export_compact.write_exr(
+                    depth_path,
+                    {
+                        "Y": np.full((h, w), 0.05, dtype=np.float32),
+                        "S": np.full((h, w), 7.0, dtype=np.float32),
+                    },
+                    np.float32,
+                )
+            else:
+                depth_path.write_bytes(b"FAKE_EXR_REVZ_DEPTH")
+            db = depth_path.read_bytes()
+            items["depth"] = {
+                "path": f"archive:frames/{fname}/{tier}/depth.exr",
+                "file": f"{tier}/depth.exr",
+                "bytes": len(db),
+                "sha256": hashlib.sha256(db).hexdigest(),
+                "format": "OpenEXR ZIP, Y S float32",
+                "size": [w, h],
+                "row_order": "top_first",
+                "meaning": "reverse-Z",
+                "raw": {"format": "D24_UNORM_S8_UINT(129)", "bytes": w * h * 4, "sha256": "c" * 64, "row_order": "top_first"},
+            }
+            entry = {
+                "job": job,
+                "frame": fnum,
+                "scene": scene,
+                "segment": "burst",
+                "tiers": {tier: items},
+            }
+            if extra:
+                entry.update(extra)
+            return entry, mat
+
+        f10, mat10 = make_frame(10, "street")
+        f20, _ = make_frame(20, "alley", {"previous_of": 21})
+        f21, _ = make_frame(21, "alley", {"previous": 20})
+        old_manifest = {
+            "schema": "phonefarm/dataset-manifest@1",
+            "dataset": "yh-ue5-test",
+            "version": "20261224",
+            "jobs": [job],
+            "scenes": ["street", "alley"],
+            "scene_frame_counts": {"street": 1, "alley": 2},
+            "previous_frames": {"pairs": 1},
+            "channels": {ch: it["format"] for ch, it in f10["tiers"][tier].items()},
+            "size_bytes": sum(it["bytes"] for fr in (f10, f20, f21) for it in fr["tiers"][tier].values()),
+            "compact": {"by": "HGamey/experiments dataset/export_compact.py", "raw_size_bytes": 999999},
+            "frames": [f10, f20, f21],
+        }
+        old_m = self.work / "old_ue5.json"
+        old_m.write_text(json.dumps(old_manifest, ensure_ascii=False), encoding="utf-8")
+        # Exclude frame 21 only -> frame 20 (previous_of=21) must cascade-exclude cleanly!
+        excl_file = self.work / "exclude.txt"
+        excl_file.write_text(f"# bad frame from RT1\n{job[:8]}-21  native_history\n", encoding="utf-8")
+
+        out_dir = self.work / "repacked_ue5"
+        out_m = self.work / "out_ue5" / "dataset-manifest.json"
+        out_r = self.work / "out_ue5" / "README.md"
+        out_rep = self.work / "out_ue5" / "repack-report.json"
+        report = repack_compact.repack_manifest(
+            old_manifest_path=old_m,
+            src_stage=src_stage,
+            out_dir=out_dir,
+            archive_prefix="repack/ue5-v2/frames",
+            out_manifest_path=out_m,
+            out_readme_path=out_r,
+            out_report_path=out_rep,
+            workers=1,
+            split_rgba_channels=True,
+            unify_depth_reverse_z=has_exr,
+            exclude_frames=excl_file,
+        )
+        self.assertEqual(report["frames"], 1)
+        self.assertEqual(report["excluded_frames"], 2)
+        self.assertEqual(report["excluded_frame_names"], [f"{job[:8]}-20", f"{job[:8]}-21"])
+        self.assertEqual(report["excluded_pair_cascaded"], [f"{job[:8]}-20"])
+        self.assertEqual(report["depth_converted_files"], 0)
+
+        doc = json.loads(out_m.read_text(encoding="utf-8"))
+        self.assertEqual(len(doc["frames"]), 1)
+        self.assertEqual(doc["frames"][0]["frame"], 10)
+        self.assertEqual(doc["scene_frame_counts"], {"street": 1})
+        self.assertEqual(doc["scenes"], ["street"])
+        self.assertEqual(doc["previous_frames"]["pairs"], 0)
+        self.assertEqual(doc["compact"]["raw_size_bytes"], w * h * 4 * 6)
+        t_out = doc["frames"][0]["tiers"][tier]
+        # normal.exr and Reverse-Z depth.exr were NOT touched (still original archive paths)
+        self.assertEqual(t_out["normal"]["path"], f"archive:frames/{job[:8]}-10/{tier}/normal.exr")
+        self.assertEqual(t_out["depth"]["path"], f"archive:frames/{job[:8]}-10/{tier}/depth.exr")
+        # ui_layer kept RGBA; albedo/material/ui split to pure RGB + grayscale sidecar
+        self.assertEqual(t_out["ui_layer"]["format"], "PNG 8 位 RGBA")
+        for ch in ("albedo", "material", "ui"):
+            self.assertEqual(t_out[ch]["format"], "PNG 8 位 RGB")
+            self.assertEqual(t_out[f"{ch}_alpha"]["format"], "PNG 8 位灰度")
+        with Image.open(out_dir / f"{job[:8]}-10" / tier / "material_alpha.png") as sc_im:
+            self.assertEqual(sc_im.mode, "L")
+            np.testing.assert_array_equal(np.asarray(sc_im), mat10[..., 3])
+
 
 if __name__ == "__main__":
     unittest.main()

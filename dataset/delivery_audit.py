@@ -473,14 +473,35 @@ def _audit_single_frame(task):
                     sc_rel = PurePosixPath(str(item["alpha_sidecar"])).as_posix()
                     try:
                         sc_bytes = _read_member_bytes(source, sc_rel)
+                        sc_ch_name = item.get("alpha_sidecar_channel") or f"{channel}_alpha"
+                        sc_meta = members.get(sc_ch_name) if isinstance(members, dict) else None
+                        if verify_sha256 and isinstance(sc_meta, dict):
+                            exp_sc_bytes = sc_meta.get("bytes")
+                            exp_sc_sha = sc_meta.get("sha256")
+                            if exp_sc_bytes is not None and len(sc_bytes) != int(exp_sc_bytes):
+                                png_violations.append({
+                                    "frame": name,
+                                    "tier": tier,
+                                    "channel": sc_ch_name,
+                                    "kind": "alpha_sidecar_bytes_mismatch",
+                                    "detail": f"sidecar {sc_rel} 实际 {len(sc_bytes)} B 与 manifest {exp_sc_bytes} B 不一致",
+                                })
+                            if exp_sc_sha and hashlib.sha256(sc_bytes).hexdigest() != exp_sc_sha:
+                                png_violations.append({
+                                    "frame": name,
+                                    "tier": tier,
+                                    "channel": sc_ch_name,
+                                    "kind": "alpha_sidecar_sha256_mismatch",
+                                    "detail": f"sidecar {sc_rel} sha256 与 manifest 不一致",
+                                })
                         sc_mode, sc_arr = _decode_png_bytes(sc_bytes)
-                        if sc_arr.ndim != 2 or sc_arr.shape != arr.shape[:2]:
+                        if sc_mode != "L" or sc_arr.dtype != np.uint8 or sc_arr.ndim != 2 or sc_arr.shape != arr.shape[:2]:
                             png_violations.append({
                                 "frame": name,
                                 "tier": tier,
                                 "channel": channel,
                                 "kind": "alpha_sidecar_shape_mismatch",
-                                "detail": f"sidecar {sc_rel} mode={sc_mode} shape={list(sc_arr.shape)} 与主图 {list(arr.shape[:2])} 不一致",
+                                "detail": f"sidecar {sc_rel} mode={sc_mode} dtype={sc_arr.dtype} shape={list(sc_arr.shape)} 预期 L/uint8/{list(arr.shape[:2])}",
                             })
                     except Exception as exc:
                         png_violations.append({

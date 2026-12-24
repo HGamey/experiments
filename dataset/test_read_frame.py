@@ -334,6 +334,25 @@ class CompactTests(unittest.TestCase):
         with patch.object(read_frame, "OpenEXR", None):
             self.assert_same_arrays(raw, compact)
 
+    def test_missing_declared_alpha_sidecar_fails_closed(self):
+        """P0 #2: If frame.json declares alpha_sidecar but the file is missing, read_file MUST raise FileNotFoundError
+        instead of silently fabricating an all-255 alpha channel."""
+        w, h = 8, 4
+        tdir = self.work / "missing_sc" / f"{w}x{h}"
+        tdir.mkdir(parents=True)
+        rgb = np.full((h, w, 3), 120, dtype=np.uint8)
+        png_path = tdir / "material.png"
+        Image.fromarray(rgb).save(png_path, format="PNG")
+        item = {
+            "file": f"{w}x{h}/material.png",
+            "size": [w, h],
+            "format": "PNG 8 位 RGB",
+            "alpha_sidecar": f"{w}x{h}/material_alpha.png",
+            "alpha_sidecar_channel": "material_alpha",
+        }
+        with self.assertRaises(FileNotFoundError):
+            read_frame.read_file("material", item, png_path)
+
     @unittest.skipIf(OpenEXR is None, export_compact.NO_OPENEXR)
     def test_every_channel_reads_as_the_raw_arrays(self):
         raw = self.raw_frame()
