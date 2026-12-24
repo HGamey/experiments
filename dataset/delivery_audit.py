@@ -1289,6 +1289,8 @@ def run_audit(
     vision_api_key=None,
     vision_model=None,
     vision_concurrency=DEFAULT_VISION_CONCURRENCY,
+    adversarial=False,
+    adversarial_kwargs=None,
     cfg_overrides=None,
 ):
     t0 = time.monotonic()
@@ -1372,6 +1374,12 @@ def run_audit(
         "first_frame_sharpness": gate4,
         "vision_visual_check": gate5,
     }
+    if adversarial:
+        import adversarial_audit as adv_audit
+
+        adv_rep = adv_audit.run_adversarial_audit(inputs, **(adversarial_kwargs or {}))
+        for gname, gval in adv_rep["gates"].items():
+            gates[gname] = gval
     failed_gates = [name for name, g in gates.items() if g["status"] == "FAIL"]
     elapsed = max(time.monotonic() - t0, 1e-6)
 
@@ -1403,9 +1411,18 @@ def main(argv=None):
     ap.add_argument("--vision-api-key", default=None, help="视觉模型 API Key（默认读 VISION_API_KEY / OPENAI_API_KEY）")
     ap.add_argument("--vision-model", default=None, help="视觉模型名称（默认读 VISION_MODEL）")
     ap.add_argument("--vision-concurrency", type=int, default=DEFAULT_VISION_CONCURRENCY, help="视觉模型并发数（1..16，默认 4）")
+    ap.add_argument("--adversarial", action="store_true", help="同时运行永久零信任对抗红队 8 道硬闸（dataset/adversarial_audit.py G-RT1..G-RT8）")
+    ap.add_argument("--catalog-index", default=None, help="配合 --adversarial：现有交付目录特征索引 JSON（供 G-RT6 跨集查重）")
+    ap.add_argument("--dataset-role", choices=("auto", "training", "sample"), default="auto", help="配合 --adversarial：交付桶角色（training 或 sample）")
+    ap.add_argument("--qwen-redteam", action="store_true", help="配合 --adversarial：开启 G-RT7 Qwen4 三联拼图视觉对抗审图")
     ap.add_argument("--json", dest="json_out", type=Path, default=None, help="输出完整结构化 JSON 报告路径")
     a = ap.parse_args(argv)
 
+    adv_kwargs = {
+        "catalog_index_path": a.catalog_index,
+        "dataset_role": a.dataset_role,
+        "qwen_redteam": a.qwen_redteam,
+    }
     report = run_audit(
         a.inputs,
         workers=a.workers,
@@ -1416,6 +1433,8 @@ def main(argv=None):
         vision_api_key=a.vision_api_key,
         vision_model=a.vision_model,
         vision_concurrency=a.vision_concurrency,
+        adversarial=a.adversarial,
+        adversarial_kwargs=adv_kwargs,
         cfg_overrides={"sift_samples": a.sift_samples},
     )
     if a.json_out is not None:
