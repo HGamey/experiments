@@ -1238,8 +1238,9 @@ def main(argv=None):
     )
     ap.add_argument(
         "--unify-depth-reverse-z",
-        action="store_true",
-        help="将 OpenGL ES Standard-Z (0=near, 1=far) depth.exr 无损翻转 (d_rev = 1.0 - d) 统一至 Reverse-Z (0=far, 1=near)，并同步变换 camera_proj / camera_vp / camera_zbuffer_params",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="将 OpenGL ES Standard-Z (0=near, 1=far) depth.exr 无损翻转 (d_rev = 1.0 - d) 统一至 Reverse-Z (0=far, 1=near)，并同步变换 camera_proj / camera_vp / camera_zbuffer_params（原始 raw 导出默认开启，--repack-compact 默认关闭，可用 --no-unify-depth-reverse-z 显式关闭）",
     )
     ap.add_argument(
         "--exclude-frames",
@@ -1248,8 +1249,9 @@ def main(argv=None):
         help="坏帧剔除名单路径（纯文本每行一帧名或 JSON list/dict）；命中的帧及其 previous/previous_of 成对帧将被跳过",
     )
     a = ap.parse_args(argv)
+    unify_revz = (not a.repack_compact) if a.unify_depth_reverse_z is None else bool(a.unify_depth_reverse_z)
     _validate_png_compress_level(a.png_compress_level)
-    if not a.repack_compact or a.unify_depth_reverse_z:
+    if not a.repack_compact or unify_revz:
         require_openexr()
     excludes = load_exclude_frames(a.exclude_frames) if a.exclude_frames is not None else set()
     jobs, seen = [], {}
@@ -1277,12 +1279,12 @@ def main(argv=None):
                 raise ExportError(f"{job[0]}: --repack-compact 不允许原地覆盖输入目录, 请指定新的 --out 目录")
         todo = [
             job for job in jobs
-            if not already_done_repack(a.out, job[0], job[1], unify_depth_reverse_z=a.unify_depth_reverse_z)
+            if not already_done_repack(a.out, job[0], job[1], unify_depth_reverse_z=unify_revz)
         ]
     else:
         todo = [
             job for job in jobs
-            if not already_done(a.out, job[0], job[1], unify_depth_reverse_z=a.unify_depth_reverse_z)
+            if not already_done(a.out, job[0], job[1], unify_depth_reverse_z=unify_revz)
         ]
     for path in a.out.glob("*/frame.json"):   # 和 README 一样按整个输出包: 续导只传新帧时, 之前批次的帧也换
         refresh_meanings(a.out, path.parent.name)
@@ -1297,7 +1299,7 @@ def main(argv=None):
                 a.out,
                 a.workers,
                 fn=worker_fn,
-                unify_depth_reverse_z=a.unify_depth_reverse_z,
+                unify_depth_reverse_z=unify_revz,
                 png_compress_level=a.png_compress_level,
                 hardlink_unchanged=a.hardlink_unchanged,
             ),

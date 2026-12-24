@@ -865,6 +865,81 @@ class ExportTests(unittest.TestCase):
         with OpenEXR.File(str(f2_dir2 / e2_again["tiers"][f"{w}x{h}"]["depth"]["file"]), separate_channels=True) as exr2:
             np.testing.assert_array_equal(exr2.channels()["Y"].pixels, y_rev)
 
+    def test_raw_export_defaults_to_unify_depth_reverse_z_and_supports_opt_out(self):
+        import OpenEXR
+
+        w, h = 16, 8
+        stage = self.work / "raw_hm71_stdz"
+        fdir = stage / "f0001"
+        tdir = fdir / f"{w}x{h}"
+        tdir.mkdir(parents=True)
+
+        # Raw GLES D24_UNORM_S8_UINT(129): depth in [0.1, 0.9] (Standard-Z) + stencil 0x05
+        d24 = np.linspace(int(0.1 * 0xFFFFFF), int(0.9 * 0xFFFFFF), w * h, dtype=np.uint32).reshape(h, w)
+        raw_ds = ((d24 & 0xFFFFFF) | (np.uint32(0x05) << 24)).tobytes()
+        (tdir / "depth.raw").write_bytes(raw_ds)
+        n_near, f_far = 0.25, 6000.0
+        P_std = np.array(
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 2.0, 0.0, 0.0],
+                [0.0, 0.0, -(f_far + n_near) / (f_far - n_near), -2.0 * f_far * n_near / (f_far - n_near)],
+                [0.0, 0.0, -1.0, 0.0],
+            ],
+            dtype=np.float64,
+        )
+        V = np.eye(4, dtype=np.float64)
+        meta = {
+            "frame": 1,
+            "camera_view": [float(x) for x in V.reshape(16)],
+            "camera_proj": [float(x) for x in P_std.reshape(16)],
+            "camera_vp": [float(x) for x in (P_std @ V).reshape(16)],
+            "camera_zbuffer_params": [1.0 - f_far / n_near, f_far / n_near, (1.0 - f_far / n_near) / f_far, 1.0 / n_near],
+            "camera_meta": {"reverse_z": False},
+            "tiers": {
+                f"{w}x{h}": {
+                    "depth": {
+                        "file": f"{w}x{h}/depth.raw",
+                        "size": [w, h],
+                        "format": "D24_UNORM_S8_UINT(129)",
+                        "row_order": "top_first",
+                        "depth_convention": "standard_z_gles",
+                        "bytes": len(raw_ds),
+                        "sha256": hashlib.sha256(raw_ds).hexdigest(),
+                    }
+                }
+            },
+        }
+        (fdir / "frame.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+
+        # 1. Default raw CLI export (no --unify-depth-reverse-z flag): auto-unifies Standard-Z -> Reverse-Z
+        out_def = self.work / "out_default_revz"
+        code, log = run(stage, "--out", out_def, "--workers", 1)
+        self.assertEqual(code, 0, log)
+        f1_dir, e1 = exported(out_def, "f0001")
+        self.assertEqual(e1["depth_convention"], "reverse_z")
+        self.assertEqual(e1["depth_converted_from"], "standard_z_gles")
+        self.assertTrue(e1["camera_meta"]["reverse_z"])
+        d_item = e1["tiers"][f"{w}x{h}"]["depth"]
+        self.assertEqual(d_item["depth_convention"], "reverse_z")
+        self.assertEqual(d_item["depth_converted_from"], "standard_z_gles")
+        expected_std = d24.astype(np.float32) / float(0xFFFFFF)
+        with OpenEXR.File(str(f1_dir / d_item["file"]), separate_channels=True) as exr:
+            np.testing.assert_allclose(exr.channels()["Y"].pixels, 1.0 - expected_std, atol=1e-6)
+            np.testing.assert_array_equal(exr.channels()["S"].pixels, np.full((h, w), 5.0, dtype=np.float32))
+
+        # 2. Explicit --no-unify-depth-reverse-z preserves Standard-Z verbatim
+        out_optout = self.work / "out_optout_stdz"
+        code2, log2 = run(stage, "--out", out_optout, "--workers", 1, "--no-unify-depth-reverse-z")
+        self.assertEqual(code2, 0, log2)
+        f1_dir2, e2 = exported(out_optout, "f0001")
+        self.assertNotIn("depth_converted_from", e2)
+        self.assertFalse(e2["camera_meta"]["reverse_z"])
+        d_item2 = e2["tiers"][f"{w}x{h}"]["depth"]
+        self.assertEqual(d_item2["depth_convention"], "standard_z_gles")
+        with OpenEXR.File(str(f1_dir2 / d_item2["file"]), separate_channels=True) as exr2:
+            np.testing.assert_allclose(exr2.channels()["Y"].pixels, expected_std, atol=1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()
