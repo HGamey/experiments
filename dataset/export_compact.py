@@ -102,7 +102,7 @@ README = """\
 解码（`dataset/read_frame.py`）的结果逐位比较过，完全相同。
 
     <帧>/frame.json                 这一帧的信息；tiers 下每个文件记了格式、尺寸、数值含义、行序和原 raw 的 sha256
-    <帧>/<宽>x<高>/<通道>.png|.exr   每档一个目录，各数据集的通道不完全一样
+    <帧>/<宽>x<高>/<通道>.png|.exr   每档一个目录，各数据集的通道不完全一样（本目录顶层直接平铺各帧文件夹，无外层 frames/ 子目录）
 
 所有图都是从上往下的行序（第 0 行在画面最上面，x 向右，y 向下）。
 
@@ -169,6 +169,7 @@ depth.exr 用 OpenCV 读出来是 (H, W) float32；lit_hdr.exr 读出来是 floa
 
 DEPTH_ROW = "| depth.exr | 深度，通道 Y，float32，0–1，reverse-Z：越近越大，0 是远平面（天空）；若 raw 高 8 位 stencil 不全为 0（如 Maleoon 920 D24S8），另附通道 S（0–255 整数 stencil 原值，frame.json 的 format 会写明） |"
 DEPTH_ROW_STANDARD_Z = "| depth.exr | 深度，通道 Y，float32，0–1，standard-Z（OpenGL ES）：越远越大，0 是近平面，1 是远平面（天空）；若 raw 高 8 位 stencil 不全为 0，另附通道 S（0–255 整数 stencil 原值，frame.json 的 format 会写明） |"
+DEPTH_ROW_UNIFIED_REVERSE_Z = "| depth.exr | 深度，通道 Y，float32，0–1，reverse-Z（越近越大，0 是远平面/天空，1 是近平面；已由 `{src}` 无损翻转 `d_rev = 1.0 - d` 统一，每帧 `camera_proj`/`camera_vp`/`camera_zbuffer_params` 已同步变换）；若 raw 高 8 位 stencil 不全为 0，另附通道 S（0–255 整数 stencil 原值，frame.json 的 format 会写明） |"
 CAM_DELTA_STEREO_SECTION = """
 ## 零时间差双视角立体配对（`cam_delta`）
 
@@ -176,14 +177,16 @@ CAM_DELTA_STEREO_SECTION = """
 
 - **左视角（基线）**：`tonemapped.png` / `albedo.png` / `normal.png` / `material.png` / `depth.exr`（及可选 `lit_hdr.exr`），相机位姿为 `frame.json` 的 `camera_view`、`camera_proj`、`camera_vp`、`camera_pos`。
 - **右视角（微扰）**：`right_tonemapped.png` / `right_albedo.png` / `right_normal.png` / `right_material.png` / `right_depth.exr`（及可选 `right_lit_hdr.exr` / `right_dynamic_mask.png`），精确位姿与相机局部坐标系微扰量（`dx/dy/dz` 米，Unity 相机空间 `+右/+上/+前`；`yaw_deg` 右转、`pitch_deg` 抬头）记录在 `frame.json["cam_delta"]`（`perturbed_view`、`perturbed_proj`、`perturbed_vp`、`perturbed_pos`）。
-- **左→右跨视角深度重投影**：将 `VP_left = P_left @ V_left` 与 `VP_right = np.array(meta["cam_delta"]["perturbed_vp"]).reshape(4, 4)` 代入 `T = VP_right @ np.linalg.inv(VP_left)`，按上方 NDC 约定（Vulkan `P[1, 1] < 0`）即可逐像素将左视角深度精确重投影至右视角。
+- **左→右跨视角深度重投影**：将 `VP_left = P_left @ V_left` 与 `VP_right = np.array(meta["cam_delta"]["perturbed_vp"]).reshape(4, 4)` 代入 `T = VP_right @ np.linalg.inv(VP_left)`，按上方 NDC 约定（按 `P[1, 1]` 符号判定 Vulkan `< 0` / OpenGL `> 0`）即可逐像素将左视角深度精确重投影至右视角。
 """
 
 
-def readme(channels, pairs=False, depth_convention=None):
+def readme(channels, pairs=False, depth_convention=None, depth_converted_from=None):
     """README.md: 这次导出里有的才写 (界面层、成对的前一帧、深度方向约定、双视角立体配对)。"""
     text = README
-    if depth_convention == "standard_z_gles":
+    if depth_converted_from:
+        text = text.replace(DEPTH_ROW, DEPTH_ROW_UNIFIED_REVERSE_Z.format(src=depth_converted_from))
+    elif isinstance(depth_convention, str) and depth_convention.lower().startswith("standard_z"):
         text = text.replace(DEPTH_ROW, DEPTH_ROW_STANDARD_Z)
     if "ui_layer" in channels and "ui" not in channels:
         text = text.replace(UI_ROW, UI_LAYER_ROW).replace(ALBEDO_EXAMPLE, ALBEDO_EXAMPLE + UI_LAYER_EXAMPLE)
@@ -204,18 +207,25 @@ def readme(channels, pairs=False, depth_convention=None):
 
 def write_readme(out):
     """README.md 按输出包里已经导出的所有帧写 (这一批和之前批次的): 包里有的可选通道、成对的前一帧才写它们的说明。"""
-    channels, pairs, depth_conv = set(), False, None
+    channels, pairs, depth_conv, depth_from = set(), False, None, None
     for path in out.glob("*/frame.json"):
         meta = json.loads(path.read_text(encoding="utf-8"))
         channels.update(c for members in meta["tiers"].values() for c in members)
         pairs = pairs or "previous_of" in meta
-        if depth_conv is None:
-            for members in meta["tiers"].values():
-                dc = (members.get("depth") or {}).get("depth_convention")
-                if dc:
-                    depth_conv = dc
-                    break
-    (out / "README.md").write_text(readme(channels, pairs, depth_convention=depth_conv), encoding="utf-8")
+        if depth_from is None and meta.get("depth_converted_from"):
+            depth_from = meta["depth_converted_from"]
+        if depth_conv is None and meta.get("depth_convention"):
+            depth_conv = meta["depth_convention"]
+        for members in meta["tiers"].values():
+            d_item = members.get("depth") or {}
+            if depth_from is None and d_item.get("depth_converted_from"):
+                depth_from = d_item["depth_converted_from"]
+            if depth_conv is None and d_item.get("depth_convention"):
+                depth_conv = d_item["depth_convention"]
+    (out / "README.md").write_text(
+        readme(channels, pairs, depth_convention=depth_conv, depth_converted_from=depth_from),
+        encoding="utf-8",
+    )
 
 
 class ExportError(Exception):
@@ -304,12 +314,21 @@ def alpha_sidecar_meaning(channel, encoding=None):
 
 
 def is_standard_z_depth(meta=None, item=None):
-    """判定深度是否为 OpenGL ES Standard-Z (0=near, 1=far)。"""
+    """判定深度是否为 OpenGL ES Standard-Z (0=near, 1=far)。
+    同时识别显式 depth_convention='standard_z*' 与 camera_meta.reverse_z == False（如早期 HM 7.1 立体集）。"""
     for src in (item, meta):
         if isinstance(src, dict):
             dc = src.get("depth_convention")
-            if isinstance(dc, str) and dc.lower().startswith("standard_z"):
-                return True
+            if isinstance(dc, str):
+                low = dc.lower()
+                if low.startswith("reverse_z"):
+                    return False
+                if low.startswith("standard_z"):
+                    return True
+    if isinstance(meta, dict):
+        cm = meta.get("camera_meta")
+        if isinstance(cm, dict) and cm.get("reverse_z") is False:
+            return True
     return False
 
 
@@ -319,6 +338,10 @@ def standard_z_source_label(meta=None, item=None):
             dc = src.get("depth_convention")
             if isinstance(dc, str) and dc.lower().startswith("standard_z"):
                 return dc
+    if isinstance(meta, dict):
+        cm = meta.get("camera_meta")
+        if isinstance(cm, dict) and cm.get("reverse_z") is False:
+            return "standard_z_gles"
     return "standard_z"
 
 
@@ -346,7 +369,7 @@ def transform_zbuffer_params_standard_to_reverse_z(params4):
 
 
 def transform_frame_meta_to_reverse_z(meta, source_convention="standard_z_gles"):
-    """将帧元数据中的相机投影/VP/ZBufferParams 与 depth_convention 同步变换至 Reverse-Z (幂等防重翻)。"""
+    """将帧元数据中的相机投影/VP/ZBufferParams/camera_meta.reverse_z 与 depth_convention 同步变换至 Reverse-Z (幂等防重翻)。"""
     if meta.get("depth_convention") == "reverse_z" and meta.get("depth_converted_from"):
         return False
     changed = False
@@ -367,6 +390,10 @@ def transform_frame_meta_to_reverse_z(meta, source_convention="standard_z_gles")
         if isinstance(cd.get("perturbed_vp"), list) and len(cd["perturbed_vp"]) == 16:
             cd["perturbed_vp"] = transform_proj_standard_to_reverse_z(cd["perturbed_vp"])
             changed = True
+    cm = meta.get("camera_meta")
+    if isinstance(cm, dict) and cm.get("reverse_z") is False:
+        cm["reverse_z"] = True
+        changed = True
     meta["depth_convention"] = "reverse_z"
     meta["depth_converted_from"] = source_convention
     return changed
@@ -518,8 +545,28 @@ def _same(a, b):
     return a.dtype == b.dtype and a.shape == b.shape and a.tobytes() == b.tobytes()
 
 
-def write_png(path, pixels):
-    Image.fromarray(pixels).save(path, format="PNG", compress_level=PNG_LEVEL)
+def _validate_png_compress_level(level):
+    if isinstance(level, bool) or not isinstance(level, int) or not (0 <= level <= 9):
+        raise ExportError(f"png_compress_level 必须是 0–9 的整数，收到 {level!r}")
+    return level
+
+
+def _file_size_and_sha256(path):
+    h = hashlib.sha256()
+    total = 0
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            h.update(chunk)
+    return total, h.hexdigest()
+
+
+def write_png(path, pixels, *, compress_level=PNG_LEVEL):
+    level = _validate_png_compress_level(compress_level)
+    Image.fromarray(pixels).save(path, format="PNG", compress_level=level)
     with Image.open(path) as image:
         back = np.asarray(image)
     if not _same(back, pixels):
@@ -541,8 +588,18 @@ def write_exr(path, expected, dtype):
         raise ExportError(f"{path}: EXR 读回来和 raw 解码的数组不一致")
 
 
-def export_file(channel, item, data, folder, *, sidecars_out=None, unify_depth_reverse_z=False):
+def export_file(
+    channel,
+    item,
+    data,
+    folder,
+    *,
+    sidecars_out=None,
+    unify_depth_reverse_z=False,
+    png_compress_level=PNG_LEVEL,
+):
     """一个 raw -> 一个 PNG/EXR (+ 可选无损 8 位灰度 alpha sidecar), 返回 frame.json 里它的条目。"""
+    _validate_png_compress_level(png_compress_level)
     rel = _relative(item["file"])
     w, h = item["size"]
     alpha_omitted_constant = None
@@ -557,12 +614,12 @@ def export_file(channel, item, data, folder, *, sidecars_out=None, unify_depth_r
         meaning = f"{what}; 值是 raw 的 R8 字节原样 (0=静态, 1-255=动态实例 ID)"
         out = rel.with_suffix(".png")
         (folder / out).parent.mkdir(parents=True, exist_ok=True)
-        write_png(folder / out, pixels)
+        write_png(folder / out, pixels, compress_level=png_compress_level)
     elif channel in RGBA8 and not is_normal_10bit:
         pixels, (fmt, meaning), alpha_omitted_constant, sidecar_alpha = _rgba8_split_with_meta(channel, item, data)
         out = rel.with_suffix(".png")
         (folder / out).parent.mkdir(parents=True, exist_ok=True)
-        back = write_png(folder / out, pixels)
+        back = write_png(folder / out, pixels, compress_level=png_compress_level)
         bgra = item.get("format", "").startswith("B8G8R8A8_")
         if alpha_omitted_constant is not None:
             rgb_for_raw = back[..., ::-1] if bgra else back
@@ -576,7 +633,7 @@ def export_file(channel, item, data, folder, *, sidecars_out=None, unify_depth_r
         elif sidecar_alpha is not None:
             sidecar_channel = alpha_sidecar_channel(channel)
             sidecar_rel = out.with_name(f"{out.stem}_alpha.png")
-            sc_back = write_png(folder / sidecar_rel, sidecar_alpha)
+            sc_back = write_png(folder / sidecar_rel, sidecar_alpha, compress_level=png_compress_level)
             rgb_for_raw = back[..., ::-1] if bgra else back
             rebuilt = np.dstack([rgb_for_raw, sc_back])
             if item.get("row_order") != "top_first":
@@ -629,8 +686,9 @@ def export_file(channel, item, data, folder, *, sidecars_out=None, unify_depth_r
     return res
 
 
-def convert_frame(job, out_root, *, unify_depth_reverse_z=False):
+def convert_frame(job, out_root, *, unify_depth_reverse_z=False, png_compress_level=PNG_LEVEL):
     """一帧 -> <out_root>/<名>/。返回 {通道: [raw 字节, 输出字节]} 和耗时。"""
+    _validate_png_compress_level(png_compress_level)
     name, meta, source = job
     final = Path(out_root) / name
     partial = final.with_name(f".{final.name}.partial")
@@ -664,6 +722,7 @@ def convert_frame(job, out_root, *, unify_depth_reverse_z=False):
                 partial,
                 sidecars_out=sidecars,
                 unify_depth_reverse_z=unify_depth_reverse_z,
+                png_compress_level=png_compress_level,
             )
             if file.get("depth_converted_from"):
                 converted_std_z_label = file["depth_converted_from"]
@@ -789,15 +848,36 @@ def refresh_meanings(out_root, name):
         os.replace(tmp, path)
 
 
-def repack_compact_frame(job, out_root, *, unify_depth_reverse_z=False):
+def _link_or_copy(src_file, dst_file, *, hardlink=True):
+    """优先同盘硬链接（零额外 NVMe 占盘），跨盘 EXDEV 或关闭时自动回退文件拷贝。"""
+    if hardlink:
+        try:
+            os.link(src_file, dst_file)
+            return
+        except OSError:
+            pass
+    shutil.copyfile(src_file, dst_file)
+
+
+def repack_compact_frame(
+    job,
+    out_root,
+    *,
+    unify_depth_reverse_z=False,
+    hardlink_unchanged=True,
+    png_compress_level=PNG_LEVEL,
+):
     """已有 compact 帧目录无损重打包 -> <out_root>/<名>/。
     1. 所有非 FORCE_RGBA8 (即除 ui_layer 外全部 RGBA PNG: tonemapped/albedo/normal/material/ui/right_*)：
+       - 已是 8-bit RGB PNG -> 跳过解码与重写，直接硬链接复用；
        - alpha 恒为 0/255 -> 逐像素无损转为 8-bit RGB PNG (A=0 标注 alpha_omitted_constant=0)；
        - alpha 非常值 -> 逐像素无损拆分为纯 8-bit RGB PNG + 独立 8-bit 灰度 <ch>_alpha.png sidecar，
          严格校验 dstack([rgb_back, a_back]) == orig_rgba 逐位一致。
     2. 可选 unify_depth_reverse_z=True：将 OpenGL ES Standard-Z depth.exr / right_depth.exr 无损翻转
        (d_rev = 1.0 - d，保留 S stencil)，并同步变换 camera_proj / camera_vp / camera_zbuffer_params / cam_delta。
-    3. 其余文件校验字节数与 sha256 后原样拷贝, 原目录只读不改。"""
+    3. 其余未改动文件（lit_hdr/mv/ui_layer/UE5 normal.exr/Reverse-Z depth 等）校验字节数与 sha256 后优先硬链接复用
+       （零额外占盘，跨盘自动回退拷贝），原目录只读不改。"""
+    _validate_png_compress_level(png_compress_level)
     name, meta, source = job
     if source[0] != "dir":
         raise ExportError(f"{name}: --repack-compact 只支持解开后的 compact 帧目录输入")
@@ -823,22 +903,22 @@ def repack_compact_frame(job, out_root, *, unify_depth_reverse_z=False):
             src_file = src_dir / rel
             if not src_file.is_file():
                 raise ExportError(f"{rel}: 缺少源文件")
-            src_bytes = src_file.read_bytes()
-            if "bytes" in item and len(src_bytes) != item["bytes"]:
-                raise ExportError(f"{rel}: {len(src_bytes)} 字节, frame.json 写的是 {item['bytes']}")
-            if "sha256" in item and hashlib.sha256(src_bytes).hexdigest() != item["sha256"]:
+            src_len, src_sha = _file_size_and_sha256(src_file)
+            if "bytes" in item and src_len != item["bytes"]:
+                raise ExportError(f"{rel}: {src_len} 字节, frame.json 写的是 {item['bytes']}")
+            if "sha256" in item and src_sha != item["sha256"]:
                 raise ExportError(f"{rel}: sha256 和 frame.json 不一致")
             dst_file = partial / rel
             dst_file.parent.mkdir(parents=True, exist_ok=True)
             new_item = dict(item)
-            new_item.setdefault("bytes", len(src_bytes))
-            new_item.setdefault("sha256", hashlib.sha256(src_bytes).hexdigest())
+            new_item.setdefault("bytes", src_len)
+            new_item.setdefault("sha256", src_sha)
             converted = False
             sc_added = None
             if channel in RGBA8 and channel not in FORCE_RGBA8 and rel.suffix == ".png":
                 with Image.open(src_file) as image:
-                    arr = np.asarray(image)
-                if arr.ndim == 3 and arr.shape[2] == 4:
+                    arr = np.asarray(image) if image.mode == "RGBA" else None
+                if arr is not None and arr.ndim == 3 and arr.shape[2] == 4:
                     alpha = np.ascontiguousarray(arr[..., 3], dtype=np.uint8)
                     rgb = np.ascontiguousarray(arr[..., :3], dtype=np.uint8)
                     enc = (item.get("raw") or {}).get("encoding")
@@ -847,13 +927,13 @@ def repack_compact_frame(job, out_root, *, unify_depth_reverse_z=False):
                         if (alpha == candidate).all():
                             const_a = candidate
                             break
-                    back = write_png(dst_file, rgb)
+                    back = write_png(dst_file, rgb, compress_level=png_compress_level)
                     if not _same(back, rgb):
                         raise ExportError(f"{rel}: 重打包 PNG 读回 RGB 与原图不一致")
-                    out_bytes = dst_file.read_bytes()
+                    out_len, out_sha = _file_size_and_sha256(dst_file)
                     new_item["format"] = "PNG 8 位 RGB"
-                    new_item["bytes"] = len(out_bytes)
-                    new_item["sha256"] = hashlib.sha256(out_bytes).hexdigest()
+                    new_item["bytes"] = out_len
+                    new_item["sha256"] = out_sha
                     if const_a is not None:
                         new_item["meaning"] = png_meaning(
                             channel, "PNG 8 位 RGB", encoding=enc, alpha_omitted_constant=const_a
@@ -868,10 +948,10 @@ def repack_compact_frame(job, out_root, *, unify_depth_reverse_z=False):
                         sc_ch = alpha_sidecar_channel(channel)
                         sc_rel = rel.with_name(f"{rel.stem}_alpha.png")
                         sc_dst = partial / sc_rel
-                        sc_back = write_png(sc_dst, alpha)
+                        sc_back = write_png(sc_dst, alpha, compress_level=png_compress_level)
                         if not _same(np.dstack([back, sc_back]), arr):
                             raise ExportError(f"{rel}: 重打包 RGB + {sc_rel.name} 拼回与原 RGBA 不一致")
-                        sc_bytes = sc_dst.read_bytes()
+                        sc_len, sc_sha = _file_size_and_sha256(sc_dst)
                         new_item.pop("alpha_omitted_constant", None)
                         new_item["alpha_sidecar"] = sc_rel.as_posix()
                         new_item["alpha_sidecar_channel"] = sc_ch
@@ -886,8 +966,8 @@ def repack_compact_frame(job, out_root, *, unify_depth_reverse_z=False):
                                 "format": "PNG 8 位灰度",
                                 "meaning": alpha_sidecar_meaning(channel, encoding=enc),
                                 "row_order": "top_first",
-                                "bytes": len(sc_bytes),
-                                "sha256": hashlib.sha256(sc_bytes).hexdigest(),
+                                "bytes": sc_len,
+                                "sha256": sc_sha,
                                 "raw_channel": channel,
                                 "raw_byte_index": 3,
                             },
@@ -910,7 +990,7 @@ def repack_compact_frame(job, out_root, *, unify_depth_reverse_z=False):
                 if "S" in ch_map:
                     out_ch["S"] = np.ascontiguousarray(ch_map["S"], dtype=np.float32)
                 write_exr(dst_file, out_ch, np.float32)
-                out_bytes = dst_file.read_bytes()
+                out_len, out_sha = _file_size_and_sha256(dst_file)
                 base = (
                     f"深度, D24 的低 24 位除以 2^24−1 并由 {src_conv} 无损翻转 (d_rev = 1.0 - d) 统一至 reverse-Z (0–1): "
                     "越近越大, 0 是远平面 (天空), 1 是近平面 (camera_proj 已同步按 row2' = row3 - row2 变换)"
@@ -923,12 +1003,12 @@ def repack_compact_frame(job, out_root, *, unify_depth_reverse_z=False):
                     new_item["meaning"] = base + "。raw 的 stencil 全是 0, 没存"
                 new_item["depth_convention"] = "reverse_z"
                 new_item["depth_converted_from"] = src_conv
-                new_item["bytes"] = len(out_bytes)
-                new_item["sha256"] = hashlib.sha256(out_bytes).hexdigest()
+                new_item["bytes"] = out_len
+                new_item["sha256"] = out_sha
                 converted_std_z_label = src_conv
                 converted = True
             if not converted:
-                dst_file.write_bytes(src_bytes)
+                _link_or_copy(src_file, dst_file, hardlink=hardlink_unchanged)
                 if channel in WHAT and new_item.get("format") in ("PNG 8 位 RGBA", "PNG 8 位 RGB"):
                     enc = (new_item.get("raw") or {}).get("encoding")
                     new_item["meaning"] = png_meaning(
@@ -941,7 +1021,7 @@ def repack_compact_frame(job, out_root, *, unify_depth_reverse_z=False):
             tier_dict = entry["tiers"].setdefault(tier, {})
             tier_dict[channel] = new_item
             total = sizes.setdefault(channel, [0, 0])
-            total[0] += len(src_bytes)
+            total[0] += src_len
             total[1] += new_item["bytes"]
             if sc_added is not None:
                 sc_ch, sc_entry = sc_added
@@ -959,23 +1039,54 @@ def repack_compact_frame(job, out_root, *, unify_depth_reverse_z=False):
 
 
 def _run_convert_job(args):
-    job, out, unify = args
-    return convert_frame(job, out, unify_depth_reverse_z=unify)
+    job, out, unify, png_level, _hardlink = args
+    return convert_frame(job, out, unify_depth_reverse_z=unify, png_compress_level=png_level)
 
 
 def _run_repack_job(args):
-    job, out, unify = args
-    return repack_compact_frame(job, out, unify_depth_reverse_z=unify)
+    job, out, unify, png_level, hardlink = args
+    return repack_compact_frame(
+        job,
+        out,
+        unify_depth_reverse_z=unify,
+        hardlink_unchanged=hardlink,
+        png_compress_level=png_level,
+    )
 
 
-def _results(todo, out, workers, fn=convert_frame, unify_depth_reverse_z=False):
+def _results(
+    todo,
+    out,
+    workers,
+    fn=convert_frame,
+    unify_depth_reverse_z=False,
+    png_compress_level=PNG_LEVEL,
+    hardlink_unchanged=True,
+):
     if workers <= 1:
         for job in todo:
-            yield job[0], fn(job, out, unify_depth_reverse_z=unify_depth_reverse_z)
+            if fn is repack_compact_frame:
+                yield job[0], fn(
+                    job,
+                    out,
+                    unify_depth_reverse_z=unify_depth_reverse_z,
+                    hardlink_unchanged=hardlink_unchanged,
+                    png_compress_level=png_compress_level,
+                )
+            else:
+                yield job[0], fn(
+                    job,
+                    out,
+                    unify_depth_reverse_z=unify_depth_reverse_z,
+                    png_compress_level=png_compress_level,
+                )
         return
     runner = _run_repack_job if fn is repack_compact_frame else _run_convert_job
     with ProcessPoolExecutor(workers) as pool:
-        futures = {pool.submit(runner, (job, out, unify_depth_reverse_z)): job[0] for job in todo}
+        futures = {
+            pool.submit(runner, (job, out, unify_depth_reverse_z, png_compress_level, hardlink_unchanged)): job[0]
+            for job in todo
+        }
         try:
             for future in as_completed(futures):
                 yield futures[future], future.result()
@@ -993,9 +1104,21 @@ def main(argv=None):
     ap.add_argument("--out", type=Path, required=True, help="输出目录 (重跑时跳过已转好的帧)")
     ap.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 1), help="并行的进程数 (默认 min(8, CPU 数))")
     ap.add_argument(
+        "--png-compress-level",
+        type=int,
+        default=PNG_LEVEL,
+        help="PNG zlib 压缩级别 0–9（默认 6；批量重压可选 3，速度约快 2.5 倍且严格逐位无损）",
+    )
+    ap.add_argument(
         "--repack-compact",
         action="store_true",
         help="输入为已有 compact 帧目录: 将非 ui_layer 的 RGBA PNG 无损转为纯 8-bit RGB (+ 非常值第 4 字节独立灰度 sidecar) 并更新 frame.json 与 README.md",
+    )
+    ap.add_argument(
+        "--hardlink-unchanged",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="--repack-compact 对未改动文件优先同盘硬链接（零额外占盘，跨盘自动回退拷贝；默认开启）",
     )
     ap.add_argument(
         "--unify-depth-reverse-z",
@@ -1003,6 +1126,7 @@ def main(argv=None):
         help="将 OpenGL ES Standard-Z (0=near, 1=far) depth.exr 无损翻转 (d_rev = 1.0 - d) 统一至 Reverse-Z (0=far, 1=near)，并同步变换 camera_proj / camera_vp / camera_zbuffer_params",
     )
     a = ap.parse_args(argv)
+    _validate_png_compress_level(a.png_compress_level)
     if not a.repack_compact or a.unify_depth_reverse_z:
         require_openexr()
     jobs, seen = [], {}
@@ -1036,7 +1160,16 @@ def main(argv=None):
     worker_fn = repack_compact_frame if a.repack_compact else convert_frame
     try:
         for number, (name, (sizes, seconds)) in enumerate(
-            _results(todo, a.out, a.workers, fn=worker_fn, unify_depth_reverse_z=a.unify_depth_reverse_z), 1
+            _results(
+                todo,
+                a.out,
+                a.workers,
+                fn=worker_fn,
+                unify_depth_reverse_z=a.unify_depth_reverse_z,
+                png_compress_level=a.png_compress_level,
+                hardlink_unchanged=a.hardlink_unchanged,
+            ),
+            1,
         ):
             raw, out = (sum(s[k] for s in sizes.values()) for k in (0, 1))
             ratio_str = f"{raw / out:.2f} 倍" if out > 0 else "n/a"

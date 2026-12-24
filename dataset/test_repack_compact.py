@@ -327,6 +327,11 @@ class TestRepackCompact(unittest.TestCase):
             "schema": "phonefarm/dataset-manifest@1",
             "dataset": "hm71-test",
             "version": "20261224",
+            "render": {"depth_convention": "standard_z_gles"},
+            "limitations": [
+                "深度通道采用 OpenGL ES Standard-Z 约定（depth_convention=standard_z_gles）：0.0 为近平面。",
+                "其他保留说明",
+            ],
             "channels": {ch: it["format"] for ch, it in items.items()},
             "size_bytes": sum(it["bytes"] for it in items.values()),
             "compact": {"by": "HGamey/experiments dataset/export_compact.py", "raw_size_bytes": w * h * 4 * len(items)},
@@ -339,6 +344,7 @@ class TestRepackCompact(unittest.TestCase):
                 "camera_proj": [float(x) for x in P_std.reshape(16)],
                 "camera_vp": [float(x) for x in (P_std @ V).reshape(16)],
                 "camera_zbuffer_params": [1.0 - f_far / n_near, f_far / n_near, (1.0 - f_far / n_near) / f_far, 1.0 / n_near],
+                "camera_meta": {"reverse_z": False},
                 "tiers": {tier: items},
             }],
         }
@@ -362,8 +368,10 @@ class TestRepackCompact(unittest.TestCase):
             workers=2,
             split_rgba_channels=True,
             unify_depth_reverse_z=has_exr,
+            png_compress_level=3,
         )
         self.assertTrue(report["bit_exact"])
+        self.assertEqual(report["png_compress_level"], 3)
         self.assertEqual(report["sidecar_files"], 3)
         doc = json.loads(out_m.read_text(encoding="utf-8"))
         fr = doc["frames"][0]
@@ -388,9 +396,14 @@ class TestRepackCompact(unittest.TestCase):
             np.testing.assert_array_equal(np.dstack([rgb_arr, a_arr]), orig)
         if has_exr:
             self.assertEqual(report["depth_converted_files"], 1)
+            self.assertEqual(doc["render"]["depth_convention"], "reverse_z")
+            self.assertEqual(doc["render"]["depth_converted_from"], "standard_z_gles")
+            self.assertEqual(doc["limitations"], ["其他保留说明"])
             self.assertEqual(fr["depth_convention"], "reverse_z")
             self.assertEqual(fr["depth_converted_from"], "standard_z_gles")
+            self.assertTrue(fr["camera_meta"]["reverse_z"])
             self.assertEqual(t_out["depth"]["depth_convention"], "reverse_z")
+            self.assertIn("standard_z_gles", out_r.read_text(encoding="utf-8"))
             self.assertTrue(camera_pose_qc.check_pose_algebra(fr, width=w, height=h)["ok"])
             with export_compact.OpenEXR.File(str(out_dir / fname / tier / "depth.exr"), separate_channels=True) as exr:
                 np.testing.assert_array_equal(exr.channels()["Y"].pixels, (np.float32(1.0) - d_std).astype(np.float32))

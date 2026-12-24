@@ -1148,6 +1148,22 @@ class CompactReleaseTests(unittest.TestCase):
         self.assertEqual(both.returncode, 2, both.stderr)
         self.assertFalse(out_both.exists())
 
+    def test_burst_beauty_qc_rejects_non_first_native_history(self):
+        from release_manifest import beauty_qc
+        replay = {
+            "frame": 42,
+            "fence_ok": True,
+            "passes": {"gbuffer": [{"w": 32, "h": 16}]},
+            "reads": [{"light": [{"reads": [{"kind": "native", "w": 32, "h": 16}]}]}],
+        }
+        with patch("release_manifest.beauty.qc_frame", side_effect=lambda *args, **kw: (True, {"reasons": []}, {})):
+            mid_burst = beauty_qc("job:x:f42.replay.json", replay, {}, [16], burst=True, segment_first=False)
+            seg_first = beauty_qc("job:x:f42.replay.json", replay, {}, [16], burst=True, segment_first=True)
+        self.assertFalse(mid_burst["keep"])
+        self.assertIn("native_history", mid_burst["reasons"])
+        self.assertTrue(seg_first["keep"])
+        self.assertEqual(seg_first["reasons"], [])
+
     def test_cli_entrypoints_import_cleanly_in_fresh_subprocess(self):
         import subprocess
         dataset_dir = Path(__file__).resolve().parent

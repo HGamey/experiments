@@ -1819,7 +1819,7 @@ def native_checks(local, manifest, files):
 
 def burst_finish(a, out, bur, step, *, run=None, dev=None):
     """拉回的连拍段: 逐帧核对文件数、字节数与设备 sha256, 写连拍清单 burst_manifest.json: 每帧的文件 (sha256)、present 时间、
-    native_history (光照读到上一帧原生历史的帧照收、标出来)。"""
+    native_history（非段首帧出现 native_history 一律 fail-closed 记入 problems，除非显式 --allow-native-history）。"""
     from beauty_batch import native_history, unreplayed_draws
     local = os.path.join(out, "burst")
     summary = bur["summary"]
@@ -1982,9 +1982,20 @@ def burst_finish(a, out, bur, step, *, run=None, dev=None):
         bur["interval_ms"] = {"median": round(gaps[len(gaps) // 2], 1), "p95": round(gaps[int(len(gaps) * 0.95)], 1),
                               "max": round(gaps[-1], 1)}
         bur["fps"] = round(len(gaps) / sum(gaps) * 1000, 2)
+    non_first_nh = [e["frame"] for i, e in enumerate(frames) if e["native_history"] and (i > 0 or len(frames) == 1)]
+    if non_first_nh and not getattr(a, "allow_native_history", False):
+        problems.append(
+            f"非段首帧存在 native_history（{len(non_first_nh)} 帧: {non_first_nh[:5]}），疑似 TAA/时域后处理泄露回原生历史"
+        )
     bur["manifest_s"] = round(time.monotonic() - started, 1)
-    bur.update(captured=len(frames), problems=problems[:20], native_history_frames=sum(bool(e["native_history"]) for e in frames),
-               native_history_list=[e["frame"] for e in frames if e["native_history"]][:20])
+    bur.update(
+        captured=len(frames),
+        problems=problems[:20],
+        native_history_frames=sum(bool(e["native_history"]) for e in frames),
+        native_history_list=[e["frame"] for e in frames if e["native_history"]][:20],
+        non_first_native_history_frames=len(non_first_nh),
+        non_first_native_history_list=non_first_nh[:20],
+    )
     for key in ("tone_identical", "ui_present_identical"):
         checked = [e[key] for e in frames if key in e]
         if checked:
@@ -2804,6 +2815,8 @@ def main():
                     help="开 --ui-layer 时同时保留合成版 ui 通道（默认不保留冗余合成版 ui.png）")
     ap.add_argument("--allow-motion-blur", action="store_true",
                     help="跳过原神动态模糊采前/采后硬闸（仅限诊断对照，正式采集禁止开启）")
+    ap.add_argument("--allow-native-history", action="store_true",
+                    help="跳过连拍非段首帧 native_history 硬闸（仅限诊断对照，默认检测到非段首帧读原生历史直接失败）")
     ap.add_argument("--tone-check-at", type=lambda v: {int(x) for x in v.split(",") if x}, default=set(), metavar="I,J,...",
                     help="批量: 这几段 (从 0 数) 是诊断段 (代替 --tone-check N 的前 N 段; 每个时段的第一段诊断用)")
     ap.add_argument("--seg-at", type=lambda v: [float(x) for x in v.split(",")], default=None, metavar="S0,S1,...",

@@ -70,6 +70,7 @@ def _repack_one_png(task):
         out_dir_str,
         archive_prefix,
         allow_sidecar,
+        png_compress_level,
     ) = task
     filename = _filename_from_item(item, default_name=f"{channel}.png")
     src_path = Path(src_stage_str) / fname / tier / filename
@@ -89,13 +90,25 @@ def _repack_one_png(task):
             f"{fname}/{tier}/{filename}: 源文件 sha256={actual_sha} 与旧 manifest 的 {exp_sha} 不一致"
         )
 
-    with Image.open(io.BytesIO(src_bytes)) as im:
-        arr = np.asarray(im)
-
     size = item.get("size")
     if not (isinstance(size, list) and len(size) == 2):
         raise RepackError(f"{fname}/{tier}/{filename}: 旧 manifest 缺少合法 size 字段")
     w, h = int(size[0]), int(size[1])
+
+    with Image.open(io.BytesIO(src_bytes)) as im:
+        if allow_sidecar and im.mode == "RGB" and im.size == (w, h):
+            # 已经是纯 8-bit RGB，免解码 IDAT 直接跳过重写并复用原 archive 路径
+            return {
+                "kind": "png",
+                "frame_idx": frame_idx,
+                "tier": tier,
+                "channel": channel,
+                "reused": True,
+                "old_bytes": len(src_bytes),
+                "new_bytes": len(src_bytes),
+            }
+        arr = np.asarray(im)
+
     if arr.ndim != 3 or arr.shape[0] != h or arr.shape[1] != w:
         raise RepackError(
             f"{fname}/{tier}/{filename}: 像素尺寸 {tuple(arr.shape)} 与旧 manifest size={[w, h]} 不一致"
@@ -105,7 +118,6 @@ def _repack_one_png(task):
             f"{fname}/{tier}/{filename}: 预期 uint8 PNG，实际 dtype={arr.dtype}"
         )
     if arr.shape[2] == 3 and allow_sidecar:
-        # 已经是纯 8-bit RGB，跳过重写，复用原 archive 路径
         return {
             "kind": "png",
             "frame_idx": frame_idx,
@@ -140,7 +152,7 @@ def _repack_one_png(task):
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dst_path.with_name(f".{dst_path.stem}.tmp.{os.getpid()}.png")
     try:
-        back = export_compact.write_png(tmp_path, rgb)
+        back = export_compact.write_png(tmp_path, rgb, compress_level=png_compress_level)
         if back.dtype != np.uint8 or back.shape != (h, w, 3) or not np.array_equal(back, rgb):
             raise RepackError(f"{fname}/{tier}/{filename}: 重存 8-bit RGB PNG 读回像素与原 RGB 不一致")
         out_bytes = tmp_path.read_bytes()
@@ -174,7 +186,7 @@ def _repack_one_png(task):
         sc_dst = Path(out_dir_str) / fname / tier / sc_filename
         sc_tmp = sc_dst.with_name(f".{sc_dst.stem}.tmp.{os.getpid()}.png")
         try:
-            sc_back = export_compact.write_png(sc_tmp, alpha)
+            sc_back = export_compact.write_png(sc_tmp, alpha, compress_level=png_compress_level)
             if not np.array_equal(np.dstack([back, sc_back]), arr):
                 raise RepackError(f"{fname}/{tier}/{filename}: RGB + {sc_filename} 拼回与原 RGBA 不一致")
             sc_bytes = sc_tmp.read_bytes()
@@ -318,6 +330,7 @@ def repack_manifest(
     workers=1,
     split_rgba_channels=False,
     unify_depth_reverse_z=False,
+    png_compress_level=export_compact.PNG_LEVEL,
 ):
     old_manifest_path = Path(old_manifest_path)
     src_stage = Path(src_stage)
@@ -328,6 +341,10 @@ def repack_manifest(
 
     if workers < 1:
         raise RepackError(f"--workers 必须 >= 1，收到 {workers}")
+    try:
+        png_compress_level = export_compact._validate_png_compress_level(png_compress_level)
+    except export_compact.ExportError as exc:
+        raise RepackError(str(exc)) from None
     norm_prefix = _normalize_archive_prefix(archive_prefix)
     if not old_manifest_path.is_file():
         raise RepackError(f"旧 manifest 不存在: {old_manifest_path}")
@@ -360,7 +377,12 @@ def repack_manifest(
                 present_channels.add(channel)
                 if not split_rgba_channels and not unify_depth_reverse_z:
                     if channel == "tonemapped":
-                        tasks.append(("png", (idx, fname, tier, channel, item, str(src_stage), str(out_dir), norm_prefix, False)))
+                        tasks.append(
+                            (
+                                "png",
+                                (idx, fname, tier, channel, item, str(src_stage), str(out_dir), norm_prefix, False, png_compress_level),
+                            )
+                        )
                     else:
                         reused_files += 1
                         reused_bytes += int(item.get("bytes") or 0)
@@ -373,7 +395,12 @@ def repack_manifest(
                     and channel not in export_compact.FORCE_RGBA8
                     and str(item.get("format") or "") != "PNG 8 位 RGB"
                 ):
-                    tasks.append(("png", (idx, fname, tier, channel, item, str(src_stage), str(out_dir), norm_prefix, True)))
+                    tasks.append(
+                        (
+                            "png",
+                            (idx, fname, tier, channel, item, str(src_stage), str(out_dir), norm_prefix, True, png_compress_level),
+                        )
+                    )
                     did_queue = True
                 elif (
                     unify_depth_reverse_z
@@ -474,15 +501,38 @@ def repack_manifest(
         new_doc["compact"] = compact_meta
 
     depth_conv = None
+    depth_from = None
     for entry in new_frames:
+        if depth_from is None and entry.get("depth_converted_from"):
+            depth_from = entry["depth_converted_from"]
+        if depth_conv is None and entry.get("depth_convention"):
+            depth_conv = entry["depth_convention"]
         for members in entry["tiers"].values():
-            dc = (members.get("depth") or {}).get("depth_convention")
-            if dc:
-                depth_conv = dc
-                break
-        if depth_conv:
-            break
-    readme_text = export_compact.readme(present_channels, pairs=has_pairs, depth_convention=depth_conv)
+            d_item = members.get("depth") or {}
+            if depth_from is None and d_item.get("depth_converted_from"):
+                depth_from = d_item["depth_converted_from"]
+            if depth_conv is None and d_item.get("depth_convention"):
+                depth_conv = d_item["depth_convention"]
+
+    if depth_converted_files > 0:
+        if isinstance(new_doc.get("render"), dict):
+            render_meta = dict(new_doc["render"])
+            render_meta["depth_convention"] = "reverse_z"
+            if depth_from:
+                render_meta["depth_converted_from"] = depth_from
+            new_doc["render"] = render_meta
+        if isinstance(new_doc.get("limitations"), list):
+            new_doc["limitations"] = [
+                lim for lim in new_doc["limitations"]
+                if not (isinstance(lim, str) and lim.startswith("深度通道采用 OpenGL ES Standard-Z 约定"))
+            ]
+
+    readme_text = export_compact.readme(
+        present_channels,
+        pairs=has_pairs,
+        depth_convention=depth_conv,
+        depth_converted_from=depth_from,
+    )
 
     report = {
         "verified_files": rewritten_files + sidecar_files,
@@ -499,6 +549,7 @@ def repack_manifest(
         "sidecar_bytes": sidecar_bytes,
         "split_rgba_channels": bool(split_rgba_channels),
         "unify_depth_reverse_z": bool(unify_depth_reverse_z),
+        "png_compress_level": int(png_compress_level),
         "alpha_constant": 0 if (not split_rgba_channels and not unify_depth_reverse_z) else None,
         "bit_exact": True,
         "archive_prefix": norm_prefix,
@@ -547,6 +598,12 @@ def main(argv=None):
         action="store_true",
         help="将 OpenGL ES Standard-Z depth.exr 无损翻转至 Reverse-Z (1.0 - d) 并同步变换 camera_proj / camera_vp / camera_zbuffer_params",
     )
+    ap.add_argument(
+        "--png-compress-level",
+        type=int,
+        default=export_compact.PNG_LEVEL,
+        help="PNG zlib 压缩级别 0–9（默认 6；批量重压可选 3，速度约快 2.5 倍且逐位无损）",
+    )
     ap.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 1), help="并行进程数")
     a = ap.parse_args(argv)
     report = repack_manifest(
@@ -560,6 +617,7 @@ def main(argv=None):
         workers=a.workers,
         split_rgba_channels=a.split_rgba_channels,
         unify_depth_reverse_z=a.unify_depth_reverse_z,
+        png_compress_level=a.png_compress_level,
     )
     print(
         f"repack_compact OK: frames={report['frames']} rewritten={report['rewritten_files']} "

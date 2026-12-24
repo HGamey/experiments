@@ -400,7 +400,7 @@ def beauty_qc(path, replay, paths, heights, burst=False, warmup=False, segment_f
     diagnostic = bool((replay.get("passes") or {}).get("tone_check"))
     if skipped:
         stats["reasons"].append(f"{skipped} unreplayed lighting draw(s)")
-    if history and not (burst or segment_first):   # 连拍里只有段首帧会这样; 是段首的前一帧本来就读游戏原生的: 保留并标出
+    if history and not segment_first:   # 仅段首帧（无本档上一帧历史）可带 native_history；连拍后续帧读到原生历史一律判退（防 TAA/时域后处理泄露）
         stats["reasons"].append("native_history")
     if diagnostic:
         stats["reasons"].append("tone_check diagnostic")
@@ -1033,10 +1033,14 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None,
                 label=str(replay_path),
                 require_present=any_tone_draws,
             )
-    work = [
-        (root, path, replay, reported.get(replay["frame"], {}), channels, heights, is_beauty, burst, scene, times, first, job, roles, top_first, samples, require_evidence, channel_formats, explicit_row_order, depth_convention, package, sparse_3d_menu)
-        for replay, path in records
-    ]
+    work = []
+    for idx, (replay, path) in enumerate(records):
+        entry = reported.get(replay["frame"], {})
+        if burst and idx == 0 and not entry.get("segment_first"):
+            entry = {**entry, "segment_first": True}
+        work.append(
+            (root, path, replay, entry, channels, heights, is_beauty, burst, scene, times, first, job, roles, top_first, samples, require_evidence, channel_formats, explicit_row_order, depth_convention, package, sparse_3d_menu)
+        )
     if workers > 1:   # 长连拍上千帧: 逐帧核对 sha 和 QC 分到多个进程, 结果按帧号顺序
         with ProcessPoolExecutor(workers) as pool:
             results = list(pool.map(capture_frame, *zip(*work), chunksize=4))

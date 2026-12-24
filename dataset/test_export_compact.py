@@ -747,18 +747,43 @@ class ExportTests(unittest.TestCase):
                 "camera_proj": [float(x) for x in P_std.reshape(16)],
                 "camera_vp": [float(x) for x in (P_std @ V).reshape(16)],
                 "camera_zbuffer_params": [1.0 - f_far / n_near, f_far / n_near, (1.0 - f_far / n_near) / f_far, 1.0 / n_near],
+                "camera_meta": {"reverse_z": False},
                 "tiers": {f"{w}x{h}": tiers},
             }
+            # Simulate RT6-02 (HM 7.1 stereo): frame 0 relies solely on camera_meta.reverse_z=False (no depth_convention)
+            if idx == 0:
+                tiers["depth"].pop("depth_convention", None)
             (fdir / "frame.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
 
         new_root = self.work / "new_hm71_revz"
-        code, log = run("--repack-compact", "--unify-depth-reverse-z", old_root, "--out", new_root, "--workers", 1)
+        code, log = run(
+            "--repack-compact", "--unify-depth-reverse-z", "--png-compress-level", "3",
+            old_root, "--out", new_root, "--workers", 1,
+        )
         self.assertEqual(code, 0, log)
 
-        # Verify pure RGB PNG + lossless grayscale sidecar + read_frame roundtrip (dir & tar)
+        # Verify pure RGB PNG + lossless grayscale sidecar + hardlink reuse + read_frame roundtrip (dir & tar)
         f1_dir, e1 = exported(new_root, "f0001")
         f2_dir, e2 = exported(new_root, "f0002")
+        t1 = e1["tiers"][f"{w}x{h}"]
         t2 = e2["tiers"][f"{w}x{h}"]
+        # RT6-02: frame 0 had depth_convention=None & camera_meta.reverse_z=False -> must still convert & set reverse_z=True
+        self.assertEqual(e1["depth_convention"], "reverse_z")
+        self.assertTrue(e1["camera_meta"]["reverse_z"])
+        self.assertEqual(t1["depth"]["depth_convention"], "reverse_z")
+        # Unchanged ui_layer.png is hardlinked (zero extra NVMe blocks); rewritten albedo.png gets a fresh inode
+        self.assertEqual(
+            (old_root / "f0002" / f"{w}x{h}" / "ui_layer.png").stat().st_ino,
+            (f2_dir / t2["ui_layer"]["file"]).stat().st_ino,
+        )
+        self.assertNotEqual(
+            (old_root / "f0002" / f"{w}x{h}" / "albedo.png").stat().st_ino,
+            (f2_dir / t2["albedo"]["file"]).stat().st_ino,
+        )
+        readme_text = (new_root / "README.md").read_text(encoding="utf-8")
+        self.assertIn("无外层 frames/ 子目录", readme_text)
+        self.assertIn("standard_z_gles", readme_text)
+        self.assertIn("reverse-Z", readme_text)
         for ch, orig in [("albedo", alb), ("normal", norm), ("material", mat)]:
             self.assertEqual(t2[ch]["format"], "PNG 8 位 RGB")
             self.assertEqual(t2[ch]["alpha_sidecar"], f"{w}x{h}/{ch}_alpha.png")
@@ -787,6 +812,7 @@ class ExportTests(unittest.TestCase):
         # Verify Reverse-Z depth + stencil preservation + exact camera reprojection invariance!
         self.assertEqual(e2["depth_convention"], "reverse_z")
         self.assertEqual(e2["depth_converted_from"], "standard_z_gles")
+        self.assertTrue(e2["camera_meta"]["reverse_z"])
         self.assertEqual(t2["depth"]["depth_convention"], "reverse_z")
         with OpenEXR.File(str(f2_dir / t2["depth"]["file"]), separate_channels=True) as exr:
             y_rev = exr.channels()["Y"].pixels
@@ -804,10 +830,17 @@ class ExportTests(unittest.TestCase):
         max_mv_diff = float(np.max(np.abs(mv_rev - mv_gt)))
         self.assertLess(max_mv_diff, 1e-4, f"Reverse-Z reprojection drift={max_mv_diff}")
 
-        # Idempotency: repacking an already-converted reverse_z folder must NOT flip depth a second time!
+        # Idempotency + --no-hardlink-unchanged: repacking an already-converted reverse_z folder must NOT flip depth a second time!
         new_root2 = self.work / "new_hm71_revz_again"
-        code2, log2 = run("--repack-compact", "--unify-depth-reverse-z", new_root, "--out", new_root2, "--workers", 1)
+        code2, log2 = run(
+            "--repack-compact", "--unify-depth-reverse-z", "--no-hardlink-unchanged",
+            new_root, "--out", new_root2, "--workers", 1,
+        )
         self.assertEqual(code2, 0, log2)
+        self.assertNotEqual(
+            (f2_dir / t2["ui_layer"]["file"]).stat().st_ino,
+            (new_root2 / "f0002" / t2["ui_layer"]["file"]).stat().st_ino,
+        )
         f2_dir2, e2_again = exported(new_root2, "f0002")
         self.assertEqual(e2_again["camera_proj"], e2["camera_proj"])
         with OpenEXR.File(str(f2_dir2 / e2_again["tiers"][f"{w}x{h}"]["depth"]["file"]), separate_channels=True) as exr2:
