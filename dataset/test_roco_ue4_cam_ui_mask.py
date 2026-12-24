@@ -469,6 +469,14 @@ class RocoUe4CamUiMaskTest(unittest.TestCase):
             {"t0": "tonemapped", "l0": "lit_hdr", "g3": "depth", "s0": "dynamic_mask"},
         )
 
+        # force-samples opt-in knob (0=native/omitted, 1/2/4 explicit override)
+        a0 = SimpleNamespace(ui=False, ui_layer=False, dynamic_mask=False, camera_pose=False, cam_delta=None, force_samples=0)
+        self.assertEqual(roco_replay._opt_in_knobs(a0), {})
+        a1 = SimpleNamespace(ui=False, ui_layer=False, dynamic_mask=False, camera_pose=False, cam_delta=None, force_samples=1)
+        self.assertEqual(roco_replay._opt_in_knobs(a1), {"gles_replay_force_samples": "1"})
+        a2 = SimpleNamespace(ui=False, ui_layer=False, dynamic_mask=False, camera_pose=False, cam_delta=None, force_samples=2)
+        self.assertEqual(roco_replay._opt_in_knobs(a2), {"gles_replay_force_samples": "2"})
+
         # mixing pair and replace modes in a single run must fail closed
         with self.assertRaises(ValueError):
             roco_replay._parse_cam_delta_specs("0.15,0,0,0,pair;0.15,0,0,0,replace")

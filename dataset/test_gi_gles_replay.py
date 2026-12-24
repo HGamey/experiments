@@ -1241,6 +1241,22 @@ class GiGlesHdcTests(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertTrue(any("gles_knobs.cfg" in item for item in res["knobs_left"]))
 
+    def test_csm_scale_and_mid_fullres_cli_and_ohos_knobs(self):
+        for suf in ("gles_replay_mid", "gles_replay_mid_fullres", "gles_replay_csm_scale"):
+            self.assertIn(suf, mod.OHOS_KNOB_SUFFIXES)
+        p = mod.build_parser()
+        a_def = p.parse_args(["--serial", "hdc:TEST", "--so", "/tmp/l.so"])
+        self.assertEqual(a_def.csm_scale, 1)
+        self.assertFalse(a_def.mid_fullres)
+        self.assertFalse(a_def.no_mid)
+        a_opt = p.parse_args(["--serial", "hdc:TEST", "--so", "/tmp/l.so", "--csm-scale", "4", "--mid-fullres", "--motion", "explore"])
+        self.assertEqual(a_opt.csm_scale, 4)
+        self.assertTrue(a_opt.mid_fullres)
+        self.assertEqual(a_opt.motion, "explore")
+        self.assertFalse(a_opt.no_mid)
+        a_nomid = p.parse_args(["--serial", "hdc:TEST", "--so", "/tmp/l.so", "--no-mid"])
+        self.assertTrue(a_nomid.no_mid)
+
 
 if __name__ == "__main__":
     unittest.main()
