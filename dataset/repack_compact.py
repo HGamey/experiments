@@ -91,10 +91,10 @@ def _png_has_alpha_on_disk(src_path):
 
 
 def _verify_reused_file(src_stage, fname, tier, channel, item):
-    """核验未重写的复用文件是否在 src_stage 真实存在且 bytes/sha256 一致。
-    - 存在且一致 -> True
-    - 存在但损坏/摘要不符 -> 立刻 raise RepackError（fail-closed）
-    - 不存在 -> False（标记为 unverified，禁止声明 bit_exact=True）
+    """核验未重写的复用文件是否在 src_stage 真实存在且具备有效 sha256 摘要校验。
+    - 存在、bytes 一致、且 manifest 含有效 sha256 并与磁盘一致 -> True
+    - 存在但为空、bytes 不符或 sha256 不符 -> 立刻 raise RepackError（fail-closed）
+    - 不存在或 manifest 缺少 sha256 校验依据 -> False（记为 unverified，--require-reused-verified 模式下拒绝）
     """
     filename = _filename_from_item(item, default_name=f"{channel}.bin")
     src_path = Path(src_stage) / fname / tier / filename
@@ -109,12 +109,14 @@ def _verify_reused_file(src_stage, fname, tier, channel, item):
             f"{fname}/{tier}/{filename}: 复用源文件 {len(raw_bytes)} 字节，与旧 manifest 的 {exp_bytes} 不一致"
         )
     exp_sha = item.get("sha256")
-    if exp_sha is not None:
-        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
-        if actual_sha != exp_sha:
-            raise RepackError(
-                f"{fname}/{tier}/{filename}: 复用源文件 sha256={actual_sha} 与旧 manifest 的 {exp_sha} 不一致"
-            )
+    if not isinstance(exp_sha, str) or not exp_sha.strip():
+        # 缺少 sha256 校验依据不能声明已验证，记为 unverified（严格模式拒绝）
+        return False
+    actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+    if actual_sha != exp_sha.strip():
+        raise RepackError(
+            f"{fname}/{tier}/{filename}: 复用源文件 sha256={actual_sha} 与旧 manifest 的 {exp_sha} 不一致"
+        )
     return True
 
 

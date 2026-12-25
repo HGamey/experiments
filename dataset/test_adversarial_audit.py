@@ -1189,6 +1189,91 @@ class TestW2RedTeamRegressionHarness(unittest.TestCase):
             self.assertIn("stereo_uniform_offset_fake_disparity", kinds)
             self.assertIn("stereo_invalid_or_zero_cam_delta", kinds)
 
+    def test_w2_codex_round2_five_bypasses_all_blocked(self):
+        """Regression suite for all 4 adversarial_audit counterexamples from cross-model round-2 review:
+        (1) G-RT6 invalid/placeholder catalog entries ([null], [{}]) and missing-digest self-exclusion;
+        (2) G-RT8 missing depth+right_depth on one of two stereo tiers;
+        (3) G-RT10 non-contiguous frame numbers (0, 2, ..., 22) with strictly regressing engine_time_s;
+        (4) G-RT3 duplicate normalized report.json members appended to .tar and .tar.gz.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            # 1. G-RT6: {"datasets":[null]} and {"datasets":[{}]} MUST FAIL, and missing-digest entry must NOT self-exclude
+            ds = Path(td) / "gi-round2-cat-compact"
+            _build_clean_redteam_dataset(ds, n_frames=12, seed_offset=0)
+            for label, payload in (("null_entry", {"datasets": [None]}), ("empty_dict", {"datasets": [{}]})):
+                cp = Path(td) / f"cat_{label}.json"
+                cp.write_text(json.dumps(payload), encoding="utf-8")
+                rep = aa.run_adversarial_audit([ds], catalog_index_path=cp, require_catalog_index=True)
+                g6 = rep["gates"]["G-RT6_cross_dataset_dedup"]
+                self.assertEqual(g6["status"], "FAIL", f"{label}: {g6}")
+                self.assertEqual(g6["compared_datasets"], 0)
+                self.assertIn("invalid_catalog_index_entry", {v["kind"] for v in g6["violations"]})
+                self.assertEqual(aa.audit_catalog_nxn(cp)["verdict"], "FAIL")
+
+            # Missing artifact_digest with same dataset_id and identical visual_descriptors MUST NOT self-exclude
+            cat_valid = Path(td) / "cat_nodig.json"
+            doc = aa.build_catalog_index([ds])
+            del doc["datasets"][0]["artifact_digest"]
+            cat_valid.write_text(json.dumps(doc), encoding="utf-8")
+            rep_nd = aa.run_adversarial_audit([ds], catalog_index_path=cat_valid, require_catalog_index=True)
+            self.assertEqual(rep_nd["gates"]["G-RT6_cross_dataset_dedup"]["status"], "FAIL", rep_nd["gates"]["G-RT6_cross_dataset_dedup"])
+
+            # 2. G-RT8: deleting BOTH depth & right_depth on ONE of two stereo tiers MUST FAIL!
+            if OpenEXR is not None:
+                ds_st = Path(td) / "samples" / "yh-sample-stereo-partial-depth-compact"
+                _build_clean_redteam_dataset(ds_st, n_frames=6, stereo=True)
+                for fj in sorted(ds_st.glob("*/frame.json")):
+                    m = json.loads(fj.read_text(encoding="utf-8"))
+                    m["tiers"]["160x80"].pop("depth", None)
+                    m["tiers"]["160x80"].pop("right_depth", None)
+                    fj.write_text(json.dumps(m), encoding="utf-8")
+                rep_st = aa.run_adversarial_audit([ds_st])
+                g8 = rep_st["gates"]["G-RT8_stereo_true_disparity"]
+                self.assertEqual(g8["status"], "FAIL", g8)
+                self.assertIn("stereo_missing_right_depth_tier", {v["kind"] for v in g8["violations"]})
+
+            # 3. G-RT10: non-contiguous frame numbers (0, 2, 4, ..., 22) with strictly regressing engine_time_s MUST FAIL!
+            ds_step2 = Path(td) / "gi-step2-time-regress-compact"
+            _build_clean_redteam_dataset(ds_step2, n_frames=12)
+            for idx, fj in enumerate(sorted(ds_step2.glob("*/frame.json"))):
+                m = json.loads(fj.read_text(encoding="utf-8"))
+                m["frame"] = idx * 2
+                m["engine_time_s"] = round(30.0 - idx * 0.5, 6)  # strictly decreasing!
+                fj.write_text(json.dumps(m), encoding="utf-8")
+            rep_t = aa.run_adversarial_audit([ds_step2])
+            g10 = rep_t["gates"]["G-RT10_segment_time_integrity"]
+            self.assertEqual(g10["status"], "FAIL", g10)
+            self.assertEqual(g10["time_pairs_checked"], 11)
+            self.assertIn("engine_time_regression", {v["kind"] for v in g10["violations"]})
+
+            # Control: same non-contiguous step=2 frames with valid increasing time (0.066s per step=2) PASSES!
+            for idx, fj in enumerate(sorted(ds_step2.glob("*/frame.json"))):
+                m = json.loads(fj.read_text(encoding="utf-8"))
+                m["engine_time_s"] = round(10.0 + idx * 0.066, 6)
+                fj.write_text(json.dumps(m), encoding="utf-8")
+            rep_t_ok = aa.run_adversarial_audit([ds_step2])
+            self.assertEqual(rep_t_ok["gates"]["G-RT10_segment_time_integrity"]["status"], "PASS")
+
+            # 4. G-RT3: appended duplicate report.json (first gl_errors=0, second gl_errors=1) in .tar AND .tar.gz MUST FAIL!
+            clean_rep = Path(td) / "clean_report.json"
+            clean_rep.write_text('{"gl_errors": 0}', encoding="utf-8")
+            toxic_rep = Path(td) / "toxic_report.json"
+            toxic_rep.write_text('{"gl_errors": 1}', encoding="utf-8")
+            for ext, mode in (("tar", "w:"), ("tar.gz", "w:gz")):
+                arc = Path(td) / f"dup_sidecar.{ext}"
+                with tarfile.open(arc, mode) as tf:
+                    tf.add(clean_rep, arcname="report.json")
+                    tf.add(toxic_rep, arcname="./report.json")
+                    for p in sorted(ds.rglob("*")):
+                        if p.is_file():
+                            tf.add(p, arcname=p.relative_to(ds).as_posix())
+                rep_arc = aa.run_adversarial_audit([arc])
+                g3 = rep_arc["gates"]["G-RT3_engine_anomalies"]
+                self.assertEqual(g3["status"], "FAIL", f"{ext}: {g3}")
+                kinds = {v["kind"] for v in g3["violations"]}
+                self.assertIn("gl_errors_nonzero", kinds, f"{ext}: {kinds}")
+                self.assertIn("duplicate_tar_sidecar_member", kinds, f"{ext}: {kinds}")
+
 
 if __name__ == "__main__":
     unittest.main()

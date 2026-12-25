@@ -674,6 +674,43 @@ class TestRepackCompact(unittest.TestCase):
                 workers=1, split_rgba_channels=True,
             )
 
+        # Round-2 counterexample #5: reused file missing sha256 in manifest (replaced with arbitrary 37 bytes)
+        # MUST be marked unverified (all_reused_verified=False) and rejected under require_reused_verified=True!
+        old_nosha = self.work / "old_nosha.json"
+        old_nosha.write_text(json.dumps({
+            "frames": [{
+                "job": "fixture", "frame": 1, "tiers": {"2x1": {
+                    "depth": {
+                        "path": "archive:frames/fixture-1/2x1/depth.exr",
+                        "format": "OpenEXR ZIP, Y float32",
+                        "depth_convention": "reverse_z",
+                        "size": [2, 1], "bytes": 37,
+                    }
+                }}
+            }]
+        }), encoding="utf-8")
+        rep_nosha = repack_compact.repack_manifest(
+            old_manifest_path=old_nosha, src_stage=corrupt_stage, out_dir=self.work / "out_nosha",
+            archive_prefix="repack/nosha/frames",
+            out_manifest_path=self.work / "out_ns_m.json",
+            out_readme_path=self.work / "out_ns_r.md",
+            out_report_path=self.work / "out_ns_rep.json",
+            workers=1, split_rgba_channels=True,
+        )
+        self.assertTrue(rep_nosha["bit_exact"])
+        self.assertFalse(rep_nosha["all_reused_verified"])
+        self.assertEqual(rep_nosha["reused_unverified_files"], 1)
+        self.assertEqual(rep_nosha["reused_verified_files"], 0)
+        with self.assertRaisesRegex(repack_compact.RepackError, "require-reused-verified"):
+            repack_compact.repack_manifest(
+                old_manifest_path=old_nosha, src_stage=corrupt_stage, out_dir=self.work / "out_nosha_strict",
+                archive_prefix="repack/nosha/frames",
+                out_manifest_path=self.work / "out_nss_m.json",
+                out_readme_path=self.work / "out_nss_r.md",
+                out_report_path=self.work / "out_nss_rep.json",
+                workers=1, split_rgba_channels=True, require_reused_verified=True,
+            )
+
         # 3. Codex A3: channel reverse_z vs frame standard_z_gles conflict -> fail-closed RepackError!
         old_conflict = self.work / "old_conflict.json"
         old_conflict.write_text(json.dumps({

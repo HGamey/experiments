@@ -1308,10 +1308,12 @@ def _doc_has_engine_provenance(doc):
 
 def _discover_sidecar_entries(inputs, extra_paths=None):
     """Discover sidecar JSON/JSONL files from directories AND .tar/.tar.gz archives with full parity.
-    Returns list of (display_name, full_source_label, raw_bytes).
+    For tar archives, inspects ALL versions of duplicate normalized member names and reports duplicates.
+    Returns (entries, duplicate_tar_members) where entries is list of (display_name, full_source_label, raw_bytes).
     """
     found = []
-    seen = set()
+    seen_disk = set()
+    dup_tar_members = []
     for raw in (inputs or []):
         p = Path(raw)
         if p.is_dir():
@@ -1321,33 +1323,39 @@ def _discover_sidecar_entries(inputs, extra_paths=None):
                 if cand.name == "frame.json" or not _is_sidecar_filename(cand.name):
                     continue
                 rp = str(cand.resolve())
-                if rp not in seen:
-                    seen.add(rp)
+                if rp not in seen_disk:
+                    seen_disk.add(rp)
                     found.append((cand.name, str(cand), cand.read_bytes()))
         elif p.is_file() and tarfile.is_tarfile(p):
             rp_tar = str(p.resolve())
+            tar_counts = {}
             with tarfile.open(p, "r:*") as tf:
-                for m in sorted(tf.getmembers(), key=lambda x: x.name):
+                for m in tf.getmembers():
                     if not m.isfile():
                         continue
-                    bname = PurePosixPath(m.name).name
+                    norm_name = PurePosixPath(m.name).as_posix()
+                    while norm_name.startswith("./"):
+                        norm_name = norm_name[2:]
+                    bname = PurePosixPath(norm_name).name
                     if bname == "frame.json" or not _is_sidecar_filename(bname):
                         continue
-                    key = f"tar:{rp_tar}::{PurePosixPath(m.name).as_posix()}"
-                    if key not in seen:
-                        seen.add(key)
-                        ef = tf.extractfile(m)
-                        if ef is not None:
-                            found.append((bname, key, ef.read()))
+                    occ = tar_counts.get(norm_name, 0) + 1
+                    tar_counts[norm_name] = occ
+                    if occ == 2:
+                        dup_tar_members.append({"archive": rp_tar, "member": norm_name})
+                    lbl = f"tar:{rp_tar}::{norm_name}" if occ == 1 else f"tar:{rp_tar}::{norm_name}#{occ}"
+                    ef = tf.extractfile(m)
+                    if ef is not None:
+                        found.append((bname, lbl, ef.read()))
     for ep in (extra_paths or []):
         p = Path(ep)
         if not p.is_file():
             raise AdversarialAuditError(f"指定的 sidecar JSON 不存在: {p}")
         rp = str(p.resolve())
-        if rp not in seen:
-            seen.add(rp)
+        if rp not in seen_disk:
+            seen_disk.add(rp)
             found.append((p.name, str(p), p.read_bytes()))
-    return found
+    return found, dup_tar_members
 
 
 def _parse_sidecar_docs(display_name, raw_bytes):
@@ -1387,7 +1395,14 @@ def evaluate_grt3_engine_anomalies(frames, *, inputs=None, extra_json_paths=None
             has_provenance = True
         _scan_engine_doc(f["meta"], f"frame:{f['name']}/frame.json", violations)
 
-    sidecars = _discover_sidecar_entries(inputs or [], extra_json_paths)
+    sidecars, dup_tar_members = _discover_sidecar_entries(inputs or [], extra_json_paths)
+    for dup in dup_tar_members:
+        violations.append({
+            "source": dup["archive"],
+            "member": dup["member"],
+            "kind": "duplicate_tar_sidecar_member",
+            "detail": f"归档 {dup['archive']} 包含同名重复 sidecar 成员 {dup['member']}（拒绝归档遮蔽绕过，所有版本均已审计）",
+        })
     sidecar_names = []
     for display_name, full_label, raw_bytes in sidecars:
         sidecar_names.append(display_name)
@@ -2180,6 +2195,47 @@ def _compare_signature_pair(
     }
 
 
+def _validate_catalog_entry(entry):
+    """Validate that a catalog index entry has a non-empty dataset_id and at least one real comparable visual/semantic signature."""
+    if not isinstance(entry, dict):
+        return False, "entry_not_object"
+    oid = entry.get("dataset_id")
+    if not isinstance(oid, str) or not oid.strip():
+        return False, "missing_dataset_id"
+    vis = entry.get("visual_descriptors")
+    has_vis = False
+    if isinstance(vis, list) and len(vis) > 0:
+        first_len = None
+        all_ok = True
+        for vec in vis:
+            if not isinstance(vec, list) or len(vec) < 3:
+                all_ok = False
+                break
+            if first_len is None:
+                first_len = len(vec)
+            elif len(vec) != first_len:
+                all_ok = False
+                break
+            if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in vec):
+                all_ok = False
+                break
+        has_vis = all_ok
+    sem = entry.get("semantic_embeddings")
+    has_sem = (
+        isinstance(sem, list)
+        and len(sem) > 0
+        and all(
+            isinstance(vec, list)
+            and len(vec) > 0
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in vec)
+            for vec in sem
+        )
+    )
+    if not (has_vis or has_sem):
+        return False, "missing_comparable_signature"
+    return True, None
+
+
 def evaluate_grt6_cross_dataset_dedup(
     frames,
     *,
@@ -2248,18 +2304,26 @@ def evaluate_grt6_cross_dataset_dedup(
     matches = []
     violations = []
     compared = 0
+    valid_entries = 0
+    self_excluded = 0
 
-    for other in others:
-        if not isinstance(other, dict):
+    for entry_idx, other in enumerate(others):
+        ok_entry, err_reason = _validate_catalog_entry(other)
+        if not ok_entry:
+            violations.append({
+                "entry_index": entry_idx,
+                "kind": "invalid_catalog_index_entry",
+                "reason": err_reason,
+                "detail": f"catalog index 第 {entry_idx} 项无效 ({err_reason})，拒绝占位/畸形索引条目绕过",
+            })
             continue
-        oid = str(other.get("dataset_id") or "")
-        # Exclude self ONLY when BOTH dataset_id AND real artifact_digest match (blocks basename collision spoofing!)
+        valid_entries += 1
+        oid = str(other["dataset_id"]).strip()
+        # Exclude self ONLY when BOTH dataset_id AND real artifact_digest match (never self-exclude without digest!)
         o_digest = other.get("artifact_digest")
-        if oid == dataset_id:
-            if o_digest and o_digest == cand_digest:
-                continue
-            if not o_digest and other.get("visual_descriptors") == cand["visual_descriptors"]:
-                continue
+        if oid == dataset_id and isinstance(o_digest, str) and len(o_digest.strip()) >= 16 and o_digest == cand_digest:
+            self_excluded += 1
+            continue
 
         res = _compare_signature_pair(
             cand,
@@ -2288,6 +2352,12 @@ def evaluate_grt6_cross_dataset_dedup(
                 "detail": f"与已有交付集 {oid} 高度重合: {'; '.join(res['reasons'])}",
             })
 
+    if valid_entries == 0:
+        violations.append({
+            "kind": "empty_or_invalid_catalog_index",
+            "detail": "catalog index 不含任何可比较的有效数据集签名",
+        })
+
     matches.sort(key=lambda m: (-max(m["visual_overlap_ratio"], m["shift_visual_overlap_ratio"]), -(m["cam_pos_overlap_ratio"] or 0.0)))
     return {
         "gate": "G-RT6",
@@ -2295,6 +2365,8 @@ def evaluate_grt6_cross_dataset_dedup(
         "coord_mode": cand["coord_mode"],
         "game_id": cand["game_id"],
         "artifact_digest": cand_digest,
+        "valid_catalog_entries": valid_entries,
+        "self_excluded": self_excluded,
         "compared_datasets": compared,
         "top_overlaps": matches[:10],
         "violation_count": len(violations),
@@ -2318,7 +2390,27 @@ def audit_catalog_nxn(
     if not cat_p.is_file():
         raise AdversarialAuditError(f"catalog index 不存在: {cat_p}")
     cat_doc = json.loads(cat_p.read_text(encoding="utf-8"))
-    datasets = cat_doc.get("datasets") or []
+    raw_datasets = cat_doc.get("datasets") if isinstance(cat_doc, dict) else None
+    if not isinstance(raw_datasets, list) or len(raw_datasets) == 0:
+        return {
+            "schema": CATALOG_SCHEMA,
+            "catalog_index": str(cat_p),
+            "datasets_total": 0,
+            "pairs_compared": 0,
+            "duplicate_pair_count": 0,
+            "invalid_entries": [{"entry_index": -1, "reason": "empty_or_missing_datasets"}],
+            "verdict": "FAIL",
+            "duplicate_pairs": [],
+        }
+
+    datasets = []
+    invalid_entries = []
+    for idx, entry in enumerate(raw_datasets):
+        ok_e, err_r = _validate_catalog_entry(entry)
+        if not ok_e:
+            invalid_entries.append({"entry_index": idx, "reason": err_r})
+        else:
+            datasets.append(entry)
 
     duplicate_pairs = []
     n = len(datasets)
@@ -2357,7 +2449,8 @@ def audit_catalog_nxn(
         "datasets_total": n,
         "pairs_compared": pairs_compared,
         "duplicate_pair_count": len(duplicate_pairs),
-        "verdict": "PASS" if not duplicate_pairs else "FAIL",
+        "invalid_entries": invalid_entries,
+        "verdict": "PASS" if (not duplicate_pairs and not invalid_entries) else "FAIL",
         "duplicate_pairs": duplicate_pairs,
     }
 
@@ -3138,136 +3231,184 @@ def evaluate_grt8_stereo_disparity(
         ):
             pure_dx = scalars["dx"]
 
-        # 2. Every tier: tonemapped vs right_tonemapped, depth vs right_depth
+        # 2. Every tier MUST have BOTH complete RGB pair (tonemapped + right_tonemapped) AND complete depth pair (depth + right_depth)
         frame_tm_checked = 0
         frame_depth_checked = 0
-        for tier in da._sorted_tiers(tiers):
+        sorted_tier_keys = da._sorted_tiers(tiers)
+        if not sorted_tier_keys:
+            violations.append({
+                "frame": name,
+                "kind": "stereo_missing_tiers",
+                "detail": f"{name}: 立体帧缺少 tiers",
+            })
+        for tier in sorted_tier_keys:
             members = tiers[tier]
-            if "tonemapped" in members and "right_tonemapped" not in members:
+            if "tonemapped" not in members or "right_tonemapped" not in members:
                 violations.append({
                     "frame": name,
                     "tier": tier,
                     "kind": "stereo_missing_right_tonemapped_tier",
-                    "detail": f"{name}/{tier}: 存在 tonemapped 但缺少同档 right_tonemapped",
+                    "detail": f"{name}/{tier}: 缺少完整左右眼 tonemapped / right_tonemapped 对",
                 })
-            elif "tonemapped" in members and "right_tonemapped" in members:
-                l_rel = PurePosixPath(members["tonemapped"]["file"]).as_posix()
-                r_rel = PurePosixPath(members["right_tonemapped"]["file"]).as_posix()
-                if l_rel.lower().endswith(".png") and r_rel.lower().endswith(".png"):
-                    _, _, l_raw = _decode_png_pil(da._read_member_bytes(source, l_rel))
-                    _, _, r_raw = _decode_png_pil(da._read_member_bytes(source, r_rel))
-                    l_rgb = _rgba_over_black_rgb(l_raw).astype(np.float32)
-                    r_rgb = _rgba_over_black_rgb(r_raw).astype(np.float32)
-                    tm_pairs_checked += 1
-                    frame_tm_checked += 1
-                    if l_rgb.shape != r_rgb.shape:
+            else:
+                l_rel = PurePosixPath(str(members["tonemapped"].get("file") or "")).as_posix()
+                r_rel = PurePosixPath(str(members["right_tonemapped"].get("file") or "")).as_posix()
+                if not (l_rel.lower().endswith(".png") and r_rel.lower().endswith(".png")):
+                    violations.append({
+                        "frame": name,
+                        "tier": tier,
+                        "kind": "stereo_invalid_rgb_channel",
+                        "detail": f"{name}/{tier}: 左右眼 tonemapped 非 .png ({l_rel}, {r_rel})",
+                    })
+                else:
+                    try:
+                        _, _, l_raw = _decode_png_pil(da._read_member_bytes(source, l_rel))
+                        _, _, r_raw = _decode_png_pil(da._read_member_bytes(source, r_rel))
+                    except Exception as exc:
                         violations.append({
                             "frame": name,
                             "tier": tier,
-                            "kind": "stereo_tm_shape_mismatch",
-                            "detail": f"{name}/{tier}: L={list(l_rgb.shape)} vs R={list(r_rgb.shape)}",
+                            "kind": "stereo_rgb_decode_error",
+                            "detail": f"{name}/{tier}: 左右眼 tonemapped 解码失败: {exc}",
                         })
-                    else:
-                        diff = r_rgb - l_rgb
-                        tm_mae = float(np.abs(diff).mean() / 255.0)
-                        centered_mae = float(np.abs(diff - diff.mean(axis=(0, 1), keepdims=True)).mean() / 255.0)
-                        diff_std = float(diff.std() / 255.0)
-                        min_tm_mae_seen = tm_mae if min_tm_mae_seen is None else min(min_tm_mae_seen, tm_mae)
-                        if tm_mae <= min_tm_mae:
+                        l_raw = r_raw = None
+                    if l_raw is not None and r_raw is not None:
+                        l_rgb = _rgba_over_black_rgb(l_raw).astype(np.float32)
+                        r_rgb = _rgba_over_black_rgb(r_raw).astype(np.float32)
+                        tm_pairs_checked += 1
+                        frame_tm_checked += 1
+                        if l_rgb.shape != r_rgb.shape:
                             violations.append({
                                 "frame": name,
                                 "tier": tier,
-                                "kind": "stereo_zero_rgb_disparity",
-                                "tm_mae": round(tm_mae, 7),
-                                "tm_mae_255": round(tm_mae * 255.0, 5),
-                                "threshold_255": round(min_tm_mae * 255.0, 4),
-                                "detail": (
-                                    f"{name}/{tier}: 左右眼 tonemapped 雷同/无真视差 "
-                                    f"(MAE={tm_mae*255.0:.4f}/255 <= {min_tm_mae*255.0:.4f}/255，疑似 UBO 命中旧相机)"
-                                ),
+                                "kind": "stereo_tm_shape_mismatch",
+                                "detail": f"{name}/{tier}: L={list(l_rgb.shape)} vs R={list(r_rgb.shape)}",
                             })
-                        elif centered_mae <= min_tm_mae or diff_std <= min_tm_mae:
-                            violations.append({
-                                "frame": name,
-                                "tier": tier,
-                                "kind": "stereo_uniform_offset_fake_disparity",
-                                "tm_mae_255": round(tm_mae * 255.0, 5),
-                                "centered_mae_255": round(centered_mae * 255.0, 5),
-                                "diff_std_255": round(diff_std * 255.0, 5),
-                                "detail": (
-                                    f"{name}/{tier}: 左右眼差异为均匀亮度偏移/伪立体 "
-                                    f"(raw_MAE={tm_mae*255.0:.4f}, centered_MAE={centered_mae*255.0:.4f}, std={diff_std*255.0:.4f})"
-                                ),
-                            })
-                        elif pure_dx is not None:
-                            shift_est = _estimate_horizontal_disparity_shift(l_rgb, r_rgb)
-                            if shift_est is not None:
-                                bs = shift_est["best_shift_px"]
-                                # Expected: bs * pure_dx < 0 (camera right -> scene shifts left in right eye)
-                                if (
-                                    bs != 0
-                                    and (bs * pure_dx > 0)
-                                    and shift_est["best_mae"] < 0.85 * shift_est["opp_mae"]
-                                    and shift_est["best_mae"] < 0.90 * shift_est["zero_mae"]
-                                ):
-                                    violations.append({
-                                        "frame": name,
-                                        "tier": tier,
-                                        "kind": "stereo_reversed_disparity_sign",
-                                        "dx": pure_dx,
-                                        **shift_est,
-                                        "detail": (
-                                            f"{name}/{tier}: 水平立体视差反号！dx={pure_dx:+.4f} 预期右眼像素左移 (s<0)，"
-                                            f"实测最佳位移 s={bs:+d}px (mae={shift_est['best_mae']} vs opp={shift_est['opp_mae']})"
-                                        ),
-                                    })
+                        else:
+                            diff = r_rgb - l_rgb
+                            tm_mae = float(np.abs(diff).mean() / 255.0)
+                            centered_mae = float(np.abs(diff - diff.mean(axis=(0, 1), keepdims=True)).mean() / 255.0)
+                            diff_std = float(diff.std() / 255.0)
+                            min_tm_mae_seen = tm_mae if min_tm_mae_seen is None else min(min_tm_mae_seen, tm_mae)
+                            if tm_mae <= min_tm_mae:
+                                violations.append({
+                                    "frame": name,
+                                    "tier": tier,
+                                    "kind": "stereo_zero_rgb_disparity",
+                                    "tm_mae": round(tm_mae, 7),
+                                    "tm_mae_255": round(tm_mae * 255.0, 5),
+                                    "threshold_255": round(min_tm_mae * 255.0, 4),
+                                    "detail": (
+                                        f"{name}/{tier}: 左右眼 tonemapped 雷同/无真视差 "
+                                        f"(MAE={tm_mae*255.0:.4f}/255 <= {min_tm_mae*255.0:.4f}/255，疑似 UBO 命中旧相机)"
+                                    ),
+                                })
+                            elif centered_mae <= min_tm_mae or diff_std <= min_tm_mae:
+                                violations.append({
+                                    "frame": name,
+                                    "tier": tier,
+                                    "kind": "stereo_uniform_offset_fake_disparity",
+                                    "tm_mae_255": round(tm_mae * 255.0, 5),
+                                    "centered_mae_255": round(centered_mae * 255.0, 5),
+                                    "diff_std_255": round(diff_std * 255.0, 5),
+                                    "detail": (
+                                        f"{name}/{tier}: 左右眼差异为均匀亮度偏移/伪立体 "
+                                        f"(raw_MAE={tm_mae*255.0:.4f}, centered_MAE={centered_mae*255.0:.4f}, std={diff_std*255.0:.4f})"
+                                    ),
+                                })
+                            elif pure_dx is not None:
+                                shift_est = _estimate_horizontal_disparity_shift(l_rgb, r_rgb)
+                                if shift_est is not None:
+                                    bs = shift_est["best_shift_px"]
+                                    # Expected: bs * pure_dx < 0 (camera right -> scene shifts left in right eye)
+                                    if (
+                                        bs != 0
+                                        and (bs * pure_dx > 0)
+                                        and shift_est["best_mae"] < 0.85 * shift_est["opp_mae"]
+                                        and shift_est["best_mae"] < 0.90 * shift_est["zero_mae"]
+                                    ):
+                                        violations.append({
+                                            "frame": name,
+                                            "tier": tier,
+                                            "kind": "stereo_reversed_disparity_sign",
+                                            "dx": pure_dx,
+                                            **shift_est,
+                                            "detail": (
+                                                f"{name}/{tier}: 水平立体视差反号！dx={pure_dx:+.4f} 预期右眼像素左移 (s<0)，"
+                                                f"实测最佳位移 s={bs:+d}px (mae={shift_est['best_mae']} vs opp={shift_est['opp_mae']})"
+                                            ),
+                                        })
 
-            if "depth" in members and "right_depth" not in members:
+            if "depth" not in members or "right_depth" not in members:
                 violations.append({
                     "frame": name,
                     "tier": tier,
                     "kind": "stereo_missing_right_depth_tier",
-                    "detail": f"{name}/{tier}: 存在 depth 但缺少同档 right_depth",
+                    "detail": f"{name}/{tier}: 立体档位缺少完整左右眼 depth / right_depth 对",
                 })
-            elif "depth" in members and "right_depth" in members and OpenEXR is not None:
-                ld_rel = PurePosixPath(members["depth"]["file"]).as_posix()
-                rd_rel = PurePosixPath(members["right_depth"]["file"]).as_posix()
-                if ld_rel.lower().endswith(".exr") and rd_rel.lower().endswith(".exr"):
-                    l_d = _read_depth_array(source, ld_rel)
-                    r_d = _read_depth_array(source, rd_rel)
-                    depth_pairs_checked += 1
-                    frame_depth_checked += 1
-                    if l_d.shape != r_d.shape:
+            else:
+                ld_rel = PurePosixPath(str(members["depth"].get("file") or "")).as_posix()
+                rd_rel = PurePosixPath(str(members["right_depth"].get("file") or "")).as_posix()
+                if not (ld_rel.lower().endswith(".exr") and rd_rel.lower().endswith(".exr")):
+                    violations.append({
+                        "frame": name,
+                        "tier": tier,
+                        "kind": "stereo_invalid_depth_channel",
+                        "detail": f"{name}/{tier}: 左右眼 depth 非 .exr ({ld_rel}, {rd_rel})",
+                    })
+                elif OpenEXR is None:
+                    violations.append({
+                        "frame": name,
+                        "tier": tier,
+                        "kind": "stereo_depth_unverifiable_no_openexr",
+                        "detail": f"{name}/{tier}: 未安装 OpenEXR 无法核验左右眼深度视差（拒绝跳过放行）",
+                    })
+                else:
+                    try:
+                        l_d = _read_depth_array(source, ld_rel)
+                        r_d = _read_depth_array(source, rd_rel)
+                    except Exception as exc:
                         violations.append({
                             "frame": name,
                             "tier": tier,
-                            "kind": "stereo_depth_shape_mismatch",
-                            "detail": f"{name}/{tier}: L_depth={list(l_d.shape)} vs R_depth={list(r_d.shape)}",
+                            "kind": "stereo_depth_decode_error",
+                            "detail": f"{name}/{tier}: 左右眼 depth 解码失败: {exc}",
                         })
-                    else:
-                        finite = np.isfinite(l_d) & np.isfinite(r_d)
-                        if not finite.any():
+                        l_d = r_d = None
+                    if l_d is not None and r_d is not None:
+                        depth_pairs_checked += 1
+                        frame_depth_checked += 1
+                        if l_d.shape != r_d.shape:
                             violations.append({
                                 "frame": name,
                                 "tier": tier,
-                                "kind": "stereo_depth_nonfinite",
-                                "detail": f"{name}/{tier}: 左右眼深度无有效有限像素",
+                                "kind": "stereo_depth_shape_mismatch",
+                                "detail": f"{name}/{tier}: L_depth={list(l_d.shape)} vs R_depth={list(r_d.shape)}",
                             })
                         else:
-                            d_mae = float(np.abs(l_d[finite] - r_d[finite]).mean())
-                            min_depth_mae_seen = d_mae if min_depth_mae_seen is None else min(min_depth_mae_seen, d_mae)
-                            if d_mae <= min_depth_mae:
+                            finite = np.isfinite(l_d) & np.isfinite(r_d)
+                            if not finite.any():
                                 violations.append({
                                     "frame": name,
                                     "tier": tier,
-                                    "kind": "stereo_zero_depth_disparity",
-                                    "depth_mae": round(d_mae, 8),
-                                    "threshold": min_depth_mae,
-                                    "detail": (
-                                        f"{name}/{tier}: 左右眼 depth 雷同/无真视差 "
-                                        f"(MAE={d_mae:.7f} <= {min_depth_mae:.1e}，疑似 UBO 命中旧相机)"
-                                    ),
+                                    "kind": "stereo_depth_nonfinite",
+                                    "detail": f"{name}/{tier}: 左右眼深度无有效有限像素",
                                 })
+                            else:
+                                d_mae = float(np.abs(l_d[finite] - r_d[finite]).mean())
+                                min_depth_mae_seen = d_mae if min_depth_mae_seen is None else min(min_depth_mae_seen, d_mae)
+                                if d_mae <= min_depth_mae:
+                                    violations.append({
+                                        "frame": name,
+                                        "tier": tier,
+                                        "kind": "stereo_zero_depth_disparity",
+                                        "depth_mae": round(d_mae, 8),
+                                        "threshold": min_depth_mae,
+                                        "detail": (
+                                            f"{name}/{tier}: 左右眼 depth 雷同/无真视差 "
+                                            f"(MAE={d_mae:.7f} <= {min_depth_mae:.1e}，疑似 UBO 命中旧相机)"
+                                        ),
+                                    })
 
         if frame_tm_checked == 0:
             violations.append({
@@ -3275,7 +3416,7 @@ def evaluate_grt8_stereo_disparity(
                 "kind": "stereo_missing_right_tonemapped",
                 "detail": f"{name} 含 right_* 通道但未找到可比对的 tonemapped / right_tonemapped 对",
             })
-        if OpenEXR is not None and frame_depth_checked == 0:
+        if frame_depth_checked == 0:
             violations.append({
                 "frame": name,
                 "kind": "stereo_missing_depth_pairs",
@@ -3284,7 +3425,7 @@ def evaluate_grt8_stereo_disparity(
 
     return {
         "gate": "G-RT8",
-        "status": "PASS" if (tm_pairs_checked > 0 and not violations) else "FAIL",
+        "status": "PASS" if (tm_pairs_checked > 0 and depth_pairs_checked > 0 and not violations) else "FAIL",
         "checked_frames": len(ordered),
         "tm_pairs_checked": tm_pairs_checked,
         "depth_pairs_checked": depth_pairs_checked,
@@ -3639,16 +3780,26 @@ def evaluate_grt10_segment_time_integrity(
                 "detail": f"训练桶存在 {len(orphan_segments)} 个单帧孤段: {[o['segment'] + '/' + o['frame'] for o in orphan_segments[:5]]}",
             })
 
-    # Intra-segment contiguous frame engine_time_s monotonicity & jump check
+    # Intra-segment adjacent-observation engine_time_s monotonicity & step-scaled jump check
     allow_hitstop = _has_hitstop_tag(dataset_id, ordered, inputs=inputs)
     time_pairs = []
-    pos_dts = []
+    pos_per_frame_dts = []
     for (seg, job), seg_frames in sorted(groups.items()):
         for prev, cur in zip(seg_frames, seg_frames[1:]):
             pf, cf = prev.get("frame"), cur.get("frame")
             if not (isinstance(pf, int) and not isinstance(pf, bool) and isinstance(cf, int) and not isinstance(cf, bool)):
                 continue
-            if cf != pf + 1:
+            step = cf - pf
+            if step <= 0:
+                violations.append({
+                    "kind": "duplicate_or_unsorted_frame_number",
+                    "segment": seg,
+                    "prev": prev["name"],
+                    "curr": cur["name"],
+                    "prev_frame": pf,
+                    "curr_frame": cf,
+                    "detail": f"段 {seg} 内帧号非严格递增 ({pf} -> {cf})",
+                })
                 continue
             t0 = prev["meta"].get("engine_time_s")
             t1 = cur["meta"].get("engine_time_s")
@@ -3658,23 +3809,37 @@ def evaluate_grt10_segment_time_integrity(
             ):
                 continue
             dt = float(t1) - float(t0)
-            time_pairs.append((seg, job, prev["name"], cur["name"], dt))
+            time_pairs.append((seg, job, prev["name"], cur["name"], step, dt))
             if dt > 1e-6:
-                pos_dts.append(dt)
+                pos_per_frame_dts.append(dt / float(step))
 
-    med_dt = float(np.median(pos_dts)) if pos_dts else None
-    jump_limit = max(max_dt_jump_s, max_dt_mult * med_dt) if med_dt is not None else max_dt_jump_s
+    med_dt = float(np.median(pos_per_frame_dts)) if pos_per_frame_dts else None
+    per_frame_jump_limit = max(max_dt_jump_s, max_dt_mult * med_dt) if med_dt is not None else max_dt_jump_s
 
     regressions = []
     stalls = []
+    non_unit_stalls = []
     jumps = []
-    for seg, job, f0, f1, dt in time_pairs:
+    for seg, job, f0, f1, step, dt in time_pairs:
         if dt < -1e-6:
-            regressions.append({"segment": seg, "prev": f0, "curr": f1, "dt_s": round(dt, 6)})
+            regressions.append({"segment": seg, "prev": f0, "curr": f1, "frame_step": step, "dt_s": round(dt, 6)})
         elif dt <= 1e-6:
-            stalls.append({"segment": seg, "prev": f0, "curr": f1, "dt_s": round(dt, 6)})
-        elif dt > jump_limit:
-            jumps.append({"segment": seg, "prev": f0, "curr": f1, "dt_s": round(dt, 6), "limit_s": round(jump_limit, 6)})
+            rec = {"segment": seg, "prev": f0, "curr": f1, "frame_step": step, "dt_s": round(dt, 6)}
+            if step == 1:
+                stalls.append(rec)
+            else:
+                non_unit_stalls.append(rec)
+        else:
+            pair_limit = per_frame_jump_limit * float(step)
+            if dt > pair_limit:
+                jumps.append({
+                    "segment": seg,
+                    "prev": f0,
+                    "curr": f1,
+                    "frame_step": step,
+                    "dt_s": round(dt, 6),
+                    "limit_s": round(pair_limit, 6),
+                })
 
     if regressions:
         violations.append({
@@ -3684,22 +3849,23 @@ def evaluate_grt10_segment_time_integrity(
             "detail": f"段内 engine_time_s 倒退 ({len(regressions)} 处)",
         })
     max_allowed_stalls = 1 if allow_hitstop else 0
-    if len(stalls) > max_allowed_stalls:
+    if len(stalls) > max_allowed_stalls or non_unit_stalls:
+        all_stalls = non_unit_stalls + stalls
         violations.append({
             "kind": "engine_time_stall",
-            "count": len(stalls),
+            "count": len(all_stalls),
             "allowed": max_allowed_stalls,
-            "samples": stalls[:10],
-            "detail": f"段内 engine_time_s 停滞 dt<=0 ({len(stalls)} 处 > 允许上限 {max_allowed_stalls})",
+            "samples": all_stalls[:10],
+            "detail": f"段内 engine_time_s 停滞 dt<=0 ({len(all_stalls)} 处 > 允许上限 {max_allowed_stalls})",
         })
     if jumps:
         violations.append({
             "kind": "engine_time_jump",
             "count": len(jumps),
-            "median_dt_s": round(med_dt, 6) if med_dt is not None else None,
-            "jump_limit_s": round(jump_limit, 6),
+            "median_per_frame_dt_s": round(med_dt, 6) if med_dt is not None else None,
+            "per_frame_jump_limit_s": round(per_frame_jump_limit, 6),
             "samples": jumps[:10],
-            "detail": f"段内 engine_time_s 异常大跳变 ({len(jumps)} 处 > {jump_limit:.3f}s)",
+            "detail": f"段内 engine_time_s 异常大跳变 ({len(jumps)} 处，超过步长缩放上限 {per_frame_jump_limit:.3f}s/frame)",
         })
 
     if dataset_role == "sample" and not time_pairs and not violations:
