@@ -59,6 +59,65 @@ def _filename_from_item(item, default_name="tonemapped.png"):
     return name
 
 
+def _png_has_alpha_on_disk(src_path):
+    """直接读取真实 PNG IHDR colorType (byte 25) 及 tRNS 块，绝不轻信旧 manifest 的 format 字符串。
+    返回 True (含 Alpha/RGBA/LA/tRNS)、False (纯 RGB/L/P 无透明)、None (文件不存在或非 PNG)。
+    """
+    p = Path(src_path)
+    if not p.is_file():
+        return None
+    try:
+        with open(p, "rb") as f:
+            hdr = f.read(33)
+            if len(hdr) < 33 or hdr[:8] != b"\x89PNG\r\n\x1a\n" or hdr[12:16] != b"IHDR":
+                return None
+            color_type = hdr[25]
+            if color_type in (4, 6):  # Grayscale+Alpha or RGBA
+                return True
+            # Scan subsequent chunks before IDAT for tRNS transparency chunk
+            while True:
+                ch_hdr = f.read(8)
+                if len(ch_hdr) < 8:
+                    return False
+                ch_len = int.from_bytes(ch_hdr[:4], "big")
+                ch_type = ch_hdr[4:8]
+                if ch_type == b"tRNS":
+                    return True
+                if ch_type in (b"IDAT", b"IEND"):
+                    return False
+                f.seek(ch_len + 4, os.SEEK_CUR)
+    except OSError:
+        return None
+
+
+def _verify_reused_file(src_stage, fname, tier, channel, item):
+    """核验未重写的复用文件是否在 src_stage 真实存在且 bytes/sha256 一致。
+    - 存在且一致 -> True
+    - 存在但损坏/摘要不符 -> 立刻 raise RepackError（fail-closed）
+    - 不存在 -> False（标记为 unverified，禁止声明 bit_exact=True）
+    """
+    filename = _filename_from_item(item, default_name=f"{channel}.bin")
+    src_path = Path(src_stage) / fname / tier / filename
+    if not src_path.is_file():
+        return False
+    raw_bytes = src_path.read_bytes()
+    if len(raw_bytes) <= 0:
+        raise RepackError(f"{fname}/{tier}/{filename}: 复用源文件为空 (0 字节)")
+    exp_bytes = item.get("bytes")
+    if exp_bytes is not None and len(raw_bytes) != int(exp_bytes):
+        raise RepackError(
+            f"{fname}/{tier}/{filename}: 复用源文件 {len(raw_bytes)} 字节，与旧 manifest 的 {exp_bytes} 不一致"
+        )
+    exp_sha = item.get("sha256")
+    if exp_sha is not None:
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+        if actual_sha != exp_sha:
+            raise RepackError(
+                f"{fname}/{tier}/{filename}: 复用源文件 sha256={actual_sha} 与旧 manifest 的 {exp_sha} 不一致"
+            )
+    return True
+
+
 def _repack_one_png(task):
     """在子进程/单进程内完成单个 PNG 的校验与无损 RGBA->RGB (+ 可选灰度 sidecar) 重存。"""
     (
@@ -381,8 +440,12 @@ def repack_manifest(
     if not new_frames:
         raise RepackError(f"{old_manifest_path}: 按 --exclude-frames 剔除全部 {len(excluded_names)} 帧后无剩余帧")
     tasks = []
+    reused_checks = []
     reused_files = 0
     reused_bytes = 0
+    reused_verified_files = 0
+    reused_unverified_files = 0
+    unverified_reused_paths = []
     present_channels = set()
     has_pairs = any("previous_of" in f or "previous" in f for f in new_frames)
 
@@ -407,6 +470,7 @@ def repack_manifest(
                     else:
                         reused_files += 1
                         reused_bytes += int(item.get("bytes") or 0)
+                        reused_checks.append((fname, tier, channel, item))
                     continue
 
                 did_queue = False
@@ -415,30 +479,41 @@ def repack_manifest(
                     and channel in export_compact.RGBA8
                     and channel not in export_compact.FORCE_RGBA8
                     and fname_item.lower().endswith(".png")
-                    and fmt_str.startswith("PNG")
-                    and fmt_str != "PNG 8 位 RGB"
                 ):
-                    tasks.append(
-                        (
-                            "png",
-                            (idx, fname, tier, channel, item, str(src_stage), str(out_dir), norm_prefix, True, png_compress_level),
+                    src_png = src_stage / fname / tier / fname_item
+                    disk_has_alpha = _png_has_alpha_on_disk(src_png)
+                    # 优先读真实磁盘 PNG IHDR（绝不轻信 manifest 字符串）；文件缺失时按旧规则入队以触发 fail-closed
+                    if disk_has_alpha is True or (disk_has_alpha is None and fmt_str != "PNG 8 位 RGB"):
+                        tasks.append(
+                            (
+                                "png",
+                                (idx, fname, tier, channel, item, str(src_stage), str(out_dir), norm_prefix, True, png_compress_level),
+                            )
                         )
-                    )
-                    did_queue = True
-                elif (
-                    unify_depth_reverse_z
-                    and channel in ("depth", "right_depth")
-                    and export_compact.is_standard_z_depth(entry, item)
-                ):
-                    src_conv = export_compact.standard_z_source_label(entry, item)
-                    tasks.append(("depth", (idx, fname, tier, channel, item, str(src_stage), str(out_dir), norm_prefix, src_conv)))
-                    did_queue = True
+                        did_queue = True
+                elif channel in ("depth", "right_depth"):
+                    try:
+                        resolved_conv, resolved_lbl = export_compact.resolve_depth_convention(entry, item)
+                    except export_compact.ExportError as exc:
+                        raise RepackError(f"{fname}/{tier}/{channel}: {exc}") from None
+                    if unify_depth_reverse_z and resolved_conv == "standard_z":
+                        src_conv = resolved_lbl or "standard_z"
+                        tasks.append(("depth", (idx, fname, tier, channel, item, str(src_stage), str(out_dir), norm_prefix, src_conv)))
+                        did_queue = True
                 if not did_queue:
                     reused_files += 1
                     reused_bytes += int(item.get("bytes") or 0)
+                    reused_checks.append((fname, tier, channel, item))
 
     if not tasks and not split_rgba_channels and not unify_depth_reverse_z:
         raise RepackError(f"{old_manifest_path}: manifest 中未找到任何 tonemapped 通道文件")
+
+    for fname_r, tier_r, ch_r, item_r in reused_checks:
+        if _verify_reused_file(src_stage, fname_r, tier_r, ch_r, item_r):
+            reused_verified_files += 1
+        else:
+            reused_unverified_files += 1
+            unverified_reused_paths.append(f"{fname_r}/{tier_r}/{_filename_from_item(item_r, default_name=f'{ch_r}.bin')}")
 
     out_dir.mkdir(parents=True, exist_ok=True)
     tm_old_bytes = 0
@@ -468,6 +543,7 @@ def repack_manifest(
         if res["kind"] == "png":
             if res["reused"]:
                 reused_files += 1
+                reused_verified_files += 1
                 reused_bytes += res["old_bytes"]
                 continue
             ch = res["channel"]
@@ -580,12 +656,16 @@ def repack_manifest(
         depth_converted_from=depth_from,
     )
 
+    bit_exact_all = (reused_unverified_files == 0)
     report = {
-        "verified_files": rewritten_files + sidecar_files,
+        "verified_files": rewritten_files + sidecar_files + reused_verified_files,
         "rewritten_files": rewritten_files,
         "sidecar_files": sidecar_files,
         "depth_converted_files": depth_converted_files,
         "reused_files": reused_files,
+        "reused_verified_files": reused_verified_files,
+        "reused_unverified_files": reused_unverified_files,
+        "unverified_reused_paths": unverified_reused_paths[:50],
         "total_files": rewritten_files + sidecar_files + reused_files,
         "frames": len(new_frames),
         "excluded_frames": len(excluded_names),
@@ -600,7 +680,7 @@ def repack_manifest(
         "unify_depth_reverse_z": bool(unify_depth_reverse_z),
         "png_compress_level": int(png_compress_level),
         "alpha_constant": 0 if (not split_rgba_channels and not unify_depth_reverse_z) else None,
-        "bit_exact": True,
+        "bit_exact": bit_exact_all,
         "archive_prefix": norm_prefix,
     }
 

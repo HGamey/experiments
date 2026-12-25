@@ -313,6 +313,49 @@ def alpha_sidecar_meaning(channel, encoding=None):
     return base
 
 
+def _parse_depth_conv_label(val):
+    if not isinstance(val, str):
+        return None, None
+    low = val.strip().lower()
+    if low.startswith("reverse_z"):
+        return "reverse_z", val.strip()
+    if low.startswith("standard_z"):
+        return "standard_z", val.strip()
+    return None, None
+
+
+def resolve_depth_convention(meta=None, item=None):
+    """严格解析通道级与帧级深度约定，发现任何显式冲突一律 raise ExportError（fail-closed）。
+    返回 (convention_or_None, source_label_or_None)，其中 convention 为 'reverse_z' / 'standard_z' / None。
+    """
+    ch_conv, ch_lbl = _parse_depth_conv_label(item.get("depth_convention") if isinstance(item, dict) else None)
+    fr_conv, fr_lbl = _parse_depth_conv_label(meta.get("depth_convention") if isinstance(meta, dict) else None)
+    cm_conv = None
+    cm_lbl = None
+    if isinstance(meta, dict) and isinstance(meta.get("camera_meta"), dict):
+        rz = meta["camera_meta"].get("reverse_z")
+        if isinstance(rz, bool):
+            cm_conv = "reverse_z" if rz else "standard_z"
+            cm_lbl = "reverse_z" if rz else "standard_z_gles"
+
+    found = [
+        (src_name, conv, lbl)
+        for src_name, conv, lbl in (
+            ("item.depth_convention", ch_conv, ch_lbl),
+            ("frame.depth_convention", fr_conv, fr_lbl),
+            ("frame.camera_meta.reverse_z", cm_conv, cm_lbl),
+        )
+        if conv is not None
+    ]
+    convs = {conv for _, conv, _ in found}
+    if len(convs) > 1:
+        desc = ", ".join(f"{src}={lbl}" for src, _, lbl in found)
+        raise ExportError(f"通道级与帧级深度约定冲突（拒绝静默覆盖/翻转）: {desc}")
+    if found:
+        return found[0][1], found[0][2]
+    return None, None
+
+
 def is_standard_z_depth(meta=None, item=None):
     """判定深度是否为 OpenGL ES Standard-Z (0=near, 1=far)。
     同时识别显式 depth_convention='standard_z*' 与 camera_meta.reverse_z == False（如早期 HM 7.1 立体集）。"""
@@ -706,14 +749,11 @@ def convert_frame(job, out_root, *, unify_depth_reverse_z=False, png_compress_le
         for tier, channel, item in _items(meta):
             data = read_raw(source, item)
             item_for_export = item
-            if (
-                unify_depth_reverse_z
-                and channel in ("depth", "right_depth")
-                and not is_standard_z_depth(None, item)
-                and is_standard_z_depth(meta, None)
-            ):
-                item_for_export = dict(item)
-                item_for_export["depth_convention"] = standard_z_source_label(meta, None)
+            if channel in ("depth", "right_depth"):
+                resolved_conv, resolved_lbl = resolve_depth_convention(meta, item)
+                if unify_depth_reverse_z and resolved_conv == "standard_z" and not is_standard_z_depth(None, item):
+                    item_for_export = dict(item)
+                    item_for_export["depth_convention"] = resolved_lbl or "standard_z"
             sidecars = {}
             file = export_file(
                 channel,
@@ -757,8 +797,37 @@ def _raw_signature(item, size=None):
     )
 
 
+def _all_done_outputs_intact(frame_dir, done_meta):
+    """核验 frame.json 登记的每个输出文件（含 sidecar）都在磁盘真实存在、非空且 bytes/sha256 一致。"""
+    tiers = done_meta.get("tiers")
+    if not isinstance(tiers, dict) or not tiers:
+        return False
+    for _, _, item in _items(done_meta):
+        rel = item.get("file")
+        if not rel:
+            return False
+        fp = Path(frame_dir) / _relative(rel)
+        if not fp.is_file():
+            return False
+        st_size = fp.stat().st_size
+        if st_size <= 0:
+            return False
+        if "bytes" in item and st_size != int(item["bytes"]):
+            return False
+        if item.get("sha256"):
+            _, actual_sha = _file_size_and_sha256(fp)
+            if actual_sha != item["sha256"]:
+                return False
+        sc_rel = item.get("alpha_sidecar")
+        if sc_rel:
+            sc_p = Path(frame_dir) / _relative(sc_rel)
+            if not sc_p.is_file() or sc_p.stat().st_size <= 0:
+                return False
+    return True
+
+
 def already_done(out_root, name, meta, *, unify_depth_reverse_z=False):
-    """输出里已有这一帧的 frame.json: 记的 raw 元数据 (sha256/format/有效行序/尺寸) 要和输入一致, 一致就跳过, 不一致报错。"""
+    """输出里已有这一帧的 frame.json: 核对 raw 签名且验证全部磁盘产物存在/非空/摘要一致，一致才跳过。"""
     path = Path(out_root) / name / "frame.json"
     if not path.is_file():
         return False
@@ -788,18 +857,21 @@ def already_done(out_root, name, meta, *, unify_depth_reverse_z=False):
     ):
         return False
     if unify_depth_reverse_z:
-        has_std = is_standard_z_depth(meta, None) or any(
-            is_standard_z_depth(None, item)
-            for _, ch, item in _items(meta)
-            if ch in ("depth", "right_depth")
-        )
+        has_std = False
+        for _, ch, item in _items(meta):
+            if ch in ("depth", "right_depth"):
+                conv, _ = resolve_depth_convention(meta, item)
+                if conv == "standard_z":
+                    has_std = True
         if has_std and done_meta.get("depth_convention") != "reverse_z":
             return False
+    if not _all_done_outputs_intact(path.parent, done_meta):
+        return False
     return True
 
 
 def already_done_repack(out_root, name, meta, *, unify_depth_reverse_z=False):
-    """--repack-compact 续跑检查: 已输出帧的 raw 签名需与输入 compact 帧一致。"""
+    """--repack-compact 续跑检查: 已输出帧的 raw 签名需与输入 compact 帧一致且磁盘文件全部完好。"""
     path = Path(out_root) / name / "frame.json"
     if not path.is_file():
         return False
@@ -829,13 +901,16 @@ def already_done_repack(out_root, name, meta, *, unify_depth_reverse_z=False):
     ):
         return False
     if unify_depth_reverse_z:
-        has_std = is_standard_z_depth(meta, None) or any(
-            is_standard_z_depth(None, item)
-            for _, ch, item in _items(meta)
-            if ch in ("depth", "right_depth")
-        )
+        has_std = False
+        for _, ch, item in _items(meta):
+            if ch in ("depth", "right_depth"):
+                conv, _ = resolve_depth_convention(meta, item)
+                if conv == "standard_z":
+                    has_std = True
         if has_std and done_meta.get("depth_convention") != "reverse_z":
             return False
+    if not _all_done_outputs_intact(path.parent, done_meta):
+        return False
     return True
 
 
@@ -990,39 +1065,39 @@ def repack_compact_frame(
                         )
                     converted = True
             elif (
-                unify_depth_reverse_z
-                and channel in ("depth", "right_depth")
+                channel in ("depth", "right_depth")
                 and rel.suffix == ".exr"
-                and is_standard_z_depth(meta, item)
             ):
-                require_openexr()
-                src_conv = standard_z_source_label(meta, item)
-                with OpenEXR.File(str(src_file), separate_channels=True) as f:
-                    ch_map = {k: c.pixels.astype(np.float32) for k, c in f.channels().items()}
-                if "Y" not in ch_map:
-                    raise ExportError(f"{rel}: depth EXR 缺少 Y 通道")
-                y_rev = convert_depth_standard_to_reverse_z(ch_map["Y"])
-                out_ch = {"Y": y_rev}
-                if "S" in ch_map:
-                    out_ch["S"] = np.ascontiguousarray(ch_map["S"], dtype=np.float32)
-                write_exr(dst_file, out_ch, np.float32)
-                out_len, out_sha = _file_size_and_sha256(dst_file)
-                base = (
-                    f"深度, D24 的低 24 位除以 2^24−1 并由 {src_conv} 无损翻转 (d_rev = 1.0 - d) 统一至 reverse-Z (0–1): "
-                    "越近越大, 0 是远平面 (天空), 1 是近平面 (camera_proj 已同步按 row2' = row3 - row2 变换)"
-                )
-                if "S" in out_ch:
-                    new_item["format"] = "OpenEXR ZIP, Y S float32"
-                    new_item["meaning"] = base + "。S: raw 高 8 位 stencil 整数原值 (0–255, float32 精确存储, 行序同 Y 为 top_first)"
-                else:
-                    new_item["format"] = "OpenEXR ZIP, Y float32"
-                    new_item["meaning"] = base + "。raw 的 stencil 全是 0, 没存"
-                new_item["depth_convention"] = "reverse_z"
-                new_item["depth_converted_from"] = src_conv
-                new_item["bytes"] = out_len
-                new_item["sha256"] = out_sha
-                converted_std_z_label = src_conv
-                converted = True
+                resolved_conv, resolved_lbl = resolve_depth_convention(meta, item)
+                if unify_depth_reverse_z and resolved_conv == "standard_z":
+                    require_openexr()
+                    src_conv = resolved_lbl or "standard_z"
+                    with OpenEXR.File(str(src_file), separate_channels=True) as f:
+                        ch_map = {k: c.pixels.astype(np.float32) for k, c in f.channels().items()}
+                    if "Y" not in ch_map:
+                        raise ExportError(f"{rel}: depth EXR 缺少 Y 通道")
+                    y_rev = convert_depth_standard_to_reverse_z(ch_map["Y"])
+                    out_ch = {"Y": y_rev}
+                    if "S" in ch_map:
+                        out_ch["S"] = np.ascontiguousarray(ch_map["S"], dtype=np.float32)
+                    write_exr(dst_file, out_ch, np.float32)
+                    out_len, out_sha = _file_size_and_sha256(dst_file)
+                    base = (
+                        f"深度, D24 的低 24 位除以 2^24−1 并由 {src_conv} 无损翻转 (d_rev = 1.0 - d) 统一至 reverse-Z (0–1): "
+                        "越近越大, 0 是远平面 (天空), 1 是近平面 (camera_proj 已同步按 row2' = row3 - row2 变换)"
+                    )
+                    if "S" in out_ch:
+                        new_item["format"] = "OpenEXR ZIP, Y S float32"
+                        new_item["meaning"] = base + "。S: raw 高 8 位 stencil 整数原值 (0–255, float32 精确存储, 行序同 Y 为 top_first)"
+                    else:
+                        new_item["format"] = "OpenEXR ZIP, Y float32"
+                        new_item["meaning"] = base + "。raw 的 stencil 全是 0, 没存"
+                    new_item["depth_convention"] = "reverse_z"
+                    new_item["depth_converted_from"] = src_conv
+                    new_item["bytes"] = out_len
+                    new_item["sha256"] = out_sha
+                    converted_std_z_label = src_conv
+                    converted = True
             if not converted:
                 _link_or_copy(src_file, dst_file, hardlink=hardlink_unchanged)
                 if channel in WHAT and new_item.get("format") in ("PNG 8 位 RGBA", "PNG 8 位 RGB"):

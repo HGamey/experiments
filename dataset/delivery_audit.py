@@ -364,16 +364,25 @@ def _audit_single_frame(task):
                     "kind": "size_mismatch",
                     "detail": f"actual={len(raw_bytes)} expected={item['bytes']}",
                 })
-            if verify_sha and item.get("sha256"):
-                actual_sha = hashlib.sha256(raw_bytes).hexdigest()
-                if actual_sha != item["sha256"]:
+            if verify_sha:
+                if not item.get("sha256"):
                     png_violations.append({
                         "frame": name,
                         "tier": tier,
                         "channel": channel,
-                        "kind": "sha256_mismatch",
-                        "detail": f"actual={actual_sha[:12]} expected={str(item['sha256'])[:12]}",
+                        "kind": "missing_sha256",
+                        "detail": f"{rel} 缺少 sha256 摘要（verify_sha256=True 时禁止跳过）",
                     })
+                else:
+                    actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+                    if actual_sha != item["sha256"]:
+                        png_violations.append({
+                            "frame": name,
+                            "tier": tier,
+                            "channel": channel,
+                            "kind": "sha256_mismatch",
+                            "detail": f"actual={actual_sha[:12]} expected={str(item['sha256'])[:12]}",
+                        })
 
             mode, arr = _decode_png_bytes(raw_bytes)
 
@@ -486,7 +495,15 @@ def _audit_single_frame(task):
                                     "kind": "alpha_sidecar_bytes_mismatch",
                                     "detail": f"sidecar {sc_rel} 实际 {len(sc_bytes)} B 与 manifest {exp_sc_bytes} B 不一致",
                                 })
-                            if exp_sc_sha and hashlib.sha256(sc_bytes).hexdigest() != exp_sc_sha:
+                            if not exp_sc_sha:
+                                png_violations.append({
+                                    "frame": name,
+                                    "tier": tier,
+                                    "channel": sc_ch_name,
+                                    "kind": "alpha_sidecar_missing_sha256",
+                                    "detail": f"sidecar {sc_rel} 缺少 sha256 摘要（verify_sha256=True 时禁止跳过）",
+                                })
+                            elif hashlib.sha256(sc_bytes).hexdigest() != exp_sc_sha:
                                 png_violations.append({
                                     "frame": name,
                                     "tier": tier,
@@ -1190,14 +1207,8 @@ def _sample_segment_indices(n, k):
         return list(range(n))
     if k == 1:
         return [0]
-    if k == 2:
-        return [0, n - 1]
-    # Include first, middle, last and evenly spaced points
-    pts = {0, n // 2, n - 1}
-    if k > 3:
-        for i in range(1, k - 1):
-            pts.add(int(round(i * (n - 1) / (k - 1))))
-    return sorted(pts)[:k]
+    # Evenly spaced endpoints ALWAYS guarantee both first (0) and tail (n - 1) frames are included
+    return sorted({int(round(i * (n - 1) / (k - 1))) for i in range(k)})
 
 
 def _as_bool(val, *, default=False):
@@ -1253,8 +1264,12 @@ def _call_vision_once(sample_item, *, base_url, api_key, model, timeout_s):
         raw_resp = json.loads(resp.read().decode("utf-8"))
     content = raw_resp["choices"][0]["message"]["content"]
     verdict = _extract_json_object(content)
-    ok = _as_bool(verdict.get("pass"), default=False) and not any(
-        _as_bool(verdict.get(flag), default=False)
+    required_bool_keys = ("pass", "ui_leak", "black_or_corrupt", "severe_blur_or_ghosting", "popup_or_glitch")
+    bad_keys = [k for k in required_bool_keys if k not in verdict or not isinstance(verdict[k], bool)]
+    if bad_keys:
+        raise ValueError(f"视觉模型返回缺少或非布尔必填字段: {bad_keys}")
+    ok = verdict["pass"] and not any(
+        verdict[flag]
         for flag in ("ui_leak", "black_or_corrupt", "severe_blur_or_ghosting", "popup_or_glitch")
     )
     return {
@@ -1433,6 +1448,16 @@ def run_audit(
         for gname, gval in adv_rep["gates"].items():
             gates[gname] = gval
     failed_gates = [name for name, g in gates.items() if g["status"] == "FAIL"]
+    incomplete_gates = [name for name, g in gates.items() if g["status"] == "INCOMPLETE"]
+    pending_vlm_gates = [name for name, g in gates.items() if g["status"] == "PENDING_VLM"]
+    if failed_gates:
+        verdict = "FAIL"
+    elif incomplete_gates:
+        verdict = "INCOMPLETE"
+    elif pending_vlm_gates:
+        verdict = "PENDING_VLM"
+    else:
+        verdict = "PASS"
     elapsed = max(time.monotonic() - t0, 1e-6)
 
     return {
@@ -1442,9 +1467,11 @@ def run_audit(
         "workers": workers,
         "elapsed_s": round(elapsed, 3),
         "frames_per_sec": round(len(frames) / elapsed, 2),
-        "verdict": "PASS" if not failed_gates else "FAIL",
-        "overall_pass": not failed_gates,
+        "verdict": verdict,
+        "overall_pass": verdict == "PASS",
         "failed_gates": failed_gates,
+        "incomplete_gates": incomplete_gates,
+        "pending_vlm_gates": pending_vlm_gates,
         "gates": gates,
     }
 
@@ -1463,17 +1490,32 @@ def main(argv=None):
     ap.add_argument("--vision-api-key", default=None, help="视觉模型 API Key（默认读 VISION_API_KEY / OPENAI_API_KEY）")
     ap.add_argument("--vision-model", default=None, help="视觉模型名称（默认读 VISION_MODEL）")
     ap.add_argument("--vision-concurrency", type=int, default=DEFAULT_VISION_CONCURRENCY, help="视觉模型并发数（1..16，默认 4）")
-    ap.add_argument("--adversarial", action="store_true", help="同时运行永久零信任对抗红队 8 道硬闸（dataset/adversarial_audit.py G-RT1..G-RT8）")
+    ap.add_argument("--adversarial", action="store_true", help="同时运行永久零信任对抗红队 10 道硬闸（dataset/adversarial_audit.py G-RT1..G-RT10）")
     ap.add_argument("--catalog-index", default=None, help="配合 --adversarial：现有交付目录特征索引 JSON（供 G-RT6 跨集查重）")
+    ap.add_argument("--require-catalog-index", action="store_true", help="配合 --adversarial：强制要求提供 --catalog-index（缺失即 FAIL）")
+    ap.add_argument("--replay-json", action="append", default=[], help="配合 --adversarial：额外传入 replay/release-qc/report JSON 供 G-RT3 审计")
     ap.add_argument("--dataset-role", choices=("auto", "training", "sample"), default="auto", help="配合 --adversarial：交付桶角色（training 或 sample）")
-    ap.add_argument("--qwen-redteam", action="store_true", help="配合 --adversarial：开启 G-RT7 Qwen4 三联拼图视觉对抗审图")
+    ap.add_argument("--qwen-redteam", action="store_true", help="配合 --adversarial：开启 G-RT7 三联拼图视觉对抗审图")
+    ap.add_argument("--qwen-url", default=None, help="配合 --adversarial --qwen-redteam：视觉模型 OpenAI 兼容 /chat/completions URL")
+    ap.add_argument("--qwen-model", default=None, help="配合 --adversarial --qwen-redteam：视觉主模型名")
+    ap.add_argument("--qwen-fallback-model", default=None, help="配合 --adversarial --qwen-redteam：备用视觉模型名")
+    ap.add_argument("--qwen-key-file", default=None, help="配合 --adversarial --qwen-redteam：视觉 API Key 文件路径")
+    ap.add_argument("--qwen-strict-conditional", dest="qwen_strict_conditional", action="store_true", default=True, help="配合 --adversarial --qwen-redteam：CONDITIONAL 视作 FAIL（默认开启）")
+    ap.add_argument("--allow-qwen-conditional", dest="qwen_strict_conditional", action="store_false", help="配合 --adversarial --qwen-redteam：允许无硬缺陷布尔项的 CONDITIONAL")
     ap.add_argument("--json", dest="json_out", type=Path, default=None, help="输出完整结构化 JSON 报告路径")
     a = ap.parse_args(argv)
 
     adv_kwargs = {
         "catalog_index_path": a.catalog_index,
+        "require_catalog_index": a.require_catalog_index,
+        "extra_json_paths": a.replay_json,
         "dataset_role": a.dataset_role,
         "qwen_redteam": a.qwen_redteam,
+        "qwen_url": a.qwen_url,
+        "qwen_model": a.qwen_model,
+        "qwen_fallback_model": a.qwen_fallback_model,
+        "qwen_key_file": a.qwen_key_file,
+        "qwen_strict_conditional": a.qwen_strict_conditional,
     }
     report = run_audit(
         a.inputs,
@@ -1505,6 +1547,12 @@ def main(argv=None):
     if report["failed_gates"]:
         print(f"  FAILED_GATES: {', '.join(report['failed_gates'])}", file=sys.stderr)
         return 1
+    if report["incomplete_gates"]:
+        print(f"  INCOMPLETE_GATES: {', '.join(report['incomplete_gates'])}", file=sys.stderr)
+        return 1
+    if report["pending_vlm_gates"]:
+        print(f"  PENDING_VLM_GATES: {', '.join(report['pending_vlm_gates'])}", file=sys.stderr)
+        return 2
     return 0
 
 

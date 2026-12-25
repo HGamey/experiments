@@ -132,11 +132,11 @@ def _build_clean_redteam_dataset(
             "extra_meta": {"qc": {"native_history": []}, "gl_errors": 0, "restore": {"ok": True}},
         }
         if stereo:
-            # Horizontal pixel shift simulates real stereo disparity
-            state["r_tm_hi"] = np.roll(tm_hi, 4, axis=1)
-            state["r_tm_lo"] = np.roll(tm_lo, 2, axis=1)
-            state["r_d_lo"] = np.roll(d_lo, 2, axis=1)
-            state["r_d_hi"] = np.roll(d_hi, 4, axis=1)
+            # Physically consistent horizontal stereo shift: right eye at +dx shifts scene pixels LEFT (roll -d)
+            state["r_tm_hi"] = np.roll(tm_hi, -4, axis=1)
+            state["r_tm_lo"] = np.roll(tm_lo, -2, axis=1)
+            state["r_d_lo"] = np.roll(d_lo, -2, axis=1)
+            state["r_d_hi"] = np.roll(d_hi, -4, axis=1)
             V_r = V.copy()
             V_r[0, 3] -= 0.15
             state["extra_meta"]["cam_delta"] = {
@@ -203,8 +203,20 @@ class TestAdversarialAudit(unittest.TestCase):
     def test_clean_dataset_passes_all_gates(self):
         with tempfile.TemporaryDirectory() as td:
             ds = Path(td) / "gi-clean-training-20261224-compact"
-            _build_clean_redteam_dataset(ds, n_frames=12, include_ui_layer=True)
-            rep = aa.run_adversarial_audit([ds])
+            ds_other = Path(td) / "gi-distinct-catalog-20261224-compact"
+            _build_clean_redteam_dataset(ds, n_frames=12, include_ui_layer=True, seed_offset=0)
+            _build_clean_redteam_dataset(ds_other, n_frames=12, seed_offset=400, cam_origin=(500.0, 50.0, 500.0))
+            cat_idx = Path(td) / "catalog.json"
+            aa.build_catalog_index([ds_other], out_path=cat_idx)
+
+            # Without catalog index, training role returns INCOMPLETE (never silently PASSes G-RT6!)
+            rep_no_cat = aa.run_adversarial_audit([ds])
+            self.assertEqual(rep_no_cat["verdict"], "INCOMPLETE")
+            self.assertEqual(rep_no_cat["gates"]["G-RT6_cross_dataset_dedup"]["status"], "INCOMPLETE")
+            self.assertIn("G-RT6_cross_dataset_dedup", rep_no_cat["incomplete_gates"])
+
+            # With valid distinct catalog index, all 10 gates PASS cleanly
+            rep = aa.run_adversarial_audit([ds], catalog_index_path=cat_idx)
             self.assertEqual(rep["verdict"], "PASS", rep)
             self.assertEqual(rep["gates"]["G-RT1_png_alpha_blackblock"]["status"], "PASS")
             if OpenEXR is not None:
@@ -212,9 +224,11 @@ class TestAdversarialAudit(unittest.TestCase):
             self.assertEqual(rep["gates"]["G-RT3_engine_anomalies"]["status"], "PASS")
             self.assertEqual(rep["gates"]["G-RT4_local_shadow_edge_sharpness"]["status"], "PASS")
             self.assertEqual(rep["gates"]["G-RT5_intradataset_dedup_density"]["status"], "PASS")
-            self.assertEqual(rep["gates"]["G-RT6_cross_dataset_dedup"]["status"], "SKIP")
+            self.assertEqual(rep["gates"]["G-RT6_cross_dataset_dedup"]["status"], "PASS")
             self.assertEqual(rep["gates"]["G-RT7_qwen_redteam_and_role_check"]["status"], "PASS")
             self.assertEqual(rep["gates"]["G-RT8_stereo_true_disparity"]["status"], "SKIP")
+            self.assertEqual(rep["gates"]["G-RT9_framing_wall_blur"]["status"], "PASS")
+            self.assertEqual(rep["gates"]["G-RT10_segment_time_integrity"]["status"], "PASS")
 
     # ── G-RT1 Tests ──
 
@@ -533,10 +547,11 @@ class TestAdversarialAudit(unittest.TestCase):
 
     def test_grt6_cross_dataset_visual_and_camera_dedup(self):
         with tempfile.TemporaryDirectory() as td:
-            ds_a = Path(td) / "gi-region-a-compact"
-            ds_dup = Path(td) / "gi-region-a-copy-compact"
-            ds_distinct = Path(td) / "gi-region-b-compact"
-            ds_same_cam = Path(td) / "gi-region-a-reshot-compact"
+            # Global-world game (yh-*) enforces both visual and 3D Euclidean camera trajectory overlap
+            ds_a = Path(td) / "yh-region-a-compact"
+            ds_dup = Path(td) / "yh-region-a-copy-compact"
+            ds_distinct = Path(td) / "yh-region-b-compact"
+            ds_same_cam = Path(td) / "yh-region-a-reshot-compact"
 
             _build_clean_redteam_dataset(ds_a, n_frames=12, seed_offset=0, cam_origin=(0.0, 1.5, 0.0))
             _build_clean_redteam_dataset(ds_dup, n_frames=12, seed_offset=0, cam_origin=(500.0, 1.5, 500.0))
@@ -554,7 +569,7 @@ class TestAdversarialAudit(unittest.TestCase):
             rep_vis = aa.run_adversarial_audit([ds_dup], catalog_index_path=idx_path)
             self.assertEqual(rep_vis["gates"]["G-RT6_cross_dataset_dedup"]["status"], "FAIL")
 
-            # Same 3D camera trajectory fails
+            # Same 3D camera trajectory fails on global-world games
             rep_cam = aa.run_adversarial_audit([ds_same_cam], catalog_index_path=idx_path)
             self.assertEqual(rep_cam["gates"]["G-RT6_cross_dataset_dedup"]["status"], "FAIL")
 
@@ -603,11 +618,18 @@ class TestAdversarialAudit(unittest.TestCase):
                 with self.assertRaises(aa.AdversarialAuditError):
                     aa.run_adversarial_audit([ds_train], qwen_redteam=True)
 
-            # 4. Mocked --qwen-redteam generates all 3 collages and enforces REJECT/PASS
+            # 4. Mocked --qwen-redteam generates all 3 collages and enforces REJECT/PASS with strict schema
             col_dir = Path(td) / "collages"
 
-            def fake_pass(*_args, **_kwargs):
-                return {"ok": True, "model": "test-vlm", "data": {"verdict": "PASS", "summary": "all clean"}}
+            def fake_pass(img_path, *_args, **kwargs):
+                kind = kwargs.get("collage_kind") or Path(img_path).stem.split("_")[0]
+                if kind == "consumer":
+                    data = {"verdict": "PASS", "black_blocks": False, "channel_corrupt": False, "ui_leak": False, "uid_or_popup": False, "summary": "all clean"}
+                elif kind == "filmstrip":
+                    data = {"verdict": "PASS", "static_or_duplicate": False, "summary": "all clean"}
+                else:
+                    data = {"verdict": "PASS", "shadow_blur_mosaic": False, "edge_ghosting_blur": False, "overall_blur": False, "summary": "all clean"}
+                return {"ok": True, "model": "test-vlm", "data": data}
 
             with patch.object(aa, "_call_qwen_vision", side_effect=fake_pass):
                 rep_qp = aa.run_adversarial_audit(
@@ -622,10 +644,14 @@ class TestAdversarialAudit(unittest.TestCase):
                 self.assertTrue((col_dir / "filmstrip.jpg").is_file())
                 self.assertTrue((col_dir / "detail_crops.jpg").is_file())
 
-            def fake_reject(img_path, *_args, **_kwargs):
+            def fake_reject(img_path, *_args, **kwargs):
                 if Path(img_path).name == "detail_crops.jpg":
-                    return {"ok": True, "model": "test-vlm", "data": {"verdict": "REJECT", "summary": "阴影马赛克糊化"}}
-                return {"ok": True, "model": "test-vlm", "data": {"verdict": "PASS", "summary": "ok"}}
+                    return {
+                        "ok": True,
+                        "model": "test-vlm",
+                        "data": {"verdict": "REJECT", "shadow_blur_mosaic": True, "edge_ghosting_blur": False, "overall_blur": False, "summary": "阴影马赛克糊化"},
+                    }
+                return fake_pass(img_path, **kwargs)
 
             with patch.object(aa, "_call_qwen_vision", side_effect=fake_reject):
                 rep_qr = aa.run_adversarial_audit(
@@ -688,25 +714,467 @@ class TestAdversarialAudit(unittest.TestCase):
     def test_cli_and_delivery_audit_adversarial_integration(self):
         with tempfile.TemporaryDirectory() as td:
             ds = Path(td) / "gi-cli-clean-compact"
-            _build_clean_redteam_dataset(ds, n_frames=12)
+            ds_ref = Path(td) / "gi-cli-ref-compact"
+            _build_clean_redteam_dataset(ds, n_frames=12, seed_offset=0)
+            _build_clean_redteam_dataset(ds_ref, n_frames=12, seed_offset=500, cam_origin=(800.0, 40.0, 800.0))
+            cat_idx = Path(td) / "catalog.json"
+            aa.build_catalog_index([ds_ref], out_path=cat_idx)
             out_json = Path(td) / "report.json"
+
+            # Without catalog index, CLI exits 1 (INCOMPLETE)
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                rc_inc = aa.main([str(ds)])
+            self.assertEqual(rc_inc, 1)
 
             buf_out, buf_err = io.StringIO(), io.StringIO()
             with redirect_stdout(buf_out), redirect_stderr(buf_err):
-                rc = aa.main([str(ds), "--json", str(out_json)])
+                rc = aa.main([str(ds), "--catalog-index", str(cat_idx), "--json", str(out_json)])
             self.assertEqual(rc, 0, buf_err.getvalue())
             loaded = json.loads(out_json.read_text(encoding="utf-8"))
             self.assertEqual(loaded["verdict"], "PASS")
-            self.assertEqual(len(loaded["gates"]), 8)
+            self.assertEqual(len(loaded["gates"]), 10)
 
-            # Test delivery_audit --adversarial integration
+            # Test delivery_audit --adversarial integration with --catalog-index & --require-catalog-index
             da_out = Path(td) / "da_report.json"
             with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                rc_da = da.main([str(ds), "--no-sha256", "--sift-samples", "0", "--adversarial", "--json", str(da_out)])
+                rc_da = da.main([
+                    str(ds), "--no-sha256", "--sift-samples", "0", "--adversarial",
+                    "--catalog-index", str(cat_idx), "--require-catalog-index", "--json", str(da_out),
+                ])
             self.assertEqual(rc_da, 0)
             da_rep = json.loads(da_out.read_text(encoding="utf-8"))
             self.assertIn("G-RT1_png_alpha_blackblock", da_rep["gates"])
-            self.assertIn("G-RT8_stereo_true_disparity", da_rep["gates"])
+            self.assertIn("G-RT10_segment_time_integrity", da_rep["gates"])
+
+
+class TestW2RedTeamRegressionHarness(unittest.TestCase):
+    """Permanent Red-Team Regression Harness solidifying all Squad A1 (V-01..V-10),
+    Squad A2 (38-set zero-FP calibration), Squad C2 (dedup/floating-origin/PENDING_VLM),
+    and Squad D (cross-model audit_repro) poison fixtures."""
+
+    # ── V-01 + Squad A2: G-RT4 tail blur & G-RT9 wall-clip / dead-blur / tail collapse / zero-FP controls ──
+
+    def test_v01_grt4_catches_40pct_blurred_tail_hidden_behind_clean_median(self):
+        def blur_tail_40pct(state, _fdir):
+            if state["idx"] >= 12:  # 8/20 = 40% blurred tail (median stays clean!)
+                state["tm_hi"] = np.asarray(
+                    Image.fromarray(state["tm_hi"], "RGB").filter(ImageFilter.GaussianBlur(radius=4.0)),
+                    dtype=np.uint8,
+                )
+
+        with tempfile.TemporaryDirectory() as td:
+            ds = Path(td) / "gi-tail-blur-40pct-compact"
+            _build_clean_redteam_dataset(ds, n_frames=20, mutate_fn=blur_tail_40pct)
+            rep = aa.run_adversarial_audit([ds])
+            g4 = rep["gates"]["G-RT4_local_shadow_edge_sharpness"]
+            self.assertEqual(g4["status"], "FAIL", g4)
+            self.assertTrue(any("tail_blur" in v["kind"] for v in g4["violations"]), g4["violations"])
+
+    def test_grt9_catches_wall_clip_dead_blur_tail_collapse_and_zero_fp_controls(self):
+        # 1. Single-frame severe wall-clip + flat rock face -> FAIL
+        def inject_wall_clip(state, _fdir):
+            if state["idx"] == 5:
+                state["tm_hi"] = np.full_like(state["tm_hi"], 110)
+                state["d_hi"] = np.full_like(state["d_hi"], 0.94, dtype=np.float32)
+
+        with tempfile.TemporaryDirectory() as td:
+            ds = Path(td) / "gi-wall-clip-compact"
+            _build_clean_redteam_dataset(ds, n_frames=12, mutate_fn=inject_wall_clip)
+            rep = aa.run_adversarial_audit([ds])
+            g9 = rep["gates"]["G-RT9_framing_wall_blur"]
+            self.assertEqual(g9["status"], "FAIL", g9)
+            kinds = {v["kind"] for v in g9["violations"]}
+            self.assertIn("absolute_dead_blur_frame", kinds)
+            if OpenEXR is not None:
+                self.assertIn("wall_clip_or_rock_face", kinds)
+
+        # 2. Tail-frame blur collapse (only frames[-1] drops to lap14 ~ 50 vs median ~ 5000) -> FAIL
+        def inject_tail_collapse(state, _fdir):
+            if state["idx"] == 11:
+                state["tm_hi"] = np.asarray(
+                    Image.fromarray(state["tm_hi"], "RGB").filter(ImageFilter.GaussianBlur(radius=6.0)),
+                    dtype=np.uint8,
+                )
+
+        with tempfile.TemporaryDirectory() as td:
+            ds = Path(td) / "gi-tail-collapse-compact"
+            _build_clean_redteam_dataset(ds, n_frames=12, mutate_fn=inject_tail_collapse)
+            rep = aa.run_adversarial_audit([ds])
+            g9 = rep["gates"]["G-RT9_framing_wall_blur"]
+            self.assertEqual(g9["status"], "FAIL", g9)
+            self.assertIn("tail_frame_collapse", {v["kind"] for v in g9["violations"]})
+
+        # 3. Zero-FP calibration control: soft pastel grass (lap14 ~ 55, open sky depth dP50 ~ 0.02) MUST PASS G-RT9!
+        def make_pastel_grass(state, _fdir):
+            rng = np.random.default_rng(state["idx"] + 90)
+            h, w, _ = state["tm_hi"].shape
+            gy, gx = np.mgrid[0:h, 0:w].astype(np.float32)
+            base = 140.0 + 18.0 * np.sin(gx * 0.08 + state["idx"]) + 10.0 * np.cos(gy * 0.08)
+            noise = rng.normal(0.0, 1.9, (h, w)).astype(np.float32)  # yields lap14 ~ 55..95 > 25
+            rgb = np.stack([
+                np.clip(base * 0.85 + noise, 20, 235),
+                np.clip(base + noise, 20, 235),
+                np.clip(base * 0.75 + noise, 20, 235),
+            ], axis=-1).astype(np.uint8)
+            state["tm_hi"] = rgb
+            # Open-field hyperbolic reverse-Z depth (dP50 ~ 0.02)
+            state["d_hi"] = np.where(gy < h // 3, 0.0, 0.025).astype(np.float32)
+            state["d_lo"] = np.where(np.mgrid[0:40, 0:80][0] < 13, 0.0, 0.025).astype(np.float32)
+
+        with tempfile.TemporaryDirectory() as td:
+            ds = Path(td) / "roco-pastel-grass-control-compact"
+            _build_clean_redteam_dataset(ds, n_frames=12, mutate_fn=make_pastel_grass)
+            rep = aa.run_adversarial_audit([ds])
+            g9 = rep["gates"]["G-RT9_framing_wall_blur"]
+            self.assertEqual(g9["status"], "PASS", g9)
+            self.assertGreater(g9["summary"]["lap14_min"], 25.0)
+            self.assertLess(g9["summary"]["lap14_median"], 160.0)
+
+    def test_grt10_orphan_segment_time_jump_and_hitstop_control(self):
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Orphan single-frame segment on training dataset -> FAIL
+            ds_orph = Path(td) / "gi-orphan-seg-compact"
+            _build_clean_redteam_dataset(ds_orph, n_frames=12)
+            f0_json = sorted(ds_orph.glob("*/frame.json"))[0]
+            doc = json.loads(f0_json.read_text(encoding="utf-8"))
+            doc["segment"] = "orphan-seg"
+            f0_json.write_text(json.dumps(doc), encoding="utf-8")
+            rep_o = aa.run_adversarial_audit([ds_orph])
+            g10_o = rep_o["gates"]["G-RT10_segment_time_integrity"]
+            self.assertEqual(g10_o["status"], "FAIL")
+            self.assertIn("orphan_single_frame_segment", {v["kind"] for v in g10_o["violations"]})
+
+            # 2. Combat/hitstop single dt=0 frame passes when tagged combat, fails without combat tag
+            for ds_name, expected in (("gi-combat-vfx-hitstop-compact", "PASS"), ("gi-normal-walk-stall-compact", "FAIL")):
+                ds_t = Path(td) / ds_name
+                _build_clean_redteam_dataset(ds_t, n_frames=12)
+                for idx, fj in enumerate(sorted(ds_t.glob("*/frame.json"))):
+                    d = json.loads(fj.read_text(encoding="utf-8"))
+                    t_idx = idx if idx < 5 else idx - 1  # single dt=0 stall between frame 4 and 5
+                    d["engine_time_s"] = round(10.0 + t_idx * 0.033, 6)
+                    fj.write_text(json.dumps(d), encoding="utf-8")
+                rep_t = aa.run_adversarial_audit([ds_t])
+                self.assertEqual(rep_t["gates"]["G-RT10_segment_time_integrity"]["status"], expected, rep_t["gates"]["G-RT10_segment_time_integrity"])
+
+    # ── V-03: G-RT1 non-sky pure-black hole, degenerate sidecar, and ui_layer 3D bleed ──
+
+    def test_v03_grt1_black_hole_degenerate_sidecar_and_ui_layer_3d_bleed(self):
+        # 1. Non-sky local pure-black hole (40%x40% black patch) on RGB albedo -> FAIL
+        def inject_black_hole(state, _fdir):
+            if state["idx"] == 2:
+                h, w, _ = state["alb_hi"].shape
+                state["alb_hi"][h // 3 :, : w // 2, :] = 0
+
+        with tempfile.TemporaryDirectory() as td:
+            ds = Path(td) / "gi-albedo-blackhole-compact"
+            _build_clean_redteam_dataset(ds, n_frames=12, mutate_fn=inject_black_hole)
+            rep = aa.run_adversarial_audit([ds])
+            g1 = rep["gates"]["G-RT1_png_alpha_blackblock"]
+            self.assertEqual(g1["status"], "FAIL", g1)
+            self.assertIn("local_pure_black_hole", {v["kind"] for v in g1["violations"]})
+
+        # 2. Degenerate all-zero *_alpha.png sidecar -> FAIL
+        def inject_const_sidecar(state, fdir):
+            if state["idx"] == 1:
+                _save_png(fdir / "160x80" / "albedo_alpha.png", np.zeros((80, 160), dtype=np.uint8), mode="L")
+
+        with tempfile.TemporaryDirectory() as td:
+            ds = Path(td) / "gi-const-sidecar-compact"
+            _build_clean_redteam_dataset(ds, n_frames=12, mutate_fn=inject_const_sidecar)
+            rep = aa.run_adversarial_audit([ds])
+            g1 = rep["gates"]["G-RT1_png_alpha_blackblock"]
+            self.assertEqual(g1["status"], "FAIL", g1)
+            self.assertIn("degenerate_constant_alpha_sidecar", {v["kind"] for v in g1["violations"]})
+
+        # 3. ui_layer.png 3D scene bleed (90% opaque alpha=255) -> FAIL
+        def inject_ui_bleed(state, fdir):
+            if state["idx"] == 0:
+                bleed = np.full((80, 160, 4), [120, 140, 160, 255], dtype=np.uint8)
+                _save_png(fdir / "160x80" / "ui_layer.png", bleed, mode="RGBA")
+
+        with tempfile.TemporaryDirectory() as td:
+            ds = Path(td) / "gi-uilayer-bleed-compact"
+            _build_clean_redteam_dataset(ds, n_frames=12, mutate_fn=inject_ui_bleed)
+            rep = aa.run_adversarial_audit([ds])
+            g1 = rep["gates"]["G-RT1_png_alpha_blackblock"]
+            self.assertEqual(g1["status"], "FAIL", g1)
+            self.assertIn("ui_layer_3d_bleed_excessive_opacity", {v["kind"] for v in g1["violations"]})
+
+    # ── V-04: G-RT2 full-frame NaN (>32 frames) & ambiguous skyless indoor depth ──
+
+    @unittest.skipIf(OpenEXR is None, "OpenEXR not installed")
+    def test_v04_grt2_full_frame_scan_past_32_and_ambiguous_indoor_rejected(self):
+        # 1. Poison frame #35 out of 40 (beyond old max_frames=32) with NaN -> MUST FAIL!
+        def inject_late_nan(state, _fdir):
+            if state["idx"] == 35:
+                state["d_hi"][2, 2] = np.nan
+
+        with tempfile.TemporaryDirectory() as td:
+            ds = Path(td) / "gi-late-nan-40f-compact"
+            _build_clean_redteam_dataset(ds, n_frames=40, lo_size=(32, 16), hi_size=(64, 32), mutate_fn=inject_late_nan)
+            rep = aa.run_adversarial_audit([ds])
+            g2 = rep["gates"]["G-RT2_depth_convention"]
+            self.assertEqual(g2["status"], "FAIL", g2)
+            self.assertIn("non_finite_depth", {v["kind"] for v in g2["violations"]})
+
+        # 2. Skyless indoor Standard-Z in [0.42, 0.78] without explicit declaration -> FAIL (no silent ambiguous pass!)
+        def inject_ambiguous_indoor(state, _fdir):
+            for key in ("d_lo", "d_hi"):
+                h, w = state[key].shape
+                gy = np.linspace(0.42, 0.78, h, dtype=np.float32)[:, None]
+                state[key] = np.repeat(gy, w, axis=1)
+            state["depth_meaning"] = "深度，float32，0-1"
+
+        with tempfile.TemporaryDirectory() as td:
+            ds = Path(td) / "roco-ambiguous-indoor-compact"
+            _build_clean_redteam_dataset(ds, n_frames=12, mutate_fn=inject_ambiguous_indoor)
+            rep = aa.run_adversarial_audit([ds])
+            g2 = rep["gates"]["G-RT2_depth_convention"]
+            self.assertEqual(g2["status"], "FAIL", g2)
+            self.assertIn("depth_convention_unverifiable_ambiguous", {v["kind"] for v in g2["violations"]})
+
+    # ── V-05 & Codex A2: G-RT3 tar sidecars, strict multi-line JSON rejection, missing provenance INCOMPLETE ──
+
+    def test_v05_codex_a2_grt3_tar_sidecars_strict_json_and_zero_provenance(self):
+        with tempfile.TemporaryDirectory() as td:
+            ds = Path(td) / "gi-grt3-test-compact"
+            _build_clean_redteam_dataset(ds, n_frames=12)
+
+            # 1. Trailing JSON line `{} \n {"gl_errors": 1}` in replay.json -> strict parse error -> FAIL
+            bad_replay = Path(td) / "replay.json"
+            bad_replay.write_text('{}\n{"gl_errors": 1}', encoding="utf-8")
+            frames = da.discover_frames([ds], [])
+            g3_ml = aa.evaluate_grt3_engine_anomalies(frames[:1], extra_json_paths=[bad_replay])
+            self.assertEqual(g3_ml["status"], "FAIL", g3_ml)
+            self.assertIn("sidecar_json_parse_error", {v["kind"] for v in g3_ml["violations"]})
+
+            # 2. Toxic report.json inside .tar archive MUST FAIL identically to directory mode!
+            toxic_report = Path(td) / "report.json"
+            toxic_report.write_text('{"gl_errors": 1}', encoding="utf-8")
+            tar_p = Path(td) / "fixture.tar"
+            with tarfile.open(tar_p, "w:") as tf:
+                tf.add(toxic_report, arcname="report.json")
+                for p in sorted(ds.rglob("*")):
+                    if p.is_file():
+                        tf.add(p, arcname=p.relative_to(ds).as_posix())
+            rep_tar = aa.run_adversarial_audit([tar_p])
+            g3_tar = rep_tar["gates"]["G-RT3_engine_anomalies"]
+            self.assertEqual(g3_tar["status"], "FAIL", g3_tar)
+            self.assertIn("report.json", g3_tar["sidecars_checked"])
+            self.assertIn("gl_errors_nonzero", {v["kind"] for v in g3_tar["violations"]})
+
+            # 3. Zero engine provenance (no qc/gl_errors/restore in frame.json and no sidecars) -> INCOMPLETE!
+            def strip_provenance(state, _fdir):
+                state["extra_meta"] = {}
+
+            ds_noprov = Path(td) / "gi-no-provenance-compact"
+            _build_clean_redteam_dataset(ds_noprov, n_frames=12, mutate_fn=strip_provenance)
+            rep_np = aa.run_adversarial_audit([ds_noprov])
+            self.assertEqual(rep_np["gates"]["G-RT3_engine_anomalies"]["status"], "INCOMPLETE")
+
+    # ── Squad C2 & Codex A1 & V-06: G-RT5 cross-time loops, interleaved repeats, frozen tails, samples static trash ──
+
+    def test_c2_codex_a1_grt5_cross_time_loops_frozen_tail_and_static_sample(self):
+        # 1. Codex A1: 6 distinct frames interleaved 4x across 24 observations (18/24 repeats, adj_MAE high!) -> FAIL!
+        bank_hi = [_rich_frame_rgb(160, 80, seed=100 + k * 17) for k in range(6)]
+        bank_lo = [np.asarray(Image.fromarray(im, "RGB").resize((80, 40), Image.Resampling.BICUBIC), dtype=np.uint8) for im in bank_hi]
+
+        def interleave_6x4(state, _fdir):
+            k = state["idx"] % 6
+            state["tm_hi"] = bank_hi[k].copy()
+            state["tm_lo"] = bank_lo[k].copy()
+
+        with tempfile.TemporaryDirectory() as td:
+            ds = Path(td) / "gi-interleaved-18of24-compact"
+            _build_clean_redteam_dataset(ds, n_frames=24, mutate_fn=interleave_6x4)
+            rep = aa.run_adversarial_audit([ds])
+            g5 = rep["gates"]["G-RT5_intradataset_dedup_density"]
+            self.assertEqual(g5["status"], "FAIL", g5)
+            self.assertIn("excessive_cross_time_duplicates", {v["kind"] for v in g5["violations"]})
+            self.assertEqual(g5["full_unique_count"], 6)
+
+        # 2. Squad C2: 35% frozen tail on 30 frames -> FAIL via frozen_frame_run / low_motion_window
+        frozen_hi = _rich_frame_rgb(160, 80, seed=999)
+        frozen_lo = np.asarray(Image.fromarray(frozen_hi, "RGB").resize((80, 40), Image.Resampling.BICUBIC), dtype=np.uint8)
+
+        def freeze_tail(state, _fdir):
+            if state["idx"] >= 20:
+                state["tm_hi"] = frozen_hi.copy()
+                state["tm_lo"] = frozen_lo.copy()
+
+        with tempfile.TemporaryDirectory() as td:
+            ds = Path(td) / "gi-frozen-tail-compact"
+            _build_clean_redteam_dataset(ds, n_frames=30, mutate_fn=freeze_tail)
+            rep = aa.run_adversarial_audit([ds])
+            g5 = rep["gates"]["G-RT5_intradataset_dedup_density"]
+            self.assertEqual(g5["status"], "FAIL", g5)
+            kinds = {v["kind"] for v in g5["violations"]}
+            self.assertTrue("frozen_frame_run" in kinds or "low_motion_window" in kinds, kinds)
+
+        # 3. V-06: 100%-static trash hidden in samples/ WITHOUT static_showcase contract -> FAIL!
+        def make_static(state, _fdir):
+            state["tm_hi"] = frozen_hi.copy()
+            state["tm_lo"] = frozen_lo.copy()
+
+        with tempfile.TemporaryDirectory() as td:
+            ds_samp = Path(td) / "samples" / "gi-static-trash-sample-compact"
+            _build_clean_redteam_dataset(ds_samp, n_frames=6, mutate_fn=make_static)
+            rep_s = aa.run_adversarial_audit([ds_samp])
+            g5_s = rep_s["gates"]["G-RT5_intradataset_dedup_density"]
+            self.assertEqual(g5_s["status"], "FAIL", g5_s)
+            self.assertIn("sample_100pct_static_trash", {v["kind"] for v in g5_s["violations"]})
+
+    # ── V-02, Squad C2, Codex A2: G-RT6 empty catalog, basename collision, Unity floating origin, shift+brightness dup ──
+
+    def test_v02_c2_codex_a2_grt6_empty_catalog_spoof_floating_origin_and_shifted_dup(self):
+        with tempfile.TemporaryDirectory() as td:
+            ds_a = Path(td) / "gi-chasm-compact"
+            ds_other_region = Path(td) / "gi-chinju-forest-compact"
+            _build_clean_redteam_dataset(ds_a, n_frames=12, seed_offset=0, cam_origin=(0.1, 10.0, 0.2))
+            # Unity floating-origin: totally different visuals & altitude Y=220m, but chunk-local (X,Z) ~ (0,0)!
+            _build_clean_redteam_dataset(ds_other_region, n_frames=12, seed_offset=350, cam_origin=(0.2, 220.0, 0.1))
+
+            # 1. Empty `{}` catalog index MUST FAIL (never silently pass!)
+            empty_cat = Path(td) / "empty.json"
+            empty_cat.write_text("{}", encoding="utf-8")
+            rep_empty = aa.run_adversarial_audit([ds_a], catalog_index_path=empty_cat, require_catalog_index=True)
+            self.assertEqual(rep_empty["gates"]["G-RT6_cross_dataset_dedup"]["status"], "FAIL")
+            self.assertEqual(rep_empty["gates"]["G-RT6_cross_dataset_dedup"]["violations"][0]["kind"], "empty_or_invalid_catalog_index")
+
+            # 2. Unity floating-origin cross-nation (Chasm vs Chinju Forest near local XZ=0) MUST PASS (0 FP!)
+            idx_a = Path(td) / "cat_gi.json"
+            aa.build_catalog_index([ds_a], out_path=idx_a)
+            rep_float = aa.run_adversarial_audit([ds_other_region], catalog_index_path=idx_a)
+            self.assertEqual(rep_float["gates"]["G-RT6_cross_dataset_dedup"]["status"], "PASS", rep_float["gates"]["G-RT6_cross_dataset_dedup"])
+            self.assertEqual(rep_float["gates"]["G-RT6_cross_dataset_dedup"]["coord_mode"], "floating_origin")
+
+            # 3. Basename collision spoofing (V-02): duplicate dataset renamed to SAME basename `gi-chasm-compact`
+            #    with 1 tweaked frame so digest differs -> MUST NOT self-exclude, MUST FAIL!
+            spoof_dir = Path(td) / "spoof_parent" / "gi-chasm-compact"
+            def slight_tweak(state, _fdir):
+                if state["idx"] == 0:
+                    state["tm_hi"] = np.clip(state["tm_hi"].astype(np.int16) + 2, 0, 255).astype(np.uint8)
+            _build_clean_redteam_dataset(spoof_dir, n_frames=12, seed_offset=0, cam_origin=(0.1, 10.0, 0.2), mutate_fn=slight_tweak)
+            rep_spoof = aa.run_adversarial_audit([spoof_dir], catalog_index_path=idx_a)
+            self.assertEqual(rep_spoof["gates"]["G-RT6_cross_dataset_dedup"]["status"], "FAIL", rep_spoof["gates"]["G-RT6_cross_dataset_dedup"])
+
+            # 4. Shift + brightness dup (Squad C2 PoC 2D: horizontal pan + +28 brightness shift) -> MUST FAIL!
+            ds_shifted = Path(td) / "gi-chasm-shifted-bright-compact"
+            def shift_and_brighten(state, _fdir):
+                state["tm_hi"] = np.clip(np.roll(state["tm_hi"], 10, axis=1).astype(np.int16) + 28, 0, 255).astype(np.uint8)
+                state["tm_lo"] = np.clip(np.roll(state["tm_lo"], 5, axis=1).astype(np.int16) + 28, 0, 255).astype(np.uint8)
+            _build_clean_redteam_dataset(ds_shifted, n_frames=12, seed_offset=0, cam_origin=(50.0, 10.0, 50.0), mutate_fn=shift_and_brighten)
+            rep_sh = aa.run_adversarial_audit([ds_shifted], catalog_index_path=idx_a)
+            self.assertEqual(rep_sh["gates"]["G-RT6_cross_dataset_dedup"]["status"], "FAIL", rep_sh["gates"]["G-RT6_cross_dataset_dedup"])
+
+    # ── V-09 & C2-03: G-RT7 strict schema, CONDITIONAL+hard-defect FAIL, VLM 503 -> PENDING_VLM (exit 2) ──
+
+    def test_v09_c2_grt7_strict_schema_hard_defect_and_pending_vlm_exit2(self):
+        with tempfile.TemporaryDirectory() as td:
+            ds = Path(td) / "gi-vlm-hardening-compact"
+            ds_ref = Path(td) / "gi-vlm-ref-compact"
+            _build_clean_redteam_dataset(ds, n_frames=12, seed_offset=0)
+            _build_clean_redteam_dataset(ds_ref, n_frames=12, seed_offset=500, cam_origin=(500.0, 100.0, 500.0))
+            cat_idx = Path(td) / "cat.json"
+            aa.build_catalog_index([ds_ref], out_path=cat_idx)
+
+            # 1. CONDITIONAL with hard defect boolean=True MUST FAIL even when qwen_strict_conditional=False!
+            def fake_cond_hard_defect(img_path, *_args, **kwargs):
+                kind = kwargs.get("collage_kind")
+                if kind == "consumer":
+                    return {"ok": True, "model": "test-vlm", "data": {
+                        "verdict": "CONDITIONAL", "black_blocks": False, "channel_corrupt": False,
+                        "ui_leak": True, "uid_or_popup": False, "summary": "HUD leaked",
+                    }}
+                if kind == "filmstrip":
+                    return {"ok": True, "model": "test-vlm", "data": {"verdict": "PASS", "static_or_duplicate": False, "summary": "ok"}}
+                return {"ok": True, "model": "test-vlm", "data": {"verdict": "PASS", "shadow_blur_mosaic": False, "edge_ghosting_blur": False, "overall_blur": False, "summary": "ok"}}
+
+            with patch.object(aa, "_call_qwen_vision", side_effect=fake_cond_hard_defect):
+                rep_hd = aa.run_adversarial_audit(
+                    [ds], catalog_index_path=cat_idx, qwen_redteam=True,
+                    qwen_url="http://example.invalid/v1/chat/completions", qwen_model="test-vlm",
+                    qwen_strict_conditional=False,
+                )
+                self.assertEqual(rep_hd["verdict"], "FAIL")
+                self.assertEqual(rep_hd["gates"]["G-RT7_qwen_redteam_and_role_check"]["violations"][0]["kind"], "qwen_redteam_hard_defect")
+
+            # 2. Partial schema response (missing required booleans) -> FAIL!
+            def fake_partial_schema(*_args, **_kwargs):
+                return {"ok": True, "model": "test-vlm", "data": {"verdict": "PASS", "summary": "missing booleans"}}
+
+            with patch.object(aa, "_call_qwen_vision", side_effect=fake_partial_schema):
+                rep_ps = aa.run_adversarial_audit(
+                    [ds], catalog_index_path=cat_idx, qwen_redteam=True,
+                    qwen_url="http://example.invalid/v1/chat/completions", qwen_model="test-vlm",
+                )
+                self.assertEqual(rep_ps["verdict"], "FAIL")
+                self.assertEqual(rep_ps["gates"]["G-RT7_qwen_redteam_and_role_check"]["violations"][0]["kind"], "vlm_invalid_response_schema")
+
+            # 3. VLM 503 service unavailable -> PENDING_VLM with dedicated exit code 2 (never fail-open!)
+            def fake_503(*_args, **_kwargs):
+                return {"ok": False, "model": "test-vlm", "error": "HTTP 503", "error_kind": "service_unavailable"}
+
+            with patch.object(aa, "_call_qwen_vision", side_effect=fake_503):
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    rc_503 = aa.main([
+                        str(ds), "--catalog-index", str(cat_idx), "--qwen-redteam",
+                        "--qwen-url", "http://example.invalid/v1/chat/completions", "--qwen-model", "test-vlm",
+                    ])
+                self.assertEqual(rc_503, aa.EXIT_PENDING_VLM)
+
+    # ── V-10 & Codex A3: G-RT8 fake +2 gray stereo, reversed disparity sign, missing right tier/depth, NaN pose ──
+
+    def test_v10_codex_a3_grt8_fake_offset_reversed_sign_and_incomplete_stereo(self):
+        # 1. Uniform +2 brightness offset fake stereo (Codex A3) -> FAIL!
+        def inject_plus2_stereo(state, _fdir):
+            state["r_tm_hi"] = np.clip(state["tm_hi"].astype(np.int16) + 2, 0, 255).astype(np.uint8)
+            state["r_tm_lo"] = np.clip(state["tm_lo"].astype(np.int16) + 2, 0, 255).astype(np.uint8)
+
+        with tempfile.TemporaryDirectory() as td:
+            ds = Path(td) / "samples" / "yh-sample-stereo-plus2-fake-compact"
+            _build_clean_redteam_dataset(ds, n_frames=6, stereo=True, mutate_fn=inject_plus2_stereo)
+            rep = aa.run_adversarial_audit([ds])
+            g8 = rep["gates"]["G-RT8_stereo_true_disparity"]
+            self.assertEqual(g8["status"], "FAIL", g8)
+            self.assertIn("stereo_uniform_offset_fake_disparity", {v["kind"] for v in g8["violations"]})
+
+        # 2. Reversed horizontal disparity sign (+6px roll when dx=+0.15, V-10) -> FAIL!
+        def inject_reversed_sign(state, _fdir):
+            state["r_tm_hi"] = np.roll(state["tm_hi"], +6, axis=1)
+            state["r_tm_lo"] = np.roll(state["tm_lo"], +3, axis=1)
+
+        with tempfile.TemporaryDirectory() as td:
+            ds = Path(td) / "samples" / "yh-sample-stereo-reversed-sign-compact"
+            _build_clean_redteam_dataset(ds, n_frames=6, stereo=True, mutate_fn=inject_reversed_sign)
+            rep = aa.run_adversarial_audit([ds])
+            g8 = rep["gates"]["G-RT8_stereo_true_disparity"]
+            self.assertEqual(g8["status"], "FAIL", g8)
+            self.assertIn("stereo_reversed_disparity_sign", {v["kind"] for v in g8["violations"]})
+
+        # 3. Missing right_tonemapped on high tier + no depth + no measured left/right pose (Codex A3) -> FAIL!
+        with tempfile.TemporaryDirectory() as td:
+            st = Path(td) / "stereo_frame"
+            p0_b, p0_s = _save_png(st / "l.png", np.full((24, 32, 3), 80, dtype=np.uint8))
+            p1_b, p1_s = _save_png(st / "r.png", np.full((24, 32, 3), 82, dtype=np.uint8))
+            p0 = {"file": "l.png", "size": [32, 24], "bytes": p0_b, "sha256": p0_s}
+            p1 = {"file": "r.png", "size": [32, 24], "bytes": p1_b, "sha256": p1_s}
+            stereo = {
+                "name": "stereo", "frame": 0, "job": "fixture", "segment": "s", "source": ("dir", str(st)),
+                "meta": {
+                    "cam_delta": {"dx": 0.02},
+                    "tiers": {
+                        "32x24": {"tonemapped": p0, "right_tonemapped": p1},
+                        "96x64": {"tonemapped": p0},
+                    },
+                },
+            }
+            g8_inc = aa.evaluate_grt8_stereo_disparity([stereo])
+            self.assertEqual(g8_inc["status"], "FAIL", g8_inc)
+            kinds = {v["kind"] for v in g8_inc["violations"]}
+            self.assertIn("stereo_missing_right_tonemapped_tier", kinds)
+            self.assertIn("stereo_uniform_offset_fake_disparity", kinds)
+            self.assertIn("stereo_invalid_or_zero_cam_delta", kinds)
 
 
 if __name__ == "__main__":

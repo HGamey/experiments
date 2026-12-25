@@ -58,6 +58,10 @@ class TestRepackCompact(unittest.TestCase):
             png_bytes = _save_png_bytes(arr, "RGBA")
             fmt = "PNG 8 位 RGBA"
         tm_file.write_bytes(png_bytes)
+        lit_bytes = b"L" * 1000
+        depth_bytes = b"D" * 2000
+        (src_stage / fname / tier / "lit_hdr.exr").write_bytes(lit_bytes)
+        (src_stage / fname / tier / "depth.exr").write_bytes(depth_bytes)
 
         old_manifest = {
             "schema": "phonefarm/dataset-manifest@1",
@@ -101,7 +105,7 @@ class TestRepackCompact(unittest.TestCase):
                             "lit_hdr": {
                                 "path": f"archive:frames/{fname}/{tier}/lit_hdr.exr",
                                 "bytes": 1000,
-                                "sha256": "b" * 64,
+                                "sha256": hashlib.sha256(lit_bytes).hexdigest(),
                                 "format": "OpenEXR ZIP, R G B half",
                                 "size": [w, h],
                                 "row_order": "top_first",
@@ -111,7 +115,7 @@ class TestRepackCompact(unittest.TestCase):
                             "depth": {
                                 "path": f"archive:frames/{fname}/{tier}/depth.exr",
                                 "bytes": 2000,
-                                "sha256": "d" * 64,
+                                "sha256": hashlib.sha256(depth_bytes).hexdigest(),
                                 "format": "OpenEXR ZIP, Y float32",
                                 "size": [w, h],
                                 "row_order": "top_first",
@@ -185,9 +189,11 @@ class TestRepackCompact(unittest.TestCase):
         report = json.loads(out_report.read_text(encoding="utf-8"))
         self.assertTrue(report["bit_exact"])
         self.assertEqual(report["alpha_constant"], 0)
-        self.assertEqual(report["verified_files"], 1)
+        self.assertEqual(report["verified_files"], 3)
         self.assertEqual(report["rewritten_files"], 1)
         self.assertEqual(report["reused_files"], 2)
+        self.assertEqual(report["reused_verified_files"], 2)
+        self.assertEqual(report["reused_unverified_files"], 0)
         self.assertEqual(report["new_bytes"], doc["size_bytes"])
 
         readme = out_readme.read_text(encoding="utf-8")
@@ -571,6 +577,99 @@ class TestRepackCompact(unittest.TestCase):
         with Image.open(out_dir / f"{job[:8]}-10" / tier / "material_alpha.png") as sc_im:
             self.assertEqual(sc_im.mode, "L")
             np.testing.assert_array_equal(np.asarray(sc_im), mat10[..., 3])
+
+    def test_w2_repack_real_ihdr_mislabeled_rgba_depth_conflict_and_unverified_reuse(self):
+        # 1. V-07: Real PNG IHDR is RGBA even though old manifest falsely says format="PNG 8 位 RGB" -> MUST still split!
+        w, h = 16, 8
+        job = "cafebabe0001"
+        fname = f"{job[:8]}-42"
+        tier = f"{w}x{h}"
+        stage = self.work / "stage_ihdr"
+        tdir = stage / fname / tier
+        tdir.mkdir(parents=True)
+        rgba = self.rng.integers(0, 256, (h, w, 4), dtype=np.uint8)
+        rgba[..., 3] = self.rng.choice([0, 128, 255], (h, w))
+        b = _save_png_bytes(rgba, "RGBA")
+        (tdir / "albedo.png").write_bytes(b)
+        m_path = self.work / "m_ihdr.json"
+        m_path.write_text(json.dumps({
+            "frames": [{
+                "job": job, "frame": 42, "tiers": {tier: {
+                    "albedo": {
+                        "path": f"archive:frames/{fname}/{tier}/albedo.png",
+                        "file": f"{tier}/albedo.png",
+                        "format": "PNG 8 位 RGB",  # LIE! Real disk IHDR is colorType=6 (RGBA)
+                        "size": [w, h], "bytes": len(b), "sha256": hashlib.sha256(b).hexdigest(),
+                        "raw": {"format": "R8G8B8A8_UNORM", "bytes": w * h * 4, "sha256": "a" * 64},
+                    }
+                }}
+            }]
+        }), encoding="utf-8")
+        rep = repack_compact.repack_manifest(
+            old_manifest_path=m_path, src_stage=stage, out_dir=self.work / "out_ihdr",
+            archive_prefix="repack/ihdr/frames",
+            out_manifest_path=self.work / "out_ihdr_m.json",
+            out_readme_path=self.work / "out_ihdr_r.md",
+            out_report_path=self.work / "out_ihdr_rep.json",
+            workers=1, split_rgba_channels=True,
+        )
+        self.assertEqual(rep["rewritten_files"], 1)
+        self.assertEqual(rep["sidecar_files"], 1)
+        self.assertTrue(rep["bit_exact"])
+        with Image.open(self.work / "out_ihdr" / fname / tier / "albedo.png") as im:
+            self.assertEqual(im.mode, "RGB")
+
+        # 2. Codex A3: missing reused file in src_stage MUST NOT claim bit_exact=True!
+        empty_stage = self.work / "empty_stage"
+        empty_stage.mkdir()
+        old_missing = self.work / "old_missing.json"
+        old_missing.write_text(json.dumps({
+            "frames": [{
+                "job": "fixture", "frame": 1, "tiers": {"2x1": {
+                    "depth": {
+                        "path": "archive:frames/nonexistent/2x1/depth.exr",
+                        "format": "OpenEXR ZIP, Y float32",
+                        "depth_convention": "reverse_z",
+                        "size": [2, 1], "bytes": 37, "sha256": "0" * 64,
+                    }
+                }}
+            }]
+        }), encoding="utf-8")
+        rep_unv = repack_compact.repack_manifest(
+            old_manifest_path=old_missing, src_stage=empty_stage, out_dir=self.work / "out_unv",
+            archive_prefix="repack/unv/frames",
+            out_manifest_path=self.work / "out_unv_m.json",
+            out_readme_path=self.work / "out_unv_r.md",
+            out_report_path=self.work / "out_unv_rep.json",
+            workers=1, split_rgba_channels=True, unify_depth_reverse_z=(export_compact.OpenEXR is not None),
+        )
+        self.assertFalse(rep_unv["bit_exact"])
+        self.assertEqual(rep_unv["reused_unverified_files"], 1)
+
+        # 3. Codex A3: channel reverse_z vs frame standard_z_gles conflict -> fail-closed RepackError!
+        old_conflict = self.work / "old_conflict.json"
+        old_conflict.write_text(json.dumps({
+            "frames": [{
+                "job": "fixture", "frame": 1, "depth_convention": "standard_z_gles",
+                "tiers": {"2x1": {
+                    "depth": {
+                        "path": "archive:frames/fixture-1/2x1/depth.exr",
+                        "format": "OpenEXR ZIP, Y float32",
+                        "depth_convention": "reverse_z",
+                        "size": [2, 1], "bytes": 37, "sha256": "0" * 64,
+                    }
+                }}
+            }]
+        }), encoding="utf-8")
+        with self.assertRaisesRegex(repack_compact.RepackError, "深度约定冲突"):
+            repack_compact.repack_manifest(
+                old_manifest_path=old_conflict, src_stage=empty_stage, out_dir=self.work / "out_conf",
+                archive_prefix="repack/conf/frames",
+                out_manifest_path=self.work / "out_conf_m.json",
+                out_readme_path=self.work / "out_conf_r.md",
+                out_report_path=self.work / "out_conf_rep.json",
+                workers=1, split_rgba_channels=True,
+            )
 
 
 if __name__ == "__main__":
