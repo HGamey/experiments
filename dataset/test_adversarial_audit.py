@@ -191,6 +191,7 @@ def _build_clean_redteam_dataset(
             "frame": fno,
             "job": "abcd1234",
             "segment": "seg0",
+            "engine_time_s": round(10.0 + idx * 0.033, 6),
             "camera_pos": state["cam_pos"],
             "camera_view": state["camera_view"],
             "tiers": tiers,
@@ -1272,7 +1273,110 @@ class TestW2RedTeamRegressionHarness(unittest.TestCase):
                 self.assertEqual(g3["status"], "FAIL", f"{ext}: {g3}")
                 kinds = {v["kind"] for v in g3["violations"]}
                 self.assertIn("gl_errors_nonzero", kinds, f"{ext}: {kinds}")
-                self.assertIn("duplicate_tar_sidecar_member", kinds, f"{ext}: {kinds}")
+                self.assertIn("duplicate_tar_member", kinds, f"{ext}: {kinds}")
+
+    def test_w2_round3_edge_cases_grt6_zero_compare_grt10_gap_regress_tar_dup_frame_json_and_grt8_corrupt_exr(self):
+        """Regression suite for all round-3 edge cases:
+        (1) G-RT6 self-only / cross-game-only / dimension-mismatched catalog MUST NOT PASS (compared==0 rejected);
+        (2) G-RT10 regression across a missing-timestamp gap (8 -> 12 skipping missing frame 10) MUST FAIL;
+        (3) G-RT3 duplicate normalized frame.json inside .tar/.tar.gz (first gl_errors=1, second gl_errors=0) MUST FAIL;
+        (4) G-RT8 corrupted mid-tier depth EXR in a multi-tier stereo frame MUST FAIL.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            ds_gi = Path(td) / "gi-r3-target-compact"
+            ds_yh = Path(td) / "yh-r3-othergame-compact"
+            _build_clean_redteam_dataset(ds_gi, n_frames=12, seed_offset=0)
+            _build_clean_redteam_dataset(ds_yh, n_frames=12, seed_offset=200)
+
+            # 1a. Self-only catalog index -> compared_datasets == 0 -> FAIL under require_catalog_index=True, INCOMPLETE otherwise
+            cat_self = Path(td) / "cat_self.json"
+            aa.build_catalog_index([ds_gi], out_path=cat_self)
+            rep_self_req = aa.run_adversarial_audit([ds_gi], catalog_index_path=cat_self, require_catalog_index=True)
+            g6_sr = rep_self_req["gates"]["G-RT6_cross_dataset_dedup"]
+            self.assertEqual(g6_sr["status"], "FAIL", g6_sr)
+            self.assertEqual(g6_sr["compared_datasets"], 0)
+            self.assertIn("no_comparable_catalog_entries", {v["kind"] for v in g6_sr["violations"]})
+            rep_self_opt = aa.run_adversarial_audit([ds_gi], catalog_index_path=cat_self, require_catalog_index=False)
+            self.assertEqual(rep_self_opt["gates"]["G-RT6_cross_dataset_dedup"]["status"], "INCOMPLETE")
+
+            # 1b. Cross-game-only catalog index -> compared_datasets == 0 -> FAIL under require_catalog_index=True
+            cat_xgame = Path(td) / "cat_xgame.json"
+            aa.build_catalog_index([ds_yh], out_path=cat_xgame)
+            rep_xg = aa.run_adversarial_audit([ds_gi], catalog_index_path=cat_xgame, require_catalog_index=True)
+            g6_xg = rep_xg["gates"]["G-RT6_cross_dataset_dedup"]
+            self.assertEqual(g6_xg["status"], "FAIL", g6_xg)
+            self.assertEqual(g6_xg["compared_datasets"], 0)
+            self.assertIn("no_comparable_catalog_entries", {v["kind"] for v in g6_xg["violations"]})
+
+            # 1c. Dimension-mismatched placeholder [[1, 2, 3]] MUST NOT count as compared and MUST FAIL
+            cat_dim = Path(td) / "cat_dim.json"
+            cat_dim.write_text(json.dumps({"datasets": [{"dataset_id": "x", "visual_descriptors": [[1, 2, 3]]}]}), encoding="utf-8")
+            rep_dim = aa.run_adversarial_audit([ds_gi], catalog_index_path=cat_dim, require_catalog_index=True)
+            g6_dim = rep_dim["gates"]["G-RT6_cross_dataset_dedup"]
+            self.assertEqual(g6_dim["status"], "FAIL", g6_dim)
+            self.assertEqual(g6_dim["compared_datasets"], 0)
+            self.assertIn("invalid_catalog_index_entry", {v["kind"] for v in g6_dim["violations"]})
+
+            # 2. G-RT10: frames 0,2,...,22 with frame 10 missing engine_time_s and frame 8->12 regressing 30.264 -> 10.396 MUST FAIL!
+            ds_gap = Path(td) / "gi-r3-gap-regress-compact"
+            _build_clean_redteam_dataset(ds_gap, n_frames=12)
+            for idx, fj in enumerate(sorted(ds_gap.glob("*/frame.json"))):
+                m = json.loads(fj.read_text(encoding="utf-8"))
+                fno = idx * 2
+                m["frame"] = fno
+                if fno < 10:
+                    m["engine_time_s"] = round(30.0 + idx * 0.066, 6)
+                elif fno == 10:
+                    m.pop("engine_time_s", None)  # missing timestamp on frame 10
+                else:
+                    m["engine_time_s"] = round(10.0 + idx * 0.066, 6)  # regressed ~20s across gap 8 -> 12!
+                fj.write_text(json.dumps(m), encoding="utf-8")
+            rep_gap = aa.run_adversarial_audit([ds_gap])
+            g10_gap = rep_gap["gates"]["G-RT10_segment_time_integrity"]
+            self.assertEqual(g10_gap["status"], "FAIL", g10_gap)
+            self.assertIn("engine_time_regression", {v["kind"] for v in g10_gap["violations"]})
+
+            # 2b. Deleting ALL engine_time_s on a multi-frame training segment MUST return INCOMPLETE (never silent PASS!)
+            ds_notime = Path(td) / "gi-r3-all-missing-time-compact"
+            _build_clean_redteam_dataset(ds_notime, n_frames=12)
+            for fj in sorted(ds_notime.glob("*/frame.json")):
+                m = json.loads(fj.read_text(encoding="utf-8"))
+                m.pop("engine_time_s", None)
+                fj.write_text(json.dumps(m), encoding="utf-8")
+            rep_nt = aa.run_adversarial_audit([ds_notime])
+            self.assertEqual(rep_nt["gates"]["G-RT10_segment_time_integrity"]["status"], "INCOMPLETE")
+
+            # 3. G-RT3: duplicate normalized frame.json in .tar/.tar.gz (first gl_errors=1, second gl_errors=0) MUST FAIL!
+            f0_dir = sorted(p.parent for p in ds_gi.glob("*/frame.json"))[0]
+            clean_fj = json.loads((f0_dir / "frame.json").read_text(encoding="utf-8"))
+            toxic_fj = dict(clean_fj, gl_errors=1)
+            toxic_fj_path = Path(td) / "toxic_frame.json"
+            toxic_fj_path.write_text(json.dumps(toxic_fj), encoding="utf-8")
+            rel_f0_json = f"{f0_dir.name}/frame.json"
+            for ext, mode in (("tar", "w:"), ("tar.gz", "w:gz")):
+                arc = Path(td) / f"dup_fj.{ext}"
+                with tarfile.open(arc, mode) as tf:
+                    tf.add(toxic_fj_path, arcname=rel_f0_json)
+                    for p in sorted(ds_gi.rglob("*")):
+                        if p.is_file():
+                            tf.add(p, arcname=p.relative_to(ds_gi).as_posix())
+                rep_dfj = aa.run_adversarial_audit([arc])
+                g3_dfj = rep_dfj["gates"]["G-RT3_engine_anomalies"]
+                self.assertEqual(g3_dfj["status"], "FAIL", f"{ext}: {g3_dfj}")
+                kinds = {v["kind"] for v in g3_dfj["violations"]}
+                self.assertIn("gl_errors_nonzero", kinds, f"{ext}: {kinds}")
+                self.assertIn("duplicate_tar_member", kinds, f"{ext}: {kinds}")
+
+            # 4. G-RT8: corrupted EXR on one tier of a stereo frame MUST FAIL!
+            if OpenEXR is not None:
+                ds_bad_exr = Path(td) / "samples" / "yh-sample-stereo-corrupt-exr-compact"
+                _build_clean_redteam_dataset(ds_bad_exr, n_frames=4, stereo=True)
+                first_fdir = sorted(p.parent for p in ds_bad_exr.glob("*/frame.json"))[0]
+                (first_fdir / "160x80" / "right_depth.exr").write_bytes(b"NOT_A_VALID_EXR")
+                rep_ce = aa.run_adversarial_audit([ds_bad_exr])
+                g8_ce = rep_ce["gates"]["G-RT8_stereo_true_disparity"]
+                self.assertEqual(g8_ce["status"], "FAIL", g8_ce)
+                self.assertIn("stereo_depth_decode_error", {v["kind"] for v in g8_ce["violations"]})
 
 
 if __name__ == "__main__":

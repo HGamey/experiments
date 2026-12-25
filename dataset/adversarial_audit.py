@@ -847,7 +847,18 @@ def evaluate_grt2_depth(
                 if not rel.lower().endswith(".exr"):
                     continue
                 checked += 1
-                chans = da._read_exr_from_source(source, rel)
+                try:
+                    chans = da._read_exr_from_source(source, rel)
+                except Exception as exc:
+                    violations.append({
+                        "frame": name,
+                        "tier": tier,
+                        "channel": dch,
+                        "file": rel,
+                        "kind": "depth_decode_error",
+                        "detail": f"{rel} EXR 解码失败: {exc}",
+                    })
+                    continue
                 if "Y" in chans:
                     depth = chans["Y"]
                 elif "Z" in chans:
@@ -1328,25 +1339,40 @@ def _discover_sidecar_entries(inputs, extra_paths=None):
                     found.append((cand.name, str(cand), cand.read_bytes()))
         elif p.is_file() and tarfile.is_tarfile(p):
             rp_tar = str(p.resolve())
-            tar_counts = {}
+            tar_all_counts = {}
             with tarfile.open(p, "r:*") as tf:
-                for m in tf.getmembers():
-                    if not m.isfile():
-                        continue
+                members = [m for m in tf.getmembers() if m.isfile()]
+                for m in members:
                     norm_name = PurePosixPath(m.name).as_posix()
                     while norm_name.startswith("./"):
                         norm_name = norm_name[2:]
-                    bname = PurePosixPath(norm_name).name
-                    if bname == "frame.json" or not _is_sidecar_filename(bname):
-                        continue
-                    occ = tar_counts.get(norm_name, 0) + 1
-                    tar_counts[norm_name] = occ
+                    occ = tar_all_counts.get(norm_name, 0) + 1
+                    tar_all_counts[norm_name] = occ
                     if occ == 2:
                         dup_tar_members.append({"archive": rp_tar, "member": norm_name})
-                    lbl = f"tar:{rp_tar}::{norm_name}" if occ == 1 else f"tar:{rp_tar}::{norm_name}#{occ}"
-                    ef = tf.extractfile(m)
-                    if ef is not None:
-                        found.append((bname, lbl, ef.read()))
+                    bname = PurePosixPath(norm_name).name
+                    if bname != "frame.json" and _is_sidecar_filename(bname):
+                        lbl = f"tar:{rp_tar}::{norm_name}" if occ == 1 else f"tar:{rp_tar}::{norm_name}#{occ}"
+                        ef = tf.extractfile(m)
+                        if ef is not None:
+                            found.append((bname, lbl, ef.read()))
+                dup_fj_names = {
+                    d["member"] for d in dup_tar_members
+                    if d["archive"] == rp_tar and PurePosixPath(d["member"]).name == "frame.json"
+                }
+                if dup_fj_names:
+                    fj_occ = {}
+                    for m in members:
+                        norm_name = PurePosixPath(m.name).as_posix()
+                        while norm_name.startswith("./"):
+                            norm_name = norm_name[2:]
+                        if norm_name not in dup_fj_names:
+                            continue
+                        oc = fj_occ.get(norm_name, 0) + 1
+                        fj_occ[norm_name] = oc
+                        ef = tf.extractfile(m)
+                        if ef is not None:
+                            found.append(("frame.json", f"tar:{rp_tar}::{norm_name}#{oc}", ef.read()))
     for ep in (extra_paths or []):
         p = Path(ep)
         if not p.is_file():
@@ -1400,8 +1426,8 @@ def evaluate_grt3_engine_anomalies(frames, *, inputs=None, extra_json_paths=None
         violations.append({
             "source": dup["archive"],
             "member": dup["member"],
-            "kind": "duplicate_tar_sidecar_member",
-            "detail": f"归档 {dup['archive']} 包含同名重复 sidecar 成员 {dup['member']}（拒绝归档遮蔽绕过，所有版本均已审计）",
+            "kind": "duplicate_tar_member",
+            "detail": f"归档 {dup['archive']} 包含同名重复规范化成员 {dup['member']}（拒绝 tar 覆盖遮蔽绕过）",
         })
     sidecar_names = []
     for display_name, full_label, raw_bytes in sidecars:
@@ -2179,6 +2205,15 @@ def _compare_signature_pair(
         if alt_ov >= 0.60 and (eff_vis_ov >= 0.35 or (rob_ov is not None and rob_ov >= 0.70 and eff_vis_ov >= 0.20)):
             reasons.append(f"altitude_y_overlap={alt_ov:.2f} & visual_overlap={eff_vis_ov:.2f}")
 
+    computed_any = (
+        (vis_min_mae is not None)
+        or (rob_min_dist is not None)
+        or (sem_ov is not None)
+        or (not is_floating and cam_min_dist is not None)
+    )
+    if not computed_any:
+        return None  # No real comparable distance was computed (e.g. descriptor dimension mismatch)
+
     return {
         "visual_overlap_ratio": round(vis_ov, 4),
         "shift_visual_overlap_ratio": round(shift_vis_ov, 4),
@@ -2195,7 +2230,7 @@ def _compare_signature_pair(
     }
 
 
-def _validate_catalog_entry(entry):
+def _validate_catalog_entry(entry, *, expected_vis_dim=None):
     """Validate that a catalog index entry has a non-empty dataset_id and at least one real comparable visual/semantic signature."""
     if not isinstance(entry, dict):
         return False, "entry_not_object"
@@ -2219,6 +2254,15 @@ def _validate_catalog_entry(entry):
             if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in vec):
                 all_ok = False
                 break
+        if all_ok:
+            dshape = entry.get("descriptor_shape")
+            if isinstance(dshape, list) and len(dshape) == 3 and all(isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in dshape):
+                shape_dim = dshape[0] * dshape[1] * dshape[2]
+                if first_len != shape_dim:
+                    return False, f"descriptor_shape_mismatch:{first_len}!={shape_dim}"
+            req_dim = expected_vis_dim if expected_vis_dim is not None else (9 * 16 * 3)
+            if first_len != req_dim:
+                return False, f"visual_descriptor_dim_mismatch:{first_len}!={req_dim}"
         has_vis = all_ok
     sem = entry.get("semantic_embeddings")
     has_sem = (
@@ -2300,6 +2344,7 @@ def evaluate_grt6_cross_dataset_dedup(
 
     cand = extract_dataset_signature(frames, dataset_id=dataset_id)
     cand_digest = cand["artifact_digest"]
+    cand_vis_dim = len(cand["visual_descriptors"][0]) if cand.get("visual_descriptors") else None
 
     matches = []
     violations = []
@@ -2308,7 +2353,7 @@ def evaluate_grt6_cross_dataset_dedup(
     self_excluded = 0
 
     for entry_idx, other in enumerate(others):
-        ok_entry, err_reason = _validate_catalog_entry(other)
+        ok_entry, err_reason = _validate_catalog_entry(other, expected_vis_dim=cand_vis_dim)
         if not ok_entry:
             violations.append({
                 "entry_index": entry_idx,
@@ -2358,10 +2403,30 @@ def evaluate_grt6_cross_dataset_dedup(
             "detail": "catalog index 不含任何可比较的有效数据集签名",
         })
 
+    status = "PASS"
+    reason = None
+    if violations:
+        status = "FAIL"
+    elif compared == 0:
+        if require_catalog_index:
+            violations.append({
+                "kind": "no_comparable_catalog_entries",
+                "self_excluded": self_excluded,
+                "valid_catalog_entries": valid_entries,
+                "detail": (
+                    f"强制跨集查重模式下有效同游戏对比数为 0 "
+                    f"(valid_entries={valid_entries}, self_excluded={self_excluded})，拒绝零对比放行"
+                ),
+            })
+            status = "FAIL"
+        elif dataset_role == "training":
+            status = "INCOMPLETE"
+            reason = "no_comparable_catalog_entries"
+
     matches.sort(key=lambda m: (-max(m["visual_overlap_ratio"], m["shift_visual_overlap_ratio"]), -(m["cam_pos_overlap_ratio"] or 0.0)))
-    return {
+    out = {
         "gate": "G-RT6",
-        "status": "PASS" if not violations else "FAIL",
+        "status": status,
         "coord_mode": cand["coord_mode"],
         "game_id": cand["game_id"],
         "artifact_digest": cand_digest,
@@ -2372,6 +2437,9 @@ def evaluate_grt6_cross_dataset_dedup(
         "violation_count": len(violations),
         "violations": violations,
     }
+    if reason:
+        out["reason"] = reason
+    return out
 
 
 def audit_catalog_nxn(
@@ -3780,35 +3848,49 @@ def evaluate_grt10_segment_time_integrity(
                 "detail": f"训练桶存在 {len(orphan_segments)} 个单帧孤段: {[o['segment'] + '/' + o['frame'] for o in orphan_segments[:5]]}",
             })
 
-    # Intra-segment adjacent-observation engine_time_s monotonicity & step-scaled jump check
+    # Intra-segment adjacent-observation engine_time_s monotonicity (bridges missing timestamps) & step-scaled jump check
     allow_hitstop = _has_hitstop_tag(dataset_id, ordered, inputs=inputs)
     time_pairs = []
     pos_per_frame_dts = []
     for (seg, job), seg_frames in sorted(groups.items()):
+        # 1. Verify frame numbers strictly increase across all observed frames in the segment
         for prev, cur in zip(seg_frames, seg_frames[1:]):
             pf, cf = prev.get("frame"), cur.get("frame")
-            if not (isinstance(pf, int) and not isinstance(pf, bool) and isinstance(cf, int) and not isinstance(cf, bool)):
-                continue
+            if isinstance(pf, int) and not isinstance(pf, bool) and isinstance(cf, int) and not isinstance(cf, bool):
+                if cf <= pf:
+                    violations.append({
+                        "kind": "duplicate_or_unsorted_frame_number",
+                        "segment": seg,
+                        "prev": prev["name"],
+                        "curr": cur["name"],
+                        "prev_frame": pf,
+                        "curr_frame": cf,
+                        "detail": f"段 {seg} 内帧号非严格递增 ({pf} -> {cf})",
+                    })
+
+        # 2. Compare ALL consecutive frames that have valid finite engine_time_s (bridging any missing-timestamp gaps!)
+        timed_frames = []
+        for fr in seg_frames:
+            fno = fr.get("frame")
+            if "engine_time_s" in fr["meta"]:
+                ts = fr["meta"].get("engine_time_s")
+                if not (isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(float(ts))):
+                    violations.append({
+                        "kind": "invalid_engine_time_s",
+                        "segment": seg,
+                        "frame": fr["name"],
+                        "value": repr(ts),
+                        "detail": f"段 {seg} 帧 {fr['name']} 的 engine_time_s={ts!r} 非有效有限数值",
+                    })
+                    continue
+                if isinstance(fno, int) and not isinstance(fno, bool):
+                    timed_frames.append((fr, fno, float(ts)))
+
+        for (prev, pf, t0), (cur, cf, t1) in zip(timed_frames, timed_frames[1:]):
             step = cf - pf
             if step <= 0:
-                violations.append({
-                    "kind": "duplicate_or_unsorted_frame_number",
-                    "segment": seg,
-                    "prev": prev["name"],
-                    "curr": cur["name"],
-                    "prev_frame": pf,
-                    "curr_frame": cf,
-                    "detail": f"段 {seg} 内帧号非严格递增 ({pf} -> {cf})",
-                })
                 continue
-            t0 = prev["meta"].get("engine_time_s")
-            t1 = cur["meta"].get("engine_time_s")
-            if not (
-                isinstance(t0, (int, float)) and not isinstance(t0, bool) and math.isfinite(float(t0))
-                and isinstance(t1, (int, float)) and not isinstance(t1, bool) and math.isfinite(float(t1))
-            ):
-                continue
-            dt = float(t1) - float(t0)
+            dt = t1 - t0
             time_pairs.append((seg, job, prev["name"], cur["name"], step, dt))
             if dt > 1e-6:
                 pos_per_frame_dts.append(dt / float(step))
@@ -3868,12 +3950,19 @@ def evaluate_grt10_segment_time_integrity(
             "detail": f"段内 engine_time_s 异常大跳变 ({len(jumps)} 处，超过步长缩放上限 {per_frame_jump_limit:.3f}s/frame)",
         })
 
-    if dataset_role == "sample" and not time_pairs and not violations:
+    multi_frame_segments = sum(1 for seg_frames in groups.values() if len(seg_frames) >= 2)
+    reason = None
+    if violations:
+        status = "FAIL"
+    elif dataset_role == "sample" and not time_pairs:
         status = "SKIP"
+    elif dataset_role != "sample" and multi_frame_segments > 0 and not time_pairs:
+        status = "INCOMPLETE"
+        reason = "missing_engine_time_s_in_training_segments"
     else:
-        status = "PASS" if not violations else "FAIL"
+        status = "PASS"
 
-    return {
+    out = {
         "gate": "G-RT10",
         "status": status,
         "segments_checked": len(groups),
@@ -3884,6 +3973,9 @@ def evaluate_grt10_segment_time_integrity(
         "violation_count": len(violations),
         "violations": violations[:50],
     }
+    if reason:
+        out["reason"] = reason
+    return out
 
 
 # ── Main Orchestrator ──

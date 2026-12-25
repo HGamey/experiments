@@ -146,8 +146,9 @@ def _repack_one_png(task):
             f"{fname}/{tier}/{filename}: 源文件 {len(src_bytes)} 字节，与旧 manifest 的 {exp_bytes} 不一致"
         )
     exp_sha = item.get("sha256")
+    has_valid_sha = isinstance(exp_sha, str) and bool(exp_sha.strip())
     actual_sha = hashlib.sha256(src_bytes).hexdigest()
-    if exp_sha is not None and actual_sha != exp_sha:
+    if has_valid_sha and actual_sha != exp_sha.strip():
         raise RepackError(
             f"{fname}/{tier}/{filename}: 源文件 sha256={actual_sha} 与旧 manifest 的 {exp_sha} 不一致"
         )
@@ -166,6 +167,8 @@ def _repack_one_png(task):
                 "tier": tier,
                 "channel": channel,
                 "reused": True,
+                "sha256_verified": has_valid_sha,
+                "rel_path": f"{fname}/{tier}/{filename}",
                 "old_bytes": len(src_bytes),
                 "new_bytes": len(src_bytes),
             }
@@ -186,6 +189,8 @@ def _repack_one_png(task):
             "tier": tier,
             "channel": channel,
             "reused": True,
+            "sha256_verified": has_valid_sha,
+            "rel_path": f"{fname}/{tier}/{filename}",
             "old_bytes": len(src_bytes),
             "new_bytes": len(src_bytes),
         }
@@ -518,12 +523,6 @@ def repack_manifest(
             reused_unverified_files += 1
             unverified_reused_paths.append(f"{fname_r}/{tier_r}/{_filename_from_item(item_r, default_name=f'{ch_r}.bin')}")
 
-    if require_reused_verified and reused_unverified_files > 0:
-        raise RepackError(
-            f"--require-reused-verified 开启但 src_stage 缺少 {reused_unverified_files} 个复用源文件"
-            f"（如 {unverified_reused_paths[0]}），拒绝继续"
-        )
-
     out_dir.mkdir(parents=True, exist_ok=True)
     tm_old_bytes = 0
     tm_new_bytes = 0
@@ -552,7 +551,11 @@ def repack_manifest(
         if res["kind"] == "png":
             if res["reused"]:
                 reused_files += 1
-                reused_verified_files += 1
+                if res.get("sha256_verified"):
+                    reused_verified_files += 1
+                else:
+                    reused_unverified_files += 1
+                    unverified_reused_paths.append(res.get("rel_path") or f"frame#{res['frame_idx']}/{res['tier']}/{res['channel']}")
                 reused_bytes += res["old_bytes"]
                 continue
             ch = res["channel"]
@@ -582,6 +585,12 @@ def repack_manifest(
             rewritten_old_bytes += res["old_bytes"]
             rewritten_new_bytes += res["new_bytes"]
             converted_frame_convs[res["frame_idx"]] = res["src_conv"]
+
+    if require_reused_verified and reused_unverified_files > 0:
+        raise RepackError(
+            f"--require-reused-verified 开启但存在 {reused_unverified_files} 个未通过 SHA256 核验的复用源文件"
+            f"（如 {unverified_reused_paths[0]}），拒绝继续"
+        )
 
     for fidx, src_conv in converted_frame_convs.items():
         export_compact.transform_frame_meta_to_reverse_z(new_frames[fidx], source_convention=src_conv)

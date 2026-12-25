@@ -711,6 +711,51 @@ class TestRepackCompact(unittest.TestCase):
                 workers=1, split_rgba_channels=True, require_reused_verified=True,
             )
 
+        # Round-3 counterexample: RGB PNG with tRNS transparency chunk and missing sha256 in manifest
+        # enters _repack_one_png reuse path -> MUST be marked unverified in default mode and rejected in strict mode!
+        trns_stage = self.work / "trns_stage"
+        trns_dir = trns_stage / "fixture-1" / "2x1"
+        trns_dir.mkdir(parents=True)
+        rgb_arr = np.array([[[10, 20, 30], [40, 50, 60]]], dtype=np.uint8)
+        trns_path = trns_dir / "albedo.png"
+        Image.fromarray(rgb_arr, mode="RGB").save(trns_path, format="PNG", transparency=(1, 2, 3))
+        trns_bytes = trns_path.read_bytes()
+        old_trns = self.work / "old_trns.json"
+        old_trns.write_text(json.dumps({
+            "frames": [{
+                "job": "fixture", "frame": 1, "tiers": {"2x1": {
+                    "albedo": {
+                        "path": "archive:frames/fixture-1/2x1/albedo.png",
+                        "file": "2x1/albedo.png",
+                        "format": "PNG 8 位 RGB",
+                        "size": [2, 1], "bytes": len(trns_bytes),
+                        "raw": {"format": "R8G8B8A8_UNORM", "bytes": 8, "sha256": "a" * 64},
+                    }
+                }}
+            }]
+        }), encoding="utf-8")
+        rep_trns = repack_compact.repack_manifest(
+            old_manifest_path=old_trns, src_stage=trns_stage, out_dir=self.work / "out_trns",
+            archive_prefix="repack/trns/frames",
+            out_manifest_path=self.work / "out_trns_m.json",
+            out_readme_path=self.work / "out_trns_r.md",
+            out_report_path=self.work / "out_trns_rep.json",
+            workers=1, split_rgba_channels=True,
+        )
+        self.assertTrue(rep_trns["bit_exact"])
+        self.assertFalse(rep_trns["all_reused_verified"])
+        self.assertEqual(rep_trns["reused_verified_files"], 0)
+        self.assertEqual(rep_trns["reused_unverified_files"], 1)
+        with self.assertRaisesRegex(repack_compact.RepackError, "require-reused-verified"):
+            repack_compact.repack_manifest(
+                old_manifest_path=old_trns, src_stage=trns_stage, out_dir=self.work / "out_trns_strict",
+                archive_prefix="repack/trns/frames",
+                out_manifest_path=self.work / "out_trns_s_m.json",
+                out_readme_path=self.work / "out_trns_s_r.md",
+                out_report_path=self.work / "out_trns_s_rep.json",
+                workers=1, split_rgba_channels=True, require_reused_verified=True,
+            )
+
         # 3. Codex A3: channel reverse_z vs frame standard_z_gles conflict -> fail-closed RepackError!
         old_conflict = self.work / "old_conflict.json"
         old_conflict.write_text(json.dumps({
