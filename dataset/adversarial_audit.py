@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
-"""adversarial_audit.py — 永久零信任对抗红队门禁（8 道不可绕过硬闸）。
+"""adversarial_audit.py — 永久零信任对抗红队门禁（10 道不可绕过硬闸 G-RT1..G-RT10）。
 
-面向最终交付落盘的真实 .png / .exr / frame.json / sidecar JSON，严格按消费者视角执行对抗校验：
-  G-RT1  PNG Alpha 黑块零容忍闸：除 ui_layer.png 外，ALL PNG（含 tonemapped/ui/albedo/normal/material/right_*）一律禁止 RGBA/含 Alpha 通道或任何 A<255 / 叠黑底 MAE>0.01，违者一律 FAIL。
-  G-RT2  Depth 归一化与方向一致闸：检查 depth.exr 值域 [0,1]、零 NaN/Inf 及与统一规范（Reverse-Z 或显式声明）严格一致，拒绝静默跨平台反向。
-  G-RT3  引擎异常零容忍闸：检查 frame.json / replay / release-qc，native_history != []、post.replay 含 TAA、gl_errors > 0、restore != ok 一律 FAIL。
-  G-RT4  1440p 局部阴影 & 边缘锐度闸：检查阴影/暗部区与外围 10% 边框的 tonemapped vs albedo 高频比、1440p/540p 清晰度增益及阴影马赛克奇偶比。
-  G-RT5  帧内去重与信息密度闸：检查 adj_MAE、近重复帧占比、unique_8 独立视角聚类数，拦截静止/近静止/低信息灌水集。
-  G-RT6  跨数据集查重闸：传入 --catalog-index 对比视觉相似度 + 3D camera_pos 重合度，高重合直接 REJECT（附 --build-catalog-index 构建工具）。
-  G-RT7  Qwen4 对抗视觉审图钩子 + 训练集 vs samples/ 标签校验：始终校验训练/样本桶标签分离；开启 --qwen-redteam 生成 3 联对抗拼图并调用 Qwen4 视觉判定。
-  G-RT8  立体真视差零容忍闸：凡含 right_* 通道的立体数据集，逐帧全档强制校验 mean(|L_tm - R_tm|) > 0.5/255、mean(|L_depth - R_depth|) > 1e-5 且左右眼相机位姿确有非零 cam_delta 偏移，任意 1 帧雷同即 FAIL。
+面向最终交付落盘的真实 .png / .exr / frame.json / sidecar JSON（目录与 .tar/.tar.gz 一致），严格按消费者视角执行对抗校验：
+  G-RT1  PNG Alpha 黑块与局部纯黑洞零容忍闸：除 ui_layer.png 外禁止任何 RGBA/Alpha 通道；ui_layer.png 严查 3D 渗透与全透明退化；严查退化常值 *_alpha.png sidecar 与非天空局部纯黑洞。
+  G-RT2  Depth 归一化与方向一致闸：全帧扫描 depth.exr 与 right_depth.exr 值域 [0,1]、零 NaN/Inf、拒绝无证据的 ambiguous 静默放行与跨平台静默反向。
+  G-RT3  引擎异常零容忍闸：同时扫描目录与 .tar/.tar.gz 内 sidecar JSON，严格全文件 JSON 解析，native_history != []、post.replay 含 TAA、tonemap 原生读取、gl_errors > 0、restore != ok 一律 FAIL；零证据返回 INCOMPLETE。
+  G-RT4  1440p 局部阴影 & 边缘锐度闸：扫描全帧/代表帧中位数及尾分位（防后段 40% 崩坏），检查阴影与外围 10% 边框锐度及阴影马赛克奇偶比。
+  G-RT5  帧内去重与信息密度闸：严格段内 adj_MAE + 全帧跨时间感知聚类去重 + 连续冻结段 + 最差 20% 滑窗检测；samples/ 不再豁免 100% 静止废片。
+  G-RT6  跨数据集查重闸：训练桶缺索引返回 INCOMPLETE、空索引 FAIL；按 artifact_digest+ID 排除自身、双向对称比较、按 game_id 隔离、Unity 浮动原点 (X,Z) 防跨国误杀 + 平移/亮度鲁棒直方图特征。
+  G-RT7  视觉红队对抗审图钩子 + 训练集 vs samples/ 标签校验：强制抽取首/尾/最差锐度/最差贴墙靶心帧与右下角 UID 1:1 裁片；严格响应 schema 校验、硬缺陷布尔一票否决；VLM 503 返回 PENDING_VLM（退出码 2，永不 fail-open）。
+  G-RT8  立体真视差零容忍闸：逐帧全档核验左右图与左右深度、强制有限非零 cam_delta、拒绝均匀亮度偏移伪立体与水平视差反号。
+  G-RT9  全帧构图/贴墙穿岩/绝对糊帧/死黑死白闸：全帧扫描 lap14、depth dP50/IQR、flatE 平面占比、尾帧崩坏与非天空死黑/过曝死白（38 套零假阳性标定）。
+  G-RT10 段完整性与时间单调闸：训练桶零容忍单帧孤段，校验段内 engine_time_s 严格递增与异常大跳变。
 """
 
 import argparse
 import base64
 import concurrent.futures
+import hashlib
 import io
 import json
 import math
@@ -48,12 +51,22 @@ except ImportError:
     OpenEXR = None
 
 
-SCHEMA = "hgamey/adversarial-audit@1"
-CATALOG_SCHEMA = "hgamey/redteam-catalog-index@1"
+SCHEMA = "hgamey/adversarial-audit@2"
+CATALOG_SCHEMA = "hgamey/redteam-catalog-index@2"
+EXIT_PASS = 0
+EXIT_FAIL = 1
+EXIT_PENDING_VLM = 2
 
 # G-RT1 defaults
 ALPHA_EXEMPT_NAMES = frozenset({"ui_layer.png", "right_ui_layer.png"})
 DEFAULT_MAX_ALPHA_BLACK_MAE = 0.01
+DEFAULT_UI_LAYER_MAX_OPAQUE_FRAC = 0.65
+DEFAULT_UI_LAYER_MIN_TRANSPARENT_FRAC = 0.25
+DEFAULT_UI_LAYER_MIN_NONZERO_ALPHA_FRAC = 0.0002
+DEFAULT_ALBEDO_MAX_BLACK_BLOB_FRAC = 0.10
+DEFAULT_ALBEDO_MAX_BLACK_FRAC = 0.25
+DEFAULT_TM_MAX_BLACK_BLOB_FRAC = 0.12
+DEFAULT_TM_MAX_BLACK_FRAC = 0.35
 
 # G-RT2 defaults
 DEFAULT_EXPECTED_DEPTH_CONVENTION = "reverse_z"
@@ -62,6 +75,10 @@ DEPTH_UNIT_TOL = 1e-4
 # G-RT3 TAA regex (matches TAA pass names while ignoring explicit bypass notes)
 TAA_PASS_RE = re.compile(r"(?<![a-z0-9])(taa|temporal[_ -]?aa|taa[_ -]?resolve|taa[_ -]?pass)(?![a-z0-9])", re.I)
 TAA_BYPASS_RE = re.compile(r"(no[_ -]?taa|taa[_ -]?bypass|bypass[_ -]?taa|without[_ -]?taa|skip[_ -]?taa|disable[_ -]?taa|off)", re.I)
+ENGINE_PROVENANCE_KEYS = frozenset({
+    "qc", "native_history", "native_history_frames", "gl_errors", "gl_error_count",
+    "restore", "passes", "reads", "post", "tone_check", "taa_enabled", "engine_audit",
+})
 
 # G-RT4 defaults
 DEFAULT_MIN_SHADOW_TM_ALB = 0.25
@@ -70,24 +87,37 @@ DEFAULT_MIN_SHADOW_GAIN = 1.35
 DEFAULT_MIN_BORDER_GAIN = 1.35
 DEFAULT_MIN_SHADOW_PARITY = 0.35
 DEFAULT_BORDER_FRAC = 0.10
+DEFAULT_MAX_BAD_FRAME_FRAC = 0.10
 
 # G-RT5 defaults
 DEFAULT_MIN_ADJ_MAE_MEDIAN = 0.012
 DEFAULT_NEAR_DUP_MAE = 0.015
-DEFAULT_MAX_NEAR_DUP_RATIO = 0.40
+DEFAULT_MAX_NEAR_DUP_RATIO = 0.20
 DEFAULT_UNIQUE8_MAE = 0.045
 DEFAULT_MIN_UNIQUE8 = 4
+DEFAULT_FULL_CLUSTER_MAE = 8.0 / 255.0
+DEFAULT_MIN_FULL_UNIQUE_RATIO = 0.35
+DEFAULT_FROZEN_RUN_MAE = 4.0 / 255.0
+DEFAULT_MIN_WORST_WINDOW_MAE = 0.012
 
 # G-RT6 defaults
 DEFAULT_VISUAL_MATCH_MAE = 0.055
 DEFAULT_MAX_VISUAL_OVERLAP = 0.50
+DEFAULT_ROBUST_MATCH_DIST = 0.14
+DEFAULT_MAX_ROBUST_OVERLAP = 0.65
 DEFAULT_CAM_POS_RADIUS = 5.0
 DEFAULT_MAX_CAM_OVERLAP = 0.60
 DEFAULT_HARD_CAM_OVERLAP = 0.85
+DEFAULT_ALTITUDE_RADIUS = 8.0
+DEFAULT_SEMANTIC_COS_THRESH = 0.90
+FLOATING_ORIGIN_GAMES = frozenset({"gi"})
+KNOWN_GAME_PREFIXES = ("gi", "yh", "roco", "ww", "zzz", "hsr", "naraka")
 
 # G-RT7 defaults (strictly env/CLI configured — no internal endpoints, paths, or model names hardcoded)
 SAMPLE_NAME_RE = re.compile(r"(^|[-_/])(sample|samples|pose[-_]?time|stereo|charmenu|diag|probe)([-_/]|$)", re.I)
 SAMPLE_TAG_KEYWORDS = frozenset({"sample", "samples", "stereo", "pose_time", "pose-time", "charmenu", "menu", "diag", "probe"})
+STATIC_SHOWCASE_TAGS = frozenset({"static_showcase", "static-showcase", "static_single_frame"})
+HITSTOP_TAGS = frozenset({"combat", "hitstop", "vfx", "combat_vfx", "combat-vfx"})
 DEFAULT_MIN_TRAINING_FRAMES = 12
 DEFAULT_QWEN_URL = None
 DEFAULT_QWEN_MODEL = None
@@ -98,6 +128,27 @@ DEFAULT_QWEN_KEY_FILE = None
 DEFAULT_MIN_STEREO_TM_MAE = 0.5 / 255.0
 DEFAULT_MIN_STEREO_DEPTH_MAE = 1e-5
 DEFAULT_MIN_STEREO_POSE_DELTA = 1e-5
+
+# G-RT9 defaults (38-set zero-FP calibrated framing/wall-clip/blur/exposure gate)
+DEFAULT_GRT9_WALL_DP50_SEVERE = 0.12
+DEFAULT_GRT9_WALL_DP50_MOD = 0.06
+DEFAULT_GRT9_WALL_FLATE = 0.35
+DEFAULT_GRT9_WALL_LAP_MOD = 120.0
+DEFAULT_GRT9_WALL_LAP_SEVERE = 150.0
+DEFAULT_GRT9_NEAR_WALL_DEPTH = 0.90
+DEFAULT_GRT9_NEAR_WALL_FRAC = 0.55
+DEFAULT_GRT9_NEAR_WALL_IQR = 0.08
+DEFAULT_GRT9_ABS_DEAD_BLUR_LAP = 25.0
+DEFAULT_GRT9_REL_BLUR_RATIO = 0.40
+DEFAULT_GRT9_REL_BLUR_CEIL = 150.0
+DEFAULT_GRT9_MAX_BLUR_FRAC = 0.03
+DEFAULT_GRT9_MAX_WHITE_FRAC = 0.20
+DEFAULT_GRT9_MAX_BLACK_FRAC_DARK = 0.35
+DEFAULT_GRT9_MAX_BLACK_FRAC_DAY = 0.15
+
+# G-RT10 defaults (segment & engine_time_s integrity)
+DEFAULT_GRT10_MAX_DT_JUMP_S = 0.5
+DEFAULT_GRT10_MAX_DT_MULT = 3.0
 
 
 class AdversarialAuditError(Exception):
@@ -256,8 +307,78 @@ def _tar_unlisted_pngs_by_frame(frames):
     return result
 
 
-def evaluate_grt1_png_alpha(frames, *, max_alpha_black_mae=DEFAULT_MAX_ALPHA_BLACK_MAE):
-    """Scan every final PNG (except ui_layer.png). Any RGBA/alpha channel OR A<255 OR RGBA-over-black MAE > threshold FAILs."""
+def _largest_blob_frac(mask_2d, grid_max=32):
+    """Fraction of image area occupied by the largest 4-connected pure-black block on a coarse grid."""
+    h, w = mask_2d.shape
+    if h == 0 or w == 0 or not mask_2d.any():
+        return 0.0
+    gh = min(grid_max, h)
+    gw = min(grid_max, w)
+    # Partition image into (gh x gw) tiles; a tile is "solid black" if >= 85% of its pixels are True
+    ys = np.linspace(0, h, gh + 1, dtype=int)
+    xs = np.linspace(0, w, gw + 1, dtype=int)
+    grid = np.zeros((gh, gw), dtype=bool)
+    for r in range(gh):
+        y0, y1 = ys[r], max(ys[r] + 1, ys[r + 1])
+        for c in range(gw):
+            x0, x1 = xs[c], max(xs[c] + 1, xs[c + 1])
+            if float(mask_2d[y0:y1, x0:x1].mean()) >= 0.85:
+                grid[r, c] = True
+    if not grid.any():
+        return 0.0
+    visited = np.zeros_like(grid)
+    best = 0
+    for r in range(gh):
+        for c in range(gw):
+            if not grid[r, c] or visited[r, c]:
+                continue
+            stack = [(r, c)]
+            visited[r, c] = True
+            cnt = 0
+            while stack:
+                cr, cc = stack.pop()
+                cnt += 1
+                for nr, nc in ((cr - 1, cc), (cr + 1, cc), (cr, cc - 1), (cr, cc + 1)):
+                    if 0 <= nr < gh and 0 <= nc < gw and grid[nr, nc] and not visited[nr, nc]:
+                        visited[nr, nc] = True
+                        stack.append((nr, nc))
+            if cnt > best:
+                best = cnt
+    return float(best) / float(gh * gw)
+
+
+def _non_sky_mask_from_depth(depth):
+    """Best-effort foreground (non-sky) mask from a depth array regardless of reverse-Z vs standard-Z."""
+    finite = np.isfinite(depth)
+    if not finite.any():
+        return np.ones(depth.shape, dtype=bool)
+    f0 = float((finite & (depth <= 1e-4)).mean())
+    f1 = float((finite & (depth >= 1.0 - 1e-4)).mean())
+    if f1 > f0 and f1 >= 0.02:
+        return finite & (depth < 1.0 - 1e-4)
+    if f0 >= 0.02:
+        return finite & (depth > 1e-4)
+    return finite
+
+
+def _decode_png_raw_pil(raw_bytes):
+    with Image.open(io.BytesIO(raw_bytes)) as im:
+        return im.mode, np.asarray(im)
+
+
+def evaluate_grt1_png_alpha(
+    frames,
+    *,
+    max_alpha_black_mae=DEFAULT_MAX_ALPHA_BLACK_MAE,
+    ui_layer_max_opaque_frac=DEFAULT_UI_LAYER_MAX_OPAQUE_FRAC,
+    ui_layer_min_transparent_frac=DEFAULT_UI_LAYER_MIN_TRANSPARENT_FRAC,
+    ui_layer_min_nonzero_alpha_frac=DEFAULT_UI_LAYER_MIN_NONZERO_ALPHA_FRAC,
+    albedo_max_black_blob_frac=DEFAULT_ALBEDO_MAX_BLACK_BLOB_FRAC,
+    albedo_max_black_frac=DEFAULT_ALBEDO_MAX_BLACK_FRAC,
+    tm_max_black_blob_frac=DEFAULT_TM_MAX_BLACK_BLOB_FRAC,
+    tm_max_black_frac=DEFAULT_TM_MAX_BLACK_FRAC,
+):
+    """Zero-tolerance PNG Alpha / ui_layer 3D bleed / degenerate sidecar / non-sky pure-black hole gate."""
     checked = 0
     violations = []
     tar_png_map = _tar_unlisted_pngs_by_frame(frames)
@@ -267,6 +388,24 @@ def evaluate_grt1_png_alpha(frames, *, max_alpha_black_mae=DEFAULT_MAX_ALPHA_BLA
         source = f["source"]
         tiers = f["meta"].get("tiers") or {}
         seen_rel = set()
+        depth_cache = {}  # (tier, dch) -> non_sky_mask or None
+
+        def _get_non_sky(tier_key, is_right):
+            dch = "right_depth" if is_right else "depth"
+            ck = (tier_key, dch)
+            if ck in depth_cache:
+                return depth_cache[ck]
+            mask = None
+            if OpenEXR is not None and tier_key in tiers and dch in tiers[tier_key]:
+                drel = PurePosixPath(str(tiers[tier_key][dch].get("file") or "")).as_posix()
+                if drel.lower().endswith(".exr"):
+                    try:
+                        darr = _read_depth_array(source, drel)
+                        mask = _non_sky_mask_from_depth(darr)
+                    except Exception:
+                        mask = None
+            depth_cache[ck] = mask
+            return mask
 
         # 1. All PNGs listed in frame.json
         rel_list = []
@@ -274,7 +413,7 @@ def evaluate_grt1_png_alpha(frames, *, max_alpha_black_mae=DEFAULT_MAX_ALPHA_BLA
             for ch, item in members.items():
                 rel = PurePosixPath(item["file"]).as_posix()
                 if rel.lower().endswith(".png"):
-                    rel_list.append((tier, ch, rel, None))
+                    rel_list.append((tier, ch, rel, None, item))
                     seen_rel.add(rel)
 
         # 2. Also scan any unlisted PNGs on disk in dir mode or archive members in tar mode (zero-trust parity)
@@ -285,20 +424,18 @@ def evaluate_grt1_png_alpha(frames, *, max_alpha_black_mae=DEFAULT_MAX_ALPHA_BLA
                 if rel not in seen_rel:
                     parts = PurePosixPath(rel).parts
                     tier_guess = parts[0] if len(parts) > 1 else ""
-                    rel_list.append((tier_guess, png_p.stem, rel, None))
+                    rel_list.append((tier_guess, png_p.stem, rel, None, None))
                     seen_rel.add(rel)
         elif source[0] == "tar":
             for rel, off, sz in tar_png_map.get((source[1], name), ()):
                 if rel not in seen_rel:
                     parts = PurePosixPath(rel).parts
                     tier_guess = parts[0] if len(parts) > 1 else ""
-                    rel_list.append((tier_guess, PurePosixPath(rel).stem, rel, (source[1], off, sz)))
+                    rel_list.append((tier_guess, PurePosixPath(rel).stem, rel, (source[1], off, sz), None))
                     seen_rel.add(rel)
 
-        for tier, ch, rel, tar_loc in rel_list:
+        for tier, ch, rel, tar_loc, item in rel_list:
             bname = PurePosixPath(rel).name.lower()
-            if bname in ALPHA_EXEMPT_NAMES:
-                continue
             checked += 1
             if tar_loc is not None:
                 tp, off, sz = tar_loc
@@ -307,6 +444,106 @@ def evaluate_grt1_png_alpha(frames, *, max_alpha_black_mae=DEFAULT_MAX_ALPHA_BLA
                     raw_bytes = tf.read(sz)
             else:
                 raw_bytes = da._read_member_bytes(source, rel)
+
+            # A. ui_layer.png / right_ui_layer.png: NO unconditional exemption — enforce RGBA & block 3D bleed / empty matte
+            if bname in ALPHA_EXEMPT_NAMES:
+                orig_mode, has_alpha, arr = _decode_png_pil(raw_bytes)
+                if not has_alpha or arr.ndim != 3 or arr.shape[2] != 4:
+                    violations.append({
+                        "frame": name,
+                        "tier": tier,
+                        "channel": ch,
+                        "file": rel,
+                        "kind": "ui_layer_not_rgba",
+                        "mode": orig_mode,
+                        "detail": f"{rel} ({orig_mode}) 必须为 RGBA PNG",
+                    })
+                    continue
+                alpha = arr[..., 3]
+                opaque_frac = float((alpha >= 250).mean())
+                trans_frac = float((alpha == 0).mean())
+                nonzero_frac = float((alpha > 0).mean())
+                if opaque_frac > ui_layer_max_opaque_frac or trans_frac < ui_layer_min_transparent_frac:
+                    violations.append({
+                        "frame": name,
+                        "tier": tier,
+                        "channel": ch,
+                        "file": rel,
+                        "kind": "ui_layer_3d_bleed_excessive_opacity",
+                        "opaque_frac": round(opaque_frac, 4),
+                        "transparent_frac": round(trans_frac, 4),
+                        "detail": (
+                            f"{rel} 疑似渗透 3D 场景：不透明占比={opaque_frac*100:.1f}% (>{ui_layer_max_opaque_frac*100:.0f}%) "
+                            f"或透明背景占比={trans_frac*100:.1f}% (<{ui_layer_min_transparent_frac*100:.0f}%)"
+                        ),
+                    })
+                elif nonzero_frac < ui_layer_min_nonzero_alpha_frac:
+                    violations.append({
+                        "frame": name,
+                        "tier": tier,
+                        "channel": ch,
+                        "file": rel,
+                        "kind": "ui_layer_all_transparent",
+                        "nonzero_alpha_frac": round(nonzero_frac, 6),
+                        "detail": f"{rel} Alpha 几乎全透明 (A>0 占比={nonzero_frac*100:.4f}%)",
+                    })
+                # Dimension consistency vs sibling tonemapped if listed
+                sib_tm = (tiers.get(tier) or {}).get("right_tonemapped" if bname.startswith("right_") else "tonemapped")
+                if isinstance(sib_tm, dict) and isinstance(sib_tm.get("size"), list) and len(sib_tm["size"]) == 2:
+                    exp_w, exp_h = int(sib_tm["size"][0]), int(sib_tm["size"][1])
+                    if (arr.shape[1], arr.shape[0]) != (exp_w, exp_h):
+                        violations.append({
+                            "frame": name,
+                            "tier": tier,
+                            "channel": ch,
+                            "file": rel,
+                            "kind": "ui_layer_size_mismatch",
+                            "detail": f"{rel} 尺寸 {[arr.shape[1], arr.shape[0]]} 与同档 tonemapped {[exp_w, exp_h]} 不一致",
+                        })
+                continue
+
+            # B. *_alpha.png sidecar: require 8-bit grayscale L, non-constant (reject all-zero / constant degenerate sidecars)
+            is_sidecar = bname.endswith("_alpha.png") or (isinstance(item, dict) and bool(item.get("raw_channel")))
+            if is_sidecar:
+                raw_mode, raw_arr = _decode_png_raw_pil(raw_bytes)
+                if raw_mode != "L" or raw_arr.ndim != 2 or raw_arr.dtype != np.uint8:
+                    violations.append({
+                        "frame": name,
+                        "tier": tier,
+                        "channel": ch,
+                        "file": rel,
+                        "kind": "alpha_sidecar_invalid_mode",
+                        "mode": raw_mode,
+                        "detail": f"{rel} sidecar 须为 8-bit 灰度 L，实际 mode={raw_mode} shape={list(raw_arr.shape)}",
+                    })
+                else:
+                    amin, amax = int(raw_arr.min()), int(raw_arr.max())
+                    if amin == amax and amin in (0, 255):
+                        violations.append({
+                            "frame": name,
+                            "tier": tier,
+                            "channel": ch,
+                            "file": rel,
+                            "kind": "degenerate_constant_alpha_sidecar",
+                            "constant_value": amin,
+                            "detail": f"{rel} 灰度 sidecar 全图常值 ({amin})，export_compact 绝不会为全 0/255 生成 sidecar，疑似退化/清零损坏",
+                        })
+                    parent_ch = (item.get("raw_channel") if isinstance(item, dict) else None) or ch[:-6]
+                    parent_item = (tiers.get(tier) or {}).get(parent_ch)
+                    if isinstance(parent_item, dict) and isinstance(parent_item.get("size"), list) and len(parent_item["size"]) == 2:
+                        pw, ph = int(parent_item["size"][0]), int(parent_item["size"][1])
+                        if (raw_arr.shape[1], raw_arr.shape[0]) != (pw, ph):
+                            violations.append({
+                                "frame": name,
+                                "tier": tier,
+                                "channel": ch,
+                                "file": rel,
+                                "kind": "alpha_sidecar_size_mismatch",
+                                "detail": f"{rel} sidecar 尺寸 {[raw_arr.shape[1], raw_arr.shape[0]]} 与主通道 {[pw, ph]} 不一致",
+                            })
+                continue
+
+            # C. All other PNGs: strictly forbid RGBA / alpha channel
             orig_mode, has_alpha, arr = _decode_png_pil(raw_bytes)
             if has_alpha:
                 rgb = arr[..., :3]
@@ -344,7 +581,9 @@ def evaluate_grt1_png_alpha(frames, *, max_alpha_black_mae=DEFAULT_MAX_ALPHA_BLA
                         "rgba_over_black_mae": 0.0,
                         "detail": f"{rel} ({orig_mode}) 禁止携带 Alpha/RGBA 通道（除 ui_layer.png 外一律须为纯 RGB/灰度 PNG）",
                     })
-            if ch in ("tonemapped", "right_tonemapped"):
+
+            # D. All-black & non-sky local pure-black hole checks on visual RGB channels
+            if ch in ("tonemapped", "right_tonemapped", "albedo", "right_albedo"):
                 rgb_vis = _rgba_over_black_rgb(arr)
                 if int(rgb_vis.max()) == 0:
                     violations.append({
@@ -355,6 +594,49 @@ def evaluate_grt1_png_alpha(frames, *, max_alpha_black_mae=DEFAULT_MAX_ALPHA_BLA
                         "kind": "consumer_all_black",
                         "detail": f"{rel} 按消费者叠黑底渲染后全黑",
                     })
+                else:
+                    pure_black = (rgb_vis[..., 0] <= 2) & (rgb_vis[..., 1] <= 2) & (rgb_vis[..., 2] <= 2)
+                    if pure_black.any():
+                        non_sky = _get_non_sky(tier, ch.startswith("right_"))
+                        if non_sky is not None and non_sky.shape == pure_black.shape and non_sky.any():
+                            eff_black = pure_black & non_sky
+                            black_frac = float(eff_black.sum()) / float(non_sky.sum())
+                        else:
+                            eff_black = pure_black
+                            black_frac = float(eff_black.mean())
+                        blob_frac = _largest_blob_frac(eff_black) if black_frac >= 0.05 else 0.0
+                        if ch in ("albedo", "right_albedo"):
+                            if blob_frac >= albedo_max_black_blob_frac or black_frac >= albedo_max_black_frac:
+                                violations.append({
+                                    "frame": name,
+                                    "tier": tier,
+                                    "channel": ch,
+                                    "file": rel,
+                                    "kind": "local_pure_black_hole",
+                                    "non_sky_black_frac": round(black_frac, 4),
+                                    "max_black_blob_frac": round(blob_frac, 4),
+                                    "detail": (
+                                        f"{rel} 检出非天空纯黑洞 (RGB<=2 占比={black_frac*100:.1f}%, "
+                                        f"最大连通黑块={blob_frac*100:.1f}%)"
+                                    ),
+                                })
+                        else:
+                            mean_luma = float(_rgb_to_luma(rgb_vis).mean())
+                            if (blob_frac >= tm_max_black_blob_frac and mean_luma >= 25.0) or black_frac >= tm_max_black_frac:
+                                violations.append({
+                                    "frame": name,
+                                    "tier": tier,
+                                    "channel": ch,
+                                    "file": rel,
+                                    "kind": "local_pure_black_hole",
+                                    "non_sky_black_frac": round(black_frac, 4),
+                                    "max_black_blob_frac": round(blob_frac, 4),
+                                    "mean_luma": round(mean_luma, 2),
+                                    "detail": (
+                                        f"{rel} 检出非天空局部纯黑洞/大面积死黑 (RGB<=2 占比={black_frac*100:.1f}%, "
+                                        f"最大连通黑块={blob_frac*100:.1f}%, mean_luma={mean_luma:.1f})"
+                                    ),
+                                })
 
     return {
         "gate": "G-RT1",
@@ -461,9 +743,10 @@ def evaluate_grt2_depth(
     *,
     expected_convention=DEFAULT_EXPECTED_DEPTH_CONVENTION,
     allow_declared_standard_z=False,
-    max_frames=32,
+    dataset_role="training",
+    max_frames=None,
 ):
-    """Validate depth.exr & right_depth.exr range [0,1], zero NaN/Inf, full-frame metadata consistency, and strict direction."""
+    """Validate depth.exr & right_depth.exr across 100% of frames: [0,1], zero NaN/Inf, explicit/empirical direction."""
     ordered = _order_frames(frames)
     idxs = set(_sample_indices(len(ordered), max_frames) if max_frames and len(ordered) > max_frames else range(len(ordered)))
 
@@ -472,6 +755,7 @@ def evaluate_grt2_depth(
     declared_set = set()
     empirical_set = set()
     camera_conv_set = set()
+    frame_cam_conv = {}
 
     # Pass 1: Full-frame metadata consistency across ALL frames (never misses late-frame convention mixing!)
     for f in ordered:
@@ -507,6 +791,7 @@ def evaluate_grt2_depth(
                 "detail": f"{name}: 单帧内 depth/right_depth 声明了冲突的深度规范 {sorted(frame_decls)}",
             })
         cam_conv = cm_conv or proj_conv
+        frame_cam_conv[name] = cam_conv
         if cam_conv is not None:
             if expected_convention != "explicit":
                 target = expected_convention
@@ -529,7 +814,17 @@ def evaluate_grt2_depth(
                     "detail": f"{name}: depth 元数据声明 {sorted(frame_decls)} 与 camera_meta/camera_proj ({cam_conv}) 矛盾",
                 })
 
-    # Pass 2: Pixel-level EXR checks on BOTH depth and right_depth (lowest & highest tier)
+    # Pass 2: Full-frame pixel-level EXR checks on BOTH depth and right_depth (lowest & highest tier)
+    if OpenEXR is None:
+        return {
+            "gate": "G-RT2",
+            "status": "SKIP" if not violations else "FAIL",
+            "reason": "openexr_not_installed",
+            "checked_files": 0,
+            "violation_count": len(violations),
+            "violations": violations[:50],
+        }
+
     for idx, f in enumerate(ordered):
         if idx not in idxs:
             continue
@@ -539,6 +834,7 @@ def evaluate_grt2_depth(
         tiers = meta.get("tiers") or {}
         if not tiers:
             continue
+        cam_conv = frame_cam_conv.get(name)
 
         for dch in DEPTH_GATE_CHANNELS:
             t_cands = [t for t in da._sorted_tiers(tiers) if dch in tiers[t]]
@@ -551,7 +847,18 @@ def evaluate_grt2_depth(
                 if not rel.lower().endswith(".exr"):
                     continue
                 checked += 1
-                chans = da._read_exr_from_source(source, rel)
+                try:
+                    chans = da._read_exr_from_source(source, rel)
+                except Exception as exc:
+                    violations.append({
+                        "frame": name,
+                        "tier": tier,
+                        "channel": dch,
+                        "file": rel,
+                        "kind": "depth_decode_error",
+                        "detail": f"{rel} EXR 解码失败: {exc}",
+                    })
+                    continue
                 if "Y" in chans:
                     depth = chans["Y"]
                 elif "Z" in chans:
@@ -654,8 +961,22 @@ def evaluate_grt2_depth(
                             "diag": diag,
                             "detail": f"{rel} 检测到静默深度反向：期望 {target}，实测为 {emp} (p05={diag['p05']}, p50={diag['p50']}, p95={diag['p95']})",
                         })
+                    elif emp == "ambiguous" and declared is None and cam_conv is None:
+                        violations.append({
+                            "frame": name,
+                            "tier": tier,
+                            "channel": dch,
+                            "file": rel,
+                            "kind": "depth_convention_unverifiable_ambiguous",
+                            "expected": target,
+                            "diag": diag,
+                            "detail": (
+                                f"{rel} 深度分布落在无天空/室内模糊区间 (p05={diag['p05']}, p50={diag['p50']}, p95={diag['p95']}) "
+                                "且缺少显式 depth_convention / camera_meta.reverse_z / camera_proj 证据，拒绝静默放行"
+                            ),
+                        })
 
-    # Intra-dataset mixed convention check (across ALL frames' metadata + sampled EXRs)
+    # Intra-dataset mixed convention check (across ALL frames' metadata + EXRs)
     if len(declared_set) > 1 or len(empirical_set) > 1 or len(camera_conv_set) > 1:
         violations.append({
             "kind": "depth_mixed_conventions_in_dataset",
@@ -671,9 +992,10 @@ def evaluate_grt2_depth(
     if checked == 0 and not violations:
         return {
             "gate": "G-RT2",
-            "status": "SKIP",
+            "status": "INCOMPLETE" if dataset_role == "training" else "SKIP",
             "reason": "no_depth_exr_found",
             "checked_files": 0,
+            "violation_count": 0,
             "violations": [],
         }
 
@@ -937,81 +1259,217 @@ def _scan_engine_doc(doc, src_label, violations):
     _walk(doc)
 
 
-def _discover_sidecar_jsons(inputs, extra_paths=None):
+SIDECAR_EXACT_NAMES = frozenset({
+    "release-qc.json", "dataset-manifest.json", "replay.json", "report.json", "compact-report.json",
+    "release-qc.jsonl", "replay.jsonl", "report.jsonl",
+})
+
+
+def _is_sidecar_filename(name):
+    low = PurePosixPath(str(name)).name.lower()
+    if low in SIDECAR_EXACT_NAMES:
+        return True
+    if low.endswith((".json", ".jsonl", ".ndjson")):
+        if low.startswith("replay") or low.endswith("replay.json") or low.endswith("replay.jsonl") or low.endswith("_replay.json"):
+            return True
+    return False
+
+
+ENGINE_SCALAR_PROVENANCE_KEYS = frozenset({
+    "native_history", "native_history_frames", "gl_errors", "gl_error_count",
+    "tone_check", "taa_enabled",
+})
+ENGINE_CONTAINER_PROVENANCE_KEYS = frozenset({
+    "qc", "passes", "reads", "post", "engine_audit",
+})
+
+
+def _doc_has_engine_provenance(doc):
+    """Return True if doc contains at least one non-empty engine-audit provenance field (rejects empty shells like qc={} or restore=None)."""
+    if isinstance(doc, dict):
+        for k, v in doc.items():
+            if k in ENGINE_SCALAR_PROVENANCE_KEYS and v is not None:
+                return True
+            if k == "restore" and v is not None:
+                if isinstance(v, dict):
+                    if len(v) > 0:
+                        return True
+                elif isinstance(v, str):
+                    if v.strip():
+                        return True
+                else:
+                    return True
+            if k in ENGINE_CONTAINER_PROVENANCE_KEYS and isinstance(v, (dict, list)) and len(v) > 0:
+                if isinstance(v, list):
+                    return True
+                # Non-empty dict: require at least one substantive (non-None, non-empty-container) entry
+                if any(
+                    sv is not None and not (isinstance(sv, (dict, str)) and len(sv) == 0)
+                    for sv in v.values()
+                ):
+                    return True
+            if k != "tiers" and isinstance(v, (dict, list)) and _doc_has_engine_provenance(v):
+                return True
+    elif isinstance(doc, list):
+        for it in doc:
+            if isinstance(it, (dict, list)) and _doc_has_engine_provenance(it):
+                return True
+    return False
+
+
+def _discover_sidecar_entries(inputs, extra_paths=None):
+    """Discover sidecar JSON/JSONL files from directories AND .tar/.tar.gz archives with full parity.
+    For tar archives, inspects ALL versions of duplicate normalized member names and reports duplicates.
+    Returns (entries, duplicate_tar_members) where entries is list of (display_name, full_source_label, raw_bytes).
+    """
     found = []
-    seen = set()
-    sidecar_names = ("release-qc.json", "dataset-manifest.json", "replay.json", "report.json", "compact-report.json")
-    replay_globs = ("*replay.json", "*/*replay.json", "replay*.json", "*/replay*.json")
-    for raw in inputs:
+    seen_disk = set()
+    dup_tar_members = []
+    for raw in (inputs or []):
         p = Path(raw)
         if p.is_dir():
-            for name in sidecar_names:
-                cand = p / name
-                if cand.is_file():
-                    rp = str(cand.resolve())
-                    if rp not in seen:
-                        seen.add(rp)
-                        found.append(cand)
-            # Match f*.replay.json, *_replay.json, replay*.json in both root and frame subdirs
-            for pat in replay_globs:
-                for rp_file in sorted(p.glob(pat)):
-                    if not rp_file.is_file():
-                        continue
-                    rp = str(rp_file.resolve())
-                    if rp not in seen:
-                        seen.add(rp)
-                        found.append(rp_file)
+            for cand in sorted(p.rglob("*")):
+                if not cand.is_file():
+                    continue
+                if cand.name == "frame.json" or not _is_sidecar_filename(cand.name):
+                    continue
+                rp = str(cand.resolve())
+                if rp not in seen_disk:
+                    seen_disk.add(rp)
+                    found.append((cand.name, str(cand), cand.read_bytes()))
+        elif p.is_file() and tarfile.is_tarfile(p):
+            rp_tar = str(p.resolve())
+            tar_all_counts = {}
+            with tarfile.open(p, "r:*") as tf:
+                members = [m for m in tf.getmembers() if m.isfile()]
+                for m in members:
+                    norm_name = PurePosixPath(m.name).as_posix()
+                    while norm_name.startswith("./"):
+                        norm_name = norm_name[2:]
+                    occ = tar_all_counts.get(norm_name, 0) + 1
+                    tar_all_counts[norm_name] = occ
+                    if occ == 2:
+                        dup_tar_members.append({"archive": rp_tar, "member": norm_name})
+                    bname = PurePosixPath(norm_name).name
+                    if bname != "frame.json" and _is_sidecar_filename(bname):
+                        lbl = f"tar:{rp_tar}::{norm_name}" if occ == 1 else f"tar:{rp_tar}::{norm_name}#{occ}"
+                        ef = tf.extractfile(m)
+                        if ef is not None:
+                            found.append((bname, lbl, ef.read()))
+                dup_fj_names = {
+                    d["member"] for d in dup_tar_members
+                    if d["archive"] == rp_tar and PurePosixPath(d["member"]).name == "frame.json"
+                }
+                if dup_fj_names:
+                    fj_occ = {}
+                    for m in members:
+                        norm_name = PurePosixPath(m.name).as_posix()
+                        while norm_name.startswith("./"):
+                            norm_name = norm_name[2:]
+                        if norm_name not in dup_fj_names:
+                            continue
+                        oc = fj_occ.get(norm_name, 0) + 1
+                        fj_occ[norm_name] = oc
+                        ef = tf.extractfile(m)
+                        if ef is not None:
+                            found.append(("frame.json", f"tar:{rp_tar}::{norm_name}#{oc}", ef.read()))
     for ep in (extra_paths or []):
         p = Path(ep)
         if not p.is_file():
             raise AdversarialAuditError(f"指定的 sidecar JSON 不存在: {p}")
         rp = str(p.resolve())
-        if rp not in seen:
-            seen.add(rp)
-            found.append(p)
-    return found
+        if rp not in seen_disk:
+            seen_disk.add(rp)
+            found.append((p.name, str(p), p.read_bytes()))
+    return found, dup_tar_members
 
 
-def _load_json_or_first_line(path):
-    raw = Path(path).read_text(encoding="utf-8").strip()
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        first_line = raw.splitlines()[0] if raw else ""
-        return json.loads(first_line)
+def _parse_sidecar_docs(display_name, raw_bytes):
+    """Strictly parse a sidecar JSON (single complete JSON object) or JSONL (every non-empty line strict JSON)."""
+    text = raw_bytes.decode("utf-8").strip()
+    if not text:
+        raise ValueError("empty sidecar JSON")
+    low = display_name.lower()
+    if low.endswith((".jsonl", ".ndjson")):
+        docs = []
+        for lineno, line in enumerate(text.splitlines(), 1):
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                docs.append(json.loads(s))
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"line {lineno}: {exc}") from exc
+        if not docs:
+            raise ValueError("empty JSONL sidecar")
+        return docs
+    # Ordinary .json MUST parse strictly as a single complete JSON value (never silently drop trailing lines!)
+    return [json.loads(text)]
 
 
 def evaluate_grt3_engine_anomalies(frames, *, inputs=None, extra_json_paths=None):
-    """Zero tolerance for native_history != [], post.replay TAA, tonemap native reads, gl_errors > 0, restore != ok."""
+    """Zero tolerance for native_history != [], post.replay TAA, tonemap native reads, gl_errors > 0, restore != ok.
+    Scans dir + .tar/.tar.gz sidecars identically; rejects malformed/multi-line .json; returns INCOMPLETE on zero provenance.
+    """
     violations = []
     checked_docs = 0
+    has_provenance = False
 
     for f in frames:
         checked_docs += 1
+        if _doc_has_engine_provenance(f["meta"]):
+            has_provenance = True
         _scan_engine_doc(f["meta"], f"frame:{f['name']}/frame.json", violations)
 
-    sidecars = _discover_sidecar_jsons(inputs or [], extra_json_paths)
-    for sc in sidecars:
+    sidecars, dup_tar_members = _discover_sidecar_entries(inputs or [], extra_json_paths)
+    for dup in dup_tar_members:
+        violations.append({
+            "source": dup["archive"],
+            "member": dup["member"],
+            "kind": "duplicate_tar_member",
+            "detail": f"归档 {dup['archive']} 包含同名重复规范化成员 {dup['member']}（拒绝 tar 覆盖遮蔽绕过）",
+        })
+    sidecar_names = []
+    for display_name, full_label, raw_bytes in sidecars:
+        sidecar_names.append(display_name)
         checked_docs += 1
         try:
-            doc = _load_json_or_first_line(sc)
+            docs = _parse_sidecar_docs(display_name, raw_bytes)
         except Exception as exc:
             violations.append({
-                "source": str(sc),
+                "source": full_label,
                 "kind": "sidecar_json_parse_error",
-                "detail": f"无法解析 {sc}: {exc}",
+                "detail": f"无法严格解析 {full_label}: {exc}",
             })
             continue
-        _scan_engine_doc(doc, f"sidecar:{sc.name}", violations)
+        for doc_idx, doc in enumerate(docs):
+            if _doc_has_engine_provenance(doc):
+                has_provenance = True
+            lbl = f"sidecar:{display_name}" if len(docs) == 1 else f"sidecar:{display_name}#L{doc_idx + 1}"
+            _scan_engine_doc(doc, lbl, violations)
 
-    return {
+    if violations:
+        status = "FAIL"
+        reason = None
+    elif not has_provenance:
+        status = "INCOMPLETE"
+        reason = "missing_engine_provenance_evidence"
+    else:
+        status = "PASS"
+        reason = None
+
+    out = {
         "gate": "G-RT3",
-        "status": "PASS" if not violations else "FAIL",
+        "status": status,
         "checked_docs": checked_docs,
-        "sidecars_checked": [sc.name for sc in sidecars],
+        "has_engine_provenance": has_provenance,
+        "sidecars_checked": sidecar_names,
         "violation_count": len(violations),
         "violations": violations[:50],
     }
+    if reason:
+        out["reason"] = reason
+    return out
 
 
 # ── G-RT4: 1440p Local Shadow & Outer-10% Border Sharpness Gate ──
@@ -1054,9 +1512,10 @@ def evaluate_grt4_local_sharpness(
     min_shadow_gain=DEFAULT_MIN_SHADOW_GAIN,
     min_border_gain=DEFAULT_MIN_BORDER_GAIN,
     min_shadow_parity=DEFAULT_MIN_SHADOW_PARITY,
-    max_frames=12,
+    max_bad_frame_frac=DEFAULT_MAX_BAD_FRAME_FRAC,
+    max_frames=None,
 ):
-    """Check local shadow/dark & outer-10% border sharpness via tm/albedo ratio, hi/lo gain, and shadow parity."""
+    """Check local shadow/dark & outer-10% border sharpness across frames (BOTH median AND tail/bad-frame fraction)."""
     ordered = _order_frames(frames)
     idxs = _sample_indices(len(ordered), max_frames) if max_frames and len(ordered) > max_frames else list(range(len(ordered)))
 
@@ -1138,44 +1597,55 @@ def evaluate_grt4_local_sharpness(
     if not rows:
         return {"gate": "G-RT4", "status": "SKIP", "reason": "no_tonemapped_pngs", "checked_frames": 0, "violations": []}
 
-    def _med(key):
+    def _stats(key):
         vals = [r[key] for r in rows if r.get(key) is not None]
-        return round(float(np.median(vals)), 4) if vals else None
+        if not vals:
+            return None, None, []
+        return round(float(np.median(vals)), 4), round(float(np.percentile(vals, 10)), 4), vals
 
-    med_sh_ta = _med("shadow_tm_over_alb")
-    med_bd_ta = _med("border_tm_over_alb")
-    med_sh_gain = _med("shadow_gain_hi_lo")
-    med_bd_gain = _med("border_gain_hi_lo")
-    med_ct_gain = _med("center_gain_hi_lo")
+    med_sh_ta, p10_sh_ta, _ = _stats("shadow_tm_over_alb")
+    med_bd_ta, p10_bd_ta, _ = _stats("border_tm_over_alb")
+    med_sh_gain, p10_sh_gain, _ = _stats("shadow_gain_hi_lo")
+    med_bd_gain, p10_bd_gain, _ = _stats("border_gain_hi_lo")
+    med_ct_gain, _, _ = _stats("center_gain_hi_lo")
 
-    if med_sh_ta is not None and med_sh_ta < min_shadow_tm_alb:
-        violations.append({
-            "kind": "shadow_low_tm_over_albedo",
-            "median": med_sh_ta,
-            "threshold": min_shadow_tm_alb,
-            "detail": f"阴影/暗部区 tonemapped/albedo 高频比中位数 {med_sh_ta} < {min_shadow_tm_alb}（阴影糊化）",
-        })
-    if med_bd_ta is not None and med_bd_ta < min_border_tm_alb:
-        violations.append({
-            "kind": "border_low_tm_over_albedo",
-            "median": med_bd_ta,
-            "threshold": min_border_tm_alb,
-            "detail": f"外围 10% 边框 tonemapped/albedo 高频比中位数 {med_bd_ta} < {min_border_tm_alb}（边缘发糊/重影）",
-        })
-    if med_sh_gain is not None and med_sh_gain < min_shadow_gain:
-        violations.append({
-            "kind": "shadow_low_hilo_sharpness_gain",
-            "median": med_sh_gain,
-            "threshold": min_shadow_gain,
-            "detail": f"阴影/暗部区 1440p/低档 清晰度增益中位数 {med_sh_gain} < {min_shadow_gain}（低分辨率阴影缓冲）",
-        })
-    if med_bd_gain is not None and med_bd_gain < min_border_gain:
-        violations.append({
-            "kind": "border_low_hilo_sharpness_gain",
-            "median": med_bd_gain,
-            "threshold": min_border_gain,
-            "detail": f"外围 10% 边框 1440p/低档 清晰度增益中位数 {med_bd_gain} < {min_border_gain}（边缘虚化/重影）",
-        })
+    def _check_metric(key, threshold, med_kind, tail_kind, label_zh):
+        valid = [(r["frame"], r[key]) for r in rows if r.get(key) is not None]
+        if not valid:
+            return
+        vals = [v for _, v in valid]
+        med = round(float(np.median(vals)), 4)
+        if med < threshold:
+            violations.append({
+                "kind": med_kind,
+                "median": med,
+                "threshold": threshold,
+                "detail": f"{label_zh}中位数 {med} < {threshold}",
+            })
+        bad = [(fn, v) for fn, v in valid if v < threshold]
+        bad_frac = len(bad) / float(len(valid))
+        tail_bad = valid[-1][1] < threshold
+        if (bad_frac > max_bad_frame_frac and len(bad) >= 2) or (tail_bad and len(valid) >= 4 and bad_frac >= 0.05):
+            violations.append({
+                "kind": tail_kind,
+                "bad_frames": len(bad),
+                "total_frames": len(valid),
+                "bad_frac": round(bad_frac, 4),
+                "p10": round(float(np.percentile(vals, 10)), 4),
+                "tail_frame": valid[-1][0],
+                "tail_value": valid[-1][1],
+                "threshold": threshold,
+                "sample_bad_frames": [fn for fn, _ in bad[:10]],
+                "detail": (
+                    f"{label_zh}坏帧占比 {bad_frac*100:.1f}% ({len(bad)}/{len(valid)}, "
+                    f"p10={float(np.percentile(vals, 10)):.4f}, 尾帧={valid[-1][1]}) 低于阈值 {threshold}（拦截后段/局部塌陷）"
+                ),
+            })
+
+    _check_metric("shadow_tm_over_alb", min_shadow_tm_alb, "shadow_low_tm_over_albedo", "shadow_tail_blur_tm_over_albedo", "阴影/暗部区 tonemapped/albedo 高频比")
+    _check_metric("border_tm_over_alb", min_border_tm_alb, "border_low_tm_over_albedo", "border_tail_blur_tm_over_albedo", "外围 10% 边框 tonemapped/albedo 高频比")
+    _check_metric("shadow_gain_hi_lo", min_shadow_gain, "shadow_low_hilo_sharpness_gain", "shadow_tail_blur_hilo_gain", "阴影/暗部区 1440p/低档 清晰度增益")
+    _check_metric("border_gain_hi_lo", min_border_gain, "border_low_hilo_sharpness_gain", "border_tail_blur_hilo_gain", "外围 10% 边框 1440p/低档 清晰度增益")
 
     # Shadow nearest-neighbor mosaic check
     sh_parities = [r["shadow_parity"]["min_ratio"] for r in rows if r.get("shadow_parity") is not None]
@@ -1194,9 +1664,13 @@ def evaluate_grt4_local_sharpness(
         "checked_frames": len(rows),
         "summary": {
             "shadow_tm_over_alb_median": med_sh_ta,
+            "shadow_tm_over_alb_p10": p10_sh_ta,
             "border_tm_over_alb_median": med_bd_ta,
+            "border_tm_over_alb_p10": p10_bd_ta,
             "shadow_gain_hi_lo_median": med_sh_gain,
+            "shadow_gain_hi_lo_p10": p10_sh_gain,
             "border_gain_hi_lo_median": med_bd_gain,
+            "border_gain_hi_lo_p10": p10_bd_gain,
             "center_gain_hi_lo_median": med_ct_gain,
             "shadow_parity_min": min_sh_par,
         },
@@ -1221,25 +1695,54 @@ def _load_frame_thumb(frame_rec, size=(160, 90)):
     return np.asarray(im, dtype=np.float32) / 255.0
 
 
+def _has_static_showcase_contract(frames, inputs=None):
+    for f in frames:
+        m = f["meta"]
+        if m.get("static_showcase") is True:
+            return True
+        for tg in (m.get("tags") or []):
+            if isinstance(tg, str) and tg.lower() in STATIC_SHOWCASE_TAGS:
+                return True
+    for raw in (inputs or []):
+        p = Path(raw)
+        mp = p / "dataset-manifest.json" if p.is_dir() else None
+        if mp and mp.is_file():
+            try:
+                mdoc = json.loads(mp.read_text(encoding="utf-8"))
+                if mdoc.get("static_showcase") is True:
+                    return True
+                for tg in (mdoc.get("tags") or []):
+                    if isinstance(tg, str) and tg.lower() in STATIC_SHOWCASE_TAGS:
+                        return True
+            except Exception:
+                pass
+    return False
+
+
 def evaluate_grt5_intradataset_dedup(
     frames,
     *,
     dataset_role="training",
+    inputs=None,
     min_adj_mae_median=DEFAULT_MIN_ADJ_MAE_MEDIAN,
     near_dup_mae=DEFAULT_NEAR_DUP_MAE,
     max_near_dup_ratio=DEFAULT_MAX_NEAR_DUP_RATIO,
     unique8_mae=DEFAULT_UNIQUE8_MAE,
     min_unique8=DEFAULT_MIN_UNIQUE8,
+    full_cluster_mae=DEFAULT_FULL_CLUSTER_MAE,
+    min_full_unique_ratio=DEFAULT_MIN_FULL_UNIQUE_RATIO,
+    frozen_run_mae=DEFAULT_FROZEN_RUN_MAE,
+    min_worst_window_mae=DEFAULT_MIN_WORST_WINDOW_MAE,
 ):
-    """Measure adj_MAE, near-duplicate ratio, and unique_8 viewpoint clusters to reject static/padded sets."""
+    """Intra-segment adj_MAE + full-frame cross-time clustering + consecutive frozen run + worst-20% window gate."""
     ordered = _order_frames(frames)
-    thumbs = []
+    items = []
     for f in ordered:
         th = _load_frame_thumb(f, size=(160, 90))
         if th is not None:
-            thumbs.append(th)
+            items.append((f, th))
 
-    n = len(thumbs)
+    n = len(items)
     if n < 2:
         return {
             "gate": "G-RT5",
@@ -1248,37 +1751,112 @@ def evaluate_grt5_intradataset_dedup(
             "violations": [] if dataset_role == "sample" else [{"kind": "too_few_frames", "detail": f"有效帧数仅 {n} 帧"}],
         }
 
-    adj_maes = [float(np.abs(thumbs[i] - thumbs[i - 1]).mean()) for i in range(1, n)]
+    thumbs = [th for _, th in items]
+
+    # 1. Strictly intra-segment adj_MAE (never compute across segment/job boundaries)
+    adj_maes = []
+    seg_adj_runs = []
+    cur_run = 0
+    max_frozen_run = 0
+    for i in range(1, n):
+        f_prev, th_prev = items[i - 1]
+        f_curr, th_curr = items[i]
+        same_seg = (
+            str(f_curr.get("segment") or "") == str(f_prev.get("segment") or "")
+            and str(f_curr.get("job") or "") == str(f_prev.get("job") or "")
+        )
+        if not same_seg:
+            cur_run = 0
+            continue
+        m = float(np.abs(th_curr - th_prev).mean())
+        adj_maes.append(m)
+        if m < frozen_run_mae:
+            cur_run += 1
+            if cur_run > max_frozen_run:
+                max_frozen_run = cur_run
+        else:
+            cur_run = 0
+        seg_adj_runs.append(m)
+
+    # Fallback if every frame was in its own segment (still caught by G-RT10 for training)
+    if not adj_maes:
+        adj_maes = [float(np.abs(thumbs[i] - thumbs[i - 1]).mean()) for i in range(1, n)]
+        cur_run = 0
+        for m in adj_maes:
+            if m < frozen_run_mae:
+                cur_run += 1
+                max_frozen_run = max(max_frozen_run, cur_run)
+            else:
+                cur_run = 0
+
     adj_med = float(np.median(adj_maes))
     adj_mean = float(np.mean(adj_maes))
     adj_min = float(np.min(adj_maes))
     near_dup_cnt = sum(1 for m in adj_maes if m < near_dup_mae)
     near_dup_ratio = near_dup_cnt / float(len(adj_maes))
 
-    # unique_8: greedy independent viewpoint clustering across up to 8 evenly-spaced frames
+    # Worst 20% contiguous sliding window mean adj_MAE (catches 35-40% frozen tails)
+    worst_window_mae = None
+    if len(adj_maes) >= 5:
+        win = max(2, int(round(0.20 * len(adj_maes))))
+        csum = np.cumsum(np.concatenate([[0.0], np.asarray(adj_maes, dtype=np.float64)]))
+        win_means = (csum[win:] - csum[:-win]) / float(win)
+        worst_window_mae = float(win_means.min())
+
+    # 2. unique_8: greedy independent viewpoint clustering across up to 8 evenly-spaced frames
     u8_idxs = _sample_indices(n, 8)
-    clusters = []
+    clusters_u8 = []
     for i in u8_idxs:
         vec = thumbs[i]
-        if all(float(np.abs(vec - c).mean()) >= unique8_mae for c in clusters):
-            clusters.append(vec)
-    unique_8 = len(clusters)
+        if all(float(np.abs(vec - c).mean()) >= unique8_mae for c in clusters_u8):
+            clusters_u8.append(vec)
+    unique_8 = len(clusters_u8)
+
+    # 3. Full-frame cross-time perceptual clustering across ALL N frames (catches 4-frame loops & interleaved repeats!)
+    flat_thumbs = np.stack([t.reshape(-1) for t in thumbs], axis=0)  # (N, D)
+    full_centers = []
+    exact_hashes = set()
+    for i in range(n):
+        v = flat_thumbs[i]
+        exact_hashes.add(hashlib.blake2b(np.rint(v * 255.0).astype(np.uint8).tobytes(), digest_size=16).hexdigest())
+        if not full_centers:
+            full_centers.append(v)
+        else:
+            centers_arr = np.asarray(full_centers, dtype=np.float32)
+            dists = np.abs(centers_arr - v[None, :]).mean(axis=1)
+            if float(dists.min()) >= full_cluster_mae:
+                full_centers.append(v)
+    full_unique_count = len(full_centers)
+    full_unique_ratio = full_unique_count / float(n)
+    exact_unique_count = len(exact_hashes)
+
+    static_showcase = _has_static_showcase_contract(ordered, inputs=inputs)
+    max_allowed_frozen_run = max(5, int(round(0.08 * n)))
 
     violations = []
-    if dataset_role != "sample":
+    if dataset_role == "sample":
+        # Samples are NO LONGER unconditionally exempted from 100%-static trash unless explicitly declared static_showcase
+        if not static_showcase and adj_med < 0.002 and full_unique_count <= 1:
+            violations.append({
+                "kind": "sample_100pct_static_trash",
+                "adj_mae_median": round(adj_med, 5),
+                "full_unique_count": full_unique_count,
+                "detail": "samples/ 数据集 100% 完全静止重复且未声明 static_showcase 合同",
+            })
+    else:
         if adj_med < min_adj_mae_median:
             violations.append({
                 "kind": "static_or_near_static",
                 "adj_mae_median": round(adj_med, 5),
                 "threshold": min_adj_mae_median,
-                "detail": f"相邻帧 adj_MAE 中位数 {adj_med:.5f} < {min_adj_mae_median}（静止/近静止灌水）",
+                "detail": f"段内相邻帧 adj_MAE 中位数 {adj_med:.5f} < {min_adj_mae_median}（静止/近静止灌水）",
             })
         if near_dup_ratio > max_near_dup_ratio:
             violations.append({
                 "kind": "excessive_near_duplicates",
                 "near_dup_ratio": round(near_dup_ratio, 4),
                 "threshold": max_near_dup_ratio,
-                "detail": f"近重复帧占比 {near_dup_ratio*100:.1f}% > {max_near_dup_ratio*100:.1f}% (MAE<{near_dup_mae})",
+                "detail": f"段内近重复帧占比 {near_dup_ratio*100:.1f}% > {max_near_dup_ratio*100:.1f}% (MAE<{near_dup_mae})",
             })
         if n >= 8 and unique_8 < min_unique8:
             violations.append({
@@ -1287,18 +1865,51 @@ def evaluate_grt5_intradataset_dedup(
                 "threshold": min_unique8,
                 "detail": f"8 格均匀抽样独立视角聚类数 unique_8={unique_8} < {min_unique8}（信息密度过低）",
             })
+        if n >= 6 and full_unique_ratio < min_full_unique_ratio:
+            violations.append({
+                "kind": "excessive_cross_time_duplicates",
+                "full_unique_count": full_unique_count,
+                "exact_unique_count": exact_unique_count,
+                "frames_checked": n,
+                "full_unique_ratio": round(full_unique_ratio, 4),
+                "threshold": min_full_unique_ratio,
+                "detail": (
+                    f"全帧跨时间感知聚类仅 {full_unique_count}/{n} 个独立画面 "
+                    f"({full_unique_ratio*100:.1f}% < {min_full_unique_ratio*100:.0f}%)，检出跨时间循环/交错重复灌水"
+                ),
+            })
+        if max_frozen_run > max_allowed_frozen_run:
+            violations.append({
+                "kind": "frozen_frame_run",
+                "max_consecutive_low_mae_run": max_frozen_run,
+                "threshold": max_allowed_frozen_run,
+                "detail": f"检出连续 {max_frozen_run} 对冻结/极低运动帧 (MAE<{frozen_run_mae:.4f}) > 上限 {max_allowed_frozen_run}",
+            })
+        if worst_window_mae is not None and worst_window_mae < min_worst_window_mae:
+            violations.append({
+                "kind": "low_motion_window",
+                "worst_20pct_window_mae": round(worst_window_mae, 5),
+                "threshold": min_worst_window_mae,
+                "detail": f"最差 20% 连续窗口平均 adj_MAE={worst_window_mae:.5f} < {min_worst_window_mae}（尾段/局部冻结灌水）",
+            })
 
     return {
         "gate": "G-RT5",
         "status": "PASS" if not violations else "FAIL",
         "dataset_role": dataset_role,
         "frames_checked": n,
+        "intra_segment_pairs": len(adj_maes),
         "adj_mae_min": round(adj_min, 5),
         "adj_mae_median": round(adj_med, 5),
         "adj_mae_mean": round(adj_mean, 5),
         "near_dup_ratio": round(near_dup_ratio, 4),
         "unique_8": unique_8,
         "unique_8_sampled": len(u8_idxs),
+        "full_unique_count": full_unique_count,
+        "exact_unique_count": exact_unique_count,
+        "full_unique_ratio": round(full_unique_ratio, 4),
+        "max_consecutive_low_mae_run": max_frozen_run,
+        "worst_20pct_window_mae": round(worst_window_mae, 5) if worst_window_mae is not None else None,
         "violation_count": len(violations),
         "violations": violations,
     }
@@ -1306,28 +1917,158 @@ def evaluate_grt5_intradataset_dedup(
 
 # ── G-RT6: Cross-Dataset Deduplication Gate ──
 
+def _infer_game_id(dataset_id, frames):
+    for f in frames:
+        m = f["meta"]
+        for k in ("game_id", "game"):
+            v = m.get(k)
+            if isinstance(v, str) and v.strip():
+                return v.strip().lower()
+    low = str(dataset_id or "").strip().lower()
+    tok = re.split(r"[-_./]", low)[0] if low else ""
+    if tok in KNOWN_GAME_PREFIXES:
+        return tok
+    return ""
+
+
+def _infer_coord_mode(game_id, frames):
+    for f in frames:
+        cm = f["meta"].get("coord_mode")
+        if isinstance(cm, str) and cm.strip().lower() in ("floating_origin", "global_world"):
+            return cm.strip().lower()
+    if game_id in FLOATING_ORIGIN_GAMES:
+        return "floating_origin"
+    for f in frames:
+        m = f["meta"]
+        if m.get("camera_relative") is True and not m.get("global_world_origin"):
+            return "floating_origin"
+    return "global_world"
+
+
+def _robust_frame_descriptor(frame_rec):
+    """48-dim translation- & additive-brightness-invariant descriptor:
+    16-bin (R-G) chrominance + 16-bin (G-B) chrominance + 16-bin z-scored Sobel orientation histogram.
+    """
+    th = _load_frame_thumb(frame_rec, size=(64, 36))
+    if th is None:
+        return None
+    rg = th[..., 0] - th[..., 1]  # [-1, 1], invariant to uniform RGB brightness offset
+    gb = th[..., 1] - th[..., 2]  # [-1, 1]
+    h_rg, _ = np.histogram(rg, bins=16, range=(-1.0, 1.0))
+    h_gb, _ = np.histogram(gb, bins=16, range=(-1.0, 1.0))
+    h_rg = h_rg.astype(np.float64) / max(1.0, float(h_rg.sum()))
+    h_gb = h_gb.astype(np.float64) / max(1.0, float(h_gb.sum()))
+
+    luma = 0.299 * th[..., 0] + 0.587 * th[..., 1] + 0.114 * th[..., 2]
+    luma_z = (luma - float(luma.mean())) / (float(luma.std()) + 1e-4)
+    gx = (
+        -luma_z[:-2, :-2] + luma_z[:-2, 2:]
+        - 2.0 * luma_z[1:-1, :-2] + 2.0 * luma_z[1:-1, 2:]
+        - luma_z[2:, :-2] + luma_z[2:, 2:]
+    )
+    gy = (
+        -luma_z[:-2, :-2] - 2.0 * luma_z[:-2, 1:-1] - luma_z[:-2, 2:]
+        + luma_z[2:, :-2] + 2.0 * luma_z[2:, 1:-1] + luma_z[2:, 2:]
+    )
+    mag = np.hypot(gx, gy)
+    ang = np.mod(np.arctan2(gy, gx), math.pi)
+    h_ori, _ = np.histogram(ang, bins=16, range=(0.0, math.pi), weights=mag)
+    ori_sum = float(h_ori.sum())
+    h_ori = (h_ori.astype(np.float64) / ori_sum) if ori_sum > 1e-6 else np.full(16, 1.0 / 16.0, dtype=np.float64)
+
+    vec = np.concatenate([h_rg, h_gb, h_ori])
+    return [round(float(x), 5) for x in vec]
+
+
+def _shift_centered_vis_dists(vis_a, vis_b):
+    """Pairwise shift- & brightness-invariant MAE on 16x9 RGB descriptors (tests dx in [-2..2], dy in [-1..1])."""
+    na = vis_a.shape[0]
+    nb = vis_b.shape[0]
+    if vis_a.shape[1] != 9 * 16 * 3 or vis_b.shape[1] != 9 * 16 * 3:
+        return None
+    a = vis_a.reshape(na, 9, 16, 3)
+    b = vis_b.reshape(nb, 9, 16, 3)
+    # Remove per-frame per-channel mean -> invariant to additive brightness shifts
+    ac = a - a.mean(axis=(1, 2), keepdims=True)
+    bc = b - b.mean(axis=(1, 2), keepdims=True)
+    best = np.full((na, nb), np.inf, dtype=np.float32)
+    for dy in (-1, 0, 1):
+        ay0, ay1 = (max(0, dy), 9 + min(0, dy))
+        by0, by1 = (max(0, -dy), 9 + min(0, -dy))
+        for dx in (-2, -1, 0, 1, 2):
+            ax0, ax1 = (max(0, dx), 16 + min(0, dx))
+            bx0, bx1 = (max(0, -dx), 16 + min(0, -dx))
+            sub_a = ac[:, ay0:ay1, ax0:ax1, :].reshape(na, -1)
+            sub_b = bc[:, by0:by1, bx0:bx1, :].reshape(nb, -1)
+            d = np.abs(sub_a[:, None, :] - sub_b[None, :, :]).mean(axis=-1)
+            best = np.minimum(best, d)
+    return best
+
+
+def _robust_hist_dists(rob_a, rob_b):
+    """Pairwise mean TV distance over 3x16 histograms (R-G, G-B, Sobel orientation) in [0, 1]."""
+    diff = np.abs(rob_a[:, None, :] - rob_b[None, :, :])
+    tv_rg = 0.5 * diff[..., 0:16].sum(axis=-1)
+    tv_gb = 0.5 * diff[..., 16:32].sum(axis=-1)
+    tv_ori = 0.5 * diff[..., 32:48].sum(axis=-1)
+    return (tv_rg + tv_gb + tv_ori) / 3.0
+
+
 def extract_dataset_signature(frames, dataset_id, *, max_visual_samples=12):
-    """Extract compact visual descriptors (16x9 RGB) + 3D camera_pos trajectory for catalog indexing."""
+    """Extract visual descriptors (16x9 RGB), shift/brightness-robust descriptors, 3D camera_pos, game_id, coord_mode & artifact_digest."""
     ordered = _order_frames(frames)
     idxs = _sample_indices(len(ordered), max_visual_samples)
     descriptors = []
+    robust_descriptors = []
     for i in idxs:
         th = _load_frame_thumb(ordered[i], size=(16, 9))
         if th is not None:
             descriptors.append(np.rint(th.reshape(-1) * 255.0).astype(int).tolist())
+        rd = _robust_frame_descriptor(ordered[i])
+        if rd is not None:
+            robust_descriptors.append(rd)
 
     cam_positions = []
     for f in ordered:
         cp = f["meta"].get("camera_pos")
-        if isinstance(cp, (list, tuple)) and len(cp) == 3 and all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in cp):
+        if isinstance(cp, (list, tuple)) and len(cp) == 3 and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in cp):
             cam_positions.append([round(float(v), 4) for v in cp])
+
+    game_id = _infer_game_id(dataset_id, ordered)
+    coord_mode = _infer_coord_mode(game_id, ordered)
+    tier_digests = []
+    for f in ordered:
+        tmap = f["meta"].get("tiers") or {}
+        f_digs = []
+        for tkey in sorted(tmap):
+            for chkey in sorted(tmap[tkey]):
+                it = tmap[tkey][chkey]
+                f_digs.append([tkey, chkey, it.get("sha256") or it.get("bytes") or it.get("file")])
+        tier_digests.append([f["name"], f_digs])
+    digest_payload = json.dumps(
+        {
+            "frame_count": len(ordered),
+            "frame_names": [f["name"] for f in ordered],
+            "tier_digests": tier_digests,
+            "visual_descriptors": descriptors,
+            "camera_positions": cam_positions[:32],
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    artifact_digest = hashlib.sha256(digest_payload).hexdigest()
 
     return {
         "dataset_id": dataset_id,
+        "artifact_digest": artifact_digest,
+        "game_id": game_id,
+        "coord_mode": coord_mode,
         "frame_count": len(ordered),
         "descriptor_shape": [9, 16, 3],
         "visual_descriptors": descriptors,
+        "robust_descriptors": robust_descriptors,
         "camera_positions": cam_positions,
+        "semantic_embeddings": None,
     }
 
 
@@ -1356,109 +2097,349 @@ def build_catalog_index(dataset_paths, out_path=None):
     return doc
 
 
+def _compare_signature_pair(
+    sig_a,
+    sig_b,
+    *,
+    visual_match_mae=DEFAULT_VISUAL_MATCH_MAE,
+    max_visual_overlap=DEFAULT_MAX_VISUAL_OVERLAP,
+    robust_match_dist=DEFAULT_ROBUST_MATCH_DIST,
+    max_robust_overlap=DEFAULT_MAX_ROBUST_OVERLAP,
+    cam_pos_radius=DEFAULT_CAM_POS_RADIUS,
+    max_cam_overlap=DEFAULT_MAX_CAM_OVERLAP,
+    hard_cam_overlap=DEFAULT_HARD_CAM_OVERLAP,
+    altitude_radius=DEFAULT_ALTITUDE_RADIUS,
+    semantic_cos_thresh=DEFAULT_SEMANTIC_COS_THRESH,
+):
+    """Symmetric bidirectional comparison between two dataset signatures with game_id & floating-origin awareness."""
+    ga = str(sig_a.get("game_id") or "").lower()
+    gb = str(sig_b.get("game_id") or "").lower()
+    if ga and gb and ga != gb:
+        return None  # Cross-game isolation
+
+    vis_a = np.asarray(sig_a["visual_descriptors"], dtype=np.float32) / 255.0 if sig_a.get("visual_descriptors") else None
+    vis_b = np.asarray(sig_b["visual_descriptors"], dtype=np.float32) / 255.0 if sig_b.get("visual_descriptors") else None
+    vis_ov = 0.0
+    vis_min_mae = None
+    shift_vis_ov = 0.0
+    shift_vis_min_mae = None
+    if vis_a is not None and vis_b is not None and len(vis_a) > 0 and len(vis_b) > 0 and vis_a.shape[1] == vis_b.shape[1]:
+        dists = np.abs(vis_a[:, None, :] - vis_b[None, :, :]).mean(axis=-1)
+        ov_ab = float((dists.min(axis=1) <= visual_match_mae).mean())
+        ov_ba = float((dists.min(axis=0) <= visual_match_mae).mean())
+        vis_ov = max(ov_ab, ov_ba)
+        vis_min_mae = round(float(dists.min()), 5)
+
+        sdists = _shift_centered_vis_dists(vis_a, vis_b)
+        if sdists is not None:
+            s_thresh = max(0.035, visual_match_mae * 0.85)
+            s_ab = float((sdists.min(axis=1) <= s_thresh).mean())
+            s_ba = float((sdists.min(axis=0) <= s_thresh).mean())
+            shift_vis_ov = max(s_ab, s_ba)
+            shift_vis_min_mae = round(float(sdists.min()), 5)
+
+    # Shift/brightness-invariant chrominance+Sobel histogram overlap
+    rob_a = np.asarray(sig_a["robust_descriptors"], dtype=np.float64) if sig_a.get("robust_descriptors") else None
+    rob_b = np.asarray(sig_b["robust_descriptors"], dtype=np.float64) if sig_b.get("robust_descriptors") else None
+    rob_ov = None
+    rob_min_dist = None
+    if rob_a is not None and rob_b is not None and len(rob_a) > 0 and len(rob_b) > 0 and rob_a.shape[1] == rob_b.shape[1] == 48:
+        rdists = _robust_hist_dists(rob_a, rob_b)
+        r_ab = float((rdists.min(axis=1) <= robust_match_dist).mean())
+        r_ba = float((rdists.min(axis=0) <= robust_match_dist).mean())
+        rob_ov = max(r_ab, r_ba)
+        rob_min_dist = round(float(rdists.min()), 5)
+
+    # Optional external semantic embeddings (e.g. DINOv2)
+    sem_ov = None
+    emb_a = sig_a.get("semantic_embeddings")
+    emb_b = sig_b.get("semantic_embeddings")
+    if emb_a and emb_b:
+        ea = np.asarray(emb_a, dtype=np.float32)
+        eb = np.asarray(emb_b, dtype=np.float32)
+        if ea.ndim == 2 and eb.ndim == 2 and ea.shape[1] == eb.shape[1] and len(ea) > 0 and len(eb) > 0:
+            ea = ea / np.maximum(np.linalg.norm(ea, axis=1, keepdims=True), 1e-8)
+            eb = eb / np.maximum(np.linalg.norm(eb, axis=1, keepdims=True), 1e-8)
+            cos = ea @ eb.T
+            sem_ov = max(float((cos.max(axis=1) >= semantic_cos_thresh).mean()), float((cos.max(axis=0) >= semantic_cos_thresh).mean()))
+
+    # Camera coordinate overlap: disable standalone (X,Z) Euclidean check for floating-origin engines (e.g. Unity)
+    cm_a = str(sig_a.get("coord_mode") or ("floating_origin" if ga in FLOATING_ORIGIN_GAMES else "global_world"))
+    cm_b = str(sig_b.get("coord_mode") or ("floating_origin" if gb in FLOATING_ORIGIN_GAMES else "global_world"))
+    is_floating = (cm_a == "floating_origin") or (cm_b == "floating_origin")
+
+    cam_a = np.asarray(sig_a["camera_positions"], dtype=np.float64) if sig_a.get("camera_positions") else None
+    cam_b = np.asarray(sig_b["camera_positions"], dtype=np.float64) if sig_b.get("camera_positions") else None
+    cam_ov = None
+    cam_min_dist = None
+    alt_ov = None
+    if cam_a is not None and cam_b is not None and len(cam_a) > 0 and len(cam_b) > 0 and cam_a.shape[1] == 3 and cam_b.shape[1] == 3:
+        ydists = np.abs(cam_a[:, 1:2] - cam_b[None, :, 1])
+        alt_ov = max(float((ydists.min(axis=1) <= altitude_radius).mean()), float((ydists.min(axis=0) <= altitude_radius).mean()))
+        if not is_floating:
+            cdists = np.linalg.norm(cam_a[:, None, :] - cam_b[None, :, :], axis=-1)
+            c_ab = float((cdists.min(axis=1) <= cam_pos_radius).mean())
+            c_ba = float((cdists.min(axis=0) <= cam_pos_radius).mean())
+            cam_ov = max(c_ab, c_ba)
+            cam_min_dist = round(float(cdists.min()), 4)
+
+    eff_vis_ov = max(vis_ov, shift_vis_ov)
+    reasons = []
+    if vis_ov >= max_visual_overlap:
+        reasons.append(f"visual_overlap={vis_ov:.2f} >= {max_visual_overlap}")
+    elif shift_vis_ov >= max_visual_overlap and (rob_ov is None or rob_ov >= 0.40):
+        reasons.append(f"shift_brightness_visual_overlap={shift_vis_ov:.2f} >= {max_visual_overlap}")
+    elif rob_ov is not None and rob_ov >= max_robust_overlap and shift_vis_ov >= 0.30:
+        reasons.append(f"robust_hist_overlap={rob_ov:.2f} >= {max_robust_overlap} & shift_vis={shift_vis_ov:.2f}")
+
+    if sem_ov is not None and sem_ov >= max_visual_overlap:
+        reasons.append(f"semantic_overlap={sem_ov:.2f} >= {max_visual_overlap}")
+
+    if not is_floating and cam_ov is not None:
+        if cam_ov >= hard_cam_overlap:
+            reasons.append(f"camera_pos_overlap={cam_ov:.2f} >= {hard_cam_overlap} (r={cam_pos_radius})")
+        elif cam_ov >= max_cam_overlap and eff_vis_ov >= 0.25:
+            reasons.append(f"camera_pos_overlap={cam_ov:.2f} >= {max_cam_overlap} & visual_overlap={eff_vis_ov:.2f} >= 0.25")
+    elif is_floating and alt_ov is not None:
+        # Floating-origin games: NEVER trigger on (X,Z) alone; use global altitude Y ONLY with visual corroboration
+        if alt_ov >= 0.60 and (eff_vis_ov >= 0.35 or (rob_ov is not None and rob_ov >= 0.70 and eff_vis_ov >= 0.20)):
+            reasons.append(f"altitude_y_overlap={alt_ov:.2f} & visual_overlap={eff_vis_ov:.2f}")
+
+    computed_any = (
+        (vis_min_mae is not None)
+        or (rob_min_dist is not None)
+        or (sem_ov is not None)
+        or (not is_floating and cam_min_dist is not None)
+    )
+    if not computed_any:
+        return None  # No real comparable distance was computed (e.g. descriptor dimension mismatch)
+
+    return {
+        "visual_overlap_ratio": round(vis_ov, 4),
+        "shift_visual_overlap_ratio": round(shift_vis_ov, 4),
+        "visual_min_mae": vis_min_mae,
+        "shift_visual_min_mae": shift_vis_min_mae,
+        "robust_overlap_ratio": round(rob_ov, 4) if rob_ov is not None else None,
+        "robust_min_dist": rob_min_dist,
+        "semantic_overlap_ratio": round(sem_ov, 4) if sem_ov is not None else None,
+        "coord_mode": "floating_origin" if is_floating else "global_world",
+        "cam_pos_overlap_ratio": round(cam_ov, 4) if cam_ov is not None else None,
+        "cam_pos_min_dist": cam_min_dist,
+        "altitude_y_overlap_ratio": round(alt_ov, 4) if alt_ov is not None else None,
+        "reasons": reasons,
+    }
+
+
+def _validate_catalog_entry(entry, *, expected_vis_dim=None):
+    """Validate that a catalog index entry has a non-empty dataset_id and at least one real comparable visual/semantic signature."""
+    if not isinstance(entry, dict):
+        return False, "entry_not_object"
+    oid = entry.get("dataset_id")
+    if not isinstance(oid, str) or not oid.strip():
+        return False, "missing_dataset_id"
+    vis = entry.get("visual_descriptors")
+    has_vis = False
+    if isinstance(vis, list) and len(vis) > 0:
+        first_len = None
+        all_ok = True
+        for vec in vis:
+            if not isinstance(vec, list) or len(vec) < 3:
+                all_ok = False
+                break
+            if first_len is None:
+                first_len = len(vec)
+            elif len(vec) != first_len:
+                all_ok = False
+                break
+            if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in vec):
+                all_ok = False
+                break
+        if all_ok:
+            dshape = entry.get("descriptor_shape")
+            if isinstance(dshape, list) and len(dshape) == 3 and all(isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in dshape):
+                shape_dim = dshape[0] * dshape[1] * dshape[2]
+                if first_len != shape_dim:
+                    return False, f"descriptor_shape_mismatch:{first_len}!={shape_dim}"
+            req_dim = expected_vis_dim if expected_vis_dim is not None else (9 * 16 * 3)
+            if first_len != req_dim:
+                return False, f"visual_descriptor_dim_mismatch:{first_len}!={req_dim}"
+        has_vis = all_ok
+    sem = entry.get("semantic_embeddings")
+    has_sem = (
+        isinstance(sem, list)
+        and len(sem) > 0
+        and all(
+            isinstance(vec, list)
+            and len(vec) > 0
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in vec)
+            for vec in sem
+        )
+    )
+    if not (has_vis or has_sem):
+        return False, "missing_comparable_signature"
+    return True, None
+
+
 def evaluate_grt6_cross_dataset_dedup(
     frames,
     *,
     dataset_id,
+    dataset_role="training",
     catalog_index_path=None,
     require_catalog_index=False,
     visual_match_mae=DEFAULT_VISUAL_MATCH_MAE,
     max_visual_overlap=DEFAULT_MAX_VISUAL_OVERLAP,
+    robust_match_dist=DEFAULT_ROBUST_MATCH_DIST,
+    max_robust_overlap=DEFAULT_MAX_ROBUST_OVERLAP,
     cam_pos_radius=DEFAULT_CAM_POS_RADIUS,
     max_cam_overlap=DEFAULT_MAX_CAM_OVERLAP,
     hard_cam_overlap=DEFAULT_HARD_CAM_OVERLAP,
 ):
-    """Compare candidate dataset against an existing delivery catalog index (visual + 3D camera_pos overlap)."""
+    """Compare candidate dataset against an existing delivery catalog index (bidirectional, digest self-exclusion, game_id & floating-origin safe)."""
     if not catalog_index_path:
         if require_catalog_index:
             return {
                 "gate": "G-RT6",
                 "status": "FAIL",
+                "violation_count": 1,
                 "violations": [{"kind": "missing_catalog_index", "detail": "强制要求 --catalog-index 但未提供"}],
+            }
+        if dataset_role == "training":
+            return {
+                "gate": "G-RT6",
+                "status": "INCOMPLETE",
+                "reason": "missing_catalog_index_for_training",
+                "violation_count": 0,
+                "violations": [],
             }
         return {
             "gate": "G-RT6",
             "status": "SKIP",
             "reason": "catalog_index_not_provided",
+            "violation_count": 0,
             "violations": [],
         }
 
     cat_p = Path(catalog_index_path)
     if not cat_p.is_file():
         raise AdversarialAuditError(f"catalog index 不存在: {cat_p}")
-    cat_doc = json.loads(cat_p.read_text(encoding="utf-8"))
-    others = cat_doc.get("datasets") or []
+    try:
+        cat_doc = json.loads(cat_p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {
+            "gate": "G-RT6",
+            "status": "FAIL",
+            "violation_count": 1,
+            "violations": [{"kind": "empty_or_invalid_catalog_index", "detail": f"catalog index JSON 解析失败: {exc}"}],
+        }
+    others = cat_doc.get("datasets") if isinstance(cat_doc, dict) else None
+    if not isinstance(others, list) or len(others) == 0:
+        return {
+            "gate": "G-RT6",
+            "status": "FAIL",
+            "compared_datasets": 0,
+            "violation_count": 1,
+            "violations": [{"kind": "empty_or_invalid_catalog_index", "detail": "catalog index 为空或缺少非空 datasets 列表，拒绝空索引绕过"}],
+        }
 
     cand = extract_dataset_signature(frames, dataset_id=dataset_id)
-    cand_vis = np.asarray(cand["visual_descriptors"], dtype=np.float32) / 255.0 if cand["visual_descriptors"] else None
-    cand_cam = np.asarray(cand["camera_positions"], dtype=np.float64) if cand["camera_positions"] else None
+    cand_digest = cand["artifact_digest"]
+    cand_vis_dim = len(cand["visual_descriptors"][0]) if cand.get("visual_descriptors") else None
 
     matches = []
     violations = []
+    compared = 0
+    valid_entries = 0
+    self_excluded = 0
 
-    for other in others:
-        oid = str(other.get("dataset_id") or "")
-        if oid == dataset_id:
+    for entry_idx, other in enumerate(others):
+        ok_entry, err_reason = _validate_catalog_entry(other, expected_vis_dim=cand_vis_dim)
+        if not ok_entry:
+            violations.append({
+                "entry_index": entry_idx,
+                "kind": "invalid_catalog_index_entry",
+                "reason": err_reason,
+                "detail": f"catalog index 第 {entry_idx} 项无效 ({err_reason})，拒绝占位/畸形索引条目绕过",
+            })
+            continue
+        valid_entries += 1
+        oid = str(other["dataset_id"]).strip()
+        # Exclude self ONLY when BOTH dataset_id AND real artifact_digest match (never self-exclude without digest!)
+        o_digest = other.get("artifact_digest")
+        if oid == dataset_id and isinstance(o_digest, str) and len(o_digest.strip()) >= 16 and o_digest == cand_digest:
+            self_excluded += 1
             continue
 
-        vis_overlap = 0.0
-        vis_min_mae = None
-        if cand_vis is not None and len(cand_vis) > 0 and other.get("visual_descriptors"):
-            o_vis = np.asarray(other["visual_descriptors"], dtype=np.float32) / 255.0
-            if o_vis.ndim == 2 and o_vis.shape[1] == cand_vis.shape[1]:
-                # Pairwise L1 MAE: (N_cand, N_other)
-                dists = np.abs(cand_vis[:, None, :] - o_vis[None, :, :]).mean(axis=-1)
-                min_per_cand = dists.min(axis=1)
-                vis_overlap = float((min_per_cand <= visual_match_mae).mean())
-                vis_min_mae = round(float(min_per_cand.min()), 5)
-
-        cam_overlap = None
-        cam_min_dist = None
-        if cand_cam is not None and len(cand_cam) > 0 and other.get("camera_positions"):
-            o_cam = np.asarray(other["camera_positions"], dtype=np.float64)
-            if o_cam.ndim == 2 and o_cam.shape[1] == 3:
-                cdists = np.linalg.norm(cand_cam[:, None, :] - o_cam[None, :, :], axis=-1)
-                cmin = cdists.min(axis=1)
-                cam_overlap = float((cmin <= cam_pos_radius).mean())
-                cam_min_dist = round(float(cmin.min()), 4)
-
-        hit_reasons = []
-        if vis_overlap >= max_visual_overlap:
-            hit_reasons.append(f"visual_overlap={vis_overlap:.2f} >= {max_visual_overlap}")
-        if cam_overlap is not None:
-            if cam_overlap >= hard_cam_overlap:
-                hit_reasons.append(f"camera_pos_overlap={cam_overlap:.2f} >= {hard_cam_overlap} (r={cam_pos_radius})")
-            elif cam_overlap >= max_cam_overlap and vis_overlap >= 0.25:
-                hit_reasons.append(
-                    f"camera_pos_overlap={cam_overlap:.2f} >= {max_cam_overlap} & visual_overlap={vis_overlap:.2f} >= 0.25"
-                )
-
-        rec = {
-            "other_dataset_id": oid,
-            "visual_overlap_ratio": round(vis_overlap, 4),
-            "visual_min_mae": vis_min_mae,
-            "cam_pos_overlap_ratio": round(cam_overlap, 4) if cam_overlap is not None else None,
-            "cam_pos_min_dist": cam_min_dist,
-        }
-        if vis_overlap > 0.10 or (cam_overlap is not None and cam_overlap > 0.15):
+        res = _compare_signature_pair(
+            cand,
+            other,
+            visual_match_mae=visual_match_mae,
+            max_visual_overlap=max_visual_overlap,
+            robust_match_dist=robust_match_dist,
+            max_robust_overlap=max_robust_overlap,
+            cam_pos_radius=cam_pos_radius,
+            max_cam_overlap=max_cam_overlap,
+            hard_cam_overlap=hard_cam_overlap,
+        )
+        if res is None:
+            continue
+        compared += 1
+        rec = {"other_dataset_id": oid, **{k: v for k, v in res.items() if k != "reasons"}}
+        if max(res["visual_overlap_ratio"], res["shift_visual_overlap_ratio"]) > 0.10 or (
+            res["cam_pos_overlap_ratio"] is not None and res["cam_pos_overlap_ratio"] > 0.15
+        ):
             matches.append(rec)
-        if hit_reasons:
+        if res["reasons"]:
             violations.append({
                 **rec,
                 "kind": "cross_dataset_duplicate",
-                "reasons": hit_reasons,
-                "detail": f"与已有交付集 {oid} 高度重合: {'; '.join(hit_reasons)}",
+                "reasons": res["reasons"],
+                "detail": f"与已有交付集 {oid} 高度重合: {'; '.join(res['reasons'])}",
             })
 
-    matches.sort(key=lambda m: (-m["visual_overlap_ratio"], -(m["cam_pos_overlap_ratio"] or 0.0)))
-    return {
+    if valid_entries == 0:
+        violations.append({
+            "kind": "empty_or_invalid_catalog_index",
+            "detail": "catalog index 不含任何可比较的有效数据集签名",
+        })
+
+    status = "PASS"
+    reason = None
+    if violations:
+        status = "FAIL"
+    elif compared == 0:
+        if require_catalog_index:
+            violations.append({
+                "kind": "no_comparable_catalog_entries",
+                "self_excluded": self_excluded,
+                "valid_catalog_entries": valid_entries,
+                "detail": (
+                    f"强制跨集查重模式下有效同游戏对比数为 0 "
+                    f"(valid_entries={valid_entries}, self_excluded={self_excluded})，拒绝零对比放行"
+                ),
+            })
+            status = "FAIL"
+        elif dataset_role == "training":
+            status = "INCOMPLETE"
+            reason = "no_comparable_catalog_entries"
+
+    matches.sort(key=lambda m: (-max(m["visual_overlap_ratio"], m["shift_visual_overlap_ratio"]), -(m["cam_pos_overlap_ratio"] or 0.0)))
+    out = {
         "gate": "G-RT6",
-        "status": "PASS" if not violations else "FAIL",
-        "compared_datasets": sum(1 for o in others if str(o.get("dataset_id") or "") != dataset_id),
+        "status": status,
+        "coord_mode": cand["coord_mode"],
+        "game_id": cand["game_id"],
+        "artifact_digest": cand_digest,
+        "valid_catalog_entries": valid_entries,
+        "self_excluded": self_excluded,
+        "compared_datasets": compared,
         "top_overlaps": matches[:10],
         "violation_count": len(violations),
         "violations": violations,
     }
+    if reason:
+        out["reason"] = reason
+    return out
 
 
 def audit_catalog_nxn(
@@ -1466,75 +2447,78 @@ def audit_catalog_nxn(
     *,
     visual_match_mae=DEFAULT_VISUAL_MATCH_MAE,
     max_visual_overlap=DEFAULT_MAX_VISUAL_OVERLAP,
+    robust_match_dist=DEFAULT_ROBUST_MATCH_DIST,
+    max_robust_overlap=DEFAULT_MAX_ROBUST_OVERLAP,
     cam_pos_radius=DEFAULT_CAM_POS_RADIUS,
     max_cam_overlap=DEFAULT_MAX_CAM_OVERLAP,
     hard_cam_overlap=DEFAULT_HARD_CAM_OVERLAP,
 ):
-    """Run full N x N cross-dataset duplicate matrix over a catalog index JSON."""
+    """Run full N x N cross-dataset duplicate matrix over a catalog index JSON (game_id & floating-origin safe)."""
     cat_p = Path(catalog_index_path)
     if not cat_p.is_file():
         raise AdversarialAuditError(f"catalog index 不存在: {cat_p}")
     cat_doc = json.loads(cat_p.read_text(encoding="utf-8"))
-    datasets = cat_doc.get("datasets") or []
+    raw_datasets = cat_doc.get("datasets") if isinstance(cat_doc, dict) else None
+    if not isinstance(raw_datasets, list) or len(raw_datasets) == 0:
+        return {
+            "schema": CATALOG_SCHEMA,
+            "catalog_index": str(cat_p),
+            "datasets_total": 0,
+            "pairs_compared": 0,
+            "duplicate_pair_count": 0,
+            "invalid_entries": [{"entry_index": -1, "reason": "empty_or_missing_datasets"}],
+            "verdict": "FAIL",
+            "duplicate_pairs": [],
+        }
 
-    parsed = []
-    for ds in datasets:
-        vis = np.asarray(ds["visual_descriptors"], dtype=np.float32) / 255.0 if ds.get("visual_descriptors") else None
-        cam = np.asarray(ds["camera_positions"], dtype=np.float64) if ds.get("camera_positions") else None
-        parsed.append((str(ds.get("dataset_id") or ""), vis, cam))
+    datasets = []
+    invalid_entries = []
+    for idx, entry in enumerate(raw_datasets):
+        ok_e, err_r = _validate_catalog_entry(entry)
+        if not ok_e:
+            invalid_entries.append({"entry_index": idx, "reason": err_r})
+        else:
+            datasets.append(entry)
 
     duplicate_pairs = []
-    n = len(parsed)
+    n = len(datasets)
+    pairs_compared = 0
     for i in range(n):
-        id_a, vis_a, cam_a = parsed[i]
+        ds_a = datasets[i]
+        id_a = str(ds_a.get("dataset_id") or "")
         for j in range(i + 1, n):
-            id_b, vis_b, cam_b = parsed[j]
-            vis_ov = 0.0
-            vis_min_mae = None
-            if vis_a is not None and vis_b is not None and len(vis_a) > 0 and len(vis_b) > 0 and vis_a.shape[1] == vis_b.shape[1]:
-                dists = np.abs(vis_a[:, None, :] - vis_b[None, :, :]).mean(axis=-1)
-                ov_ab = float((dists.min(axis=1) <= visual_match_mae).mean())
-                ov_ba = float((dists.min(axis=0) <= visual_match_mae).mean())
-                vis_ov = max(ov_ab, ov_ba)
-                vis_min_mae = round(float(dists.min()), 5)
-
-            cam_ov = None
-            cam_min_dist = None
-            if cam_a is not None and cam_b is not None and len(cam_a) > 0 and len(cam_b) > 0:
-                cdists = np.linalg.norm(cam_a[:, None, :] - cam_b[None, :, :], axis=-1)
-                c_ab = float((cdists.min(axis=1) <= cam_pos_radius).mean())
-                c_ba = float((cdists.min(axis=0) <= cam_pos_radius).mean())
-                cam_ov = max(c_ab, c_ba)
-                cam_min_dist = round(float(cdists.min()), 4)
-
-            reasons = []
-            if vis_ov >= max_visual_overlap:
-                reasons.append(f"visual_overlap={vis_ov:.2f} >= {max_visual_overlap}")
-            if cam_ov is not None:
-                if cam_ov >= hard_cam_overlap:
-                    reasons.append(f"camera_pos_overlap={cam_ov:.2f} >= {hard_cam_overlap}")
-                elif cam_ov >= max_cam_overlap and vis_ov >= 0.25:
-                    reasons.append(f"camera_pos_overlap={cam_ov:.2f} >= {max_cam_overlap} & visual_overlap={vis_ov:.2f} >= 0.25")
-
-            if reasons:
+            ds_b = datasets[j]
+            id_b = str(ds_b.get("dataset_id") or "")
+            res = _compare_signature_pair(
+                ds_a,
+                ds_b,
+                visual_match_mae=visual_match_mae,
+                max_visual_overlap=max_visual_overlap,
+                robust_match_dist=robust_match_dist,
+                max_robust_overlap=max_robust_overlap,
+                cam_pos_radius=cam_pos_radius,
+                max_cam_overlap=max_cam_overlap,
+                hard_cam_overlap=hard_cam_overlap,
+            )
+            if res is None:
+                continue
+            pairs_compared += 1
+            if res["reasons"]:
                 duplicate_pairs.append({
                     "dataset_a": id_a,
                     "dataset_b": id_b,
-                    "visual_overlap_ratio": round(vis_ov, 4),
-                    "visual_min_mae": vis_min_mae,
-                    "cam_pos_overlap_ratio": round(cam_ov, 4) if cam_ov is not None else None,
-                    "cam_pos_min_dist": cam_min_dist,
-                    "reasons": reasons,
+                    **res,
                 })
 
-    duplicate_pairs.sort(key=lambda r: (-r["visual_overlap_ratio"], -(r["cam_pos_overlap_ratio"] or 0.0)))
+    duplicate_pairs.sort(key=lambda r: (-max(r["visual_overlap_ratio"], r["shift_visual_overlap_ratio"]), -(r["cam_pos_overlap_ratio"] or 0.0)))
     return {
         "schema": CATALOG_SCHEMA,
         "catalog_index": str(cat_p),
         "datasets_total": n,
-        "pairs_compared": n * (n - 1) // 2,
+        "pairs_compared": pairs_compared,
         "duplicate_pair_count": len(duplicate_pairs),
-        "verdict": "PASS" if not duplicate_pairs else "FAIL",
+        "invalid_entries": invalid_entries,
+        "verdict": "PASS" if (not duplicate_pairs and not invalid_entries) else "FAIL",
         "duplicate_pairs": duplicate_pairs,
     }
 
@@ -1559,10 +2543,16 @@ QWEN_PROMPT_FILMSTRIP = (
     '"distinct_views_est":8,"duplicate_ratio_est":0.1,"defects":["[#帧号] 缺陷"],"summary":"一句中文判词"}}'
 )
 
+QWEN_REQUIRED_BOOL_KEYS = {
+    "consumer": ("black_blocks", "channel_corrupt", "ui_leak", "uid_or_popup"),
+    "filmstrip": ("static_or_duplicate",),
+    "detail": ("shadow_blur_mosaic", "edge_ghosting_blur", "overall_blur"),
+}
+
 QWEN_PROMPT_DETAIL = (
-    "你是严苛的客户验收对抗红队审图官。假设这张 1440p 原图存在阴影糊化、外缘重影或整体发糊，必须尽力挑刺！\n"
-    "这是 1440p tonemapped.png 的 1:1 无缩放 512x512 四联裁片（左上/右上外缘、中心、暗部阴影区），数据集：{dataset_id}。\n"
-    "严查阴影低分辨率马赛克/糊化、外缘双影/重影/径向模糊、整体发糊/运动模糊/伪高清，有明显缺陷必判 REJECT！\n"
+    "你是严苛的客户验收对抗红队审图官。假设这张 1440p 原图存在阴影糊化、外缘重影、整体发糊或右下角 UID 漏出，必须尽力挑刺！\n"
+    "这是 1440p tonemapped.png 的 1:1 无缩放 512x512 四联裁片（左上外缘、右下角 UID 区域、中心、暗部阴影区），数据集：{dataset_id}。\n"
+    "严查阴影低分辨率马赛克/糊化、外缘双影/重影/径向模糊、整体发糊/运动模糊/伪高清，以及右下角是否露出数字 UID，有明显缺陷必判 REJECT！\n"
     '仅输出合法 JSON：{{"verdict":"REJECT|CONDITIONAL|PASS","shadow_blur_mosaic":false,'
     '"edge_ghosting_blur":false,"overall_blur":false,"defects":["[区块] 缺陷"],"summary":"一句中文判词"}}'
 )
@@ -1618,15 +2608,29 @@ def _compose_collage(tiles, cols, title, pad=4):
     return canvas
 
 
-def generate_redteam_collages(frames, out_dir, dataset_id):
-    """Generate the 3 zero-trust adversarial collages from final compact PNGs."""
+def generate_redteam_collages(frames, out_dir, dataset_id, *, target_frame_indices=None):
+    """Generate the 3 zero-trust adversarial collages from final compact PNGs.
+    Always includes adversarial target frames (first, last, worst lap14, worst wall-clip) and 1:1 bottom-right UID crop.
+    """
     out_p = Path(out_dir)
     out_p.mkdir(parents=True, exist_ok=True)
     ordered = _order_frames(frames)
-    mid = ordered[len(ordered) // 2]
+    n = len(ordered)
+    mid_idx = n // 2
+    adv_targets = []
+    if target_frame_indices:
+        for t in target_frame_indices:
+            if isinstance(t, int) and 0 <= t < n and t not in adv_targets:
+                adv_targets.append(t)
+    # Pick worst adversarial target frame for detail_crops if provided, else mid_idx
+    detail_idx = adv_targets[0] if adv_targets else mid_idx
+    mid = ordered[mid_idx]
+    detail_fr = ordered[detail_idx]
+
     tiers = mid["meta"].get("tiers") or {}
     hi_tier = _pick_tier_by_pref(tiers, highest=True)
-    tier_1440 = _pick_tier_by_pref(tiers, pref_h=1440, highest=True)
+    detail_tiers = detail_fr["meta"].get("tiers") or {}
+    tier_1440 = _pick_tier_by_pref(detail_tiers, pref_h=1440, highest=True)
     strip_tier = _pick_tier_by_pref(tiers, pref_h=720, highest=False)
 
     paths = {}
@@ -1658,8 +2662,24 @@ def generate_redteam_collages(frames, out_dir, dataset_id):
         )
         paths["consumer"] = p1
 
-    # 2. filmstrip.jpg (12 frames, 4x3)
-    idxs = _sample_indices(len(ordered), 12)
+    # 2. filmstrip.jpg (up to 12 frames, ALWAYS including first, last, and adversarial target frames)
+    mandatory = {0, n - 1, mid_idx}
+    for t in adv_targets:
+        mandatory.add(t)
+    base_idxs = set(_sample_indices(n, 12))
+    merged = sorted(mandatory | base_idxs)
+    if len(merged) > 12:
+        # Keep all mandatory indices, fill remaining slots evenly from base_idxs
+        keep = set(mandatory)
+        rem_slots = max(0, 12 - len(keep))
+        extras = [i for i in sorted(base_idxs) if i not in keep]
+        if rem_slots > 0 and extras:
+            for pick in _sample_indices(len(extras), rem_slots):
+                keep.add(extras[pick])
+        idxs = sorted(keep)
+    else:
+        idxs = merged
+
     strip_tiles = []
     for idx in idxs:
         fr = ordered[idx]
@@ -1669,18 +2689,19 @@ def generate_redteam_collages(frames, out_dir, dataset_id):
         if item and str(item.get("file", "")).lower().endswith(".png"):
             _, _, arr = _decode_png_pil(da._read_member_bytes(fr["source"], PurePosixPath(item["file"]).as_posix()))
             im = Image.fromarray(_rgba_over_black_rgb(arr), "RGB")
-            strip_tiles.append(_tile_with_label(im, f"#{idx}/{len(ordered)} {fr['name']}", target_w=min(480, im.width)))
+            tag = " [ADV]" if idx in adv_targets else (" [TAIL]" if idx == n - 1 else "")
+            strip_tiles.append(_tile_with_label(im, f"#{idx}/{n} {fr['name']}{tag}", target_w=min(480, im.width)))
     if strip_tiles:
         p2 = out_p / "filmstrip.jpg"
-        _compose_collage(strip_tiles, min(4, len(strip_tiles)), f"{dataset_id} | filmstrip ({len(ordered)} frames)").save(
+        _compose_collage(strip_tiles, min(4, len(strip_tiles)), f"{dataset_id} | filmstrip ({n} frames)").save(
             p2, "JPEG", quality=88
         )
         paths["filmstrip"] = p2
 
-    # 3. detail_crops.jpg (4 x 512x512 1:1 UNSCALED)
-    item1440 = (tiers.get(tier_1440) or {}).get("tonemapped") if tier_1440 else None
+    # 3. detail_crops.jpg (4 x 512x512 1:1 UNSCALED, explicitly including BOTTOM-RIGHT UID ZONE)
+    item1440 = (detail_tiers.get(tier_1440) or {}).get("tonemapped") if tier_1440 else None
     if item1440 and str(item1440.get("file", "")).lower().endswith(".png"):
-        _, _, arr = _decode_png_pil(da._read_member_bytes(mid["source"], PurePosixPath(item1440["file"]).as_posix()))
+        _, _, arr = _decode_png_pil(da._read_member_bytes(detail_fr["source"], PurePosixPath(item1440["file"]).as_posix()))
         rgb = _rgba_over_black_rgb(arr)
         im = Image.fromarray(rgb, "RGB")
         h, w, _ = rgb.shape
@@ -1689,12 +2710,12 @@ def generate_redteam_collages(frames, out_dir, dataset_id):
         sx, sy = _find_shadow_crop_xy(rgb, crop_size=cs)
         crop_tiles = [
             _tile_with_label(im.crop((0, 0, cs, cs)), f"TOP-LEFT EDGE {cs}x{cs} 1:1"),
-            _tile_with_label(im.crop((w - cs, 0, w, cs)), f"TOP-RIGHT EDGE {cs}x{cs} 1:1"),
+            _tile_with_label(im.crop((w - cs, h - cs, w, h)), f"BOTTOM-RIGHT (UID ZONE) {cs}x{cs} 1:1"),
             _tile_with_label(im.crop((cx, cy, cx + cs, cy + cs)), f"CENTER {cs}x{cs} 1:1"),
             _tile_with_label(im.crop((sx, sy, sx + cs, sy + cs)), f"SHADOW/DARK ({sx},{sy}) 1:1"),
         ]
         p3 = out_p / "detail_crops.jpg"
-        _compose_collage(crop_tiles, 2, f"{dataset_id} | {mid['name']} ({tier_1440}) | 1:1 UNSCALED").save(
+        _compose_collage(crop_tiles, 2, f"{dataset_id} | {detail_fr['name']} ({tier_1440}) | 1:1 UNSCALED").save(
             p3, "JPEG", quality=95, subsampling=0
         )
         paths["detail"] = p3
@@ -1703,12 +2724,45 @@ def generate_redteam_collages(frames, out_dir, dataset_id):
         "paths": paths,
         "channels_present": channels_present,
         "n_shown": len(strip_tiles),
-        "total_frames": len(ordered),
+        "total_frames": n,
         "tier_1440": tier_1440,
+        "filmstrip_indices": idxs,
+        "detail_frame": detail_fr["name"],
     }
 
 
-def _call_qwen_vision(img_path, prompt, *, url, api_key, model, fallback_model=None, timeout_s=120.0, max_retries=4):
+def _validate_vlm_schema(parsed, kind):
+    """Strictly validate required VLM JSON response fields (never default missing booleans to False)."""
+    if not isinstance(parsed, dict):
+        return False, "response_not_json_object", []
+    verdict = str(parsed.get("verdict") or "").strip().upper()
+    if verdict not in ("REJECT", "CONDITIONAL", "PASS"):
+        return False, f"invalid_verdict:{verdict!r}", []
+    req_keys = QWEN_REQUIRED_BOOL_KEYS.get(kind, ())
+    missing_or_bad = []
+    true_defects = []
+    for k in req_keys:
+        if k not in parsed or not isinstance(parsed[k], bool):
+            missing_or_bad.append(k)
+        elif parsed[k] is True:
+            true_defects.append(k)
+    if missing_or_bad:
+        return False, f"missing_or_nonbool_fields:{missing_or_bad}", true_defects
+    return True, None, true_defects
+
+
+def _call_qwen_vision(
+    img_path,
+    prompt,
+    *,
+    url,
+    api_key,
+    model,
+    fallback_model=None,
+    collage_kind="consumer",
+    timeout_s=120.0,
+    max_retries=4,
+):
     b64 = base64.b64encode(Path(img_path).read_bytes()).decode("ascii")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -1736,6 +2790,7 @@ def _call_qwen_vision(img_path, prompt, *, url, api_key, model, fallback_model=N
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         last_err = None
+        last_kind = "schema_error"
         for attempt in range(retries):
             req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
             try:
@@ -1747,20 +2802,28 @@ def _call_qwen_vision(img_path, prompt, *, url, api_key, model, fallback_model=N
                     inner = next(iter(parsed.values()))
                     if isinstance(inner, dict) and "verdict" in inner:
                         parsed = inner
-                verdict = str(parsed.get("verdict") or "").strip().upper()
-                if verdict in ("REJECT", "CONDITIONAL", "PASS"):
-                    parsed["verdict"] = verdict
+                ok_schema, err_msg, _ = _validate_vlm_schema(parsed, collage_kind)
+                if ok_schema:
+                    parsed["verdict"] = str(parsed["verdict"]).strip().upper()
                     return {"ok": True, "model": mdl, "data": parsed}
-                last_err = f"invalid_verdict:{verdict!r}"
+                last_err = err_msg
+                last_kind = "schema_error"
             except urllib.error.HTTPError as exc:
                 last_err = f"HTTP {exc.code}"
-                if exc.code in (429, 502, 503, 504, 529):
+                if exc.code in (429, 500, 502, 503, 504, 529):
+                    last_kind = "service_unavailable"
                     time.sleep(min(20.0, (2.0 ** attempt) + random.uniform(0.1, 0.8)))
                     continue
+                last_kind = "http_error"
+            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+                last_err = f"{type(exc).__name__}: {exc}"
+                last_kind = "service_unavailable"
             except Exception as exc:
                 last_err = f"{type(exc).__name__}: {exc}"
-            time.sleep(min(10.0, 1.0 + attempt))
-        return {"ok": False, "model": mdl, "error": last_err}
+                last_kind = "schema_error"
+            if attempt + 1 < retries:
+                time.sleep(min(10.0, 1.0 + attempt))
+        return {"ok": False, "model": mdl, "error": last_err, "error_kind": last_kind}
 
     res = _try_model(model, max_retries)
     if res["ok"] or not fallback_model:
@@ -1769,7 +2832,15 @@ def _call_qwen_vision(img_path, prompt, *, url, api_key, model, fallback_model=N
     if fb["ok"]:
         fb["fallback_from"] = res.get("error")
         return fb
-    return {"ok": False, "model": f"{model}->{fallback_model}", "error": f"{res.get('error')} | {fb.get('error')}"}
+    err_kind = "service_unavailable" if (
+        res.get("error_kind") == "service_unavailable" or fb.get("error_kind") == "service_unavailable"
+    ) else "schema_error"
+    return {
+        "ok": False,
+        "model": f"{model}->{fallback_model}",
+        "error": f"{res.get('error')} | {fb.get('error')}",
+        "error_kind": err_kind,
+    }
 
 
 def evaluate_grt7_qwen_and_role(
@@ -1785,8 +2856,9 @@ def evaluate_grt7_qwen_and_role(
     qwen_fallback_model=DEFAULT_QWEN_FALLBACK_MODEL,
     qwen_api_key=None,
     qwen_key_file=DEFAULT_QWEN_KEY_FILE,
-    qwen_strict_conditional=False,
+    qwen_strict_conditional=True,
     collage_dir=None,
+    target_frame_indices=None,
 ):
     """Sub-check 7A: training vs samples/ label & bucket separation. Sub-check 7B: --qwen-redteam 3-collage vision hook."""
     violations = []
@@ -1852,8 +2924,9 @@ def evaluate_grt7_qwen_and_role(
         "status": "PASS" if not violations else "FAIL",
     }
 
-    # ── 7B: Optional Vision Red-Team 3-collage audit (strictly CLI/env configured, fail-closed) ──
+    # ── 7B: Optional Vision Red-Team 3-collage audit (strictly CLI/env configured, fail-closed, PENDING_VLM on 503) ──
     qwen_block = {"status": "SKIP", "reason": "qwen_redteam_disabled"}
+    vlm_pending = False
     if qwen_redteam:
         resolved_url = (
             qwen_url
@@ -1899,7 +2972,7 @@ def evaluate_grt7_qwen_and_role(
             tmp_cdir = Path(tempfile.mkdtemp(prefix="adv_audit_qwen_"))
             use_dir = tmp_cdir
         try:
-            col = generate_redteam_collages(frames, use_dir, dataset_id)
+            col = generate_redteam_collages(frames, use_dir, dataset_id, target_frame_indices=target_frame_indices)
             prompts = {
                 "consumer": QWEN_PROMPT_CONSUMER.format(
                     dataset_id=dataset_id, channels=", ".join(col["channels_present"]) or "unknown"
@@ -1920,6 +2993,7 @@ def evaluate_grt7_qwen_and_role(
                         api_key=key,
                         model=resolved_model,
                         fallback_model=resolved_fallback,
+                        collage_kind=kind,
                     ): kind
                     for kind, path in col["paths"].items()
                 }
@@ -1928,33 +3002,77 @@ def evaluate_grt7_qwen_and_role(
                     q_results[kind] = fut.result()
 
             q_failed = []
+            q_pending = []
             for kind, res in sorted(q_results.items()):
                 if not res.get("ok"):
-                    q_failed.append({"collage": kind, "kind": "qwen_api_error", "detail": str(res.get("error"))})
+                    if res.get("error_kind") == "service_unavailable":
+                        q_pending.append({
+                            "collage": kind,
+                            "kind": "vlm_service_unavailable",
+                            "detail": f"视觉服务暂不可用 [{kind}]: {res.get('error')}（严禁 fail-open，进入 PENDING_VLM 队列）",
+                        })
+                    else:
+                        q_failed.append({"collage": kind, "kind": "qwen_api_error", "detail": str(res.get("error"))})
                 else:
-                    verdict = res["data"]["verdict"]
-                    if verdict == "REJECT" or (qwen_strict_conditional and verdict == "CONDITIONAL"):
+                    data = res.get("data")
+                    ok_schema, err_msg, true_defects = _validate_vlm_schema(data, kind)
+                    if not ok_schema:
+                        q_failed.append({
+                            "collage": kind,
+                            "kind": "vlm_invalid_response_schema",
+                            "detail": f"视觉模型返回字段不完整/非法 [{kind}]: {err_msg}",
+                        })
+                        continue
+                    verdict = str(data["verdict"]).strip().upper()
+                    if true_defects:
+                        q_failed.append({
+                            "collage": kind,
+                            "kind": "qwen_redteam_hard_defect",
+                            "verdict": verdict,
+                            "hard_defects": true_defects,
+                            "summary": data.get("summary"),
+                            "defects": data.get("defects"),
+                            "detail": f"视觉对抗审图 [{kind}] 命中硬缺陷布尔项 {true_defects} (verdict={verdict})，一票否决 FAIL",
+                        })
+                    elif verdict == "REJECT" or (qwen_strict_conditional and verdict == "CONDITIONAL"):
                         q_failed.append({
                             "collage": kind,
                             "kind": f"qwen_redteam_{verdict.lower()}",
                             "verdict": verdict,
-                            "summary": res["data"].get("summary"),
-                            "defects": res["data"].get("defects"),
-                            "detail": f"Qwen4 对抗审图 [{kind}] 判 {verdict}: {res['data'].get('summary', '')}",
+                            "summary": data.get("summary"),
+                            "defects": data.get("defects"),
+                            "detail": f"视觉对抗审图 [{kind}] 判 {verdict}: {data.get('summary', '')}",
                         })
             violations.extend(q_failed)
+            if q_pending and not q_failed:
+                vlm_pending = True
+                qwen_status = "PENDING_VLM"
+            elif q_failed:
+                qwen_status = "FAIL"
+            else:
+                qwen_status = "PASS"
             qwen_block = {
-                "status": "PASS" if not q_failed else "FAIL",
+                "status": qwen_status,
                 "collages": {k: str(v) for k, v in col["paths"].items()} if collage_dir else list(col["paths"].keys()),
+                "detail_frame": col.get("detail_frame"),
+                "filmstrip_indices": col.get("filmstrip_indices"),
+                "pending_errors": q_pending,
                 "results": q_results,
             }
         finally:
             if tmp_cdir is not None:
                 shutil.rmtree(tmp_cdir, ignore_errors=True)
 
+    if violations:
+        g7_status = "FAIL"
+    elif vlm_pending:
+        g7_status = "PENDING_VLM"
+    else:
+        g7_status = "PASS"
+
     return {
         "gate": "G-RT7",
-        "status": "PASS" if not violations else "FAIL",
+        "status": g7_status,
         "role_check": role_check,
         "qwen_redteam": qwen_block,
         "violation_count": len(violations),
@@ -1973,20 +3091,28 @@ def _read_depth_array(source, rel):
     return np.asarray(next(iter(chans.values())), dtype=np.float32)
 
 
+def _all_finite_array(val):
+    try:
+        arr = np.asarray(val, dtype=np.float64)
+        return bool(arr.size > 0 and np.all(np.isfinite(arr)))
+    except Exception:
+        return False
+
+
 def _check_stereo_cam_delta(meta, *, min_pose_delta=DEFAULT_MIN_STEREO_POSE_DELTA):
-    """Verify non-zero left-vs-right camera pose offset on a stereo frame. Returns (ok, detail, info)."""
+    """Strictly verify finite, non-zero left-vs-right camera pose offset on a stereo frame (fail-closed!)."""
     cd = meta.get("cam_delta")
     info = {}
-    has_left_pose = ("camera_view" in meta) or ("camera_pos" in meta) or ("camera_vp" in meta)
 
     if isinstance(cd, dict):
         if cd.get("applied") is False:
             return False, "cam_delta.applied=False（右视角外参微扰未生效）", info
-        # Check scalar perturbation deltas (dx, dy, dz, yaw_deg, pitch_deg)
         scalars = {}
         for k in ("dx", "dy", "dz", "yaw_deg", "pitch_deg"):
-            v = cd.get(k)
-            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+            if k in cd and cd[k] is not None:
+                v = cd[k]
+                if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(float(v)):
+                    return False, f"cam_delta.{k}={v!r} 非有限数值", info
                 scalars[k] = float(v)
         if scalars:
             info["scalars"] = scalars
@@ -1994,60 +3120,105 @@ def _check_stereo_cam_delta(meta, *, min_pose_delta=DEFAULT_MIN_STEREO_POSE_DELT
             if max_scalar <= min_pose_delta:
                 return False, f"cam_delta 位移/旋转量全为 0 ({scalars})", info
 
-        # Check perturbed_pos vs camera_pos
+        has_measured_pose = False
         pos_l = meta.get("camera_pos")
         pos_r = cd.get("perturbed_pos")
+        if pos_l is not None and not _all_finite_array(pos_l):
+            return False, "camera_pos 含 NaN/Inf", info
+        if pos_r is not None and not _all_finite_array(pos_r):
+            return False, "cam_delta.perturbed_pos 含 NaN/Inf", info
         if (
             isinstance(pos_l, (list, tuple)) and len(pos_l) == 3
             and isinstance(pos_r, (list, tuple)) and len(pos_r) == 3
         ):
+            has_measured_pose = True
             dist = float(np.linalg.norm(np.asarray(pos_r, dtype=np.float64) - np.asarray(pos_l, dtype=np.float64)))
             info["pos_dist"] = round(dist, 6)
             has_rot = abs(scalars.get("yaw_deg", 0.0)) > min_pose_delta or abs(scalars.get("pitch_deg", 0.0)) > min_pose_delta
             if dist <= min_pose_delta and not has_rot:
                 return False, f"cam_delta.perturbed_pos 与 camera_pos 重合 (dist={dist:.6g})", info
 
-        # Check perturbed_view vs camera_view
         v_l = meta.get("camera_view")
         v_r = cd.get("perturbed_view")
+        if v_l is not None and not _all_finite_array(v_l):
+            return False, "camera_view 含 NaN/Inf", info
+        if v_r is not None and not _all_finite_array(v_r):
+            return False, "cam_delta.perturbed_view 含 NaN/Inf", info
         if v_l is not None and v_r is not None:
+            has_measured_pose = True
             diff_v = float(np.max(np.abs(np.asarray(v_r, dtype=np.float64) - np.asarray(v_l, dtype=np.float64))))
             info["view_max_diff"] = round(diff_v, 6)
             if diff_v <= min_pose_delta:
                 return False, f"cam_delta.perturbed_view 与 camera_view 完全相同 (max_diff={diff_v:.6g})", info
 
-        # Check perturbed_vp vs camera_vp
         vp_l = meta.get("camera_vp")
         vp_r = cd.get("perturbed_vp")
+        if vp_l is not None and not _all_finite_array(vp_l):
+            return False, "camera_vp 含 NaN/Inf", info
+        if vp_r is not None and not _all_finite_array(vp_r):
+            return False, "cam_delta.perturbed_vp 含 NaN/Inf", info
         if vp_l is not None and vp_r is not None:
+            has_measured_pose = True
             diff_vp = float(np.max(np.abs(np.asarray(vp_r, dtype=np.float64) - np.asarray(vp_l, dtype=np.float64))))
             info["vp_max_diff"] = round(diff_vp, 6)
             if diff_vp <= min_pose_delta:
                 return False, f"cam_delta.perturbed_vp 与 camera_vp 完全相同 (max_diff={diff_vp:.6g})", info
 
-        if scalars or "pos_dist" in info or "view_max_diff" in info or "vp_max_diff" in info:
+        if has_measured_pose:
             return True, None, info
-        return False, "cam_delta 字典缺少有效偏移量与右眼矩阵字段", info
+        return False, "cam_delta 缺少实测左右眼相机位姿对照 (camera_pos/perturbed_pos 或 camera_view/perturbed_view)", info
 
     # Fallback: right_camera_pos / right_camera_view
     pos_l, pos_r = meta.get("camera_pos"), meta.get("right_camera_pos")
     v_l, v_r = meta.get("camera_view"), meta.get("right_camera_view")
     if pos_l is not None and pos_r is not None:
+        if not (_all_finite_array(pos_l) and _all_finite_array(pos_r)):
+            return False, "camera_pos/right_camera_pos 含 NaN/Inf", info
         dist = float(np.linalg.norm(np.asarray(pos_r, dtype=np.float64) - np.asarray(pos_l, dtype=np.float64)))
         info["pos_dist"] = round(dist, 6)
         if dist <= min_pose_delta:
             return False, f"right_camera_pos 与 camera_pos 重合 (dist={dist:.6g})", info
         return True, None, info
     if v_l is not None and v_r is not None:
+        if not (_all_finite_array(v_l) and _all_finite_array(v_r)):
+            return False, "camera_view/right_camera_view 含 NaN/Inf", info
         diff_v = float(np.max(np.abs(np.asarray(v_r, dtype=np.float64) - np.asarray(v_l, dtype=np.float64))))
         info["view_max_diff"] = round(diff_v, 6)
         if diff_v <= min_pose_delta:
             return False, f"right_camera_view 与 camera_view 完全相同 (max_diff={diff_v:.6g})", info
         return True, None, info
 
-    if has_left_pose:
-        return False, "立体帧缺少 cam_delta / right_camera_* 右眼相机位姿偏移元数据", info
-    return True, None, info
+    # Fail-closed: NEVER pass a stereo frame lacking measurable left/right camera pose metadata!
+    return False, "立体帧缺少 cam_delta / right_camera_* 左右眼相机位姿偏移元数据（fail-closed）", info
+
+
+def _estimate_horizontal_disparity_shift(l_rgb_f32, r_rgb_f32, max_shift=16):
+    """Estimate dominant horizontal shift s minimizing mean(|roll(L, s, axis=1) - R|) on interior.
+    For a pure right-eye translation dx > 0, scene pixels shift LEFT in right eye (R[x] ≈ L[x + d]),
+    which matches roll(L, -d, axis=1) => best shift s < 0 (s * dx < 0).
+    """
+    h, w = l_rgb_f32.shape[:2]
+    ms = min(max_shift, max(2, w // 6))
+    if w < 2 * ms + 8 or h < 4:
+        return None
+    l_g = 0.299 * l_rgb_f32[..., 0] + 0.587 * l_rgb_f32[..., 1] + 0.114 * l_rgb_f32[..., 2]
+    r_g = 0.299 * r_rgb_f32[..., 0] + 0.587 * r_rgb_f32[..., 1] + 0.114 * r_rgb_f32[..., 2]
+    # Center-mean normalize so global exposure differences don't distort shift search
+    l_g = l_g - float(l_g.mean())
+    r_g = r_g - float(r_g.mean())
+    r_crop = r_g[:, ms : w - ms]
+    maes = {}
+    for s in range(-ms, ms + 1):
+        # roll(L, s) at column x is L[x - s]; interior slice [ms : w - ms] reads L[ms - s : w - ms - s]
+        l_slice = l_g[:, ms - s : w - ms - s]
+        maes[s] = float(np.abs(l_slice - r_crop).mean())
+    best_s = min(maes, key=lambda k: maes[k])
+    return {
+        "best_shift_px": best_s,
+        "best_mae": round(maes[best_s], 4),
+        "zero_mae": round(maes[0], 4),
+        "opp_mae": round(maes.get(-best_s, maes[0]), 4),
+    }
 
 
 def evaluate_grt8_stereo_disparity(
@@ -2057,7 +3228,13 @@ def evaluate_grt8_stereo_disparity(
     min_depth_mae=DEFAULT_MIN_STEREO_DEPTH_MAE,
     min_pose_delta=DEFAULT_MIN_STEREO_POSE_DELTA,
 ):
-    """For any dataset containing right_* stereo channels, check EVERY frame & tier for true RGB/depth disparity + cam_delta."""
+    """For any dataset containing right_* stereo channels, strictly validate EVERY frame & tier:
+    - Every tier with tonemapped MUST have right_tonemapped; every tier with depth MUST have right_depth.
+    - Non-uniform structural RGB disparity (rejects R = L + c uniform brightness offset fake stereo).
+    - True depth disparity (depth_pairs_checked > 0 required when OpenEXR available).
+    - Finite non-zero left/right pose baseline (fail-closed).
+    - Correct horizontal disparity sign when pure horizontal baseline dx != 0 is active.
+    """
     ordered = _order_frames(frames)
 
     def _frame_has_right(f):
@@ -2101,7 +3278,7 @@ def evaluate_grt8_stereo_disparity(
             })
             continue
 
-        # 1. Camera pose offset check
+        # 1. Camera pose offset check (strict fail-closed)
         pose_ok, pose_err, pose_info = _check_stereo_cam_delta(meta, min_pose_delta=min_pose_delta)
         if not pose_ok:
             violations.append({
@@ -2111,82 +3288,195 @@ def evaluate_grt8_stereo_disparity(
                 "detail": f"{name}: {pose_err}",
             })
 
-        # 2. Every tier: tonemapped vs right_tonemapped, depth vs right_depth
-        frame_tm_checked = 0
-        for tier in da._sorted_tiers(tiers):
-            members = tiers[tier]
-            if "tonemapped" in members and "right_tonemapped" in members:
-                l_rel = PurePosixPath(members["tonemapped"]["file"]).as_posix()
-                r_rel = PurePosixPath(members["right_tonemapped"]["file"]).as_posix()
-                if l_rel.lower().endswith(".png") and r_rel.lower().endswith(".png"):
-                    _, _, l_raw = _decode_png_pil(da._read_member_bytes(source, l_rel))
-                    _, _, r_raw = _decode_png_pil(da._read_member_bytes(source, r_rel))
-                    l_rgb = _rgba_over_black_rgb(l_raw).astype(np.float32)
-                    r_rgb = _rgba_over_black_rgb(r_raw).astype(np.float32)
-                    tm_pairs_checked += 1
-                    frame_tm_checked += 1
-                    if l_rgb.shape != r_rgb.shape:
-                        violations.append({
-                            "frame": name,
-                            "tier": tier,
-                            "kind": "stereo_tm_shape_mismatch",
-                            "detail": f"{name}/{tier}: L={list(l_rgb.shape)} vs R={list(r_rgb.shape)}",
-                        })
-                    else:
-                        tm_mae = float(np.abs(l_rgb - r_rgb).mean() / 255.0)
-                        min_tm_mae_seen = tm_mae if min_tm_mae_seen is None else min(min_tm_mae_seen, tm_mae)
-                        if tm_mae <= min_tm_mae:
-                            violations.append({
-                                "frame": name,
-                                "tier": tier,
-                                "kind": "stereo_zero_rgb_disparity",
-                                "tm_mae": round(tm_mae, 7),
-                                "tm_mae_255": round(tm_mae * 255.0, 5),
-                                "threshold_255": round(min_tm_mae * 255.0, 4),
-                                "detail": (
-                                    f"{name}/{tier}: 左右眼 tonemapped 雷同/无真视差 "
-                                    f"(MAE={tm_mae*255.0:.4f}/255 <= {min_tm_mae*255.0:.4f}/255，疑似 UBO 命中旧相机)"
-                                ),
-                            })
+        scalars = pose_info.get("scalars") or {}
+        pure_dx = None
+        if (
+            abs(scalars.get("dx", 0.0)) > 1e-4
+            and abs(scalars.get("dy", 0.0)) < 1e-4
+            and abs(scalars.get("dz", 0.0)) < 1e-4
+            and abs(scalars.get("yaw_deg", 0.0)) < 1e-3
+            and abs(scalars.get("pitch_deg", 0.0)) < 1e-3
+        ):
+            pure_dx = scalars["dx"]
 
-            if "depth" in members and "right_depth" in members:
-                ld_rel = PurePosixPath(members["depth"]["file"]).as_posix()
-                rd_rel = PurePosixPath(members["right_depth"]["file"]).as_posix()
-                if ld_rel.lower().endswith(".exr") and rd_rel.lower().endswith(".exr"):
-                    l_d = _read_depth_array(source, ld_rel)
-                    r_d = _read_depth_array(source, rd_rel)
-                    depth_pairs_checked += 1
-                    if l_d.shape != r_d.shape:
+        # 2. Every tier MUST have BOTH complete RGB pair (tonemapped + right_tonemapped) AND complete depth pair (depth + right_depth)
+        frame_tm_checked = 0
+        frame_depth_checked = 0
+        sorted_tier_keys = da._sorted_tiers(tiers)
+        if not sorted_tier_keys:
+            violations.append({
+                "frame": name,
+                "kind": "stereo_missing_tiers",
+                "detail": f"{name}: 立体帧缺少 tiers",
+            })
+        for tier in sorted_tier_keys:
+            members = tiers[tier]
+            if "tonemapped" not in members or "right_tonemapped" not in members:
+                violations.append({
+                    "frame": name,
+                    "tier": tier,
+                    "kind": "stereo_missing_right_tonemapped_tier",
+                    "detail": f"{name}/{tier}: 缺少完整左右眼 tonemapped / right_tonemapped 对",
+                })
+            else:
+                l_rel = PurePosixPath(str(members["tonemapped"].get("file") or "")).as_posix()
+                r_rel = PurePosixPath(str(members["right_tonemapped"].get("file") or "")).as_posix()
+                if not (l_rel.lower().endswith(".png") and r_rel.lower().endswith(".png")):
+                    violations.append({
+                        "frame": name,
+                        "tier": tier,
+                        "kind": "stereo_invalid_rgb_channel",
+                        "detail": f"{name}/{tier}: 左右眼 tonemapped 非 .png ({l_rel}, {r_rel})",
+                    })
+                else:
+                    try:
+                        _, _, l_raw = _decode_png_pil(da._read_member_bytes(source, l_rel))
+                        _, _, r_raw = _decode_png_pil(da._read_member_bytes(source, r_rel))
+                    except Exception as exc:
                         violations.append({
                             "frame": name,
                             "tier": tier,
-                            "kind": "stereo_depth_shape_mismatch",
-                            "detail": f"{name}/{tier}: L_depth={list(l_d.shape)} vs R_depth={list(r_d.shape)}",
+                            "kind": "stereo_rgb_decode_error",
+                            "detail": f"{name}/{tier}: 左右眼 tonemapped 解码失败: {exc}",
                         })
-                    else:
-                        finite = np.isfinite(l_d) & np.isfinite(r_d)
-                        if not finite.any():
+                        l_raw = r_raw = None
+                    if l_raw is not None and r_raw is not None:
+                        l_rgb = _rgba_over_black_rgb(l_raw).astype(np.float32)
+                        r_rgb = _rgba_over_black_rgb(r_raw).astype(np.float32)
+                        tm_pairs_checked += 1
+                        frame_tm_checked += 1
+                        if l_rgb.shape != r_rgb.shape:
                             violations.append({
                                 "frame": name,
                                 "tier": tier,
-                                "kind": "stereo_depth_nonfinite",
-                                "detail": f"{name}/{tier}: 左右眼深度无有效有限像素",
+                                "kind": "stereo_tm_shape_mismatch",
+                                "detail": f"{name}/{tier}: L={list(l_rgb.shape)} vs R={list(r_rgb.shape)}",
                             })
                         else:
-                            d_mae = float(np.abs(l_d[finite] - r_d[finite]).mean())
-                            min_depth_mae_seen = d_mae if min_depth_mae_seen is None else min(min_depth_mae_seen, d_mae)
-                            if d_mae <= min_depth_mae:
+                            diff = r_rgb - l_rgb
+                            tm_mae = float(np.abs(diff).mean() / 255.0)
+                            centered_mae = float(np.abs(diff - diff.mean(axis=(0, 1), keepdims=True)).mean() / 255.0)
+                            diff_std = float(diff.std() / 255.0)
+                            min_tm_mae_seen = tm_mae if min_tm_mae_seen is None else min(min_tm_mae_seen, tm_mae)
+                            if tm_mae <= min_tm_mae:
                                 violations.append({
                                     "frame": name,
                                     "tier": tier,
-                                    "kind": "stereo_zero_depth_disparity",
-                                    "depth_mae": round(d_mae, 8),
-                                    "threshold": min_depth_mae,
+                                    "kind": "stereo_zero_rgb_disparity",
+                                    "tm_mae": round(tm_mae, 7),
+                                    "tm_mae_255": round(tm_mae * 255.0, 5),
+                                    "threshold_255": round(min_tm_mae * 255.0, 4),
                                     "detail": (
-                                        f"{name}/{tier}: 左右眼 depth 雷同/无真视差 "
-                                        f"(MAE={d_mae:.7f} <= {min_depth_mae:.1e}，疑似 UBO 命中旧相机)"
+                                        f"{name}/{tier}: 左右眼 tonemapped 雷同/无真视差 "
+                                        f"(MAE={tm_mae*255.0:.4f}/255 <= {min_tm_mae*255.0:.4f}/255，疑似 UBO 命中旧相机)"
                                     ),
                                 })
+                            elif centered_mae <= min_tm_mae or diff_std <= min_tm_mae:
+                                violations.append({
+                                    "frame": name,
+                                    "tier": tier,
+                                    "kind": "stereo_uniform_offset_fake_disparity",
+                                    "tm_mae_255": round(tm_mae * 255.0, 5),
+                                    "centered_mae_255": round(centered_mae * 255.0, 5),
+                                    "diff_std_255": round(diff_std * 255.0, 5),
+                                    "detail": (
+                                        f"{name}/{tier}: 左右眼差异为均匀亮度偏移/伪立体 "
+                                        f"(raw_MAE={tm_mae*255.0:.4f}, centered_MAE={centered_mae*255.0:.4f}, std={diff_std*255.0:.4f})"
+                                    ),
+                                })
+                            elif pure_dx is not None:
+                                shift_est = _estimate_horizontal_disparity_shift(l_rgb, r_rgb)
+                                if shift_est is not None:
+                                    bs = shift_est["best_shift_px"]
+                                    # Expected: bs * pure_dx < 0 (camera right -> scene shifts left in right eye)
+                                    if (
+                                        bs != 0
+                                        and (bs * pure_dx > 0)
+                                        and shift_est["best_mae"] < 0.85 * shift_est["opp_mae"]
+                                        and shift_est["best_mae"] < 0.90 * shift_est["zero_mae"]
+                                    ):
+                                        violations.append({
+                                            "frame": name,
+                                            "tier": tier,
+                                            "kind": "stereo_reversed_disparity_sign",
+                                            "dx": pure_dx,
+                                            **shift_est,
+                                            "detail": (
+                                                f"{name}/{tier}: 水平立体视差反号！dx={pure_dx:+.4f} 预期右眼像素左移 (s<0)，"
+                                                f"实测最佳位移 s={bs:+d}px (mae={shift_est['best_mae']} vs opp={shift_est['opp_mae']})"
+                                            ),
+                                        })
+
+            if "depth" not in members or "right_depth" not in members:
+                violations.append({
+                    "frame": name,
+                    "tier": tier,
+                    "kind": "stereo_missing_right_depth_tier",
+                    "detail": f"{name}/{tier}: 立体档位缺少完整左右眼 depth / right_depth 对",
+                })
+            else:
+                ld_rel = PurePosixPath(str(members["depth"].get("file") or "")).as_posix()
+                rd_rel = PurePosixPath(str(members["right_depth"].get("file") or "")).as_posix()
+                if not (ld_rel.lower().endswith(".exr") and rd_rel.lower().endswith(".exr")):
+                    violations.append({
+                        "frame": name,
+                        "tier": tier,
+                        "kind": "stereo_invalid_depth_channel",
+                        "detail": f"{name}/{tier}: 左右眼 depth 非 .exr ({ld_rel}, {rd_rel})",
+                    })
+                elif OpenEXR is None:
+                    violations.append({
+                        "frame": name,
+                        "tier": tier,
+                        "kind": "stereo_depth_unverifiable_no_openexr",
+                        "detail": f"{name}/{tier}: 未安装 OpenEXR 无法核验左右眼深度视差（拒绝跳过放行）",
+                    })
+                else:
+                    try:
+                        l_d = _read_depth_array(source, ld_rel)
+                        r_d = _read_depth_array(source, rd_rel)
+                    except Exception as exc:
+                        violations.append({
+                            "frame": name,
+                            "tier": tier,
+                            "kind": "stereo_depth_decode_error",
+                            "detail": f"{name}/{tier}: 左右眼 depth 解码失败: {exc}",
+                        })
+                        l_d = r_d = None
+                    if l_d is not None and r_d is not None:
+                        depth_pairs_checked += 1
+                        frame_depth_checked += 1
+                        if l_d.shape != r_d.shape:
+                            violations.append({
+                                "frame": name,
+                                "tier": tier,
+                                "kind": "stereo_depth_shape_mismatch",
+                                "detail": f"{name}/{tier}: L_depth={list(l_d.shape)} vs R_depth={list(r_d.shape)}",
+                            })
+                        else:
+                            finite = np.isfinite(l_d) & np.isfinite(r_d)
+                            if not finite.any():
+                                violations.append({
+                                    "frame": name,
+                                    "tier": tier,
+                                    "kind": "stereo_depth_nonfinite",
+                                    "detail": f"{name}/{tier}: 左右眼深度无有效有限像素",
+                                })
+                            else:
+                                d_mae = float(np.abs(l_d[finite] - r_d[finite]).mean())
+                                min_depth_mae_seen = d_mae if min_depth_mae_seen is None else min(min_depth_mae_seen, d_mae)
+                                if d_mae <= min_depth_mae:
+                                    violations.append({
+                                        "frame": name,
+                                        "tier": tier,
+                                        "kind": "stereo_zero_depth_disparity",
+                                        "depth_mae": round(d_mae, 8),
+                                        "threshold": min_depth_mae,
+                                        "detail": (
+                                            f"{name}/{tier}: 左右眼 depth 雷同/无真视差 "
+                                            f"(MAE={d_mae:.7f} <= {min_depth_mae:.1e}，疑似 UBO 命中旧相机)"
+                                        ),
+                                    })
 
         if frame_tm_checked == 0:
             violations.append({
@@ -2194,10 +3484,16 @@ def evaluate_grt8_stereo_disparity(
                 "kind": "stereo_missing_right_tonemapped",
                 "detail": f"{name} 含 right_* 通道但未找到可比对的 tonemapped / right_tonemapped 对",
             })
+        if frame_depth_checked == 0:
+            violations.append({
+                "frame": name,
+                "kind": "stereo_missing_depth_pairs",
+                "detail": f"{name} 立体帧缺少可校验的 depth / right_depth 对（拒绝无深度双目假通过）",
+            })
 
     return {
         "gate": "G-RT8",
-        "status": "PASS" if (tm_pairs_checked > 0 and not violations) else "FAIL",
+        "status": "PASS" if (tm_pairs_checked > 0 and depth_pairs_checked > 0 and not violations) else "FAIL",
         "checked_frames": len(ordered),
         "tm_pairs_checked": tm_pairs_checked,
         "depth_pairs_checked": depth_pairs_checked,
@@ -2206,6 +3502,486 @@ def evaluate_grt8_stereo_disparity(
         "violation_count": len(violations),
         "violations": violations[:50],
     }
+
+
+# ── G-RT9: Full-Frame Framing / Wall-Clip / Absolute Blur / Tail Collapse / Exposure Gate ──
+
+def _eroded_flat_fraction(luma_f32, range_thresh=8.0):
+    """Fraction of interior pixels whose 3x3 local luma range < range_thresh after 1px morphological erosion."""
+    h, w = luma_f32.shape
+    if h < 5 or w < 5:
+        return 0.0
+    # 3x3 max - min via vectorized slices
+    slices = [
+        luma_f32[dy : h - 2 + dy, dx : w - 2 + dx]
+        for dy in range(3)
+        for dx in range(3)
+    ]
+    lmax = np.maximum.reduce(slices)
+    lmin = np.minimum.reduce(slices)
+    flat = (lmax - lmin) < range_thresh
+    # 1px erosion (3x3 all-True) removes isolated accidental flat pixels
+    fh, fw = flat.shape
+    eroded = (
+        flat[0 : fh - 2, 0 : fw - 2] & flat[0 : fh - 2, 1 : fw - 1] & flat[0 : fh - 2, 2:fw]
+        & flat[1 : fh - 1, 0 : fw - 2] & flat[1 : fh - 1, 1 : fw - 1] & flat[1 : fh - 1, 2:fw]
+        & flat[2:fh, 0 : fw - 2] & flat[2:fh, 1 : fw - 1] & flat[2:fh, 2:fw]
+    )
+    return float(eroded.mean())
+
+
+def evaluate_grt9_framing_wall_blur(
+    frames,
+    *,
+    dataset_role="training",
+    wall_dp50_severe=DEFAULT_GRT9_WALL_DP50_SEVERE,
+    wall_dp50_mod=DEFAULT_GRT9_WALL_DP50_MOD,
+    wall_flate=DEFAULT_GRT9_WALL_FLATE,
+    wall_lap_mod=DEFAULT_GRT9_WALL_LAP_MOD,
+    wall_lap_severe=DEFAULT_GRT9_WALL_LAP_SEVERE,
+    near_wall_depth=DEFAULT_GRT9_NEAR_WALL_DEPTH,
+    near_wall_frac_thresh=DEFAULT_GRT9_NEAR_WALL_FRAC,
+    near_wall_iqr_thresh=DEFAULT_GRT9_NEAR_WALL_IQR,
+    abs_dead_blur_lap=DEFAULT_GRT9_ABS_DEAD_BLUR_LAP,
+    rel_blur_ratio=DEFAULT_GRT9_REL_BLUR_RATIO,
+    rel_blur_ceil=DEFAULT_GRT9_REL_BLUR_CEIL,
+    max_blur_frac=DEFAULT_GRT9_MAX_BLUR_FRAC,
+    max_white_frac=DEFAULT_GRT9_MAX_WHITE_FRAC,
+    max_black_frac_dark=DEFAULT_GRT9_MAX_BLACK_FRAC_DARK,
+    max_black_frac_day=DEFAULT_GRT9_MAX_BLACK_FRAC_DAY,
+):
+    """Full-frame framing/wall-clip/blur/tail-collapse/dead-exposure gate calibrated for 0 FP across 38 real datasets."""
+    ordered = _order_frames(frames)
+    rows = []
+
+    for idx, f in enumerate(ordered):
+        tiers = f["meta"].get("tiers") or {}
+        if not tiers:
+            continue
+        hi_tier = _pick_tier_by_pref(tiers, pref_h=1440, highest=True)
+        if not hi_tier or "tonemapped" not in tiers[hi_tier]:
+            continue
+        tm_rel = PurePosixPath(tiers[hi_tier]["tonemapped"]["file"]).as_posix()
+        if not tm_rel.lower().endswith(".png"):
+            continue
+
+        _, _, raw_tm = _decode_png_pil(da._read_member_bytes(f["source"], tm_rel))
+        rgb = _rgba_over_black_rgb(raw_tm)
+        luma = _rgb_to_luma(rgb)
+        h, w = luma.shape
+        lap14 = beauty_batch.sharp(rgb)
+        flat_e = _eroded_flat_fraction(luma)
+        mean_luma = float(luma.mean())
+
+        d_p50 = None
+        near_wall_frac = None
+        depth_iqr = None
+        non_sky = None
+        if OpenEXR is not None:
+            d_tier = hi_tier if "depth" in tiers[hi_tier] else _pick_tier_by_pref(
+                {t: m for t, m in tiers.items() if "depth" in m}, highest=True
+            )
+            if d_tier and "depth" in tiers[d_tier]:
+                d_item = tiers[d_tier]["depth"]
+                d_rel = PurePosixPath(str(d_item.get("file") or "")).as_posix()
+                if d_rel.lower().endswith(".exr"):
+                    try:
+                        d_arr = _read_depth_array(f["source"], d_rel)
+                        finite = np.isfinite(d_arr)
+                        if finite.any():
+                            # Normalize to reverse-Z view if explicitly standard-Z so near=large, far=0
+                            decl = _infer_declared_depth_convention(f["meta"], d_item)
+                            cm_c, proj_c = _infer_camera_depth_convention(f["meta"])
+                            is_std_z = (decl == "standard_z") or (decl is None and (cm_c == "standard_z" or proj_c == "standard_z"))
+                            d_rev = (1.0 - d_arr) if is_std_z else d_arr
+                            dv = d_rev[finite]
+                            p25, p50, p75 = [float(x) for x in np.percentile(dv, [25, 50, 75])]
+                            d_p50 = p50
+                            depth_iqr = p75 - p25
+                            near_wall_frac = float((dv > near_wall_depth).mean())
+                            if d_rev.shape == (h, w):
+                                non_sky = finite & (d_rev > 1e-4)
+                    except Exception:
+                        pass
+
+        pure_black = (rgb[..., 0] <= 2) & (rgb[..., 1] <= 2) & (rgb[..., 2] <= 2)
+        blown_white = (rgb[..., 0] >= 253) & (rgb[..., 1] >= 253) & (rgb[..., 2] >= 253)
+        if non_sky is not None and non_sky.any():
+            black_frac = float((pure_black & non_sky).sum()) / float(non_sky.sum())
+            white_frac = float((blown_white & non_sky).sum()) / float(non_sky.sum())
+        else:
+            black_frac = float(pure_black.mean())
+            white_frac = float(blown_white.mean())
+
+        rows.append({
+            "idx": idx,
+            "frame": f["name"],
+            "lap14": round(lap14, 3),
+            "flatE_frac": round(flat_e, 4),
+            "dP50": round(d_p50, 5) if d_p50 is not None else None,
+            "near_wall_frac": round(near_wall_frac, 4) if near_wall_frac is not None else None,
+            "depth_iqr": round(depth_iqr, 5) if depth_iqr is not None else None,
+            "mean_luma": round(mean_luma, 2),
+            "black_frac": round(black_frac, 4),
+            "white_frac": round(white_frac, 4),
+        })
+
+    if not rows:
+        return {
+            "gate": "G-RT9",
+            "status": "SKIP",
+            "reason": "no_tonemapped_pngs",
+            "checked_frames": 0,
+            "adversarial_target_indices": [],
+            "violations": [],
+        }
+
+    laps = [r["lap14"] for r in rows]
+    med_lap14 = float(np.median(laps))
+    min_lap14 = float(min(laps))
+
+    # Pick adversarial target indices for G-RT7 collages: worst lap14, worst wall/flatE, tail frame
+    worst_lap_row = min(rows, key=lambda r: r["lap14"])
+    worst_wall_row = max(rows, key=lambda r: ((r["dP50"] or 0.0) * 2.0 + r["flatE_frac"]))
+    tail_row = rows[-1]
+    adv_target_indices = []
+    for cand_idx in (worst_lap_row["idx"], worst_wall_row["idx"], tail_row["idx"]):
+        if cand_idx not in adv_target_indices:
+            adv_target_indices.append(cand_idx)
+
+    violations = []
+    wall_severe_frames = []
+    wall_mod_frames = []
+    abs_blur_frames = []
+    rel_blur_frames = []
+    exposure_bad_frames = []
+
+    def _is_wall_severe(r):
+        if r["dP50"] is not None and r["dP50"] > wall_dp50_severe and (r["lap14"] < wall_lap_severe or r["flatE_frac"] > wall_flate):
+            return True
+        if (
+            r["near_wall_frac"] is not None
+            and r["depth_iqr"] is not None
+            and r["near_wall_frac"] > near_wall_frac_thresh
+            and r["depth_iqr"] < near_wall_iqr_thresh
+        ):
+            return True
+        return False
+
+    def _is_wall_mod(r):
+        return (
+            r["dP50"] is not None
+            and r["dP50"] > wall_dp50_mod
+            and r["flatE_frac"] > wall_flate
+            and r["lap14"] < wall_lap_mod
+        )
+
+    def _is_rel_blur(r):
+        return r["lap14"] < (rel_blur_ratio * med_lap14) and r["lap14"] < rel_blur_ceil
+
+    for r in rows:
+        if _is_wall_severe(r):
+            wall_severe_frames.append(r)
+        elif _is_wall_mod(r):
+            wall_mod_frames.append(r)
+
+        if r["lap14"] < abs_dead_blur_lap:
+            abs_blur_frames.append(r)
+        elif _is_rel_blur(r):
+            rel_blur_frames.append(r)
+
+        if r["white_frac"] > max_white_frac:
+            exposure_bad_frames.append(("blown_white", r))
+        elif dataset_role != "sample":
+            if r["black_frac"] > max_black_frac_dark or (r["mean_luma"] > 90.0 and r["black_frac"] > max_black_frac_day):
+                exposure_bad_frames.append(("dead_black", r))
+
+    # 9A. Wall-clip / rock-face dead surface
+    if wall_severe_frames:
+        violations.append({
+            "kind": "wall_clip_or_rock_face",
+            "count": len(wall_severe_frames),
+            "frames": [r["frame"] for r in wall_severe_frames[:10]],
+            "worst": wall_severe_frames[0],
+            "detail": (
+                f"检出 {len(wall_severe_frames)} 帧严重穿岩/贴墙死面 "
+                f"(如 {wall_severe_frames[0]['frame']}: dP50={wall_severe_frames[0]['dP50']}, "
+                f"flatE={wall_severe_frames[0]['flatE_frac']}, lap14={wall_severe_frames[0]['lap14']})"
+            ),
+        })
+    if wall_mod_frames and (len(wall_mod_frames) / float(len(rows)) > max_blur_frac or _is_wall_mod(tail_row)):
+        violations.append({
+            "kind": "wall_hug_flat_surface",
+            "count": len(wall_mod_frames),
+            "frac": round(len(wall_mod_frames) / float(len(rows)), 4),
+            "frames": [r["frame"] for r in wall_mod_frames[:10]],
+            "detail": f"检出 {len(wall_mod_frames)}/{len(rows)} 帧贴墙/面壁低纹理画面 (dP50>{wall_dp50_mod}, flatE>{wall_flate}, lap14<{wall_lap_mod})",
+        })
+
+    # 9B. Absolute dead blur (zero tolerance) & relative cliff collapse
+    if abs_blur_frames:
+        violations.append({
+            "kind": "absolute_dead_blur_frame",
+            "count": len(abs_blur_frames),
+            "threshold": abs_dead_blur_lap,
+            "frames": [r["frame"] for r in abs_blur_frames[:10]],
+            "worst_lap14": min(r["lap14"] for r in abs_blur_frames),
+            "detail": f"检出 {len(abs_blur_frames)} 帧绝对死糊/无纹理画面 (lap14 < {abs_dead_blur_lap}, min={min_lap14:.2f})",
+        })
+    if dataset_role != "sample" and rel_blur_frames:
+        rel_frac = len(rel_blur_frames) / float(len(rows))
+        min_cnt = 2 if len(rows) < 35 else 1
+        if rel_frac > max_blur_frac and len(rel_blur_frames) >= min_cnt:
+            violations.append({
+                "kind": "relative_sharpness_cliff_collapse",
+                "count": len(rel_blur_frames),
+                "frac": round(rel_frac, 4),
+                "median_lap14": round(med_lap14, 3),
+                "frames": [r["frame"] for r in rel_blur_frames[:10]],
+                "detail": (
+                    f"检出 {len(rel_blur_frames)}/{len(rows)} 帧锐度断崖塌陷 "
+                    f"(lap14 < {rel_blur_ratio}*median({med_lap14:.1f}) 且 < {rel_blur_ceil})"
+                ),
+            })
+
+    # 9C. Tail-frame collapse protection
+    if len(rows) >= 3 and (_is_wall_severe(tail_row) or _is_wall_mod(tail_row) or _is_rel_blur(tail_row) or tail_row["lap14"] < abs_dead_blur_lap):
+        violations.append({
+            "kind": "tail_frame_collapse",
+            "tail_frame": tail_row["frame"],
+            "tail_metrics": tail_row,
+            "median_lap14": round(med_lap14, 3),
+            "detail": (
+                f"尾帧 {tail_row['frame']} 发生崩坏/贴墙/糊化 "
+                f"(lap14={tail_row['lap14']}, median={med_lap14:.1f}, dP50={tail_row['dP50']}, flatE={tail_row['flatE_frac']})"
+            ),
+        })
+
+    # 9D. Non-sky dead black / blown white
+    if exposure_bad_frames:
+        kinds_exp = sorted({k for k, _ in exposure_bad_frames})
+        violations.append({
+            "kind": "dead_black_or_blown_white",
+            "exposure_kinds": kinds_exp,
+            "count": len(exposure_bad_frames),
+            "frames": [r["frame"] for _, r in exposure_bad_frames[:10]],
+            "detail": f"检出 {len(exposure_bad_frames)} 帧非天空死黑或过曝死白 ({kinds_exp})",
+        })
+
+    return {
+        "gate": "G-RT9",
+        "status": "PASS" if not violations else "FAIL",
+        "checked_frames": len(rows),
+        "summary": {
+            "lap14_min": round(min_lap14, 3),
+            "lap14_median": round(med_lap14, 3),
+            "max_flatE_frac": round(max(r["flatE_frac"] for r in rows), 4),
+            "max_dP50": round(max(r["dP50"] for r in rows if r["dP50"] is not None), 5) if any(r["dP50"] is not None for r in rows) else None,
+        },
+        "adversarial_target_indices": adv_target_indices,
+        "violation_count": len(violations),
+        "violations": violations[:50],
+    }
+
+
+# ── G-RT10: Segment Continuity & Engine Time Integrity Gate ──
+
+def _has_hitstop_tag(dataset_id, frames, inputs=None):
+    low_id = str(dataset_id or "").lower()
+    if any(tok in low_id for tok in ("combat", "hitstop")):
+        return True
+    for f in frames:
+        for tg in (f["meta"].get("tags") or []):
+            if isinstance(tg, str) and tg.lower() in HITSTOP_TAGS:
+                return True
+    for raw in (inputs or []):
+        p = Path(raw)
+        mp = p / "dataset-manifest.json" if p.is_dir() else None
+        if mp and mp.is_file():
+            try:
+                mdoc = json.loads(mp.read_text(encoding="utf-8"))
+                for tg in (mdoc.get("tags") or []):
+                    if isinstance(tg, str) and tg.lower() in HITSTOP_TAGS:
+                        return True
+            except Exception:
+                pass
+    return False
+
+
+def evaluate_grt10_segment_time_integrity(
+    frames,
+    *,
+    dataset_id="",
+    dataset_role="training",
+    inputs=None,
+    max_dt_jump_s=DEFAULT_GRT10_MAX_DT_JUMP_S,
+    max_dt_mult=DEFAULT_GRT10_MAX_DT_MULT,
+):
+    """Forbid orphan single-frame segments on training sets; verify intra-segment engine_time_s monotonicity & no abnormal jumps."""
+    ordered = _order_frames(frames)
+    if len(ordered) < 2:
+        return {
+            "gate": "G-RT10",
+            "status": "SKIP" if dataset_role == "sample" else "PASS",
+            "segments_checked": len(ordered),
+            "time_pairs_checked": 0,
+            "violation_count": 0,
+            "violations": [],
+        }
+
+    groups = {}
+    for f in ordered:
+        key = (str(f.get("segment") or "default"), str(f.get("job") or ""))
+        groups.setdefault(key, []).append(f)
+
+    violations = []
+    orphan_segments = []
+    if dataset_role != "sample":
+        for (seg, job), seg_frames in sorted(groups.items()):
+            if len(seg_frames) == 1:
+                orphan_segments.append({"segment": seg, "job": job, "frame": seg_frames[0]["name"]})
+        if orphan_segments:
+            violations.append({
+                "kind": "orphan_single_frame_segment",
+                "count": len(orphan_segments),
+                "orphans": orphan_segments[:20],
+                "detail": f"训练桶存在 {len(orphan_segments)} 个单帧孤段: {[o['segment'] + '/' + o['frame'] for o in orphan_segments[:5]]}",
+            })
+
+    # Intra-segment adjacent-observation engine_time_s monotonicity (bridges missing timestamps) & step-scaled jump check
+    allow_hitstop = _has_hitstop_tag(dataset_id, ordered, inputs=inputs)
+    time_pairs = []
+    pos_per_frame_dts = []
+    segments_missing_timestamps = []
+    for (seg, job), seg_frames in sorted(groups.items()):
+        # 1. Verify frame numbers strictly increase across all observed frames in the segment
+        for prev, cur in zip(seg_frames, seg_frames[1:]):
+            pf, cf = prev.get("frame"), cur.get("frame")
+            if isinstance(pf, int) and not isinstance(pf, bool) and isinstance(cf, int) and not isinstance(cf, bool):
+                if cf <= pf:
+                    violations.append({
+                        "kind": "duplicate_or_unsorted_frame_number",
+                        "segment": seg,
+                        "prev": prev["name"],
+                        "curr": cur["name"],
+                        "prev_frame": pf,
+                        "curr_frame": cf,
+                        "detail": f"段 {seg} 内帧号非严格递增 ({pf} -> {cf})",
+                    })
+
+        # 2. Compare ALL consecutive frames that have valid finite engine_time_s (bridging any missing-timestamp gaps!)
+        timed_frames = []
+        for fr in seg_frames:
+            fno = fr.get("frame")
+            if "engine_time_s" in fr["meta"]:
+                ts = fr["meta"].get("engine_time_s")
+                if not (isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(float(ts))):
+                    violations.append({
+                        "kind": "invalid_engine_time_s",
+                        "segment": seg,
+                        "frame": fr["name"],
+                        "value": repr(ts),
+                        "detail": f"段 {seg} 帧 {fr['name']} 的 engine_time_s={ts!r} 非有效有限数值",
+                    })
+                    continue
+                if isinstance(fno, int) and not isinstance(fno, bool):
+                    timed_frames.append((fr, fno, float(ts)))
+
+        seg_pairs = 0
+        for (prev, pf, t0), (cur, cf, t1) in zip(timed_frames, timed_frames[1:]):
+            step = cf - pf
+            if step <= 0:
+                continue
+            dt = t1 - t0
+            time_pairs.append((seg, job, prev["name"], cur["name"], step, dt))
+            seg_pairs += 1
+            if dt > 1e-6:
+                pos_per_frame_dts.append(dt / float(step))
+        if len(seg_frames) >= 2 and seg_pairs == 0:
+            segments_missing_timestamps.append(f"{seg}/{job}" if job else seg)
+
+    med_dt = float(np.median(pos_per_frame_dts)) if pos_per_frame_dts else None
+    per_frame_jump_limit = max(max_dt_jump_s, max_dt_mult * med_dt) if med_dt is not None else max_dt_jump_s
+
+    regressions = []
+    stalls = []
+    non_unit_stalls = []
+    jumps = []
+    for seg, job, f0, f1, step, dt in time_pairs:
+        if dt < -1e-6:
+            regressions.append({"segment": seg, "prev": f0, "curr": f1, "frame_step": step, "dt_s": round(dt, 6)})
+        elif dt <= 1e-6:
+            rec = {"segment": seg, "prev": f0, "curr": f1, "frame_step": step, "dt_s": round(dt, 6)}
+            if step == 1:
+                stalls.append(rec)
+            else:
+                non_unit_stalls.append(rec)
+        else:
+            pair_limit = per_frame_jump_limit * float(step)
+            if dt > pair_limit:
+                jumps.append({
+                    "segment": seg,
+                    "prev": f0,
+                    "curr": f1,
+                    "frame_step": step,
+                    "dt_s": round(dt, 6),
+                    "limit_s": round(pair_limit, 6),
+                })
+
+    if regressions:
+        violations.append({
+            "kind": "engine_time_regression",
+            "count": len(regressions),
+            "samples": regressions[:10],
+            "detail": f"段内 engine_time_s 倒退 ({len(regressions)} 处)",
+        })
+    max_allowed_stalls = 1 if allow_hitstop else 0
+    if len(stalls) > max_allowed_stalls or non_unit_stalls:
+        all_stalls = non_unit_stalls + stalls
+        violations.append({
+            "kind": "engine_time_stall",
+            "count": len(all_stalls),
+            "allowed": max_allowed_stalls,
+            "samples": all_stalls[:10],
+            "detail": f"段内 engine_time_s 停滞 dt<=0 ({len(all_stalls)} 处 > 允许上限 {max_allowed_stalls})",
+        })
+    if jumps:
+        violations.append({
+            "kind": "engine_time_jump",
+            "count": len(jumps),
+            "median_per_frame_dt_s": round(med_dt, 6) if med_dt is not None else None,
+            "per_frame_jump_limit_s": round(per_frame_jump_limit, 6),
+            "samples": jumps[:10],
+            "detail": f"段内 engine_time_s 异常大跳变 ({len(jumps)} 处，超过步长缩放上限 {per_frame_jump_limit:.3f}s/frame)",
+        })
+
+    multi_frame_segments = sum(1 for seg_frames in groups.values() if len(seg_frames) >= 2)
+    reason = None
+    if violations:
+        status = "FAIL"
+    elif dataset_role == "sample" and not time_pairs:
+        status = "SKIP"
+    elif dataset_role != "sample" and multi_frame_segments > 0 and segments_missing_timestamps:
+        status = "INCOMPLETE"
+        reason = "missing_engine_time_s_in_training_segments"
+    else:
+        status = "PASS"
+
+    out = {
+        "gate": "G-RT10",
+        "status": status,
+        "segments_checked": len(groups),
+        "orphan_segments": len(orphan_segments),
+        "time_pairs_checked": len(time_pairs),
+        "segments_missing_timestamps": segments_missing_timestamps,
+        "median_dt_s": round(med_dt, 6) if med_dt is not None else None,
+        "hitstop_allowed": allow_hitstop,
+        "violation_count": len(violations),
+        "violations": violations[:50],
+    }
+    if reason:
+        out["reason"] = reason
+    return out
 
 
 # ── Main Orchestrator ──
@@ -2226,7 +4002,7 @@ def run_adversarial_audit(
     qwen_fallback_model=DEFAULT_QWEN_FALLBACK_MODEL,
     qwen_api_key=None,
     qwen_key_file=DEFAULT_QWEN_KEY_FILE,
-    qwen_strict_conditional=False,
+    qwen_strict_conditional=True,
     collage_dir=None,
     cfg_overrides=None,
 ):
@@ -2238,13 +4014,20 @@ def run_adversarial_audit(
         "min_shadow_gain": DEFAULT_MIN_SHADOW_GAIN,
         "min_border_gain": DEFAULT_MIN_BORDER_GAIN,
         "min_shadow_parity": DEFAULT_MIN_SHADOW_PARITY,
+        "max_bad_frame_frac": DEFAULT_MAX_BAD_FRAME_FRAC,
         "min_adj_mae_median": DEFAULT_MIN_ADJ_MAE_MEDIAN,
         "near_dup_mae": DEFAULT_NEAR_DUP_MAE,
         "max_near_dup_ratio": DEFAULT_MAX_NEAR_DUP_RATIO,
         "unique8_mae": DEFAULT_UNIQUE8_MAE,
         "min_unique8": DEFAULT_MIN_UNIQUE8,
+        "full_cluster_mae": DEFAULT_FULL_CLUSTER_MAE,
+        "min_full_unique_ratio": DEFAULT_MIN_FULL_UNIQUE_RATIO,
+        "frozen_run_mae": DEFAULT_FROZEN_RUN_MAE,
+        "min_worst_window_mae": DEFAULT_MIN_WORST_WINDOW_MAE,
         "visual_match_mae": DEFAULT_VISUAL_MATCH_MAE,
         "max_visual_overlap": DEFAULT_MAX_VISUAL_OVERLAP,
+        "robust_match_dist": DEFAULT_ROBUST_MATCH_DIST,
+        "max_robust_overlap": DEFAULT_MAX_ROBUST_OVERLAP,
         "cam_pos_radius": DEFAULT_CAM_POS_RADIUS,
         "max_cam_overlap": DEFAULT_MAX_CAM_OVERLAP,
         "hard_cam_overlap": DEFAULT_HARD_CAM_OVERLAP,
@@ -2260,28 +4043,23 @@ def run_adversarial_audit(
     tmp_dirs = []
     try:
         frames = da.discover_frames(inputs, tmp_dirs)
-        g7 = evaluate_grt7_qwen_and_role(
+        # Step 1: Role resolution (without calling VLM yet so we can pass G-RT9 adversarial target indices to G-RT7!)
+        g7_role = evaluate_grt7_qwen_and_role(
             frames,
             dataset_id=ds_id,
             inputs=inputs,
             dataset_role=dataset_role,
             min_training_frames=cfg["min_training_frames"],
-            qwen_redteam=qwen_redteam,
-            qwen_url=qwen_url,
-            qwen_model=qwen_model,
-            qwen_fallback_model=qwen_fallback_model,
-            qwen_api_key=qwen_api_key,
-            qwen_key_file=qwen_key_file,
-            qwen_strict_conditional=qwen_strict_conditional,
-            collage_dir=collage_dir,
+            qwen_redteam=False,
         )
-        eff_role = g7["role_check"]["effective_role"]
+        eff_role = g7_role["role_check"]["effective_role"]
 
         g1 = evaluate_grt1_png_alpha(frames, max_alpha_black_mae=cfg["max_alpha_black_mae"])
         g2 = evaluate_grt2_depth(
             frames,
             expected_convention=expected_depth_convention,
             allow_declared_standard_z=allow_declared_standard_z,
+            dataset_role=eff_role,
         )
         g3 = evaluate_grt3_engine_anomalies(frames, inputs=inputs, extra_json_paths=extra_json_paths)
         g4 = evaluate_grt4_local_sharpness(
@@ -2291,23 +4069,32 @@ def run_adversarial_audit(
             min_shadow_gain=cfg["min_shadow_gain"],
             min_border_gain=cfg["min_border_gain"],
             min_shadow_parity=cfg["min_shadow_parity"],
+            max_bad_frame_frac=cfg["max_bad_frame_frac"],
         )
         g5 = evaluate_grt5_intradataset_dedup(
             frames,
             dataset_role=eff_role,
+            inputs=inputs,
             min_adj_mae_median=cfg["min_adj_mae_median"],
             near_dup_mae=cfg["near_dup_mae"],
             max_near_dup_ratio=cfg["max_near_dup_ratio"],
             unique8_mae=cfg["unique8_mae"],
             min_unique8=cfg["min_unique8"],
+            full_cluster_mae=cfg["full_cluster_mae"],
+            min_full_unique_ratio=cfg["min_full_unique_ratio"],
+            frozen_run_mae=cfg["frozen_run_mae"],
+            min_worst_window_mae=cfg["min_worst_window_mae"],
         )
         g6 = evaluate_grt6_cross_dataset_dedup(
             frames,
             dataset_id=ds_id,
+            dataset_role=eff_role,
             catalog_index_path=catalog_index_path,
             require_catalog_index=require_catalog_index,
             visual_match_mae=cfg["visual_match_mae"],
             max_visual_overlap=cfg["max_visual_overlap"],
+            robust_match_dist=cfg["robust_match_dist"],
+            max_robust_overlap=cfg["max_robust_overlap"],
             cam_pos_radius=cfg["cam_pos_radius"],
             max_cam_overlap=cfg["max_cam_overlap"],
             hard_cam_overlap=cfg["hard_cam_overlap"],
@@ -2318,6 +4105,33 @@ def run_adversarial_audit(
             min_depth_mae=cfg["min_stereo_depth_mae"],
             min_pose_delta=cfg["min_stereo_pose_delta"],
         )
+        g9 = evaluate_grt9_framing_wall_blur(frames, dataset_role=eff_role)
+        g10 = evaluate_grt10_segment_time_integrity(
+            frames,
+            dataset_id=ds_id,
+            dataset_role=eff_role,
+            inputs=inputs,
+        )
+
+        if qwen_redteam:
+            g7 = evaluate_grt7_qwen_and_role(
+                frames,
+                dataset_id=ds_id,
+                inputs=inputs,
+                dataset_role=dataset_role,
+                min_training_frames=cfg["min_training_frames"],
+                qwen_redteam=True,
+                qwen_url=qwen_url,
+                qwen_model=qwen_model,
+                qwen_fallback_model=qwen_fallback_model,
+                qwen_api_key=qwen_api_key,
+                qwen_key_file=qwen_key_file,
+                qwen_strict_conditional=qwen_strict_conditional,
+                collage_dir=collage_dir,
+                target_frame_indices=g9.get("adversarial_target_indices"),
+            )
+        else:
+            g7 = g7_role
     finally:
         for td in tmp_dirs:
             shutil.rmtree(td, ignore_errors=True)
@@ -2331,8 +4145,20 @@ def run_adversarial_audit(
         "G-RT6_cross_dataset_dedup": g6,
         "G-RT7_qwen_redteam_and_role_check": g7,
         "G-RT8_stereo_true_disparity": g8,
+        "G-RT9_framing_wall_blur": g9,
+        "G-RT10_segment_time_integrity": g10,
     }
     failed_gates = [name for name, g in gates.items() if g["status"] == "FAIL"]
+    incomplete_gates = [name for name, g in gates.items() if g["status"] == "INCOMPLETE"]
+    pending_vlm_gates = [name for name, g in gates.items() if g["status"] == "PENDING_VLM"]
+    if failed_gates:
+        verdict = "FAIL"
+    elif incomplete_gates:
+        verdict = "INCOMPLETE"
+    elif pending_vlm_gates:
+        verdict = "PENDING_VLM"
+    else:
+        verdict = "PASS"
     elapsed = max(time.monotonic() - t0, 1e-6)
 
     return {
@@ -2341,16 +4167,18 @@ def run_adversarial_audit(
         "inputs": [str(p) for p in inputs],
         "frames": len(frames),
         "elapsed_s": round(elapsed, 3),
-        "verdict": "PASS" if not failed_gates else "FAIL",
-        "overall_pass": not failed_gates,
+        "verdict": verdict,
+        "overall_pass": verdict == "PASS",
         "failed_gates": failed_gates,
+        "incomplete_gates": incomplete_gates,
+        "pending_vlm_gates": pending_vlm_gates,
         "gates": gates,
     }
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(
-        description="永久零信任对抗红队门禁（G-RT1..G-RT8：Alpha黑块/Depth方向/引擎异常/1440p阴影边缘/帧内去重/跨集查重/Qwen4视觉对抗与samples标签/立体真视差）"
+        description="永久零信任对抗红队门禁（G-RT1..G-RT10：Alpha黑块与黑洞/全帧Depth/dir+tar引擎异常/1440p阴影边缘/全帧跨时去重/跨集查重/视觉对抗/立体真视差/构图穿墙糊帧/段与时间完整）"
     )
     ap.add_argument("inputs", nargs="*", help="compact 目录、帧目录或 .tar/.tar.gz 归档")
     ap.add_argument("--dataset-id", default=None, help="显式指定数据集 ID（默认取首个输入目录名）")
@@ -2372,7 +4200,8 @@ def main(argv=None):
     ap.add_argument("--qwen-model", default=DEFAULT_QWEN_MODEL, help="视觉主模型名（或设 QWEN_MODEL / VISION_MODEL）")
     ap.add_argument("--qwen-fallback-model", default=DEFAULT_QWEN_FALLBACK_MODEL, help="主模型失败时的备用视觉模型名（或设 QWEN_FALLBACK_MODEL）")
     ap.add_argument("--qwen-key-file", default=DEFAULT_QWEN_KEY_FILE, help="视觉 API Key 文件路径（或设 QWEN_API_KEY / QWEN_API_KEY_FILE）")
-    ap.add_argument("--qwen-strict-conditional", action="store_true", help="视觉判定 CONDITIONAL 也视作 FAIL")
+    ap.add_argument("--qwen-strict-conditional", dest="qwen_strict_conditional", action="store_true", default=True, help="视觉判定 CONDITIONAL 视作 FAIL（默认开启）")
+    ap.add_argument("--allow-qwen-conditional", dest="qwen_strict_conditional", action="store_false", help="允许无硬缺陷布尔项的 CONDITIONAL 通过 G-RT7")
     ap.add_argument("--collage-dir", type=Path, default=None, help="保留 3 联对抗拼图的输出目录（默认临时目录用完即删）")
     ap.add_argument("--json", dest="json_out", type=Path, default=None, help="输出完整结构化 JSON 报告路径")
     a = ap.parse_args(argv)
@@ -2387,7 +4216,7 @@ def main(argv=None):
             f"datasets={rep_nxn['datasets_total']} pairs={rep_nxn['pairs_compared']} "
             f"duplicates={rep_nxn['duplicate_pair_count']}"
         )
-        return 0 if rep_nxn["verdict"] == "PASS" else 1
+        return EXIT_PASS if rep_nxn["verdict"] == "PASS" else EXIT_FAIL
 
     if not a.inputs:
         ap.error("需要至少一个输入路径（除非指定 --audit-catalog-nxn）")
@@ -2395,7 +4224,7 @@ def main(argv=None):
     if a.build_catalog_index is not None:
         doc = build_catalog_index(a.inputs, out_path=a.build_catalog_index)
         print(f"[adversarial_audit] built catalog index with {len(doc['datasets'])} datasets -> {a.build_catalog_index}")
-        return 0
+        return EXIT_PASS
 
     report = run_adversarial_audit(
         a.inputs,
@@ -2429,8 +4258,14 @@ def main(argv=None):
         print(f"  - {k:34s}: {v['status']}")
     if report["failed_gates"]:
         print(f"  FAILED_GATES: {', '.join(report['failed_gates'])}", file=sys.stderr)
-        return 1
-    return 0
+        return EXIT_FAIL
+    if report["incomplete_gates"]:
+        print(f"  INCOMPLETE_GATES: {', '.join(report['incomplete_gates'])}", file=sys.stderr)
+        return EXIT_FAIL
+    if report["pending_vlm_gates"]:
+        print(f"  PENDING_VLM_GATES: {', '.join(report['pending_vlm_gates'])}", file=sys.stderr)
+        return EXIT_PENDING_VLM
+    return EXIT_PASS
 
 
 if __name__ == "__main__":

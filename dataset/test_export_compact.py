@@ -475,10 +475,17 @@ class ExportTests(unittest.TestCase):
                 }
             },
         }
+        (done_dir / "2x1").mkdir(parents=True)
+        (done_dir / "2x1" / "motion_vectors.exr").write_bytes(b"FAKE_EXR_CONTENT")
         (done_dir / "frame.json").write_text(json.dumps(done_entry), encoding="utf-8")
 
-        # Identical source metadata -> skip cleanly
+        # Identical source metadata AND intact disk output -> skip cleanly
         self.assertTrue(export_compact.already_done(out_root, "f1", src_meta))
+
+        # Deleting the output EXR on disk MUST cause already_done to return False!
+        (done_dir / "2x1" / "motion_vectors.exr").unlink()
+        self.assertFalse(export_compact.already_done(out_root, "f1", src_meta))
+        (done_dir / "2x1" / "motion_vectors.exr").write_bytes(b"FAKE_EXR_CONTENT")
 
         # Removing row_order while keeping identical bytes/sha256 -> refuse reuse
         no_row_order = json.loads(json.dumps(src_meta))
@@ -939,6 +946,27 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(d_item2["depth_convention"], "standard_z_gles")
         with OpenEXR.File(str(f1_dir2 / d_item2["file"]), separate_channels=True) as exr2:
             np.testing.assert_allclose(exr2.channels()["Y"].pixels, expected_std, atol=1e-6)
+
+    def test_channel_vs_frame_depth_convention_conflict_raises(self):
+        """Explicit reverse_z channel inside standard_z_gles frame MUST fail-closed (never silently flip)."""
+        raw_dir = self.work / "raw_conflict"
+        raw_dir.mkdir()
+        raw_data = np.array([[int(0.25 * (2**24 - 1)), int(0.75 * (2**24 - 1))]], dtype="<u4").tobytes()
+        (raw_dir / "depth.raw").write_bytes(raw_data)
+        raw_item = {
+            "file": "depth.raw",
+            "size": [2, 1],
+            "format": "D24_UNORM_S8_UINT",
+            "row_order": "top_first",
+            "depth_convention": "reverse_z",
+            "bytes": len(raw_data),
+            "sha256": hashlib.sha256(raw_data).hexdigest(),
+        }
+        raw_meta = {"depth_convention": "standard_z_gles", "tiers": {"2x1": {"depth": raw_item}}}
+        out = self.work / "out_conflict"
+        out.mkdir()
+        with self.assertRaisesRegex(ExportError, "深度约定冲突"):
+            export_compact.convert_frame(("frame0", raw_meta, ("dir", str(raw_dir))), out, unify_depth_reverse_z=True)
 
 
 if __name__ == "__main__":

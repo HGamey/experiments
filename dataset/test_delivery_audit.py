@@ -727,6 +727,47 @@ class TestDeliveryAudit(unittest.TestCase):
         self.assertGreater(pm_ok["h_ratio"], 0.85)
         self.assertGreater(pm_ok["v_ratio"], 0.85)
 
+    def test_sample_segment_indices_preserves_tail_and_missing_sha256_fails(self):
+        # _sample_segment_indices(100, 4) MUST include both 0 and 99 (never truncate tail!)
+        idxs = da._sample_segment_indices(100, 4)
+        self.assertEqual(len(idxs), 4)
+        self.assertEqual(idxs[0], 0)
+        self.assertEqual(idxs[-1], 99)
+
+        # verify_sha256=True MUST fail when sha256 field is missing in frame.json
+        ds = self.work / "missing_sha"
+        _build_clean_compact_dataset(ds, n_frames=2, include_camera_mv=False)
+        fj = sorted(ds.glob("*/frame.json"))[0]
+        doc = json.loads(fj.read_text(encoding="utf-8"))
+        for t in doc["tiers"].values():
+            if "tonemapped" in t:
+                t["tonemapped"].pop("sha256", None)
+        fj.write_text(json.dumps(doc), encoding="utf-8")
+        rep = da.run_audit([ds], workers=1, verify_sha256=True)
+        self.assertEqual(rep["verdict"], "FAIL")
+        kinds = {v["kind"] for v in rep["gates"]["png_channel_blackscreen"]["violations"]}
+        self.assertIn("missing_sha256", kinds)
+
+        # Gate 5 vision rejects incomplete VLM JSON missing required boolean keys
+        class _FakeResp:
+            def __init__(self, payload):
+                self._data = json.dumps(payload).encode("utf-8")
+            def read(self):
+                return self._data
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        partial_body = {"choices": [{"message": {"content": json.dumps({"pass": True, "reason": "partial"})}}]}
+        with patch.object(da.urllib.request, "urlopen", return_value=_FakeResp(partial_body)):
+            rep_v = da.run_audit(
+                [ds], workers=1, verify_sha256=False, vision_sample=1,
+                vision_base_url="http://mock.invalid/v1", vision_model="mock-vlm",
+            )
+            self.assertEqual(rep_v["gates"]["vision_visual_check"]["status"], "FAIL")
+            self.assertGreaterEqual(rep_v["gates"]["vision_visual_check"]["error_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
