@@ -518,7 +518,7 @@ def evaluate_grt1_png_alpha(
                     })
                 else:
                     amin, amax = int(raw_arr.min()), int(raw_arr.max())
-                    if amin == amax:
+                    if amin == amax and amin in (0, 255):
                         violations.append({
                             "frame": name,
                             "tier": tier,
@@ -526,7 +526,7 @@ def evaluate_grt1_png_alpha(
                             "file": rel,
                             "kind": "degenerate_constant_alpha_sidecar",
                             "constant_value": amin,
-                            "detail": f"{rel} 灰度 sidecar 全图常值 ({amin})，疑似全零/损坏退化",
+                            "detail": f"{rel} 灰度 sidecar 全图常值 ({amin})，export_compact 绝不会为全 0/255 生成 sidecar，疑似退化/清零损坏",
                         })
                     parent_ch = (item.get("raw_channel") if isinstance(item, dict) else None) or ch[:-6]
                     parent_item = (tiers.get(tier) or {}).get(parent_ch)
@@ -1264,12 +1264,39 @@ def _is_sidecar_filename(name):
     return False
 
 
+ENGINE_SCALAR_PROVENANCE_KEYS = frozenset({
+    "native_history", "native_history_frames", "gl_errors", "gl_error_count",
+    "tone_check", "taa_enabled",
+})
+ENGINE_CONTAINER_PROVENANCE_KEYS = frozenset({
+    "qc", "passes", "reads", "post", "engine_audit",
+})
+
+
 def _doc_has_engine_provenance(doc):
-    """Return True if doc contains at least one engine-audit provenance key (qc/native_history/gl_errors/restore/passes/etc.)."""
+    """Return True if doc contains at least one non-empty engine-audit provenance field (rejects empty shells like qc={} or restore=None)."""
     if isinstance(doc, dict):
         for k, v in doc.items():
-            if k in ENGINE_PROVENANCE_KEYS:
+            if k in ENGINE_SCALAR_PROVENANCE_KEYS and v is not None:
                 return True
+            if k == "restore" and v is not None:
+                if isinstance(v, dict):
+                    if len(v) > 0:
+                        return True
+                elif isinstance(v, str):
+                    if v.strip():
+                        return True
+                else:
+                    return True
+            if k in ENGINE_CONTAINER_PROVENANCE_KEYS and isinstance(v, (dict, list)) and len(v) > 0:
+                if isinstance(v, list):
+                    return True
+                # Non-empty dict: require at least one substantive (non-None, non-empty-container) entry
+                if any(
+                    sv is not None and not (isinstance(sv, (dict, str)) and len(sv) == 0)
+                    for sv in v.values()
+                ):
+                    return True
             if k != "tiers" and isinstance(v, (dict, list)) and _doc_has_engine_provenance(v):
                 return True
     elif isinstance(doc, list):

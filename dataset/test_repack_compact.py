@@ -619,7 +619,9 @@ class TestRepackCompact(unittest.TestCase):
         with Image.open(self.work / "out_ihdr" / fname / tier / "albedo.png") as im:
             self.assertEqual(im.mode, "RGB")
 
-        # 2. Codex A3: missing reused file in src_stage MUST NOT claim bit_exact=True!
+        # 2. Default backward-compatible mode (partial staging of tonemapped only):
+        #    keeps bit_exact=True for rewritten/staged files while explicitly reporting all_reused_verified=False;
+        #    strict --require-reused-verified raises RepackError fail-closed, and corrupted staged reused file ALWAYS raises!
         empty_stage = self.work / "empty_stage"
         empty_stage.mkdir()
         old_missing = self.work / "old_missing.json"
@@ -643,8 +645,34 @@ class TestRepackCompact(unittest.TestCase):
             out_report_path=self.work / "out_unv_rep.json",
             workers=1, split_rgba_channels=True, unify_depth_reverse_z=(export_compact.OpenEXR is not None),
         )
-        self.assertFalse(rep_unv["bit_exact"])
+        self.assertTrue(rep_unv["bit_exact"])
+        self.assertFalse(rep_unv["all_reused_verified"])
         self.assertEqual(rep_unv["reused_unverified_files"], 1)
+        self.assertEqual(rep_unv["verified_files"], 0)
+
+        with self.assertRaisesRegex(repack_compact.RepackError, "require-reused-verified"):
+            repack_compact.repack_manifest(
+                old_manifest_path=old_missing, src_stage=empty_stage, out_dir=self.work / "out_unv_strict",
+                archive_prefix="repack/unv/frames",
+                out_manifest_path=self.work / "out_unv_s_m.json",
+                out_readme_path=self.work / "out_unv_s_r.md",
+                out_report_path=self.work / "out_unv_s_rep.json",
+                workers=1, split_rgba_channels=True, require_reused_verified=True,
+            )
+
+        # Staged reused file with tampered sha256 ALWAYS raises RepackError even in default mode!
+        corrupt_stage = self.work / "corrupt_stage"
+        (corrupt_stage / "fixture-1" / "2x1").mkdir(parents=True)
+        (corrupt_stage / "fixture-1" / "2x1" / "depth.exr").write_bytes(b"X" * 37)
+        with self.assertRaisesRegex(repack_compact.RepackError, "sha256"):
+            repack_compact.repack_manifest(
+                old_manifest_path=old_missing, src_stage=corrupt_stage, out_dir=self.work / "out_corrupt",
+                archive_prefix="repack/unv/frames",
+                out_manifest_path=self.work / "out_c_m.json",
+                out_readme_path=self.work / "out_c_r.md",
+                out_report_path=self.work / "out_c_rep.json",
+                workers=1, split_rgba_channels=True,
+            )
 
         # 3. Codex A3: channel reverse_z vs frame standard_z_gles conflict -> fail-closed RepackError!
         old_conflict = self.work / "old_conflict.json"

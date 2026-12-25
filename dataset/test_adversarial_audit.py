@@ -873,18 +873,30 @@ class TestW2RedTeamRegressionHarness(unittest.TestCase):
             self.assertEqual(g1["status"], "FAIL", g1)
             self.assertIn("local_pure_black_hole", {v["kind"] for v in g1["violations"]})
 
-        # 2. Degenerate all-zero *_alpha.png sidecar -> FAIL
-        def inject_const_sidecar(state, fdir):
+        # 2. Degenerate all-zero (0) or all-255 *_alpha.png sidecar -> FAIL;
+        #    legitimate constant non-0/255 sidecar (e.g. UE5 indoor ShadingModelID=1) -> PASS!
+        def inject_const_zero_sidecar(state, fdir):
             if state["idx"] == 1:
                 _save_png(fdir / "160x80" / "albedo_alpha.png", np.zeros((80, 160), dtype=np.uint8), mode="L")
 
         with tempfile.TemporaryDirectory() as td:
-            ds = Path(td) / "gi-const-sidecar-compact"
-            _build_clean_redteam_dataset(ds, n_frames=12, mutate_fn=inject_const_sidecar)
+            ds = Path(td) / "gi-const-zero-sidecar-compact"
+            _build_clean_redteam_dataset(ds, n_frames=12, mutate_fn=inject_const_zero_sidecar)
             rep = aa.run_adversarial_audit([ds])
             g1 = rep["gates"]["G-RT1_png_alpha_blackblock"]
             self.assertEqual(g1["status"], "FAIL", g1)
             self.assertIn("degenerate_constant_alpha_sidecar", {v["kind"] for v in g1["violations"]})
+
+        def inject_legit_ue5_id1_sidecar(state, fdir):
+            if state["idx"] == 1:
+                _save_png(fdir / "160x80" / "material_alpha.png", np.full((80, 160), 1, dtype=np.uint8), mode="L")
+
+        with tempfile.TemporaryDirectory() as td:
+            ds = Path(td) / "yh-legit-const-id1-sidecar-compact"
+            _build_clean_redteam_dataset(ds, n_frames=12, mutate_fn=inject_legit_ue5_id1_sidecar)
+            rep = aa.run_adversarial_audit([ds])
+            g1 = rep["gates"]["G-RT1_png_alpha_blackblock"]
+            self.assertEqual(g1["status"], "PASS", g1)
 
         # 3. ui_layer.png 3D scene bleed (90% opaque alpha=255) -> FAIL
         def inject_ui_bleed(state, fdir):
@@ -963,14 +975,15 @@ class TestW2RedTeamRegressionHarness(unittest.TestCase):
             self.assertIn("report.json", g3_tar["sidecars_checked"])
             self.assertIn("gl_errors_nonzero", {v["kind"] for v in g3_tar["violations"]})
 
-            # 3. Zero engine provenance (no qc/gl_errors/restore in frame.json and no sidecars) -> INCOMPLETE!
-            def strip_provenance(state, _fdir):
-                state["extra_meta"] = {}
+            # 3. Zero engine provenance (missing OR empty shells like qc={}, restore=None) -> INCOMPLETE!
+            for shell_meta in ({}, {"qc": {}, "restore": None, "post": {}}):
+                def strip_provenance(state, _fdir, _sm=shell_meta):
+                    state["extra_meta"] = dict(_sm)
 
-            ds_noprov = Path(td) / "gi-no-provenance-compact"
-            _build_clean_redteam_dataset(ds_noprov, n_frames=12, mutate_fn=strip_provenance)
-            rep_np = aa.run_adversarial_audit([ds_noprov])
-            self.assertEqual(rep_np["gates"]["G-RT3_engine_anomalies"]["status"], "INCOMPLETE")
+                ds_noprov = Path(td) / f"gi-no-provenance-{len(shell_meta)}-compact"
+                _build_clean_redteam_dataset(ds_noprov, n_frames=12, mutate_fn=strip_provenance)
+                rep_np = aa.run_adversarial_audit([ds_noprov])
+                self.assertEqual(rep_np["gates"]["G-RT3_engine_anomalies"]["status"], "INCOMPLETE")
 
     # ── Squad C2 & Codex A1 & V-06: G-RT5 cross-time loops, interleaved repeats, frozen tails, samples static trash ──
 

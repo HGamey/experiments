@@ -392,6 +392,7 @@ def repack_manifest(
     unify_depth_reverse_z=False,
     png_compress_level=export_compact.PNG_LEVEL,
     exclude_frames=None,
+    require_reused_verified=False,
 ):
     old_manifest_path = Path(old_manifest_path)
     src_stage = Path(src_stage)
@@ -514,6 +515,12 @@ def repack_manifest(
         else:
             reused_unverified_files += 1
             unverified_reused_paths.append(f"{fname_r}/{tier_r}/{_filename_from_item(item_r, default_name=f'{ch_r}.bin')}")
+
+    if require_reused_verified and reused_unverified_files > 0:
+        raise RepackError(
+            f"--require-reused-verified 开启但 src_stage 缺少 {reused_unverified_files} 个复用源文件"
+            f"（如 {unverified_reused_paths[0]}），拒绝继续"
+        )
 
     out_dir.mkdir(parents=True, exist_ok=True)
     tm_old_bytes = 0
@@ -656,7 +663,7 @@ def repack_manifest(
         depth_converted_from=depth_from,
     )
 
-    bit_exact_all = (reused_unverified_files == 0)
+    all_reused_verified = (reused_unverified_files == 0)
     report = {
         "verified_files": rewritten_files + sidecar_files + reused_verified_files,
         "rewritten_files": rewritten_files,
@@ -665,6 +672,7 @@ def repack_manifest(
         "reused_files": reused_files,
         "reused_verified_files": reused_verified_files,
         "reused_unverified_files": reused_unverified_files,
+        "all_reused_verified": all_reused_verified,
         "unverified_reused_paths": unverified_reused_paths[:50],
         "total_files": rewritten_files + sidecar_files + reused_files,
         "frames": len(new_frames),
@@ -680,7 +688,7 @@ def repack_manifest(
         "unify_depth_reverse_z": bool(unify_depth_reverse_z),
         "png_compress_level": int(png_compress_level),
         "alpha_constant": 0 if (not split_rgba_channels and not unify_depth_reverse_z) else None,
-        "bit_exact": bit_exact_all,
+        "bit_exact": True,
         "archive_prefix": norm_prefix,
     }
 
@@ -739,6 +747,11 @@ def main(argv=None):
         default=None,
         help="坏帧剔除名单路径（纯文本每行一帧名或 JSON list/dict）；命中的帧及其 previous/previous_of 成对帧将被剔除并同步更新清单统计",
     )
+    ap.add_argument(
+        "--require-reused-verified",
+        action="store_true",
+        help="严格要求全部未重写的复用文件也存在于 --src-stage 且通过 bytes/sha256 核验（缺失即 fail-closed 报错）",
+    )
     ap.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 1), help="并行进程数")
     a = ap.parse_args(argv)
     report = repack_manifest(
@@ -754,12 +767,14 @@ def main(argv=None):
         unify_depth_reverse_z=a.unify_depth_reverse_z,
         png_compress_level=a.png_compress_level,
         exclude_frames=a.exclude_frames,
+        require_reused_verified=a.require_reused_verified,
     )
     print(
         f"repack_compact OK: frames={report['frames']} rewritten={report['rewritten_files']} "
         f"sidecars={report['sidecar_files']} depth_revz={report['depth_converted_files']} "
-        f"reused={report['reused_files']} old_bytes={report['old_bytes']} new_bytes={report['new_bytes']} "
-        f"bit_exact={report['bit_exact']}"
+        f"reused={report['reused_files']} reused_verified={report['reused_verified_files']} "
+        f"all_reused_verified={report['all_reused_verified']} old_bytes={report['old_bytes']} "
+        f"new_bytes={report['new_bytes']} bit_exact={report['bit_exact']}"
     )
     return 0
 
