@@ -93,17 +93,21 @@ def _png_has_alpha_on_disk(src_path):
 
 
 def _check_expected_sha256(item, actual_sha, label):
-    """核验 manifest 中的 sha256 字段。
+    """核验 manifest 中的 sha256 字段（严格匹配 64 位小写十六进制，禁止前后空白以与下游 delivery_audit 保持一致）。
     - 未提供 (None) -> 返回 False（未验证；复用分支由调用方决定是否要求严格核验）
-    - 显式提供但类型非法/为空串（如 123 或 ""）或不匹配 -> 立刻 raise RepackError（fail-closed）
-    - 有效且匹配 -> 返回 True
+    - 显式提供但类型非法/含空白/非精确 64 位小写 hex/不匹配 -> 立刻 raise RepackError（fail-closed）
+    - 精确匹配 -> 返回 True
     """
     exp_sha = item.get("sha256")
     if exp_sha is None:
         return False
-    if not isinstance(exp_sha, str) or not exp_sha.strip():
-        raise RepackError(f"{label}: manifest 中显式 sha256={exp_sha!r} 非法或为空")
-    if actual_sha != exp_sha.strip():
+    if (
+        not isinstance(exp_sha, str)
+        or len(exp_sha) != 64
+        or any(c not in "0123456789abcdef" for c in exp_sha)
+    ):
+        raise RepackError(f"{label}: manifest 中显式 sha256={exp_sha!r} 非精确 64 位小写十六进制")
+    if actual_sha != exp_sha:
         raise RepackError(f"{label}: 源文件 sha256={actual_sha} 与旧 manifest 的 {exp_sha} 不一致")
     return True
 

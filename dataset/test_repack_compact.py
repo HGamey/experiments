@@ -857,9 +857,12 @@ class TestRepackCompact(unittest.TestCase):
             self.assertEqual((out_dir / fname / tier / "tonemapped.png").read_bytes(), committed_tm_bytes)
             self.assertEqual(out_m.read_text(encoding="utf-8"), committed_manifest_text)
 
-        # Explicitly invalid/empty sha256 (123, "", "123") on a rewritten RGBA PNG MUST raise RepackError!
-        for bad_sha in (123, "", "   ", "123"):
-            m_bad = self.work / f"bad_sha_{repr(bad_sha).strip()}.json"
+        # Explicitly invalid/empty/whitespace-padded sha256 (123, "", "   ", "123", valid+trailing space) MUST raise RepackError
+        # on BOTH rewritten RGBA PNGs AND reused RGB PNGs (ensuring exact parity with downstream delivery_audit)!
+        valid_tm1_sha = hashlib.sha256(tm1_b).hexdigest()
+        valid_alb1_sha = hashlib.sha256(alb1_b).hexdigest()
+        for bad_sha in (123, "", "   ", "123", valid_tm1_sha + " ", " " + valid_tm1_sha):
+            m_bad = self.work / f"bad_sha_{abs(hash(bad_sha))}.json"
             m_bad.write_text(json.dumps({
                 "frames": [{
                     "job": job, "frame": 77, "tiers": {tier: {
@@ -880,6 +883,29 @@ class TestRepackCompact(unittest.TestCase):
                     out_report_path=self.work / "bs_rep.json",
                     workers=1, split_rgba_channels=True,
                 )
+
+        # Reused RGB PNG with 65-char trailing-space sha256 MUST also raise RepackError!
+        m_pad_reuse = self.work / "bad_sha_reuse_pad.json"
+        m_pad_reuse.write_text(json.dumps({
+            "frames": [{
+                "job": job, "frame": 77, "tiers": {tier: {
+                    "albedo": {
+                        "path": f"archive:frames/{fname}/{tier}/albedo.png", "file": f"{tier}/albedo.png",
+                        "format": "PNG 8 位 RGB", "size": [w, h], "bytes": len(alb1_b),
+                        "sha256": valid_alb1_sha + " ",
+                        "raw": {"format": "R8G8B8A8_UNORM", "bytes": w * h * 4, "sha256": "b" * 64},
+                    }
+                }}
+            }]
+        }), encoding="utf-8")
+        with self.assertRaisesRegex(repack_compact.RepackError, "sha256"):
+            repack_compact.repack_manifest(
+                old_manifest_path=m_pad_reuse, src_stage=stage1, out_dir=self.work / "out_pad_reuse",
+                archive_prefix="repack/pad/frames",
+                out_manifest_path=self.work / "pr_m.json", out_readme_path=self.work / "pr_r.md",
+                out_report_path=self.work / "pr_rep.json",
+                workers=1, split_rgba_channels=True, require_reused_verified=True,
+            )
 
         # 3. Channel reverse_z vs frame standard_z_gles conflict -> fail-closed RepackError!
         old_conflict = self.work / "old_conflict.json"
