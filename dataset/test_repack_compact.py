@@ -578,8 +578,8 @@ class TestRepackCompact(unittest.TestCase):
             self.assertEqual(sc_im.mode, "L")
             np.testing.assert_array_equal(np.asarray(sc_im), mat10[..., 3])
 
-    def test_w2_repack_real_ihdr_mislabeled_rgba_depth_conflict_and_unverified_reuse(self):
-        # 1. V-07: Real PNG IHDR is RGBA even though old manifest falsely says format="PNG 8 位 RGB" -> MUST still split!
+    def test_repack_real_ihdr_mislabeled_rgba_depth_conflict_and_unverified_reuse(self):
+        # 1. Real PNG IHDR is RGBA even though old manifest falsely says format="PNG 8 位 RGB" -> MUST still split!
         w, h = 16, 8
         job = "cafebabe0001"
         fname = f"{job[:8]}-42"
@@ -674,7 +674,7 @@ class TestRepackCompact(unittest.TestCase):
                 workers=1, split_rgba_channels=True,
             )
 
-        # Round-2 counterexample #5: reused file missing sha256 in manifest (replaced with arbitrary 37 bytes)
+        # 4. Reused file missing sha256 in manifest (replaced with arbitrary 37 bytes)
         # MUST be marked unverified (all_reused_verified=False) and rejected under require_reused_verified=True!
         old_nosha = self.work / "old_nosha.json"
         old_nosha.write_text(json.dumps({
@@ -711,7 +711,7 @@ class TestRepackCompact(unittest.TestCase):
                 workers=1, split_rgba_channels=True, require_reused_verified=True,
             )
 
-        # Round-3 counterexample: RGB PNG with tRNS transparency chunk and missing sha256 in manifest
+        # 5. RGB PNG with tRNS transparency chunk and missing sha256 in manifest
         # enters _repack_one_png reuse path -> MUST be marked unverified in default mode and rejected in strict mode!
         trns_stage = self.work / "trns_stage"
         trns_dir = trns_stage / "fixture-1" / "2x1"
@@ -756,7 +756,132 @@ class TestRepackCompact(unittest.TestCase):
                 workers=1, split_rgba_channels=True, require_reused_verified=True,
             )
 
-        # 3. Codex A3: channel reverse_z vs frame standard_z_gles conflict -> fail-closed RepackError!
+    def test_repack_strict_failure_preserves_prior_outputs_and_rejects_invalid_explicit_sha(self):
+        """(1) Failing a strict rerun into an existing out_dir MUST NOT overwrite previously committed files
+        (both for missing staged reuse and for missing-SHA RGB+tRNS reuse, workers=1 and workers=2);
+        (2) Explicitly provided invalid/empty sha256 (e.g. 123 or "") on a rewritten RGBA PNG MUST fail-closed."""
+        w, h = 16, 8
+        job = "feedface1234"
+        fname = f"{job[:8]}-77"
+        tier = f"{w}x{h}"
+
+        # Initial clean repack into out_dir (tonemapped RGBA + reused albedo RGB)
+        stage1 = self.work / "atomic_stage1"
+        tdir1 = stage1 / fname / tier
+        tdir1.mkdir(parents=True)
+        tm1 = self.rng.integers(0, 256, (h, w, 4), dtype=np.uint8)
+        tm1[..., 3] = 0
+        alb1 = self.rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+        tm1_b = _save_png_bytes(tm1, "RGBA")
+        alb1_b = _save_png_bytes(alb1, "RGB")
+        (tdir1 / "tonemapped.png").write_bytes(tm1_b)
+        (tdir1 / "albedo.png").write_bytes(alb1_b)
+
+        m1 = self.work / "atomic_m1.json"
+        m1.write_text(json.dumps({
+            "frames": [{
+                "job": job, "frame": 77, "tiers": {tier: {
+                    "tonemapped": {
+                        "path": f"archive:frames/{fname}/{tier}/tonemapped.png", "file": f"{tier}/tonemapped.png",
+                        "format": "PNG 8 位 RGBA", "size": [w, h], "bytes": len(tm1_b),
+                        "sha256": hashlib.sha256(tm1_b).hexdigest(),
+                        "raw": {"format": "R8G8B8A8_UNORM", "bytes": w * h * 4, "sha256": "a" * 64},
+                    },
+                    "albedo": {
+                        "path": f"archive:frames/{fname}/{tier}/albedo.png", "file": f"{tier}/albedo.png",
+                        "format": "PNG 8 位 RGB", "size": [w, h], "bytes": len(alb1_b),
+                        "sha256": hashlib.sha256(alb1_b).hexdigest(),
+                        "raw": {"format": "R8G8B8A8_UNORM", "bytes": w * h * 4, "sha256": "b" * 64},
+                    },
+                }}
+            }]
+        }), encoding="utf-8")
+
+        out_dir = self.work / "atomic_out"
+        out_m = self.work / "atomic_out_m.json"
+        out_r = self.work / "atomic_out_r.md"
+        out_rep = self.work / "atomic_out_rep.json"
+
+        rep1 = repack_compact.repack_manifest(
+            old_manifest_path=m1, src_stage=stage1, out_dir=out_dir,
+            archive_prefix="repack/atomic/frames",
+            out_manifest_path=out_m, out_readme_path=out_r, out_report_path=out_rep,
+            workers=1, split_rgba_channels=True, require_reused_verified=True,
+        )
+        self.assertTrue(rep1["bit_exact"] and rep1["all_reused_verified"])
+        committed_tm_bytes = (out_dir / fname / tier / "tonemapped.png").read_bytes()
+        committed_manifest_text = out_m.read_text(encoding="utf-8")
+
+        # Rerun into SAME out_dir with DIFFERENT tonemapped.png (valid SHA) + (a) missing albedo or (b) RGB+tRNS albedo without SHA
+        tm2 = self.rng.integers(0, 256, (h, w, 4), dtype=np.uint8)
+        tm2[..., 3] = 0
+        tm2_b = _save_png_bytes(tm2, "RGBA")
+
+        for mode_label, workers in (("missing_reuse", 1), ("missing_reuse", 2), ("trns_nosha", 1), ("trns_nosha", 2)):
+            stage2 = self.work / f"atomic_stage2_{mode_label}_{workers}"
+            tdir2 = stage2 / fname / tier
+            tdir2.mkdir(parents=True)
+            (tdir2 / "tonemapped.png").write_bytes(tm2_b)
+            alb_entry = {
+                "path": f"archive:frames/{fname}/{tier}/albedo.png", "file": f"{tier}/albedo.png",
+                "format": "PNG 8 位 RGB", "size": [w, h], "bytes": len(alb1_b),
+                "raw": {"format": "R8G8B8A8_UNORM", "bytes": w * h * 4, "sha256": "b" * 64},
+            }
+            if mode_label == "trns_nosha":
+                Image.fromarray(alb1, mode="RGB").save(tdir2 / "albedo.png", format="PNG", transparency=(1, 2, 3))
+                alb_entry["bytes"] = (tdir2 / "albedo.png").stat().st_size
+            else:
+                alb_entry["sha256"] = hashlib.sha256(alb1_b).hexdigest()
+            m2 = self.work / f"atomic_m2_{mode_label}_{workers}.json"
+            m2.write_text(json.dumps({
+                "frames": [{
+                    "job": job, "frame": 77, "tiers": {tier: {
+                        "tonemapped": {
+                            "path": f"archive:frames/{fname}/{tier}/tonemapped.png", "file": f"{tier}/tonemapped.png",
+                            "format": "PNG 8 位 RGBA", "size": [w, h], "bytes": len(tm2_b),
+                            "sha256": hashlib.sha256(tm2_b).hexdigest(),
+                            "raw": {"format": "R8G8B8A8_UNORM", "bytes": w * h * 4, "sha256": "a" * 64},
+                        },
+                        "albedo": alb_entry,
+                    }}
+                }]
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(repack_compact.RepackError, "require-reused-verified"):
+                repack_compact.repack_manifest(
+                    old_manifest_path=m2, src_stage=stage2, out_dir=out_dir,
+                    archive_prefix="repack/atomic/frames",
+                    out_manifest_path=out_m, out_readme_path=out_r, out_report_path=out_rep,
+                    workers=workers, split_rgba_channels=True, require_reused_verified=True,
+                )
+            # Prior committed tonemapped.png and manifest MUST remain byte-for-byte untouched!
+            self.assertEqual((out_dir / fname / tier / "tonemapped.png").read_bytes(), committed_tm_bytes)
+            self.assertEqual(out_m.read_text(encoding="utf-8"), committed_manifest_text)
+
+        # Explicitly invalid/empty sha256 (123, "", "123") on a rewritten RGBA PNG MUST raise RepackError!
+        for bad_sha in (123, "", "   ", "123"):
+            m_bad = self.work / f"bad_sha_{repr(bad_sha).strip()}.json"
+            m_bad.write_text(json.dumps({
+                "frames": [{
+                    "job": job, "frame": 77, "tiers": {tier: {
+                        "tonemapped": {
+                            "path": f"archive:frames/{fname}/{tier}/tonemapped.png", "file": f"{tier}/tonemapped.png",
+                            "format": "PNG 8 位 RGBA", "size": [w, h], "bytes": len(tm1_b),
+                            "sha256": bad_sha,
+                            "raw": {"format": "R8G8B8A8_UNORM", "bytes": w * h * 4, "sha256": "a" * 64},
+                        }
+                    }}
+                }]
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(repack_compact.RepackError, "sha256"):
+                repack_compact.repack_manifest(
+                    old_manifest_path=m_bad, src_stage=stage1, out_dir=self.work / f"out_badsha_{abs(hash(bad_sha))}",
+                    archive_prefix="repack/badsha/frames",
+                    out_manifest_path=self.work / "bs_m.json", out_readme_path=self.work / "bs_r.md",
+                    out_report_path=self.work / "bs_rep.json",
+                    workers=1, split_rgba_channels=True,
+                )
+
+        # 3. Channel reverse_z vs frame standard_z_gles conflict -> fail-closed RepackError!
         old_conflict = self.work / "old_conflict.json"
         old_conflict.write_text(json.dumps({
             "frames": [{
@@ -773,7 +898,7 @@ class TestRepackCompact(unittest.TestCase):
         }), encoding="utf-8")
         with self.assertRaisesRegex(repack_compact.RepackError, "深度约定冲突"):
             repack_compact.repack_manifest(
-                old_manifest_path=old_conflict, src_stage=empty_stage, out_dir=self.work / "out_conf",
+                old_manifest_path=old_conflict, src_stage=stage1, out_dir=self.work / "out_conf",
                 archive_prefix="repack/conf/frames",
                 out_manifest_path=self.work / "out_conf_m.json",
                 out_readme_path=self.work / "out_conf_r.md",

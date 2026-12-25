@@ -727,14 +727,14 @@ class TestDeliveryAudit(unittest.TestCase):
         self.assertGreater(pm_ok["h_ratio"], 0.85)
         self.assertGreater(pm_ok["v_ratio"], 0.85)
 
-    def test_w2_sample_segment_indices_preserves_tail_and_missing_sha256_fails(self):
-        # Codex A1: _sample_segment_indices(100, 4) MUST include both 0 and 99 (never truncate tail!)
+    def test_sample_segment_indices_preserves_tail_and_missing_sha256_fails(self):
+        # _sample_segment_indices(100, 4) MUST include both 0 and 99 (never truncate tail!)
         idxs = da._sample_segment_indices(100, 4)
         self.assertEqual(len(idxs), 4)
         self.assertEqual(idxs[0], 0)
         self.assertEqual(idxs[-1], 99)
 
-        # Codex A2: verify_sha256=True MUST fail when sha256 field is missing in frame.json
+        # verify_sha256=True MUST fail when sha256 field is missing in frame.json
         ds = self.work / "missing_sha"
         _build_clean_compact_dataset(ds, n_frames=2, include_camera_mv=False)
         fj = sorted(ds.glob("*/frame.json"))[0]
@@ -748,7 +748,7 @@ class TestDeliveryAudit(unittest.TestCase):
         kinds = {v["kind"] for v in rep["gates"]["png_channel_blackscreen"]["violations"]}
         self.assertIn("missing_sha256", kinds)
 
-        # V-09: Gate 5 vision rejects incomplete VLM JSON missing required boolean keys
+        # Gate 5 vision rejects incomplete VLM JSON missing required boolean keys
         class _FakeResp:
             def __init__(self, payload):
                 self._data = json.dumps(payload).encode("utf-8")

@@ -3852,6 +3852,7 @@ def evaluate_grt10_segment_time_integrity(
     allow_hitstop = _has_hitstop_tag(dataset_id, ordered, inputs=inputs)
     time_pairs = []
     pos_per_frame_dts = []
+    segments_missing_timestamps = []
     for (seg, job), seg_frames in sorted(groups.items()):
         # 1. Verify frame numbers strictly increase across all observed frames in the segment
         for prev, cur in zip(seg_frames, seg_frames[1:]):
@@ -3886,14 +3887,18 @@ def evaluate_grt10_segment_time_integrity(
                 if isinstance(fno, int) and not isinstance(fno, bool):
                     timed_frames.append((fr, fno, float(ts)))
 
+        seg_pairs = 0
         for (prev, pf, t0), (cur, cf, t1) in zip(timed_frames, timed_frames[1:]):
             step = cf - pf
             if step <= 0:
                 continue
             dt = t1 - t0
             time_pairs.append((seg, job, prev["name"], cur["name"], step, dt))
+            seg_pairs += 1
             if dt > 1e-6:
                 pos_per_frame_dts.append(dt / float(step))
+        if len(seg_frames) >= 2 and seg_pairs == 0:
+            segments_missing_timestamps.append(f"{seg}/{job}" if job else seg)
 
     med_dt = float(np.median(pos_per_frame_dts)) if pos_per_frame_dts else None
     per_frame_jump_limit = max(max_dt_jump_s, max_dt_mult * med_dt) if med_dt is not None else max_dt_jump_s
@@ -3956,7 +3961,7 @@ def evaluate_grt10_segment_time_integrity(
         status = "FAIL"
     elif dataset_role == "sample" and not time_pairs:
         status = "SKIP"
-    elif dataset_role != "sample" and multi_frame_segments > 0 and not time_pairs:
+    elif dataset_role != "sample" and multi_frame_segments > 0 and segments_missing_timestamps:
         status = "INCOMPLETE"
         reason = "missing_engine_time_s_in_training_segments"
     else:
@@ -3968,6 +3973,7 @@ def evaluate_grt10_segment_time_integrity(
         "segments_checked": len(groups),
         "orphan_segments": len(orphan_segments),
         "time_pairs_checked": len(time_pairs),
+        "segments_missing_timestamps": segments_missing_timestamps,
         "median_dt_s": round(med_dt, 6) if med_dt is not None else None,
         "hitstop_allowed": allow_hitstop,
         "violation_count": len(violations),

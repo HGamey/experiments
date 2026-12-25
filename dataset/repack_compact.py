@@ -16,7 +16,9 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import sys
+import tempfile
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path, PurePosixPath
@@ -90,11 +92,27 @@ def _png_has_alpha_on_disk(src_path):
         return None
 
 
+def _check_expected_sha256(item, actual_sha, label):
+    """核验 manifest 中的 sha256 字段。
+    - 未提供 (None) -> 返回 False（未验证；复用分支由调用方决定是否要求严格核验）
+    - 显式提供但类型非法/为空串（如 123 或 ""）或不匹配 -> 立刻 raise RepackError（fail-closed）
+    - 有效且匹配 -> 返回 True
+    """
+    exp_sha = item.get("sha256")
+    if exp_sha is None:
+        return False
+    if not isinstance(exp_sha, str) or not exp_sha.strip():
+        raise RepackError(f"{label}: manifest 中显式 sha256={exp_sha!r} 非法或为空")
+    if actual_sha != exp_sha.strip():
+        raise RepackError(f"{label}: 源文件 sha256={actual_sha} 与旧 manifest 的 {exp_sha} 不一致")
+    return True
+
+
 def _verify_reused_file(src_stage, fname, tier, channel, item):
     """核验未重写的复用文件是否在 src_stage 真实存在且具备有效 sha256 摘要校验。
     - 存在、bytes 一致、且 manifest 含有效 sha256 并与磁盘一致 -> True
-    - 存在但为空、bytes 不符或 sha256 不符 -> 立刻 raise RepackError（fail-closed）
-    - 不存在或 manifest 缺少 sha256 校验依据 -> False（记为 unverified，--require-reused-verified 模式下拒绝）
+    - 存在但为空、bytes 不符、或显式 sha256 非法/不符 -> 立刻 raise RepackError（fail-closed）
+    - 不存在或 manifest 未提供 sha256 -> False（记为 unverified，--require-reused-verified 模式下拒绝）
     """
     filename = _filename_from_item(item, default_name=f"{channel}.bin")
     src_path = Path(src_stage) / fname / tier / filename
@@ -108,16 +126,8 @@ def _verify_reused_file(src_stage, fname, tier, channel, item):
         raise RepackError(
             f"{fname}/{tier}/{filename}: 复用源文件 {len(raw_bytes)} 字节，与旧 manifest 的 {exp_bytes} 不一致"
         )
-    exp_sha = item.get("sha256")
-    if not isinstance(exp_sha, str) or not exp_sha.strip():
-        # 缺少 sha256 校验依据不能声明已验证，记为 unverified（严格模式拒绝）
-        return False
     actual_sha = hashlib.sha256(raw_bytes).hexdigest()
-    if actual_sha != exp_sha.strip():
-        raise RepackError(
-            f"{fname}/{tier}/{filename}: 复用源文件 sha256={actual_sha} 与旧 manifest 的 {exp_sha} 不一致"
-        )
-    return True
+    return _check_expected_sha256(item, actual_sha, f"{fname}/{tier}/{filename} (复用源文件)")
 
 
 def _repack_one_png(task):
@@ -145,13 +155,8 @@ def _repack_one_png(task):
         raise RepackError(
             f"{fname}/{tier}/{filename}: 源文件 {len(src_bytes)} 字节，与旧 manifest 的 {exp_bytes} 不一致"
         )
-    exp_sha = item.get("sha256")
-    has_valid_sha = isinstance(exp_sha, str) and bool(exp_sha.strip())
     actual_sha = hashlib.sha256(src_bytes).hexdigest()
-    if has_valid_sha and actual_sha != exp_sha.strip():
-        raise RepackError(
-            f"{fname}/{tier}/{filename}: 源文件 sha256={actual_sha} 与旧 manifest 的 {exp_sha} 不一致"
-        )
+    has_valid_sha = _check_expected_sha256(item, actual_sha, f"{fname}/{tier}/{filename}")
 
     size = item.get("size")
     if not (isinstance(size, list) and len(size) == 2):
@@ -313,12 +318,8 @@ def _repack_one_depth(task):
         raise RepackError(
             f"{fname}/{tier}/{filename}: 源文件 {len(src_bytes)} 字节，与旧 manifest 的 {exp_bytes} 不一致"
         )
-    exp_sha = item.get("sha256")
     actual_sha = hashlib.sha256(src_bytes).hexdigest()
-    if exp_sha is not None and actual_sha != exp_sha:
-        raise RepackError(
-            f"{fname}/{tier}/{filename}: 源文件 sha256={actual_sha} 与旧 manifest 的 {exp_sha} 不一致"
-        )
+    _check_expected_sha256(item, actual_sha, f"{fname}/{tier}/{filename}")
 
     size = item.get("size")
     if not (isinstance(size, list) and len(size) == 2):
@@ -523,7 +524,15 @@ def repack_manifest(
             reused_unverified_files += 1
             unverified_reused_paths.append(f"{fname_r}/{tier_r}/{_filename_from_item(item_r, default_name=f'{ch_r}.bin')}")
 
-    out_dir.mkdir(parents=True, exist_ok=True)
+    # Pre-check before writing ANY output file so strict mode never mutates existing artifacts on failure
+    if require_reused_verified and reused_unverified_files > 0:
+        raise RepackError(
+            f"--require-reused-verified 开启但存在 {reused_unverified_files} 个未通过 SHA256 核验的复用源文件"
+            f"（如 {unverified_reused_paths[0]}），拒绝继续"
+        )
+
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    stage_out = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}.stage.", dir=str(out_dir.parent)))
     tm_old_bytes = 0
     tm_new_bytes = 0
     rewritten_old_bytes = 0
@@ -534,184 +543,209 @@ def repack_manifest(
     depth_converted_files = 0
     converted_frame_convs = {}
 
-    if workers <= 1:
-        results = [_run_repack_task(t) for t in tasks]
-    else:
-        results = []
-        with ProcessPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(_run_repack_task, t) for t in tasks]
-            try:
-                for fut in as_completed(futures):
-                    results.append(fut.result())
-            finally:
-                pool.shutdown(cancel_futures=True)
+    # Redirect all worker outputs into isolated stage_out; publish into out_dir ONLY after all checks succeed
+    staged_tasks = []
+    for kind, payload in tasks:
+        if kind == "png":
+            p = list(payload)
+            p[6] = str(stage_out)
+            staged_tasks.append((kind, tuple(p)))
+        else:
+            p = list(payload)
+            p[6] = str(stage_out)
+            staged_tasks.append((kind, tuple(p)))
 
-    channel_formats = {}
-    for res in results:
-        if res["kind"] == "png":
-            if res["reused"]:
-                reused_files += 1
-                if res.get("sha256_verified"):
-                    reused_verified_files += 1
-                else:
-                    reused_unverified_files += 1
-                    unverified_reused_paths.append(res.get("rel_path") or f"frame#{res['frame_idx']}/{res['tier']}/{res['channel']}")
-                reused_bytes += res["old_bytes"]
-                continue
-            ch = res["channel"]
-            tier_dict = new_frames[res["frame_idx"]]["tiers"][res["tier"]]
-            tier_dict[ch] = res["new_item"]
-            channel_formats[ch] = res["new_item"]["format"]
-            rewritten_files += 1
-            rewritten_old_bytes += res["old_bytes"]
-            rewritten_new_bytes += res["new_bytes"]
-            if ch == "tonemapped":
-                tm_old_bytes += res["old_bytes"]
-                tm_new_bytes += res["new_bytes"]
-            if res["sidecar"] is not None:
-                sc_ch, sc_item = res["sidecar"]
-                tier_dict[sc_ch] = sc_item
-                present_channels.add(sc_ch)
-                channel_formats[sc_ch] = sc_item["format"]
-                sidecar_files += 1
-                sidecar_bytes += sc_item["bytes"]
-        elif res["kind"] == "depth":
-            ch = res["channel"]
-            tier_dict = new_frames[res["frame_idx"]]["tiers"][res["tier"]]
-            tier_dict[ch] = res["new_item"]
-            channel_formats[ch] = res["new_item"]["format"]
-            rewritten_files += 1
-            depth_converted_files += 1
-            rewritten_old_bytes += res["old_bytes"]
-            rewritten_new_bytes += res["new_bytes"]
-            converted_frame_convs[res["frame_idx"]] = res["src_conv"]
+    try:
+        if workers <= 1:
+            results = [_run_repack_task(t) for t in staged_tasks]
+        else:
+            results = []
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(_run_repack_task, t) for t in staged_tasks]
+                try:
+                    for fut in as_completed(futures):
+                        results.append(fut.result())
+                finally:
+                    pool.shutdown(cancel_futures=True)
 
-    if require_reused_verified and reused_unverified_files > 0:
-        raise RepackError(
-            f"--require-reused-verified 开启但存在 {reused_unverified_files} 个未通过 SHA256 核验的复用源文件"
-            f"（如 {unverified_reused_paths[0]}），拒绝继续"
+        channel_formats = {}
+        for res in results:
+            if res["kind"] == "png":
+                if res["reused"]:
+                    reused_files += 1
+                    if res.get("sha256_verified"):
+                        reused_verified_files += 1
+                    else:
+                        reused_unverified_files += 1
+                        unverified_reused_paths.append(res.get("rel_path") or f"frame#{res['frame_idx']}/{res['tier']}/{res['channel']}")
+                    reused_bytes += res["old_bytes"]
+                    continue
+                ch = res["channel"]
+                tier_dict = new_frames[res["frame_idx"]]["tiers"][res["tier"]]
+                tier_dict[ch] = res["new_item"]
+                channel_formats[ch] = res["new_item"]["format"]
+                rewritten_files += 1
+                rewritten_old_bytes += res["old_bytes"]
+                rewritten_new_bytes += res["new_bytes"]
+                if ch == "tonemapped":
+                    tm_old_bytes += res["old_bytes"]
+                    tm_new_bytes += res["new_bytes"]
+                if res["sidecar"] is not None:
+                    sc_ch, sc_item = res["sidecar"]
+                    tier_dict[sc_ch] = sc_item
+                    present_channels.add(sc_ch)
+                    channel_formats[sc_ch] = sc_item["format"]
+                    sidecar_files += 1
+                    sidecar_bytes += sc_item["bytes"]
+            elif res["kind"] == "depth":
+                ch = res["channel"]
+                tier_dict = new_frames[res["frame_idx"]]["tiers"][res["tier"]]
+                tier_dict[ch] = res["new_item"]
+                channel_formats[ch] = res["new_item"]["format"]
+                rewritten_files += 1
+                depth_converted_files += 1
+                rewritten_old_bytes += res["old_bytes"]
+                rewritten_new_bytes += res["new_bytes"]
+                converted_frame_convs[res["frame_idx"]] = res["src_conv"]
+
+        if require_reused_verified and reused_unverified_files > 0:
+            raise RepackError(
+                f"--require-reused-verified 开启但存在 {reused_unverified_files} 个未通过 SHA256 核验的复用源文件"
+                f"（如 {unverified_reused_paths[0]}），拒绝继续"
+            )
+
+        for fidx, src_conv in converted_frame_convs.items():
+            export_compact.transform_frame_meta_to_reverse_z(new_frames[fidx], source_convention=src_conv)
+
+        old_total_bytes = reused_bytes + rewritten_old_bytes
+        new_total_bytes = reused_bytes + rewritten_new_bytes + sidecar_bytes
+
+        new_doc = dict(doc)
+        new_doc["frames"] = new_frames
+        new_doc["size_bytes"] = new_total_bytes
+        if excluded_names:
+            if "jobs" in new_doc:
+                new_doc["jobs"] = list(dict.fromkeys(f["job"] for f in new_frames if "job" in f))
+            if "scene_frame_counts" in new_doc or "scenes" in new_doc:
+                counts = Counter(f["scene"] for f in new_frames if "scene" in f)
+                if "scenes" in new_doc:
+                    new_doc["scenes"] = list(counts)
+                if "scene_frame_counts" in new_doc:
+                    new_doc["scene_frame_counts"] = dict(counts)
+            if isinstance(new_doc.get("previous_frames"), dict):
+                prev_meta = dict(new_doc["previous_frames"])
+                prev_meta["pairs"] = sum(1 for f in new_frames if "previous_of" in f)
+                new_doc["previous_frames"] = prev_meta
+
+        if isinstance(new_doc.get("channels"), dict):
+            new_channels = dict(new_doc["channels"])
+            for ch, fmt in channel_formats.items():
+                new_channels[ch] = fmt
+            new_doc["channels"] = new_channels
+
+        if isinstance(new_doc.get("compact"), dict):
+            compact_meta = dict(new_doc["compact"])
+            compact_meta["repacked_by"] = "HGamey/experiments dataset/repack_compact.py"
+            compact_meta["compact_size_bytes"] = new_total_bytes
+            if excluded_names:
+                raw_from_frames = sum(
+                    int((item.get("raw") or {}).get("bytes") or 0)
+                    for f in new_frames
+                    for m in f["tiers"].values()
+                    for item in m.values()
+                    if isinstance(item.get("raw"), dict)
+                )
+                if raw_from_frames > 0:
+                    compact_meta["raw_size_bytes"] = raw_from_frames
+            raw_total = compact_meta.get("raw_size_bytes")
+            if isinstance(raw_total, (int, float)) and raw_total > 0 and new_total_bytes > 0:
+                compact_meta["ratio"] = round(float(raw_total) / float(new_total_bytes), 4)
+            new_doc["compact"] = compact_meta
+
+        depth_conv = None
+        depth_from = None
+        for entry in new_frames:
+            if depth_from is None and entry.get("depth_converted_from"):
+                depth_from = entry["depth_converted_from"]
+            if depth_conv is None and entry.get("depth_convention"):
+                depth_conv = entry["depth_convention"]
+            for members in entry["tiers"].values():
+                d_item = members.get("depth") or {}
+                if depth_from is None and d_item.get("depth_converted_from"):
+                    depth_from = d_item["depth_converted_from"]
+                if depth_conv is None and d_item.get("depth_convention"):
+                    depth_conv = d_item["depth_convention"]
+
+        if depth_converted_files > 0:
+            if isinstance(new_doc.get("render"), dict):
+                render_meta = dict(new_doc["render"])
+                render_meta["depth_convention"] = "reverse_z"
+                if depth_from:
+                    render_meta["depth_converted_from"] = depth_from
+                new_doc["render"] = render_meta
+            if isinstance(new_doc.get("limitations"), list):
+                new_doc["limitations"] = [
+                    lim for lim in new_doc["limitations"]
+                    if not (isinstance(lim, str) and lim.startswith("深度通道采用 OpenGL ES Standard-Z 约定"))
+                ]
+
+        readme_text = export_compact.readme(
+            present_channels,
+            pairs=has_pairs,
+            depth_convention=depth_conv,
+            depth_converted_from=depth_from,
         )
 
-    for fidx, src_conv in converted_frame_convs.items():
-        export_compact.transform_frame_meta_to_reverse_z(new_frames[fidx], source_convention=src_conv)
+        all_reused_verified = (reused_unverified_files == 0)
+        report = {
+            "verified_files": rewritten_files + sidecar_files + reused_verified_files,
+            "rewritten_files": rewritten_files,
+            "sidecar_files": sidecar_files,
+            "depth_converted_files": depth_converted_files,
+            "reused_files": reused_files,
+            "reused_verified_files": reused_verified_files,
+            "reused_unverified_files": reused_unverified_files,
+            "all_reused_verified": all_reused_verified,
+            "unverified_reused_paths": unverified_reused_paths[:50],
+            "total_files": rewritten_files + sidecar_files + reused_files,
+            "frames": len(new_frames),
+            "excluded_frames": len(excluded_names),
+            "excluded_frame_names": excluded_names,
+            "excluded_pair_cascaded": cascaded_names,
+            "old_bytes": old_total_bytes,
+            "new_bytes": new_total_bytes,
+            "tonemapped_old_bytes": tm_old_bytes,
+            "tonemapped_new_bytes": tm_new_bytes,
+            "sidecar_bytes": sidecar_bytes,
+            "split_rgba_channels": bool(split_rgba_channels),
+            "unify_depth_reverse_z": bool(unify_depth_reverse_z),
+            "png_compress_level": int(png_compress_level),
+            "alpha_constant": 0 if (not split_rgba_channels and not unify_depth_reverse_z) else None,
+            "bit_exact": True,
+            "archive_prefix": norm_prefix,
+        }
 
-    old_total_bytes = reused_bytes + rewritten_old_bytes
-    new_total_bytes = reused_bytes + rewritten_new_bytes + sidecar_bytes
+        # Atomic publish: only move staged outputs into out_dir after all validation checks pass!
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for staged_file in sorted(stage_out.rglob("*")):
+            if not staged_file.is_file():
+                continue
+            rel_p = staged_file.relative_to(stage_out)
+            dst_p = out_dir / rel_p
+            dst_p.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(staged_file, dst_p)
 
-    new_doc = dict(doc)
-    new_doc["frames"] = new_frames
-    new_doc["size_bytes"] = new_total_bytes
-    if excluded_names:
-        if "jobs" in new_doc:
-            new_doc["jobs"] = list(dict.fromkeys(f["job"] for f in new_frames if "job" in f))
-        if "scene_frame_counts" in new_doc or "scenes" in new_doc:
-            counts = Counter(f["scene"] for f in new_frames if "scene" in f)
-            if "scenes" in new_doc:
-                new_doc["scenes"] = list(counts)
-            if "scene_frame_counts" in new_doc:
-                new_doc["scene_frame_counts"] = dict(counts)
-        if isinstance(new_doc.get("previous_frames"), dict):
-            prev_meta = dict(new_doc["previous_frames"])
-            prev_meta["pairs"] = sum(1 for f in new_frames if "previous_of" in f)
-            new_doc["previous_frames"] = prev_meta
-
-    if isinstance(new_doc.get("channels"), dict):
-        new_channels = dict(new_doc["channels"])
-        for ch, fmt in channel_formats.items():
-            new_channels[ch] = fmt
-        new_doc["channels"] = new_channels
-
-    if isinstance(new_doc.get("compact"), dict):
-        compact_meta = dict(new_doc["compact"])
-        compact_meta["repacked_by"] = "HGamey/experiments dataset/repack_compact.py"
-        compact_meta["compact_size_bytes"] = new_total_bytes
-        if excluded_names:
-            raw_from_frames = sum(
-                int((item.get("raw") or {}).get("bytes") or 0)
-                for f in new_frames
-                for m in f["tiers"].values()
-                for item in m.values()
-                if isinstance(item.get("raw"), dict)
-            )
-            if raw_from_frames > 0:
-                compact_meta["raw_size_bytes"] = raw_from_frames
-        raw_total = compact_meta.get("raw_size_bytes")
-        if isinstance(raw_total, (int, float)) and raw_total > 0 and new_total_bytes > 0:
-            compact_meta["ratio"] = round(float(raw_total) / float(new_total_bytes), 4)
-        new_doc["compact"] = compact_meta
-
-    depth_conv = None
-    depth_from = None
-    for entry in new_frames:
-        if depth_from is None and entry.get("depth_converted_from"):
-            depth_from = entry["depth_converted_from"]
-        if depth_conv is None and entry.get("depth_convention"):
-            depth_conv = entry["depth_convention"]
-        for members in entry["tiers"].values():
-            d_item = members.get("depth") or {}
-            if depth_from is None and d_item.get("depth_converted_from"):
-                depth_from = d_item["depth_converted_from"]
-            if depth_conv is None and d_item.get("depth_convention"):
-                depth_conv = d_item["depth_convention"]
-
-    if depth_converted_files > 0:
-        if isinstance(new_doc.get("render"), dict):
-            render_meta = dict(new_doc["render"])
-            render_meta["depth_convention"] = "reverse_z"
-            if depth_from:
-                render_meta["depth_converted_from"] = depth_from
-            new_doc["render"] = render_meta
-        if isinstance(new_doc.get("limitations"), list):
-            new_doc["limitations"] = [
-                lim for lim in new_doc["limitations"]
-                if not (isinstance(lim, str) and lim.startswith("深度通道采用 OpenGL ES Standard-Z 约定"))
-            ]
-
-    readme_text = export_compact.readme(
-        present_channels,
-        pairs=has_pairs,
-        depth_convention=depth_conv,
-        depth_converted_from=depth_from,
-    )
-
-    all_reused_verified = (reused_unverified_files == 0)
-    report = {
-        "verified_files": rewritten_files + sidecar_files + reused_verified_files,
-        "rewritten_files": rewritten_files,
-        "sidecar_files": sidecar_files,
-        "depth_converted_files": depth_converted_files,
-        "reused_files": reused_files,
-        "reused_verified_files": reused_verified_files,
-        "reused_unverified_files": reused_unverified_files,
-        "all_reused_verified": all_reused_verified,
-        "unverified_reused_paths": unverified_reused_paths[:50],
-        "total_files": rewritten_files + sidecar_files + reused_files,
-        "frames": len(new_frames),
-        "excluded_frames": len(excluded_names),
-        "excluded_frame_names": excluded_names,
-        "excluded_pair_cascaded": cascaded_names,
-        "old_bytes": old_total_bytes,
-        "new_bytes": new_total_bytes,
-        "tonemapped_old_bytes": tm_old_bytes,
-        "tonemapped_new_bytes": tm_new_bytes,
-        "sidecar_bytes": sidecar_bytes,
-        "split_rgba_channels": bool(split_rgba_channels),
-        "unify_depth_reverse_z": bool(unify_depth_reverse_z),
-        "png_compress_level": int(png_compress_level),
-        "alpha_constant": 0 if (not split_rgba_channels and not unify_depth_reverse_z) else None,
-        "bit_exact": True,
-        "archive_prefix": norm_prefix,
-    }
-
-    for path, content in (
-        (out_manifest_path, json.dumps(new_doc, ensure_ascii=False, indent=2) + "\n"),
-        (out_readme_path, readme_text),
-        (out_report_path, json.dumps(report, ensure_ascii=False, indent=2) + "\n"),
-    ):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-        tmp.write_text(content, encoding="utf-8")
-        os.replace(tmp, path)
+        for path, content in (
+            (out_manifest_path, json.dumps(new_doc, ensure_ascii=False, indent=2) + "\n"),
+            (out_readme_path, readme_text),
+            (out_report_path, json.dumps(report, ensure_ascii=False, indent=2) + "\n"),
+        ):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+            tmp.write_text(content, encoding="utf-8")
+            os.replace(tmp, path)
+    finally:
+        shutil.rmtree(stage_out, ignore_errors=True)
 
     return report
 

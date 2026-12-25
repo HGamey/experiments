@@ -748,14 +748,13 @@ class TestAdversarialAudit(unittest.TestCase):
             self.assertIn("G-RT10_segment_time_integrity", da_rep["gates"])
 
 
-class TestW2RedTeamRegressionHarness(unittest.TestCase):
-    """Permanent Red-Team Regression Harness solidifying all Squad A1 (V-01..V-10),
-    Squad A2 (38-set zero-FP calibration), Squad C2 (dedup/floating-origin/PENDING_VLM),
-    and Squad D (cross-model audit_repro) poison fixtures."""
+class TestAdversarialRegressionHarness(unittest.TestCase):
+    """Permanent regression harness covering G-RT1..G-RT10 edge cases, zero-FP calibration controls,
+    cross-time dedup, floating-origin coordinate handling, VLM error states, and stereo invariants."""
 
-    # ── V-01 + Squad A2: G-RT4 tail blur & G-RT9 wall-clip / dead-blur / tail collapse / zero-FP controls ──
+    # ── G-RT4 tail blur & G-RT9 wall-clip / dead-blur / tail collapse / zero-FP controls ──
 
-    def test_v01_grt4_catches_40pct_blurred_tail_hidden_behind_clean_median(self):
+    def test_grt4_catches_40pct_blurred_tail_hidden_behind_clean_median(self):
         def blur_tail_40pct(state, _fdir):
             if state["idx"] >= 12:  # 8/20 = 40% blurred tail (median stays clean!)
                 state["tm_hi"] = np.asarray(
@@ -857,9 +856,9 @@ class TestW2RedTeamRegressionHarness(unittest.TestCase):
                 rep_t = aa.run_adversarial_audit([ds_t])
                 self.assertEqual(rep_t["gates"]["G-RT10_segment_time_integrity"]["status"], expected, rep_t["gates"]["G-RT10_segment_time_integrity"])
 
-    # ── V-03: G-RT1 non-sky pure-black hole, degenerate sidecar, and ui_layer 3D bleed ──
+    # ── G-RT1 non-sky pure-black hole, degenerate sidecar, and ui_layer 3D bleed ──
 
-    def test_v03_grt1_black_hole_degenerate_sidecar_and_ui_layer_3d_bleed(self):
+    def test_grt1_black_hole_degenerate_sidecar_and_ui_layer_3d_bleed(self):
         # 1. Non-sky local pure-black hole (40%x40% black patch) on RGB albedo -> FAIL
         def inject_black_hole(state, _fdir):
             if state["idx"] == 2:
@@ -913,10 +912,10 @@ class TestW2RedTeamRegressionHarness(unittest.TestCase):
             self.assertEqual(g1["status"], "FAIL", g1)
             self.assertIn("ui_layer_3d_bleed_excessive_opacity", {v["kind"] for v in g1["violations"]})
 
-    # ── V-04: G-RT2 full-frame NaN (>32 frames) & ambiguous skyless indoor depth ──
+    # ── G-RT2 full-frame NaN (>32 frames) & ambiguous skyless indoor depth ──
 
     @unittest.skipIf(OpenEXR is None, "OpenEXR not installed")
-    def test_v04_grt2_full_frame_scan_past_32_and_ambiguous_indoor_rejected(self):
+    def test_grt2_full_frame_scan_past_32_and_ambiguous_indoor_rejected(self):
         # 1. Poison frame #35 out of 40 (beyond old max_frames=32) with NaN -> MUST FAIL!
         def inject_late_nan(state, _fdir):
             if state["idx"] == 35:
@@ -946,9 +945,9 @@ class TestW2RedTeamRegressionHarness(unittest.TestCase):
             self.assertEqual(g2["status"], "FAIL", g2)
             self.assertIn("depth_convention_unverifiable_ambiguous", {v["kind"] for v in g2["violations"]})
 
-    # ── V-05 & Codex A2: G-RT3 tar sidecars, strict multi-line JSON rejection, missing provenance INCOMPLETE ──
+    # ── G-RT3 tar sidecars, strict multi-line JSON rejection, missing provenance INCOMPLETE ──
 
-    def test_v05_codex_a2_grt3_tar_sidecars_strict_json_and_zero_provenance(self):
+    def test_grt3_tar_sidecars_strict_json_and_zero_provenance(self):
         with tempfile.TemporaryDirectory() as td:
             ds = Path(td) / "gi-grt3-test-compact"
             _build_clean_redteam_dataset(ds, n_frames=12)
@@ -986,10 +985,10 @@ class TestW2RedTeamRegressionHarness(unittest.TestCase):
                 rep_np = aa.run_adversarial_audit([ds_noprov])
                 self.assertEqual(rep_np["gates"]["G-RT3_engine_anomalies"]["status"], "INCOMPLETE")
 
-    # ── Squad C2 & Codex A1 & V-06: G-RT5 cross-time loops, interleaved repeats, frozen tails, samples static trash ──
+    # ── G-RT5 cross-time loops, interleaved repeats, frozen tails, samples static trash ──
 
-    def test_c2_codex_a1_grt5_cross_time_loops_frozen_tail_and_static_sample(self):
-        # 1. Codex A1: 6 distinct frames interleaved 4x across 24 observations (18/24 repeats, adj_MAE high!) -> FAIL!
+    def test_grt5_cross_time_loops_frozen_tail_and_static_sample(self):
+        # 1. 6 distinct frames interleaved 4x across 24 observations (18/24 repeats, adj_MAE high!) -> FAIL!
         bank_hi = [_rich_frame_rgb(160, 80, seed=100 + k * 17) for k in range(6)]
         bank_lo = [np.asarray(Image.fromarray(im, "RGB").resize((80, 40), Image.Resampling.BICUBIC), dtype=np.uint8) for im in bank_hi]
 
@@ -1007,7 +1006,7 @@ class TestW2RedTeamRegressionHarness(unittest.TestCase):
             self.assertIn("excessive_cross_time_duplicates", {v["kind"] for v in g5["violations"]})
             self.assertEqual(g5["full_unique_count"], 6)
 
-        # 2. Squad C2: 35% frozen tail on 30 frames -> FAIL via frozen_frame_run / low_motion_window
+        # 2. 35% frozen tail on 30 frames -> FAIL via frozen_frame_run / low_motion_window
         frozen_hi = _rich_frame_rgb(160, 80, seed=999)
         frozen_lo = np.asarray(Image.fromarray(frozen_hi, "RGB").resize((80, 40), Image.Resampling.BICUBIC), dtype=np.uint8)
 
@@ -1025,7 +1024,7 @@ class TestW2RedTeamRegressionHarness(unittest.TestCase):
             kinds = {v["kind"] for v in g5["violations"]}
             self.assertTrue("frozen_frame_run" in kinds or "low_motion_window" in kinds, kinds)
 
-        # 3. V-06: 100%-static trash hidden in samples/ WITHOUT static_showcase contract -> FAIL!
+        # 3. 100%-static trash hidden in samples/ WITHOUT static_showcase contract -> FAIL!
         def make_static(state, _fdir):
             state["tm_hi"] = frozen_hi.copy()
             state["tm_lo"] = frozen_lo.copy()
@@ -1038,9 +1037,9 @@ class TestW2RedTeamRegressionHarness(unittest.TestCase):
             self.assertEqual(g5_s["status"], "FAIL", g5_s)
             self.assertIn("sample_100pct_static_trash", {v["kind"] for v in g5_s["violations"]})
 
-    # ── V-02, Squad C2, Codex A2: G-RT6 empty catalog, basename collision, Unity floating origin, shift+brightness dup ──
+    # ── G-RT6 empty catalog, basename collision, Unity floating origin, shift+brightness dup ──
 
-    def test_v02_c2_codex_a2_grt6_empty_catalog_spoof_floating_origin_and_shifted_dup(self):
+    def test_grt6_empty_catalog_spoof_floating_origin_and_shifted_dup(self):
         with tempfile.TemporaryDirectory() as td:
             ds_a = Path(td) / "gi-chasm-compact"
             ds_other_region = Path(td) / "gi-chinju-forest-compact"
@@ -1062,7 +1061,7 @@ class TestW2RedTeamRegressionHarness(unittest.TestCase):
             self.assertEqual(rep_float["gates"]["G-RT6_cross_dataset_dedup"]["status"], "PASS", rep_float["gates"]["G-RT6_cross_dataset_dedup"])
             self.assertEqual(rep_float["gates"]["G-RT6_cross_dataset_dedup"]["coord_mode"], "floating_origin")
 
-            # 3. Basename collision spoofing (V-02): duplicate dataset renamed to SAME basename `gi-chasm-compact`
+            # 3. Basename collision: duplicate dataset renamed to SAME basename `gi-chasm-compact`
             #    with 1 tweaked frame so digest differs -> MUST NOT self-exclude, MUST FAIL!
             spoof_dir = Path(td) / "spoof_parent" / "gi-chasm-compact"
             def slight_tweak(state, _fdir):
@@ -1072,7 +1071,7 @@ class TestW2RedTeamRegressionHarness(unittest.TestCase):
             rep_spoof = aa.run_adversarial_audit([spoof_dir], catalog_index_path=idx_a)
             self.assertEqual(rep_spoof["gates"]["G-RT6_cross_dataset_dedup"]["status"], "FAIL", rep_spoof["gates"]["G-RT6_cross_dataset_dedup"])
 
-            # 4. Shift + brightness dup (Squad C2 PoC 2D: horizontal pan + +28 brightness shift) -> MUST FAIL!
+            # 4. Shift + brightness duplicate (horizontal pan + +28 brightness shift) -> MUST FAIL!
             ds_shifted = Path(td) / "gi-chasm-shifted-bright-compact"
             def shift_and_brighten(state, _fdir):
                 state["tm_hi"] = np.clip(np.roll(state["tm_hi"], 10, axis=1).astype(np.int16) + 28, 0, 255).astype(np.uint8)
@@ -1081,9 +1080,9 @@ class TestW2RedTeamRegressionHarness(unittest.TestCase):
             rep_sh = aa.run_adversarial_audit([ds_shifted], catalog_index_path=idx_a)
             self.assertEqual(rep_sh["gates"]["G-RT6_cross_dataset_dedup"]["status"], "FAIL", rep_sh["gates"]["G-RT6_cross_dataset_dedup"])
 
-    # ── V-09 & C2-03: G-RT7 strict schema, CONDITIONAL+hard-defect FAIL, VLM 503 -> PENDING_VLM (exit 2) ──
+    # ── G-RT7 strict schema, CONDITIONAL+hard-defect FAIL, VLM 503 -> PENDING_VLM (exit 2) ──
 
-    def test_v09_c2_grt7_strict_schema_hard_defect_and_pending_vlm_exit2(self):
+    def test_grt7_strict_schema_hard_defect_and_pending_vlm_exit2(self):
         with tempfile.TemporaryDirectory() as td:
             ds = Path(td) / "gi-vlm-hardening-compact"
             ds_ref = Path(td) / "gi-vlm-ref-compact"
@@ -1137,10 +1136,10 @@ class TestW2RedTeamRegressionHarness(unittest.TestCase):
                     ])
                 self.assertEqual(rc_503, aa.EXIT_PENDING_VLM)
 
-    # ── V-10 & Codex A3: G-RT8 fake +2 gray stereo, reversed disparity sign, missing right tier/depth, NaN pose ──
+    # ── G-RT8 uniform brightness offset fake stereo, reversed disparity sign, missing right tier/depth ──
 
-    def test_v10_codex_a3_grt8_fake_offset_reversed_sign_and_incomplete_stereo(self):
-        # 1. Uniform +2 brightness offset fake stereo (Codex A3) -> FAIL!
+    def test_grt8_fake_offset_reversed_sign_and_incomplete_stereo(self):
+        # 1. Uniform +2 brightness offset fake stereo -> FAIL!
         def inject_plus2_stereo(state, _fdir):
             state["r_tm_hi"] = np.clip(state["tm_hi"].astype(np.int16) + 2, 0, 255).astype(np.uint8)
             state["r_tm_lo"] = np.clip(state["tm_lo"].astype(np.int16) + 2, 0, 255).astype(np.uint8)
@@ -1153,7 +1152,7 @@ class TestW2RedTeamRegressionHarness(unittest.TestCase):
             self.assertEqual(g8["status"], "FAIL", g8)
             self.assertIn("stereo_uniform_offset_fake_disparity", {v["kind"] for v in g8["violations"]})
 
-        # 2. Reversed horizontal disparity sign (+6px roll when dx=+0.15, V-10) -> FAIL!
+        # 2. Reversed horizontal disparity sign (+6px roll when dx=+0.15) -> FAIL!
         def inject_reversed_sign(state, _fdir):
             state["r_tm_hi"] = np.roll(state["tm_hi"], +6, axis=1)
             state["r_tm_lo"] = np.roll(state["tm_lo"], +3, axis=1)
@@ -1166,7 +1165,7 @@ class TestW2RedTeamRegressionHarness(unittest.TestCase):
             self.assertEqual(g8["status"], "FAIL", g8)
             self.assertIn("stereo_reversed_disparity_sign", {v["kind"] for v in g8["violations"]})
 
-        # 3. Missing right_tonemapped on high tier + no depth + no measured left/right pose (Codex A3) -> FAIL!
+        # 3. Missing right_tonemapped on high tier + no depth + no measured left/right pose -> FAIL!
         with tempfile.TemporaryDirectory() as td:
             st = Path(td) / "stereo_frame"
             p0_b, p0_s = _save_png(st / "l.png", np.full((24, 32, 3), 80, dtype=np.uint8))
@@ -1190,13 +1189,9 @@ class TestW2RedTeamRegressionHarness(unittest.TestCase):
             self.assertIn("stereo_uniform_offset_fake_disparity", kinds)
             self.assertIn("stereo_invalid_or_zero_cam_delta", kinds)
 
-    def test_w2_codex_round2_five_bypasses_all_blocked(self):
-        """Regression suite for all 4 adversarial_audit counterexamples from cross-model round-2 review:
-        (1) G-RT6 invalid/placeholder catalog entries ([null], [{}]) and missing-digest self-exclusion;
-        (2) G-RT8 missing depth+right_depth on one of two stereo tiers;
-        (3) G-RT10 non-contiguous frame numbers (0, 2, ..., 22) with strictly regressing engine_time_s;
-        (4) G-RT3 duplicate normalized report.json members appended to .tar and .tar.gz.
-        """
+    def test_catalog_entry_validation_partial_stereo_noncontiguous_time_and_tar_duplicates(self):
+        """Regression suite for catalog entry validation, per-tier stereo depth completeness,
+        non-contiguous frame timestamp monotonicity, and duplicate normalized tar sidecar members."""
         with tempfile.TemporaryDirectory() as td:
             # 1. G-RT6: {"datasets":[null]} and {"datasets":[{}]} MUST FAIL, and missing-digest entry must NOT self-exclude
             ds = Path(td) / "gi-round2-cat-compact"
@@ -1275,12 +1270,12 @@ class TestW2RedTeamRegressionHarness(unittest.TestCase):
                 self.assertIn("gl_errors_nonzero", kinds, f"{ext}: {kinds}")
                 self.assertIn("duplicate_tar_member", kinds, f"{ext}: {kinds}")
 
-    def test_w2_round3_edge_cases_grt6_zero_compare_grt10_gap_regress_tar_dup_frame_json_and_grt8_corrupt_exr(self):
-        """Regression suite for all round-3 edge cases:
+    def test_grt6_zero_compare_grt10_gap_and_segment_missing_time_tar_dup_frame_json_and_grt8_corrupt_exr(self):
+        """Regression suite for:
         (1) G-RT6 self-only / cross-game-only / dimension-mismatched catalog MUST NOT PASS (compared==0 rejected);
-        (2) G-RT10 regression across a missing-timestamp gap (8 -> 12 skipping missing frame 10) MUST FAIL;
+        (2) G-RT10 regression across a missing-timestamp gap and per-segment missing timestamps;
         (3) G-RT3 duplicate normalized frame.json inside .tar/.tar.gz (first gl_errors=1, second gl_errors=0) MUST FAIL;
-        (4) G-RT8 corrupted mid-tier depth EXR in a multi-tier stereo frame MUST FAIL.
+        (4) G-RT8 corrupted depth EXR on one tier of a stereo frame MUST FAIL.
         """
         with tempfile.TemporaryDirectory() as td:
             ds_gi = Path(td) / "gi-r3-target-compact"
@@ -1336,9 +1331,18 @@ class TestW2RedTeamRegressionHarness(unittest.TestCase):
             self.assertEqual(g10_gap["status"], "FAIL", g10_gap)
             self.assertIn("engine_time_regression", {v["kind"] for v in g10_gap["violations"]})
 
-            # 2b. Deleting ALL engine_time_s on a multi-frame training segment MUST return INCOMPLETE (never silent PASS!)
+            # 2b. Deleting ALL engine_time_s on a multi-frame training segment (or only on segment 2 of 2) MUST return INCOMPLETE!
             ds_notime = Path(td) / "gi-r3-all-missing-time-compact"
             _build_clean_redteam_dataset(ds_notime, n_frames=12)
+            for idx, fj in enumerate(sorted(ds_notime.glob("*/frame.json"))):
+                m = json.loads(fj.read_text(encoding="utf-8"))
+                m["segment"] = "segA" if idx < 6 else "segB"
+                if idx >= 6:
+                    m.pop("engine_time_s", None)
+                fj.write_text(json.dumps(m), encoding="utf-8")
+            rep_nt_seg2 = aa.run_adversarial_audit([ds_notime])
+            self.assertEqual(rep_nt_seg2["gates"]["G-RT10_segment_time_integrity"]["status"], "INCOMPLETE")
+            self.assertTrue(rep_nt_seg2["gates"]["G-RT10_segment_time_integrity"]["segments_missing_timestamps"])
             for fj in sorted(ds_notime.glob("*/frame.json")):
                 m = json.loads(fj.read_text(encoding="utf-8"))
                 m.pop("engine_time_s", None)

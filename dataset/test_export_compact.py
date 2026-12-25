@@ -482,7 +482,7 @@ class ExportTests(unittest.TestCase):
         # Identical source metadata AND intact disk output -> skip cleanly
         self.assertTrue(export_compact.already_done(out_root, "f1", src_meta))
 
-        # Codex A3: deleting the output EXR on disk MUST cause already_done to return False!
+        # Deleting the output EXR on disk MUST cause already_done to return False!
         (done_dir / "2x1" / "motion_vectors.exr").unlink()
         self.assertFalse(export_compact.already_done(out_root, "f1", src_meta))
         (done_dir / "2x1" / "motion_vectors.exr").write_bytes(b"FAKE_EXR_CONTENT")
@@ -947,8 +947,8 @@ class ExportTests(unittest.TestCase):
         with OpenEXR.File(str(f1_dir2 / d_item2["file"]), separate_channels=True) as exr2:
             np.testing.assert_allclose(exr2.channels()["Y"].pixels, expected_std, atol=1e-6)
 
-    def test_w2_channel_vs_frame_depth_convention_conflict_raises(self):
-        """Codex A3: explicit reverse_z channel inside standard_z_gles frame MUST fail-closed (never silently flip)."""
+    def test_channel_vs_frame_depth_convention_conflict_raises(self):
+        """Explicit reverse_z channel inside standard_z_gles frame MUST fail-closed (never silently flip)."""
         raw_dir = self.work / "raw_conflict"
         raw_dir.mkdir()
         raw_data = np.array([[int(0.25 * (2**24 - 1)), int(0.75 * (2**24 - 1))]], dtype="<u4").tobytes()
