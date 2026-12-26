@@ -1786,6 +1786,116 @@ class TestAdversarialRegressionHarness(unittest.TestCase):
                 self.assertEqual(skies["reverse_z"], expected_sky, f"d={d_band}: {skies}")
                 self.assertEqual(skies["standard_z"], expected_sky, f"d={d_band}: {skies}")
 
+    def test_grt9_checkerboard_dither_fade_and_zero_fp_controls(self):
+        """End-to-end regression suite for 1px screen-door checkerboard near-camera fade detection:
+        (1) Single-frame 1px screen-door fade (including bright/dark horizon contrast flip) -> FAIL;
+        (2) Sample-role dataset with 1px checkerboard fade -> MUST STILL FAIL (zero tolerance);
+        (3) Unrounded raw float comparison right above 0.20 (rounds to 0.2000) -> MUST FAIL;
+        (4) Native cross-resolution consistency (540p, 720p, 1080p, 1440p) -> all FAIL with matching scores;
+        (5) Zero-FP high-frequency controls (1px vertical fence, 1px horizontal blinds, 4px indoor
+            checkerboard shelves, heavy random foliage noise std=45) -> ALL PASS.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Single-frame 1px screen-door fade with horizon contrast reversal (bright sky top + dark bench bottom)
+            def inject_horizon_fade(state, _fdir):
+                if state["idx"] == 5:
+                    h, w = state["tm_hi"].shape[:2]
+                    yy, xx = np.mgrid[0:h, 0:w]
+                    bg = np.where(yy[:, :, None] < h // 2, 220, 40).astype(np.uint8)
+                    im = np.repeat(bg, 3, axis=2)
+                    # Center faded silhouette (~15% of frame) alternating background and mid-tone character
+                    cm = (yy >= int(h * 0.25)) & (yy < int(h * 0.75)) & (xx >= int(w * 0.35)) & (xx < int(w * 0.65))
+                    im[cm & (((yy + xx) & 1) == 1)] = [75, 115, 195]
+                    state["tm_hi"] = im
+
+            ds_fade = Path(td) / "roco-checker-dither-fade-compact"
+            _build_clean_redteam_dataset(ds_fade, n_frames=12, hi_size=(320, 180), mutate_fn=inject_horizon_fade)
+            rep_f = aa.run_adversarial_audit([ds_fade])
+            g9_f = rep_f["gates"]["G-RT9_framing_wall_blur"]
+            self.assertEqual(g9_f["status"], "FAIL", g9_f)
+            chk_v = [v for v in g9_f["violations"] if v["kind"] == "checkerboard_dither_fade"]
+            self.assertTrue(chk_v, g9_f["violations"])
+            self.assertEqual(chk_v[0]["count"], 1)
+            self.assertEqual(chk_v[0]["frames"], ["abcd1234-1005"])
+            self.assertGreater(chk_v[0]["worst"]["checker_patch_peak"], 0.20)
+            self.assertGreater(chk_v[0]["worst"]["checker_nyq_ratio"], 0.15)
+
+            # 2. Sample-role dataset with 1px checkerboard fade -> MUST STILL FAIL!
+            ds_samp_fade = Path(td) / "samples" / "roco-sample-checker-fade-compact"
+            _build_clean_redteam_dataset(ds_samp_fade, n_frames=6, hi_size=(320, 180), mutate_fn=inject_horizon_fade)
+            g9_sf = aa.evaluate_grt9_framing_wall_blur(da.discover_frames([ds_samp_fade], []), dataset_role="sample")
+            self.assertEqual(g9_sf["status"], "FAIL", g9_sf)
+            self.assertIn("checkerboard_dither_fade", {v["kind"] for v in g9_sf["violations"]})
+
+            # 3. Unrounded boundary test: on 1202x1202, ch=cw=1200, wh=ww=150 (area=22,500).
+            #    Create exact 4,501 coherent checkerboard pixels inside the top-left 150x150 window
+            #    -> peak = 4,501 / 22,500 = 0.20004444 (rounds to 0.2000, strictly > 0.20) -> MUST FAIL!
+            h_b, w_b = 1202, 1202
+            im_b = np.full((h_b, w_b, 3), 200, dtype=np.uint8)
+            yy_b, xx_b = np.mgrid[0:h_b, 0:w_b]
+            chk_mask = np.zeros((h_b, w_b), dtype=bool)
+            chk_mask[:32, :152] = True
+            chk_mask[32, :3] = True
+            im_b[chk_mask & (((yy_b + xx_b) & 1) == 0)] = 40
+            im_b[32, 3] = 40  # break right neighbor so ONLY (30, 0) adds +1 -> exact 4,501 / 22,500 = 0.20004444
+            fdir_b = Path(td) / "unrounded_chk" / "frame_0000"
+            tier_b = f"{w_b}x{h_b}"
+            tm_b, tm_s = _save_png(fdir_b / tier_b / "tonemapped.png", im_b)
+            (fdir_b / "frame.json").write_text(json.dumps({
+                "frame": 0, "job": "fixture", "segment": "seg",
+                "tiers": {tier_b: {"tonemapped": {"file": f"{tier_b}/tonemapped.png", "size": [w_b, h_b], "bytes": tm_b, "sha256": tm_s}}},
+            }), encoding="utf-8")
+            g9_b = aa.evaluate_grt9_framing_wall_blur(da.discover_frames([fdir_b.parent], []))
+            self.assertEqual(g9_b["status"], "FAIL", g9_b)
+            self.assertIn("checkerboard_dither_fade", {v["kind"] for v in g9_b["violations"]})
+            self.assertEqual(g9_b["summary"]["max_checker_patch_peak"], 0.2)
+
+            # 4. Native cross-resolution consistency (540p, 720p, 1080p, 1440p) for identical angular fade region
+            res_scores = []
+            for h_r, w_r in ((540, 960), (720, 1280), (1080, 1920), (1440, 2560)):
+                yr, xr = np.mgrid[0:h_r, 0:w_r]
+                im_r = np.full((h_r, w_r, 3), 180, dtype=np.uint8)
+                cm_r = (yr >= int(h_r * 0.30)) & (yr < int(h_r * 0.70)) & (xr >= int(w_r * 0.35)) & (xr < int(w_r * 0.65))
+                im_r[cm_r & (((yr + xr) & 1) == 1)] = 65
+                fdir_r = Path(td) / f"native_{h_r}p" / "frame_0000"
+                tier_r = f"{w_r}x{h_r}"
+                tb, ts = _save_png(fdir_r / tier_r / "tonemapped.png", im_r)
+                (fdir_r / "frame.json").write_text(json.dumps({
+                    "frame": 0, "job": "fixture", "segment": "seg",
+                    "tiers": {tier_r: {"tonemapped": {"file": f"{tier_r}/tonemapped.png", "size": [w_r, h_r], "bytes": tb, "sha256": ts}}},
+                }), encoding="utf-8")
+                g9_r = aa.evaluate_grt9_framing_wall_blur(da.discover_frames([fdir_r.parent], []))
+                self.assertEqual(g9_r["status"], "FAIL", f"{h_r}p: {g9_r}")
+                self.assertIn("checkerboard_dither_fade", {v["kind"] for v in g9_r["violations"]})
+                res_scores.append((g9_r["summary"]["max_checker_frac"], g9_r["summary"]["max_checker_patch_peak"], g9_r["summary"]["max_checker_nyq_ratio"]))
+            # Verify tight cross-resolution consistency from 540p through 1440p
+            for frac, peak, nyq in res_scores:
+                self.assertAlmostEqual(frac, res_scores[0][0], delta=0.01)
+                self.assertGreater(peak, 0.95)
+                self.assertGreater(nyq, 0.95)
+
+            # 5. Zero-FP high-frequency texture controls (fences, blinds, 4px indoor shelves, heavy random foliage noise)
+            h_c, w_c = 360, 640
+            yc, xc = np.mgrid[0:h_c, 0:w_c]
+            rng_c = np.random.default_rng(2026)
+            controls = {
+                "vertical_fence_1px": np.repeat(np.where((xc & 1)[..., None] == 0, 40, 210).astype(np.uint8), 3, axis=2),
+                "horizontal_blinds_1px": np.repeat(np.where((yc & 1)[..., None] == 0, 40, 210).astype(np.uint8), 3, axis=2),
+                "indoor_shelves_4px": np.repeat(np.where((((xc // 4) + (yc // 4)) & 1)[..., None] == 0, 50, 200).astype(np.uint8), 3, axis=2),
+                "heavy_foliage_noise": np.clip(128.0 + rng_c.normal(0.0, 45.0, (h_c, w_c, 3)), 0, 255).astype(np.uint8),
+            }
+            for cname, im_c in controls.items():
+                fdir_c = Path(td) / f"ctrl_{cname}" / "frame_0000"
+                tier_c = f"{w_c}x{h_c}"
+                tb, ts = _save_png(fdir_c / tier_c / "tonemapped.png", im_c)
+                (fdir_c / "frame.json").write_text(json.dumps({
+                    "frame": 0, "job": "fixture", "segment": "seg",
+                    "tiers": {tier_c: {"tonemapped": {"file": f"{tier_c}/tonemapped.png", "size": [w_c, h_c], "bytes": tb, "sha256": ts}}},
+                }), encoding="utf-8")
+                g9_c = aa.evaluate_grt9_framing_wall_blur(da.discover_frames([fdir_c.parent], []))
+                self.assertEqual(g9_c["status"], "PASS", f"{cname}: {g9_c}")
+                self.assertNotIn("checkerboard_dither_fade", {v["kind"] for v in g9_c["violations"]})
+
 
 if __name__ == "__main__":
     unittest.main()

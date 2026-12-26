@@ -158,6 +158,11 @@ DEFAULT_GRT9_MAX_BLUR_FRAC = 0.03
 DEFAULT_GRT9_MAX_WHITE_FRAC = 0.20
 DEFAULT_GRT9_MAX_BLACK_FRAC_DARK = 0.35
 DEFAULT_GRT9_MAX_BLACK_FRAC_DAY = 0.15
+# G-RT9 1px screen-door checkerboard dither fade defaults (0/40 FP calibrated across approved library)
+DEFAULT_GRT9_CHECKER_DIFF_THRESH = 12.0
+DEFAULT_GRT9_CHECKER_PATCH_DIV = 8
+DEFAULT_GRT9_CHECKER_PATCH_PEAK = 0.20
+DEFAULT_GRT9_CHECKER_NYQ_RATIO = 0.15
 
 # G-RT10 defaults (segment & engine_time_s integrity)
 DEFAULT_GRT10_MAX_DT_JUMP_S = 0.5
@@ -3632,6 +3637,84 @@ def _eroded_flat_depth_fraction(
     return float(eroded.mean())
 
 
+def _checkerboard_dither_metrics(
+    rgb_u8,
+    *,
+    diff_thresh=DEFAULT_GRT9_CHECKER_DIFF_THRESH,
+    patch_div=DEFAULT_GRT9_CHECKER_PATCH_DIV,
+):
+    """Detect phase-locked 1px screen-door checkerboard fade artifacts (e.g. near-camera dither).
+
+    Returns ``(global_coh_frac, peak_patch_coh_frac, peak_patch_nyq_ratio)`` as unrounded floats:
+    - ``global_coh_frac``: fraction of pixels belonging to a phase-locked 3x3 alternating 2x2 saddle
+      (same RGB channel flipping sign across adjacent 2x2 blocks); rejects vertical/horizontal fences,
+      blinds, shelves, and isolated speckles.
+    - ``peak_patch_coh_frac``: maximum coherent fraction over a proportional sliding angular window
+      (``1/patch_div`` of frame height/width), ensuring translation and resolution invariance.
+    - ``peak_patch_nyq_ratio``: exact Parseval Nyquist ``(pi, pi)`` energy fraction on the peak patch
+      computed across 2x2 sub-tiles (energy-weighted so bright/dark background horizon flips cannot
+      cancel the checkerboard carrier), cleanly rejecting heavy random noise and natural foliage.
+    """
+    arr = rgb_u8.astype(np.float32)
+    h, w = arr.shape[:2]
+    if h < 6 or w < 6:
+        return 0.0, 0.0, 0.0
+
+    A = arr[:-1, :-1, :]
+    B = arr[:-1, 1:, :]
+    C = arr[1:, :-1, :]
+    D = arr[1:, 1:, :]
+    pos_c = (np.minimum(A, D) - np.maximum(B, C)) >= diff_thresh
+    neg_c = (np.minimum(B, C) - np.maximum(A, D)) >= diff_thresh
+    coh_c = (
+        (pos_c[:-1, :-1, :] & neg_c[:-1, 1:, :] & neg_c[1:, :-1, :] & pos_c[1:, 1:, :])
+        | (neg_c[:-1, :-1, :] & pos_c[:-1, 1:, :] & pos_c[1:, :-1, :] & neg_c[1:, 1:, :])
+    )
+    coh_rgb = coh_c.any(axis=2)
+    global_coh = float(coh_rgb.mean())
+
+    ch, cw = coh_rgb.shape
+    wh = min(ch, max(4, int(round(ch / float(patch_div)))))
+    ww = min(cw, max(4, int(round(cw / float(patch_div)))))
+    cs = np.zeros((ch + 1, cw + 1), dtype=np.int64)
+    cs[1:, 1:] = coh_rgb.astype(np.int64).cumsum(axis=0).cumsum(axis=1)
+    win = cs[wh:, ww:] - cs[:-wh, ww:] - cs[wh:, :-ww] + cs[:-wh, :-ww]
+    flat_idx = int(np.argmax(win))
+    py, px = divmod(flat_idx, win.shape[1])
+    peak_coh = float(win[py, px]) / float(wh * ww)
+
+    patch = arr[py : py + wh + 2, px : px + ww + 2, :]
+    ph, pw = patch.shape[:2]
+    carrier = np.where(((np.arange(ph)[:, None] + np.arange(pw)[None, :]) & 1) == 0, 1.0, -1.0)
+    lum_p = 0.299 * patch[..., 0] + 0.587 * patch[..., 1] + 0.114 * patch[..., 2]
+
+    def _nyq_subtile_ratio(ch2d, splits=2):
+        p_all = ch2d.astype(np.float64)
+        total_ac = 0.0
+        total_nyq = 0.0
+        for iy in range(splits):
+            y0, y1 = (iy * ph) // splits, ((iy + 1) * ph) // splits
+            for ix in range(splits):
+                x0, x1 = (ix * pw) // splits, ((ix + 1) * pw) // splits
+                if y1 - y0 < 2 or x1 - x0 < 2:
+                    continue
+                sub = p_all[y0:y1, x0:x1]
+                s0 = sub - float(sub.mean())
+                ac = float(np.sum(s0 * s0))
+                if ac > 1e-6:
+                    amp = float(np.sum(s0 * carrier[y0:y1, x0:x1]))
+                    total_nyq += (amp * amp) / float((y1 - y0) * (x1 - x0))
+                    total_ac += ac
+        return (total_nyq / total_ac) if total_ac > 1e-6 else 0.0
+
+    nyq_best = 0.0
+    for ch2d in (lum_p, patch[..., 0], patch[..., 1], patch[..., 2]):
+        r = _nyq_subtile_ratio(ch2d, splits=2)
+        if r > nyq_best:
+            nyq_best = r
+    return global_coh, peak_coh, nyq_best
+
+
 def evaluate_grt9_framing_wall_blur(
     frames,
     *,
@@ -3658,8 +3741,12 @@ def evaluate_grt9_framing_wall_blur(
     max_white_frac=DEFAULT_GRT9_MAX_WHITE_FRAC,
     max_black_frac_dark=DEFAULT_GRT9_MAX_BLACK_FRAC_DARK,
     max_black_frac_day=DEFAULT_GRT9_MAX_BLACK_FRAC_DAY,
+    checker_diff_thresh=DEFAULT_GRT9_CHECKER_DIFF_THRESH,
+    checker_patch_div=DEFAULT_GRT9_CHECKER_PATCH_DIV,
+    checker_patch_peak_thresh=DEFAULT_GRT9_CHECKER_PATCH_PEAK,
+    checker_nyq_thresh=DEFAULT_GRT9_CHECKER_NYQ_RATIO,
 ):
-    """Full-frame framing/wall-clip/near-plane-wall/blur/tail-collapse/dead-exposure gate."""
+    """Full-frame framing/wall-clip/near-plane-wall/checkerboard-dither/blur/tail-collapse/dead-exposure gate."""
     ordered = _order_frames(frames)
     rows = []
 
@@ -3681,6 +3768,11 @@ def evaluate_grt9_framing_wall_blur(
         lap14 = beauty_batch.sharp(rgb)
         flat_e = _eroded_flat_fraction(luma)
         mean_luma = float(luma.mean())
+        checker_frac, checker_patch_peak, checker_nyq_ratio = _checkerboard_dither_metrics(
+            rgb,
+            diff_thresh=checker_diff_thresh,
+            patch_div=checker_patch_div,
+        )
 
         d_p50_all = None
         d_p50_ns = None
@@ -3762,6 +3854,9 @@ def evaluate_grt9_framing_wall_blur(
             "mean_luma": float(mean_luma),
             "black_frac": float(black_frac),
             "white_frac": float(white_frac),
+            "checker_frac": float(checker_frac),
+            "checker_patch_peak": float(checker_patch_peak),
+            "checker_nyq_ratio": float(checker_nyq_ratio),
         })
 
     def _fmt_row(r):
@@ -3781,6 +3876,9 @@ def evaluate_grt9_framing_wall_blur(
             "mean_luma": round(r["mean_luma"], 2),
             "black_frac": round(r["black_frac"], 4),
             "white_frac": round(r["white_frac"], 4),
+            "checker_frac": round(r["checker_frac"], 5),
+            "checker_patch_peak": round(r["checker_patch_peak"], 4),
+            "checker_nyq_ratio": round(r["checker_nyq_ratio"], 4),
         }
 
     if not rows:
@@ -3797,15 +3895,19 @@ def evaluate_grt9_framing_wall_blur(
     med_lap14 = float(np.median(laps))
     min_lap14 = float(min(laps))
 
-    # Pick adversarial target indices for G-RT7 collages: worst lap14, worst wall/flatE, tail frame
+    # Pick adversarial target indices for G-RT7 collages: worst lap14, worst wall/flatE, worst checkerboard, tail frame
     worst_lap_row = min(rows, key=lambda r: r["lap14"])
     worst_wall_row = max(
         rows,
         key=lambda r: ((r["dP50_nonsky"] or 0.0) * 2.0 + r["flatE_frac"] + (r["flatE_depth_frac"] or 0.0) * 0.5),
     )
+    worst_checker_row = max(rows, key=lambda r: (r["checker_patch_peak"], r["checker_nyq_ratio"]))
     tail_row = rows[-1]
     adv_target_indices = []
-    for cand_idx in (worst_lap_row["idx"], worst_wall_row["idx"], tail_row["idx"]):
+    cand_indices = [worst_lap_row["idx"], worst_wall_row["idx"], tail_row["idx"]]
+    if worst_checker_row["checker_patch_peak"] > 0.05:
+        cand_indices.insert(2, worst_checker_row["idx"])
+    for cand_idx in cand_indices:
         if cand_idx not in adv_target_indices:
             adv_target_indices.append(cand_idx)
 
@@ -3813,6 +3915,7 @@ def evaluate_grt9_framing_wall_blur(
     wall_severe_frames = []
     wall_mod_frames = []
     near_wall_plane_frames = []
+    checker_dither_frames = []
     abs_blur_frames = []
     rel_blur_frames = []
     exposure_bad_frames = []
@@ -3864,6 +3967,12 @@ def evaluate_grt9_framing_wall_blur(
     def _is_rel_blur(r):
         return r["lap14"] < (rel_blur_ratio * med_lap14) and r["lap14"] < rel_blur_ceil
 
+    def _is_checker_dither(r):
+        return (
+            r["checker_patch_peak"] > checker_patch_peak_thresh
+            and r["checker_nyq_ratio"] > checker_nyq_thresh
+        )
+
     for r in rows:
         if _is_wall_severe(r):
             wall_severe_frames.append(r)
@@ -3871,6 +3980,8 @@ def evaluate_grt9_framing_wall_blur(
             wall_mod_frames.append(r)
         if _is_near_wall_dead_end(r):
             near_wall_plane_frames.append(r)
+        if _is_checker_dither(r):
+            checker_dither_frames.append(r)
 
         if r["lap14"] < abs_dead_blur_lap:
             abs_blur_frames.append(r)
@@ -3965,6 +4076,7 @@ def evaluate_grt9_framing_wall_blur(
         _is_wall_severe(tail_row)
         or _is_wall_mod(tail_row)
         or tail_is_wall_plane
+        or _is_checker_dither(tail_row)
         or _is_rel_blur(tail_row)
         or tail_row["lap14"] < abs_dead_blur_lap
     ):
@@ -3993,6 +4105,23 @@ def evaluate_grt9_framing_wall_blur(
             "detail": f"检出 {len(exposure_bad_frames)} 帧非天空死黑或过曝死白 ({kinds_exp})",
         })
 
+    # 9E. 1px screen-door checkerboard dither fade (zero tolerance across training & sample)
+    if checker_dither_frames:
+        worst_chk = max(checker_dither_frames, key=lambda r: (r["checker_patch_peak"], r["checker_nyq_ratio"]))
+        worst_chk_fmt = _fmt_row(worst_chk)
+        violations.append({
+            "kind": "checkerboard_dither_fade",
+            "count": len(checker_dither_frames),
+            "frames": [r["frame"] for r in checker_dither_frames[:10]],
+            "worst": worst_chk_fmt,
+            "detail": (
+                f"检出 {len(checker_dither_frames)} 帧 1px 棋盘格近距淡出伪影 "
+                f"(如 {worst_chk_fmt['frame']}: checker_patch_peak={worst_chk_fmt['checker_patch_peak']}, "
+                f"checker_nyq_ratio={worst_chk_fmt['checker_nyq_ratio']}, "
+                f"checker_frac={worst_chk_fmt['checker_frac']}, lap14={worst_chk_fmt['lap14']})"
+            ),
+        })
+
     dp50_ns_vals = [r["dP50_nonsky"] for r in rows if r["dP50_nonsky"] is not None]
     dp50_all_vals = [r["dP50_all"] for r in rows if r["dP50_all"] is not None]
     flatd_vals = [r["flatE_depth_frac"] for r in rows if r["flatE_depth_frac"] is not None]
@@ -4013,6 +4142,9 @@ def evaluate_grt9_framing_wall_blur(
             "max_dP50_all": round(max(dp50_all_vals), 5) if dp50_all_vals else None,
             "min_bot_top": round(min(bt_vals), 3) if bt_vals else None,
             "min_sky_frac": round(min(sky_vals), 4) if sky_vals else None,
+            "max_checker_frac": round(max(r["checker_frac"] for r in rows), 5),
+            "max_checker_patch_peak": round(max(r["checker_patch_peak"] for r in rows), 4),
+            "max_checker_nyq_ratio": round(max(r["checker_nyq_ratio"] for r in rows), 4),
         },
         "adversarial_target_indices": adv_target_indices,
         "violation_count": len(violations),
