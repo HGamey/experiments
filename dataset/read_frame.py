@@ -42,6 +42,7 @@ from pathlib import Path, PurePosixPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import numpy as np  # noqa: E402
+from depth_format import DEPTH_FORMAT_SPECS, depth_format_kind, parse_depth_format  # noqa: E402
 from beauty_batch import (NATIVE_SHARE, NATIVE_VIEWS, decode_depth, decode_lit, decode_rgba8,  # noqa: E402
                           decode_rgba16f, native_ratio, native_shortfall, sha256_of, tonemap_png)
 from gi_mv_check import mv_pixels  # noqa: E402
@@ -65,47 +66,6 @@ FORMATS = {"tonemapped": ("R8G8B8A8_", "B8G8R8A8_"), "albedo": "R8G8B8A8_", "nor
            "right_depth": ("D24_UNORM_S8_UINT", "D32_SFLOAT_S8_UINT", "D32_SFLOAT"),
            "right_dynamic_mask": "R8_UNORM"}
 RGBA8_KEEP_ALPHA = ("normal", "material", "ui_layer", "right_normal", "right_material")
-DEPTH_FORMAT_SPECS = {
-    "D24_UNORM_S8_UINT": ("d24s8", 129),
-    "D32_SFLOAT": ("d32f", 126),
-    "D32_SFLOAT_S8_UINT": ("d32f", 130),
-}
-_DEPTH_FMT_RE = re.compile(
-    r"^(D24_UNORM_S8_UINT|D32_SFLOAT_S8_UINT|D32_SFLOAT)"
-    r"(?:\((\d+)\))?"
-    r"(?: depth aspect)?"
-    r"(?:, sample 0)?$"
-)
-
-
-def parse_depth_format(fmt):
-    """Strictly parse a raw depth format label and cross-check name vs Vulkan numeric enum ID.
-
-    Returns (kind, canonical_name, vk_format_id) where:
-      - 'd24s8' = D24_UNORM_S8_UINT(129) (low 24-bit unorm depth; high byte may carry vendor stencil)
-      - 'd32f'  = D32_SFLOAT(126) or D32_SFLOAT_S8_UINT(130) depth aspect (32-bit IEEE 754 float, no packed stencil)
-    Fails closed on unknown format names, name/ID conflicts (e.g. D24_UNORM_S8_UINT(130)),
-    malformed parentheses, or unrecognized suffixes.
-    """
-    text = str(fmt or "").strip()
-    m = _DEPTH_FMT_RE.fullmatch(text)
-    if not m:
-        raise ValueError(
-            f"不支持的深度格式: {fmt!r}（仅支持 D24_UNORM_S8_UINT(129) / D32_SFLOAT(126) / D32_SFLOAT_S8_UINT(130)）"
-        )
-    name, num_str = m.group(1), m.group(2)
-    kind, expected_id = DEPTH_FORMAT_SPECS[name]
-    if num_str is not None and int(num_str) != expected_id:
-        raise ValueError(
-            f"深度格式名称与 Vulkan 枚举号冲突: {fmt!r}（{name} 应为 {expected_id}，收到 {num_str}）"
-        )
-    return kind, name, expected_id
-
-
-def depth_format_kind(fmt):
-    """Classify supported 4-byte raw depth formats or fail closed on unknown/conflicting formats."""
-    kind, _, _ = parse_depth_format(fmt)
-    return kind
 
 
 def decode_a2b10g10r10(raw, w, h, top_first=True):

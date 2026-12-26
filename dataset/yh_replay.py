@@ -34,8 +34,8 @@ from capture_run import (
     verify_pulled_files,
     verify_segment_metadata,
 )
+import depth_format
 import gi_replay as replay
-import read_frame
 
 PACKAGE = "com.hottagames.yh.laohu"
 DEFAULT_SIG = "3c1aa2d4cfdfbccc"
@@ -119,18 +119,18 @@ BURST_MOTION_CHOICES = ("pan", "pan_right", "pan_left", "orbit", "walk", "combat
 
 
 def _depth_kind(fmt=""):
-    """Classify supported 4-byte raw depth formats via read_frame's strict name/ID parser."""
+    """Classify supported 4-byte raw depth formats via depth_format's strict name/ID parser."""
     s = str(fmt or "").strip()
     if not s:
         return "d24s8"
-    return read_frame.depth_format_kind(s)
+    return depth_format.depth_format_kind(s)
 
 
 def _validate_depth_format(fmt):
     s = str(fmt or "").strip()
     if not s:
         return ""
-    read_frame.parse_depth_format(s)
+    depth_format.parse_depth_format(s)
     return s
 
 

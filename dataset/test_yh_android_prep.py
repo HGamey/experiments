@@ -459,5 +459,136 @@ class YhFaProbeAnalyzerTests(unittest.TestCase):
             self.assertIsNone(yh_fa_probe._load_complete_frameaudit(trunc))
 
 
+class TestExportCompactRepackDepthAdmissionR3(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def _make_compact_depth_frame(self, name, channel, channels_dict, *, depth_conv="reverse_z", raw_fmt="D32_SFLOAT_S8_UINT(130) depth aspect"):
+        fdir = self.tmp / name
+        tdir = fdir / "2x1"
+        tdir.mkdir(parents=True, exist_ok=True)
+        exr_path = tdir / f"{channel}.exr"
+        with export_compact.OpenEXR.File(
+            {"compression": export_compact.OpenEXR.ZIP_COMPRESSION, "type": export_compact.OpenEXR.scanlineimage},
+            {k: np.ascontiguousarray(v, dtype=np.float32) for k, v in channels_dict.items()},
+        ) as f:
+            f.write(str(exr_path))
+        blob = exr_path.read_bytes()
+        meta = {
+            "name": name,
+            "depth_convention": depth_conv,
+            "tiers": {
+                "2x1": {
+                    channel: {
+                        "file": f"2x1/{channel}.exr",
+                        "size": [2, 1],
+                        "format": "OpenEXR ZIP, Y S float32" if "S" in channels_dict else "OpenEXR ZIP, Y float32",
+                        "meaning": "depth",
+                        "row_order": "top_first",
+                        "depth_convention": depth_conv,
+                        "bytes": len(blob),
+                        "sha256": hashlib.sha256(blob).hexdigest(),
+                        "raw": {"format": raw_fmt, "bytes": 8, "sha256": "a" * 64, "row_order": "top_first"},
+                    }
+                }
+            },
+        }
+        (fdir / "frame.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        return fdir, meta
+
+    def test_repack_rejects_nonfinite_depth_in_all_48_reuse_and_flip_paths(self):
+        if export_compact.OpenEXR is None:
+            self.skipTest("OpenEXR unavailable")
+        bad_vals = [
+            ("nan", np.array([[np.nan, 0.5]], dtype=np.float32)),
+            ("pinf", np.array([[np.inf, 0.5]], dtype=np.float32)),
+            ("ninf", np.array([[-np.inf, 0.5]], dtype=np.float32)),
+        ]
+        idx = 0
+        for ch in ("depth", "right_depth"):
+            for label, arr in bad_vals:
+                for conv in ("reverse_z", "standard_z_gles"):
+                    fdir, meta = self._make_compact_depth_frame(
+                        f"bad_{idx}_{ch}_{label}_{conv}", ch, {"Y": arr}, depth_conv=conv
+                    )
+                    idx += 1
+                    for unify in (False, True):
+                        for hardlink in (True, False):
+                            out_root = self.tmp / f"out_{idx}_{unify}_{hardlink}"
+                            out_root.mkdir(parents=True, exist_ok=True)
+                            with self.assertRaisesRegex(export_compact.ExportError, "非有限"):
+                                export_compact.repack_compact_frame(
+                                    (fdir.name, meta, ("dir", fdir)),
+                                    out_root,
+                                    unify_depth_reverse_z=unify,
+                                    hardlink_unchanged=hardlink,
+                                )
+
+    def test_repack_default_cli_rejects_nonfinite_and_conflicting_raw_format(self):
+        if export_compact.OpenEXR is None:
+            self.skipTest("OpenEXR unavailable")
+        # 1. Default --repack-compact CLI rejects NaN reverse_z depth.exr
+        f_nan, _ = self._make_compact_depth_frame(
+            "cli_nan", "depth", {"Y": np.array([[np.nan, 0.5]], dtype=np.float32)}, depth_conv="reverse_z"
+        )
+        with self.assertRaisesRegex(export_compact.ExportError, "非有限"):
+            export_compact.main([str(f_nan), "--out", str(self.tmp / "out_nan"), "--repack-compact", "--workers", "1"])
+
+        # 2. Default --repack-compact CLI rejects conflicting raw.format even when Y is finite
+        finite_y = np.array([[0.25, 0.5]], dtype=np.float32)
+        for bad_idx, bad_fmt in enumerate(("D24_UNORM_S8_UINT(130)", "D32_SFLOAT(999)", "D16_UNORM(124)")):
+            f_bad, _ = self._make_compact_depth_frame(
+                f"cli_badfmt_{bad_idx}", "depth", {"Y": finite_y}, depth_conv="reverse_z", raw_fmt=bad_fmt
+            )
+            with self.assertRaises(export_compact.ExportError):
+                export_compact.main(
+                    [str(f_bad), "--out", str(self.tmp / f"out_badfmt_{bad_idx}"), "--repack-compact", "--workers", "1"]
+                )
+
+    def test_repack_rejects_contradictory_d32_with_s_channel_before_write(self):
+        if export_compact.OpenEXR is None:
+            self.skipTest("OpenEXR unavailable")
+        f_d32s, meta = self._make_compact_depth_frame(
+            "d32_with_s",
+            "depth",
+            {"Y": np.array([[0.25, 0.5]], dtype=np.float32), "S": np.array([[63.0, 63.0]], dtype=np.float32)},
+            depth_conv="standard_z_gles",
+            raw_fmt="D32_SFLOAT_S8_UINT(130) depth aspect",
+        )
+        for unify in (False, True):
+            out_root = self.tmp / f"out_d32s_{unify}"
+            out_root.mkdir(parents=True, exist_ok=True)
+            with self.assertRaisesRegex(export_compact.ExportError, "stencil 通道 S"):
+                export_compact.repack_compact_frame(
+                    (f_d32s.name, meta, ("dir", f_d32s)), out_root, unify_depth_reverse_z=unify
+                )
+            self.assertFalse((out_root / f_d32s.name).exists())
+
+    def test_readme_and_cli_help_do_not_claim_unconditional_lossless_flip_for_d32(self):
+        rm = export_compact.readme({"tonemapped", "depth"}, depth_converted_from="standard_z_gles")
+        self.assertIn("float32 减法舍入", rm)
+        self.assertNotIn("无损翻转", rm)
+        proc = subprocess.run(
+            [sys.executable, str(HERE / "export_compact.py"), "--help"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        help_text = " ".join(proc.stdout.split())
+        self.assertIn("float32 减法舍入", help_text)
+        self.assertNotIn("无损翻转", help_text)
+
+    def test_capture_clis_work_in_stdlib_only_isolated_mode(self):
+        for script in ("yh_replay.py", "yh_fa_probe.py"):
+            proc = subprocess.run(
+                [sys.executable, "-IS", str(HERE / script), "--help"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, f"{script} -IS --help failed: {proc.stderr}")
+
+
 if __name__ == "__main__":
     unittest.main()
