@@ -1452,12 +1452,12 @@ class TestAdversarialRegressionHarness(unittest.TestCase):
             self.assertEqual(g9_as["summary"]["max_dP50_all"], 0.0)
             self.assertIsNone(g9_as["summary"]["min_bot_top"])
 
-            # 2b. Dominant-sky upward shot (85% sky, 15% foreground spire at 0.18) -> MUST NOT false-positive wall_clip
+            # 2b. Extreme pure-sky upward shot (90% sky, 10% foreground spire at 0.18) -> MUST NOT false-positive wall_clip
             def inject_upward_sky(state, _fdir):
                 if state["idx"] == 3:
                     h, w = state["d_hi"].shape
                     d = np.zeros((h, w), dtype=np.float32)
-                    d[int(h * 0.85) :, :] = 0.18
+                    d[int(h * 0.90) :, :] = 0.18
                     state["d_hi"] = d
                     rng = np.random.default_rng(101)
                     sky_img = np.clip(160.0 + rng.normal(0.0, 2.0, (h, w)), 40, 240).astype(np.uint8)
@@ -1468,6 +1468,27 @@ class TestAdversarialRegressionHarness(unittest.TestCase):
             rep_up = aa.run_adversarial_audit([ds_upsky])
             g9_up = rep_up["gates"]["G-RT9_framing_wall_blur"]
             self.assertNotIn("wall_clip_or_rock_face", {v["kind"] for v in g9_up["violations"]}, g9_up)
+
+            # 2c. Half-screen close boulder (55% sky, 45% close rock face at 0.145) -> MUST FAIL wall_clip_or_rock_face!
+            def inject_halfsky_boulder(state, _fdir):
+                h, w = state["d_hi"].shape
+                if state["idx"] == 4:
+                    d = np.zeros((h, w), dtype=np.float32)
+                    d[int(round(h * 0.55)) :, :] = 0.145
+                    state["d_hi"] = d
+                    rng = np.random.default_rng(109)
+                    rock = np.clip(75.0 + rng.normal(0.0, 2.5, (h, w)), 20, 220).astype(np.uint8)
+                    state["tm_hi"] = np.stack([rock, rock, rock], axis=-1)
+                else:
+                    gy = np.mgrid[0:h, 0:w][0]
+                    state["d_hi"] = np.where(gy < h // 3, 0.0, 0.025).astype(np.float32)
+
+            ds_half = Path(td) / "gi-halfsky-boulder-compact"
+            _build_clean_redteam_dataset(ds_half, n_frames=12, mutate_fn=inject_halfsky_boulder)
+            rep_half = aa.run_adversarial_audit([ds_half])
+            g9_half = rep_half["gates"]["G-RT9_framing_wall_blur"]
+            self.assertEqual(g9_half["status"], "FAIL", g9_half)
+            self.assertIn("wall_clip_or_rock_face", {v["kind"] for v in g9_half["violations"]})
 
             # 3. High-texture vertical rock-wall dead-end (lap14 > 200 >= 150, low flatE_luma, smooth close vertical depth) -> MUST FAIL!
             def inject_high_texture_rockwall(state, _fdir):
@@ -1523,6 +1544,164 @@ class TestAdversarialRegressionHarness(unittest.TestCase):
             g9_sh = rep_sh["gates"]["G-RT9_framing_wall_blur"]
             self.assertEqual(g9_sh["status"], "PASS", g9_sh)
             self.assertLess(g9_sh["summary"]["max_flatE_depth_frac"], 0.70)
+
+    @unittest.skipIf(OpenEXR is None, "OpenEXR not installed")
+    def test_grt9_unrounded_thresholds_resolution_invariance_and_standard_z(self):
+        """End-to-end regression suite for:
+        (1) Unrounded threshold comparisons (values in rounding margin: dP50_nonsky=0.040004,
+            sky_frac=0.04998, bot_top=1.7996, flatE_depth_frac=0.700025 MUST NOT bypass G-RT9);
+        (2) End-to-end 720p vs 2x nearest-neighbor 1440p non-uniform depth field consistency
+            (60-stripe and checkerboard fields give identical flatE_depth_frac and identical verdicts);
+        (3) End-to-end Standard-Z depth handling, including float32 (1.0 - 1e-4) sky boundary precision.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            # 1a. Unrounded dP50_nonsky=0.040004, sky_frac=0.04998, bot_top=1.7996 -> MUST FAIL!
+            def make_unrounded_wall(state, _fdir):
+                h, w = 200, 250  # 50,000 pixels -> 2499/50000 = 0.04998 (rounds to 0.0500)
+                d = np.full((h, w), 0.040004, dtype=np.float32)  # rounds to 0.04000
+                # Bottom third: 0.040004 * 1.7996 = 0.0719912 -> bot_top = 1.7996 (rounds to 1.800)
+                band_h = h // 3
+                d[h - band_h :, :] = np.float32(0.040004 * 1.7996)
+                # Top 2499 pixels = sky 0.0 -> sky_frac = 0.04998 < 0.05
+                d.ravel()[:2499] = 0.0
+                state["d_hi"] = d
+                rng = np.random.default_rng(700 + state["idx"])
+                state["tm_hi"] = np.clip(120.0 + rng.normal(0.0, 12.0, (h, w, 3)), 30, 220).astype(np.uint8)
+
+            ds_unr = Path(td) / "gi-unrounded-boundary-compact"
+            _build_clean_redteam_dataset(ds_unr, n_frames=4, hi_size=(250, 200), mutate_fn=make_unrounded_wall)
+            g9_unr = aa.evaluate_grt9_framing_wall_blur(da.discover_frames([ds_unr], []))
+            self.assertEqual(g9_unr["status"], "FAIL", g9_unr)
+            self.assertIn("near_plane_wall_dead_end", {v["kind"] for v in g9_unr["violations"]})
+            # Verify serialized display fields round right onto the boundary while raw comparison caught it
+            self.assertEqual(g9_unr["summary"]["max_dP50_nonsky"], 0.04)
+            self.assertEqual(g9_unr["summary"]["min_sky_frac"], 0.05)
+            self.assertEqual(g9_unr["summary"]["min_bot_top"], 1.8)
+
+            # 1b. Unrounded flatE_depth_frac = 0.700025 (rounds to 0.7000) -> MUST FAIL!
+            def make_unrounded_flatd(state, _fdir):
+                # On 204x204, valid eroded interior is 200x200 = 40,000 pixels.
+                # Keep top 140 interior rows fully smooth (140*200 = 28,000) + 1 extra smooth interior pixel
+                # via a single smooth pocket in row 140 -> exact 28,001 / 40,000 = 0.700025!
+                h, w = 204, 204
+                d = np.full((h, w), 0.055, dtype=np.float32)
+                # Alternating checkerboard on bottom rows starting at y=144 (after 2px border + 140 smooth + 2px erosion)
+                yy, xx = np.mgrid[0:h, 0:w]
+                rough = (yy >= 144) & (((xx + yy) % 2) == 0)
+                d[rough] = 0.080
+                # Carve a 5x5 smooth pocket at y=144..148, x=0..4 -> adds 1 eroded smooth pixel at (140, 0)
+                d[144, :5] = 0.055
+                state["d_hi"] = d
+                rng = np.random.default_rng(750 + state["idx"])
+                state["tm_hi"] = np.clip(120.0 + rng.normal(0.0, 12.0, (h, w, 3)), 30, 220).astype(np.uint8)
+
+            ds_fld = Path(td) / "gi-unrounded-flatd-compact"
+            _build_clean_redteam_dataset(ds_fld, n_frames=4, hi_size=(204, 204), mutate_fn=make_unrounded_flatd)
+            g9_fld = aa.evaluate_grt9_framing_wall_blur(da.discover_frames([ds_fld], []))
+            self.assertEqual(g9_fld["status"], "FAIL", g9_fld)
+            self.assertIn("near_plane_wall_dead_end", {v["kind"] for v in g9_fld["violations"]})
+            self.assertEqual(g9_fld["summary"]["max_flatE_depth_frac"], 0.7)
+
+            # 2. End-to-end 720p vs 2x NN 1440p non-uniform depth field consistency (60 stripes + checkerboard)
+            w720, h720 = 1280, 720
+            xx7 = np.arange(w720)
+            d720_stripe = np.broadcast_to(
+                np.where(((xx7 * 60) // w720) % 2 == 0, 0.052, 0.075).astype(np.float32),
+                (h720, w720),
+            ).copy()
+            d1440_stripe = np.repeat(np.repeat(d720_stripe, 2, axis=0), 2, axis=1)
+
+            yyc, xxc = np.mgrid[0:h720, 0:w720]
+            d720_chk = np.where(((xxc // 32) + (yyc // 32)) % 2 == 0, 0.052, 0.075).astype(np.float32)
+            d1440_chk = np.repeat(np.repeat(d720_chk, 2, axis=0), 2, axis=1)
+
+            rng_tm = np.random.default_rng(888)
+            tm720 = np.clip(120.0 + rng_tm.normal(0.0, 12.0, (h720, w720, 3)), 30, 220).astype(np.uint8)
+            tm1440 = np.repeat(np.repeat(tm720, 2, axis=0), 2, axis=1)
+
+            for pattern_name, d_lo_res, d_hi_res, expected_status in (
+                ("stripe60", d720_stripe, d1440_stripe, "FAIL"),
+                ("checker32", d720_chk, d1440_chk, "PASS"),
+            ):
+                results_pair = []
+                for tag, (w_cur, h_cur), d_cur, tm_cur in (
+                    ("720p", (w720, h720), d_lo_res, tm720),
+                    ("1440p", (w720 * 2, h720 * 2), d_hi_res, tm1440),
+                ):
+                    fdir = Path(td) / f"{pattern_name}_{tag}" / "frame_0000"
+                    tier = f"{w_cur}x{h_cur}"
+                    tm_b, tm_s = _save_png(fdir / tier / "tonemapped.png", tm_cur)
+                    _write_exr(fdir / tier / "depth.exr", {"Y": d_cur})
+                    meta = {
+                        "frame": 0, "job": "fixture", "segment": "seg",
+                        "depth_convention": "reverse_z",
+                        "tiers": {
+                            tier: {
+                                "tonemapped": {"file": f"{tier}/tonemapped.png", "size": [w_cur, h_cur], "bytes": tm_b, "sha256": tm_s},
+                                "depth": {"file": f"{tier}/depth.exr", "size": [w_cur, h_cur], "depth_convention": "reverse_z"},
+                            }
+                        },
+                    }
+                    (fdir / "frame.json").write_text(json.dumps(meta), encoding="utf-8")
+                    res = aa.evaluate_grt9_framing_wall_blur(da.discover_frames([fdir.parent], []))
+                    results_pair.append(res)
+                r720, r1440 = results_pair
+                self.assertEqual(r720["status"], expected_status, f"{pattern_name} 720p: {r720}")
+                self.assertEqual(r1440["status"], expected_status, f"{pattern_name} 1440p: {r1440}")
+                self.assertAlmostEqual(
+                    r720["summary"]["max_flatE_depth_frac"],
+                    r1440["summary"]["max_flatE_depth_frac"],
+                    places=4,
+                    msg=f"{pattern_name}: 720p={r720['summary']} vs 1440p={r1440['summary']}",
+                )
+
+            # 3. End-to-end Standard-Z: float32 (1.0 - 1e-4) sky boundary + sky-diluted boulder
+            def make_stdz_clean(state, _fdir):
+                h, w = state["d_hi"].shape
+                gy = np.mgrid[0:h, 0:w][0]
+                # Top 25% sky stored right at float32(1.0 - 1e-4) boundary, foreground at 1.0 - 0.025 = 0.975
+                state["d_hi"] = np.where(gy < h // 4, np.float32(1.0 - 1e-4), np.float32(1.0 - 0.025))
+                gy_lo = np.mgrid[0:40, 0:80][0]
+                state["d_lo"] = np.where(gy_lo < 10, np.float32(1.0 - 1e-4), np.float32(1.0 - 0.025))
+                state["depth_meaning"] = "Standard-Z depth, 0=near, 1=far/sky"
+                state["extra_meta"] = {
+                    "depth_convention": "standard_z",
+                    "qc": {"restore": "ok"},
+                    "gl_errors": 0,
+                    "camera_meta": {"reverse_z": False},
+                }
+
+            ds_stdz_ok = Path(td) / "roco-stdz-boundary-clean-compact"
+            _build_clean_redteam_dataset(ds_stdz_ok, n_frames=6, mutate_fn=make_stdz_clean)
+            g9_stdz_ok = aa.evaluate_grt9_framing_wall_blur(da.discover_frames([ds_stdz_ok], []))
+            self.assertEqual(g9_stdz_ok["status"], "PASS", g9_stdz_ok)
+            self.assertGreaterEqual(g9_stdz_ok["summary"]["min_sky_frac"], 0.24)
+            self.assertAlmostEqual(g9_stdz_ok["summary"]["max_dP50_nonsky"], 0.025, places=3)
+
+            def make_stdz_boulder(state, _fdir):
+                make_stdz_clean(state, _fdir)
+                if state["idx"] == 3:
+                    h, w = state["d_hi"].shape
+                    d = np.empty((h, w), dtype=np.float32)
+                    r_sky = int(round(h * 0.12))
+                    r_mid = int(round(h * 0.54))
+                    d[:r_sky, :] = np.float32(1.0 - 1e-4)  # float32 sky boundary!
+                    d[r_sky:r_mid, :] = np.float32(1.0 - 0.115)
+                    d[r_mid:, :] = np.float32(1.0 - 0.145)
+                    state["d_hi"] = d
+                    rng = np.random.default_rng(909)
+                    rock = np.clip(70.0 + rng.normal(0.0, 2.5, (h, w)), 20, 220).astype(np.uint8)
+                    state["tm_hi"] = np.stack([rock, rock, rock], axis=-1)
+
+            ds_stdz_bad = Path(td) / "roco-stdz-boundary-boulder-compact"
+            _build_clean_redteam_dataset(ds_stdz_bad, n_frames=6, mutate_fn=make_stdz_boulder)
+            g9_stdz_bad = aa.evaluate_grt9_framing_wall_blur(da.discover_frames([ds_stdz_bad], []))
+            self.assertEqual(g9_stdz_bad["status"], "FAIL", g9_stdz_bad)
+            wall_std = [v for v in g9_stdz_bad["violations"] if v["kind"] == "wall_clip_or_rock_face"]
+            self.assertTrue(wall_std, g9_stdz_bad["violations"])
+            self.assertGreaterEqual(wall_std[0]["worst"]["sky_frac"], 0.10)
+            self.assertLess(wall_std[0]["worst"]["dP50_all"], 0.12)
+            self.assertGreater(wall_std[0]["worst"]["dP50_nonsky"], 0.12)
 
 
 if __name__ == "__main__":

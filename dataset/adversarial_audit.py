@@ -135,7 +135,9 @@ DEFAULT_GRT9_WALL_DP50_MOD = 0.06
 DEFAULT_GRT9_WALL_FLATE = 0.35
 DEFAULT_GRT9_WALL_LAP_MOD = 120.0
 DEFAULT_GRT9_WALL_LAP_SEVERE = 150.0
-DEFAULT_GRT9_WALL_MAX_SKY_SEVERE = 0.50
+# Only exempt extreme upward pure-sky frames (>= 85% sky, < 15% foreground sliver);
+# half-screen boulder/wall clips (sky_frac in [0.50, 0.85)) remain enforced.
+DEFAULT_GRT9_WALL_MAX_SKY_SEVERE = 0.85
 DEFAULT_GRT9_WALL_PLANE_DP50 = 0.04
 DEFAULT_GRT9_WALL_PLANE_FLATD = 0.70
 DEFAULT_GRT9_WALL_PLANE_BOT_TOP = 1.80
@@ -3537,42 +3539,72 @@ def _eroded_flat_fraction(luma_f32, range_thresh=8.0):
     return float(eroded.mean())
 
 
-def _eroded_flat_depth_fraction(d_rev, rel_thresh=DEFAULT_GRT9_WALL_DEPTH_REL_TOL):
-    """Fraction of pixels belonging to a locally smooth non-sky depth surface (3x3 relative gradient + 1px erosion).
-    Subsamples high-resolution depth maps to ~480p angular scale so measurements are resolution-invariant."""
+def _sliding_window_1d(arr, k, op, axis):
+    """Exact separable 1D sliding-window reduction of width k (valid length n - k + 1) in O(log k) array ops."""
+    if k <= 1:
+        return arr
+    n = arr.shape[axis]
+    out_len = n - k + 1
+    cur = arr
+    step = 1
+    res = None
+    acc = 0
+    rem = k
+    while rem > 0:
+        if rem & 1:
+            sl_c = [slice(None)] * arr.ndim
+            sl_c[axis] = slice(acc, acc + out_len)
+            part = cur[tuple(sl_c)]
+            res = part if res is None else op(res, part)
+            acc += step
+        rem >>= 1
+        if rem > 0:
+            sl0 = [slice(None)] * arr.ndim
+            sl1 = [slice(None)] * arr.ndim
+            sl0[axis] = slice(0, cur.shape[axis] - step)
+            sl1[axis] = slice(step, cur.shape[axis])
+            cur = op(cur[tuple(sl0)], cur[tuple(sl1)])
+            step <<= 1
+    return res
+
+
+def _sliding_window_2d(arr, ky, kx, op):
+    return _sliding_window_1d(_sliding_window_1d(arr, kx, op, axis=1), ky, op, axis=0)
+
+
+def _eroded_flat_depth_fraction(d_rev, rel_thresh=DEFAULT_GRT9_WALL_DEPTH_REL_TOL, sky_tol=DEPTH_UNIT_TOL):
+    """Fraction of interior pixels belonging to a locally smooth non-sky depth surface.
+
+    Uses full-resolution separable sliding-window min/max/erosion scaled to a constant angular
+    footprint (total span = short_side / 120, matching 3x3 gradient + 3x3 erosion at 480p),
+    eliminating fixed-stride point-sampling aliasing across 720p/1080p/1440p/4K resolutions.
+    """
     h, w = d_rev.shape
     if h < 5 or w < 5:
         return 0.0
-    step = max(1, int(round(min(h, w) / 480.0)))
-    ds = d_rev[::step, ::step]
-    sh, sw = ds.shape
-    if sh < 5 or sw < 5:
-        ds = d_rev
-        sh, sw = h, w
-    finite = np.isfinite(ds)
-    ns = finite & (ds > DEPTH_UNIT_TOL)
-    safe = np.where(finite, ds, 0.0)
-    slices = [
-        safe[dy : sh - 2 + dy, dx : sw - 2 + dx]
-        for dy in range(3)
-        for dx in range(3)
-    ]
-    ns_slices = [
-        ns[dy : sh - 2 + dy, dx : sw - 2 + dx]
-        for dy in range(3)
-        for dx in range(3)
-    ]
-    all_ns = np.logical_and.reduce(ns_slices)
-    dmax = np.maximum.reduce(slices)
-    dmin = np.minimum.reduce(slices)
-    center = safe[1 : sh - 1, 1 : sw - 1]
-    smooth = all_ns & ((dmax - dmin) <= rel_thresh * np.maximum(center, DEPTH_UNIT_TOL))
-    fh, fw = smooth.shape
-    eroded = (
-        smooth[0 : fh - 2, 0 : fw - 2] & smooth[0 : fh - 2, 1 : fw - 1] & smooth[0 : fh - 2, 2:fw]
-        & smooth[1 : fh - 1, 0 : fw - 2] & smooth[1 : fh - 1, 1 : fw - 1] & smooth[1 : fh - 1, 2:fw]
-        & smooth[2:fh, 0 : fw - 2] & smooth[2:fh, 1 : fw - 1] & smooth[2:fh, 2:fw]
-    )
+    short_side = min(h, w)
+    if short_side <= 480:
+        k_grad, k_erode = 3, 3
+    else:
+        total_span = max(4, int(round(4.0 * short_side / 480.0)))
+        span_grad = total_span // 2
+        span_erode = total_span - span_grad
+        k_grad = span_grad + 1
+        k_erode = span_erode + 1
+    if h < k_grad + k_erode - 1 or w < k_grad + k_erode - 1:
+        k_grad, k_erode = 3, 3
+
+    finite = np.isfinite(d_rev)
+    ns = finite & (d_rev > sky_tol)
+    safe = np.where(ns, d_rev, 0.0)
+
+    all_ns = _sliding_window_2d(ns, k_grad, k_grad, np.logical_and)
+    dmax = _sliding_window_2d(safe, k_grad, k_grad, np.maximum)
+    dmin = _sliding_window_2d(safe, k_grad, k_grad, np.minimum)
+    # Symmetric window midpoint reference (well-defined for both even and odd k_grad)
+    center = 0.5 * (dmin + dmax)
+    smooth = all_ns & ((dmax - dmin) <= rel_thresh * np.maximum(center, sky_tol))
+    eroded = _sliding_window_2d(smooth, k_erode, k_erode, np.logical_and)
     return float(eroded.mean())
 
 
@@ -3646,31 +3678,34 @@ def evaluate_grt9_framing_wall_blur(
                         d_arr = _read_depth_array(f["source"], d_rel)
                         finite = np.isfinite(d_arr)
                         if finite.any():
-                            # Normalize to reverse-Z view if explicitly standard-Z so near=large, far=0
+                            # Normalize to reverse-Z view if explicitly standard-Z so near=large, far=0.
+                            # Standard-Z float32 storage of (1.0 - 1e-4) loses ~1.66e-8 precision near 1.0,
+                            # so add a 1e-6 float32 ULP cushion to sky_tol when inverting standard-Z depth.
                             decl = _infer_declared_depth_convention(f["meta"], d_item)
                             cm_c, proj_c = _infer_camera_depth_convention(f["meta"])
                             is_std_z = (decl == "standard_z") or (decl is None and (cm_c == "standard_z" or proj_c == "standard_z"))
-                            d_rev = (1.0 - d_arr) if is_std_z else d_arr
+                            sky_tol = (DEPTH_UNIT_TOL + 1e-6) if is_std_z else DEPTH_UNIT_TOL
+                            d_rev = (np.float32(1.0) - d_arr) if is_std_z else d_arr
                             dv = d_rev[finite]
                             p25, p50_all, p75 = [float(x) for x in np.percentile(dv, [25, 50, 75])]
                             d_p50_all = p50_all
                             depth_iqr = p75 - p25
-                            sky_frac = float((dv <= DEPTH_UNIT_TOL).mean())
-                            ns = dv[dv > DEPTH_UNIT_TOL]
-                            # Strictly exclude sky (depth <= 1e-4) from foreground median depth; all-sky -> None
+                            sky_frac = float((dv <= sky_tol).mean())
+                            ns = dv[dv > sky_tol]
+                            # Strictly exclude sky (depth <= sky_tol) from foreground median depth; all-sky -> None
                             d_p50_ns = float(np.median(ns)) if ns.size > 0 else None
                             near_wall_frac = float((dv > near_wall_depth).mean())
                             dh = d_rev.shape[0]
                             band_h = max(1, dh // 3)
                             t3 = d_rev[:band_h, :]
                             b3 = d_rev[dh - band_h :, :]
-                            t_ns = t3[np.isfinite(t3) & (t3 > DEPTH_UNIT_TOL)]
-                            b_ns = b3[np.isfinite(b3) & (b3 > DEPTH_UNIT_TOL)]
+                            t_ns = t3[np.isfinite(t3) & (t3 > sky_tol)]
+                            b_ns = b3[np.isfinite(b3) & (b3 > sky_tol)]
                             if t_ns.size > 0 and b_ns.size > 0:
                                 bot_top = float(np.median(b_ns) / max(1e-6, float(np.median(t_ns))))
-                            flat_e_depth = _eroded_flat_depth_fraction(d_rev, rel_thresh=wall_depth_rel_tol)
+                            flat_e_depth = _eroded_flat_depth_fraction(d_rev, rel_thresh=wall_depth_rel_tol, sky_tol=sky_tol)
                             if d_rev.shape == (h, w):
-                                non_sky = finite & (d_rev > DEPTH_UNIT_TOL)
+                                non_sky = finite & (d_rev > sky_tol)
                     except Exception:
                         pass
 
@@ -3683,23 +3718,44 @@ def evaluate_grt9_framing_wall_blur(
             black_frac = float(pure_black.mean())
             white_frac = float(blown_white.mean())
 
+        # Keep unrounded raw floats in `rows` so every hard-gate comparison uses full precision;
+        # round only when formatting serialized report fields via `_fmt_row`.
         rows.append({
             "idx": idx,
             "frame": f["name"],
-            "lap14": round(lap14, 3),
-            "flatE_frac": round(flat_e, 4),
-            "flatE_depth_frac": round(flat_e_depth, 4) if flat_e_depth is not None else None,
-            "dP50": round(d_p50_ns, 5) if d_p50_ns is not None else None,
-            "dP50_nonsky": round(d_p50_ns, 5) if d_p50_ns is not None else None,
-            "dP50_all": round(d_p50_all, 5) if d_p50_all is not None else None,
-            "sky_frac": round(sky_frac, 4) if sky_frac is not None else None,
-            "bot_top": round(bot_top, 3) if bot_top is not None else None,
-            "near_wall_frac": round(near_wall_frac, 4) if near_wall_frac is not None else None,
-            "depth_iqr": round(depth_iqr, 5) if depth_iqr is not None else None,
-            "mean_luma": round(mean_luma, 2),
-            "black_frac": round(black_frac, 4),
-            "white_frac": round(white_frac, 4),
+            "lap14": float(lap14),
+            "flatE_frac": float(flat_e),
+            "flatE_depth_frac": float(flat_e_depth) if flat_e_depth is not None else None,
+            "dP50": float(d_p50_ns) if d_p50_ns is not None else None,
+            "dP50_nonsky": float(d_p50_ns) if d_p50_ns is not None else None,
+            "dP50_all": float(d_p50_all) if d_p50_all is not None else None,
+            "sky_frac": float(sky_frac) if sky_frac is not None else None,
+            "bot_top": float(bot_top) if bot_top is not None else None,
+            "near_wall_frac": float(near_wall_frac) if near_wall_frac is not None else None,
+            "depth_iqr": float(depth_iqr) if depth_iqr is not None else None,
+            "mean_luma": float(mean_luma),
+            "black_frac": float(black_frac),
+            "white_frac": float(white_frac),
         })
+
+    def _fmt_row(r):
+        return {
+            "idx": r["idx"],
+            "frame": r["frame"],
+            "lap14": round(r["lap14"], 3),
+            "flatE_frac": round(r["flatE_frac"], 4),
+            "flatE_depth_frac": round(r["flatE_depth_frac"], 4) if r["flatE_depth_frac"] is not None else None,
+            "dP50": round(r["dP50_nonsky"], 5) if r["dP50_nonsky"] is not None else None,
+            "dP50_nonsky": round(r["dP50_nonsky"], 5) if r["dP50_nonsky"] is not None else None,
+            "dP50_all": round(r["dP50_all"], 5) if r["dP50_all"] is not None else None,
+            "sky_frac": round(r["sky_frac"], 4) if r["sky_frac"] is not None else None,
+            "bot_top": round(r["bot_top"], 3) if r["bot_top"] is not None else None,
+            "near_wall_frac": round(r["near_wall_frac"], 4) if r["near_wall_frac"] is not None else None,
+            "depth_iqr": round(r["depth_iqr"], 5) if r["depth_iqr"] is not None else None,
+            "mean_luma": round(r["mean_luma"], 2),
+            "black_frac": round(r["black_frac"], 4),
+            "white_frac": round(r["white_frac"], 4),
+        }
 
     if not rows:
         return {
@@ -3804,17 +3860,18 @@ def evaluate_grt9_framing_wall_blur(
     # 9A. Wall-clip / rock-face / near-plane vertical wall dead-end
     if wall_severe_frames:
         worst_sev = max(wall_severe_frames, key=lambda r: (r["dP50_nonsky"] or 0.0, r["near_wall_frac"] or 0.0))
+        worst_sev_fmt = _fmt_row(worst_sev)
         violations.append({
             "kind": "wall_clip_or_rock_face",
             "count": len(wall_severe_frames),
             "frames": [r["frame"] for r in wall_severe_frames[:10]],
-            "worst": worst_sev,
+            "worst": worst_sev_fmt,
             "detail": (
                 f"检出 {len(wall_severe_frames)} 帧严重穿岩/贴墙死面 "
-                f"(如 {worst_sev['frame']}: dP50_nonsky={worst_sev['dP50_nonsky']}, "
-                f"dP50_all={worst_sev['dP50_all']}, sky={worst_sev['sky_frac']}, "
-                f"flatE={worst_sev['flatE_frac']}, flatE_depth={worst_sev['flatE_depth_frac']}, "
-                f"lap14={worst_sev['lap14']})"
+                f"(如 {worst_sev_fmt['frame']}: dP50_nonsky={worst_sev_fmt['dP50_nonsky']}, "
+                f"dP50_all={worst_sev_fmt['dP50_all']}, sky={worst_sev_fmt['sky_frac']}, "
+                f"flatE={worst_sev_fmt['flatE_frac']}, flatE_depth={worst_sev_fmt['flatE_depth_frac']}, "
+                f"lap14={worst_sev_fmt['lap14']})"
             ),
         })
     if wall_mod_frames and (len(wall_mod_frames) / float(len(rows)) > max_blur_frac or _is_wall_mod(tail_row)):
@@ -3835,17 +3892,18 @@ def evaluate_grt9_framing_wall_blur(
                 near_wall_plane_frames,
                 key=lambda r: ((r["flatE_depth_frac"] or 0.0) + (r["dP50_nonsky"] or 0.0)),
             )
+            worst_plane_fmt = _fmt_row(worst_plane)
             violations.append({
                 "kind": "near_plane_wall_dead_end",
                 "count": len(near_wall_plane_frames),
                 "frac": round(plane_frac, 4),
                 "frames": [r["frame"] for r in near_wall_plane_frames[:10]],
-                "worst": worst_plane,
+                "worst": worst_plane_fmt,
                 "detail": (
                     f"检出 {len(near_wall_plane_frames)}/{len(rows)} 帧大面积近平面/岩壁死角 "
-                    f"(如 {worst_plane['frame']}: dP50_nonsky={worst_plane['dP50_nonsky']}, "
-                    f"flatE_depth={worst_plane['flatE_depth_frac']}, bot_top={worst_plane['bot_top']}, "
-                    f"sky={worst_plane['sky_frac']}, lap14={worst_plane['lap14']})"
+                    f"(如 {worst_plane_fmt['frame']}: dP50_nonsky={worst_plane_fmt['dP50_nonsky']}, "
+                    f"flatE_depth={worst_plane_fmt['flatE_depth_frac']}, bot_top={worst_plane_fmt['bot_top']}, "
+                    f"sky={worst_plane_fmt['sky_frac']}, lap14={worst_plane_fmt['lap14']})"
                 ),
             })
 
@@ -3856,7 +3914,7 @@ def evaluate_grt9_framing_wall_blur(
             "count": len(abs_blur_frames),
             "threshold": abs_dead_blur_lap,
             "frames": [r["frame"] for r in abs_blur_frames[:10]],
-            "worst_lap14": min(r["lap14"] for r in abs_blur_frames),
+            "worst_lap14": round(min(r["lap14"] for r in abs_blur_frames), 3),
             "detail": f"检出 {len(abs_blur_frames)} 帧绝对死糊/无纹理画面 (lap14 < {abs_dead_blur_lap}, min={min_lap14:.2f})",
         })
     if dataset_role != "sample" and rel_blur_frames:
@@ -3884,16 +3942,17 @@ def evaluate_grt9_framing_wall_blur(
         or _is_rel_blur(tail_row)
         or tail_row["lap14"] < abs_dead_blur_lap
     ):
+        tail_fmt = _fmt_row(tail_row)
         violations.append({
             "kind": "tail_frame_collapse",
-            "tail_frame": tail_row["frame"],
-            "tail_metrics": tail_row,
+            "tail_frame": tail_fmt["frame"],
+            "tail_metrics": tail_fmt,
             "median_lap14": round(med_lap14, 3),
             "detail": (
-                f"尾帧 {tail_row['frame']} 发生崩坏/贴墙/糊化 "
-                f"(lap14={tail_row['lap14']}, median={med_lap14:.1f}, "
-                f"dP50_nonsky={tail_row['dP50_nonsky']}, flatE={tail_row['flatE_frac']}, "
-                f"flatE_depth={tail_row['flatE_depth_frac']})"
+                f"尾帧 {tail_fmt['frame']} 发生崩坏/贴墙/糊化 "
+                f"(lap14={tail_fmt['lap14']}, median={med_lap14:.1f}, "
+                f"dP50_nonsky={tail_fmt['dP50_nonsky']}, flatE={tail_fmt['flatE_frac']}, "
+                f"flatE_depth={tail_fmt['flatE_depth_frac']})"
             ),
         })
 
