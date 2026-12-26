@@ -3605,8 +3605,12 @@ def _eroded_flat_depth_fraction(
         scale = float(canon_short_side) / float(short_side)
         th = max(5, int(round(h * scale)))
         tw = max(5, int(round(w * scale)))
-        d_c = _area_pool_2d(safe, th, tw)
-        ns_c = _area_pool_2d(ns.astype(np.float64), th, tw) >= (1.0 - 1e-9)
+        safe_f64 = safe.astype(np.float64, copy=False)
+        d_c = _area_pool_2d(safe_f64, th, tw)
+        d2_c = _area_pool_2d(safe_f64 * safe_f64, th, tw)
+        sub_std = np.sqrt(np.maximum(0.0, d2_c - d_c * d_c))
+        sub_smooth = (2.0 * sub_std) <= (rel_thresh * np.maximum(d_c, sky_tol))
+        ns_c = (_area_pool_2d(ns.astype(np.float64), th, tw) >= (1.0 - 1e-9)) & sub_smooth
     else:
         d_c = safe.astype(np.float64, copy=False)
         ns_c = ns

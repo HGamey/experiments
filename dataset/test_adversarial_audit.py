@@ -1613,6 +1613,10 @@ class TestAdversarialRegressionHarness(unittest.TestCase):
             yyc, xxc = np.mgrid[0:h720, 0:w720]
             d720_chk = np.where(((xxc // 32) + (yyc // 32)) % 2 == 0, 0.052, 0.075).astype(np.float32)
             d1440_chk = np.repeat(np.repeat(d720_chk, 2, axis=0), 2, axis=1)
+            # Fine sub-cell depth discontinuity: 2px shelves at 720p == 4px shelves at 2x NN 1440p
+            # (must NOT be smoothed away by 180p area pooling -> flatE_depth_frac == 0.0, PASS!)
+            d720_fine = np.where(((xxc // 2) + (yyc // 2)) % 2 == 0, 0.052, 0.075).astype(np.float32)
+            d1440_fine = np.repeat(np.repeat(d720_fine, 2, axis=0), 2, axis=1)
 
             rng_tm = np.random.default_rng(888)
             tm720 = np.clip(120.0 + rng_tm.normal(0.0, 12.0, (h720, w720, 3)), 30, 220).astype(np.uint8)
@@ -1621,6 +1625,7 @@ class TestAdversarialRegressionHarness(unittest.TestCase):
             for pattern_name, d_lo_res, d_hi_res, expected_status in (
                 ("stripe60", d720_stripe, d1440_stripe, "PASS"),
                 ("checker32", d720_chk, d1440_chk, "PASS"),
+                ("fine_shelves_2px_4px", d720_fine, d1440_fine, "PASS"),
             ):
                 results_pair = []
                 for tag, (w_cur, h_cur), d_cur, tm_cur in (
@@ -1653,6 +1658,9 @@ class TestAdversarialRegressionHarness(unittest.TestCase):
                     places=4,
                     msg=f"{pattern_name}: 720p={r720['summary']} vs 1440p={r1440['summary']}",
                 )
+                if pattern_name == "fine_shelves_2px_4px":
+                    self.assertEqual(r720["summary"]["max_flatE_depth_frac"], 0.0)
+                    self.assertEqual(r1440["summary"]["max_flatE_depth_frac"], 0.0)
 
             # 3. End-to-end Standard-Z: float32 (1.0 - 1e-4) sky boundary + sky-diluted boulder
             def make_stdz_clean(state, _fdir):
