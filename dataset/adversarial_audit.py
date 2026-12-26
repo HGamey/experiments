@@ -3637,23 +3637,166 @@ def _eroded_flat_depth_fraction(
     return float(eroded.mean())
 
 
+def _eval_nyq_exact_on_coords(rgb_u8, ys, xs, ph, pw):
+    """Exact 2x2 symmetric sub-tile Parseval Nyquist energy ratio on window origins (ys, xs).
+
+    Uses exact integer luma weights ``299*R + 587*G + 114*B`` in ``int64`` centered at the ROI
+    channel minimum, guaranteeing exact shift invariance (``rgb + c``), exact H/V mirror
+    invariance (even or odd ``ph``/``pw``), and O(ROI) vectorized speed.
+    """
+    n_pts = int(len(ys))
+    if n_pts == 0:
+        return np.zeros(0, dtype=np.float64)
+
+    y_min = int(ys.min())
+    y_max = int(ys.max())
+    x_min = int(xs.min())
+    x_max = int(xs.max())
+    roi_h = (y_max - y_min) + ph
+    roi_w = (x_max - x_min) + pw
+    ly = ys - y_min
+    lx = xs - x_min
+
+    roi_rgb = rgb_u8[y_min : y_min + roi_h, x_min : x_min + roi_w]
+    r_roi = roi_rgb[..., 0].astype(np.int64)
+    g_roi = roi_rgb[..., 1].astype(np.int64)
+    b_roi = roi_rgb[..., 2].astype(np.int64)
+    l_roi = 299 * r_roi + 587 * g_roi + 114 * b_roi
+
+    hh = ph // 2
+    hw = pw // 2
+    # Symmetric 4-corner sub-tiles (disjoint for even ph/pw; mirror-symmetric for odd ph/pw)
+    sub_boxes = (
+        (0, hh, 0, hw),
+        (0, hh, pw - hw, pw),
+        (ph - hh, ph, 0, hw),
+        (ph - hh, ph, pw - hw, pw),
+    )
+
+    carrier = np.where(
+        (
+            (np.arange(y_min, y_min + roi_h, dtype=np.int64)[:, None]
+             + np.arange(x_min, x_min + roi_w, dtype=np.int64)[None, :]) & 1
+        ) == 0,
+        1,
+        -1,
+    )
+    csc = np.zeros((roi_h + 1, roi_w + 1), dtype=np.int64)
+    csc[1:, 1:] = carrier.cumsum(axis=0).cumsum(axis=1)
+
+    win_h = y_max - y_min + 1
+    win_w = x_max - x_min + 1
+    use_dense_2d = (n_pts * 4 >= win_h * win_w)
+
+    best_nyq = np.zeros(n_pts, dtype=np.float64)
+    for ch_raw in (l_roi, r_roi, g_roi, b_roi):
+        ch = ch_raw - int(ch_raw.min())
+        cs1 = np.zeros((roi_h + 1, roi_w + 1), dtype=np.int64)
+        cs1[1:, 1:] = ch.cumsum(axis=0).cumsum(axis=1)
+        cs2 = np.zeros((roi_h + 1, roi_w + 1), dtype=np.int64)
+        cs2[1:, 1:] = (ch * ch).cumsum(axis=0).cumsum(axis=1)
+        csm = np.zeros((roi_h + 1, roi_w + 1), dtype=np.int64)
+        csm[1:, 1:] = (ch * carrier).cumsum(axis=0).cumsum(axis=1)
+
+        if use_dense_2d:
+            total_ac = np.zeros((win_h, win_w), dtype=np.float64)
+            total_nyq = np.zeros((win_h, win_w), dtype=np.float64)
+            for dy0, dy1, dx0, dx1 in sub_boxes:
+                sh, sw = dy1 - dy0, dx1 - dx0
+                if sh < 2 or sw < 2:
+                    continue
+                area_i = sh * sw
+                area = float(area_i)
+                s1 = (
+                    cs1[dy1 : dy1 + win_h, dx1 : dx1 + win_w]
+                    - cs1[dy0 : dy0 + win_h, dx1 : dx1 + win_w]
+                    - cs1[dy1 : dy1 + win_h, dx0 : dx0 + win_w]
+                    + cs1[dy0 : dy0 + win_h, dx0 : dx0 + win_w]
+                )
+                s2 = (
+                    cs2[dy1 : dy1 + win_h, dx1 : dx1 + win_w]
+                    - cs2[dy0 : dy0 + win_h, dx1 : dx1 + win_w]
+                    - cs2[dy1 : dy1 + win_h, dx0 : dx0 + win_w]
+                    + cs2[dy0 : dy0 + win_h, dx0 : dx0 + win_w]
+                )
+                sm = (
+                    csm[dy1 : dy1 + win_h, dx1 : dx1 + win_w]
+                    - csm[dy0 : dy0 + win_h, dx1 : dx1 + win_w]
+                    - csm[dy1 : dy1 + win_h, dx0 : dx0 + win_w]
+                    + csm[dy0 : dy0 + win_h, dx0 : dx0 + win_w]
+                )
+                sc = (
+                    csc[dy1 : dy1 + win_h, dx1 : dx1 + win_w]
+                    - csc[dy0 : dy0 + win_h, dx1 : dx1 + win_w]
+                    - csc[dy1 : dy1 + win_h, dx0 : dx0 + win_w]
+                    + csc[dy0 : dy0 + win_h, dx0 : dx0 + win_w]
+                )
+                # Exact int64 mean-centered variance & carrier projection (zero float cancellation):
+                # s1 = q*area_i + r => sum((x - mean)^2) = (s2 - q*(s1 + r)) - r^2 / area
+                q = s1 // area_i
+                r = s1 - q * area_i
+                ac = (s2 - q * (s1 + r)).astype(np.float64) - (r * r).astype(np.float64) / area
+                valid = ac > 1e-6
+                amp = np.where(
+                    valid,
+                    (sm - q * sc).astype(np.float64) - (r * sc).astype(np.float64) / area,
+                    0.0,
+                )
+                total_nyq += np.where(valid, (amp * amp) / area, 0.0)
+                total_ac += np.where(valid, ac, 0.0)
+            t_ac = total_ac[ly, lx]
+            t_nyq = total_nyq[ly, lx]
+        else:
+            total_ac = np.zeros(n_pts, dtype=np.float64)
+            total_nyq = np.zeros(n_pts, dtype=np.float64)
+            for dy0, dy1, dx0, dx1 in sub_boxes:
+                sh, sw = dy1 - dy0, dx1 - dx0
+                if sh < 2 or sw < 2:
+                    continue
+                area_i = sh * sw
+                area = float(area_i)
+                by0, by1 = ly + dy0, ly + dy1
+                bx0, bx1 = lx + dx0, lx + dx1
+                s1 = cs1[by1, bx1] - cs1[by0, bx1] - cs1[by1, bx0] + cs1[by0, bx0]
+                s2 = cs2[by1, bx1] - cs2[by0, bx1] - cs2[by1, bx0] + cs2[by0, bx0]
+                sm = csm[by1, bx1] - csm[by0, bx1] - csm[by1, bx0] + csm[by0, bx0]
+                sc = csc[by1, bx1] - csc[by0, bx1] - csc[by1, bx0] + csc[by0, bx0]
+                q = s1 // area_i
+                r = s1 - q * area_i
+                ac = (s2 - q * (s1 + r)).astype(np.float64) - (r * r).astype(np.float64) / area
+                valid = ac > 1e-6
+                if np.any(valid):
+                    amp = (
+                        (sm[valid] - q[valid] * sc[valid]).astype(np.float64)
+                        - (r[valid] * sc[valid]).astype(np.float64) / area
+                    )
+                    total_nyq[valid] += (amp * amp) / area
+                    total_ac[valid] += ac[valid]
+            t_ac, t_nyq = total_ac, total_nyq
+
+        ratio = np.zeros(n_pts, dtype=np.float64)
+        nz = t_ac > 1e-6
+        ratio[nz] = t_nyq[nz] / t_ac[nz]
+        np.maximum(best_nyq, ratio, out=best_nyq)
+    return best_nyq
+
+
 def _checkerboard_dither_metrics(
     rgb_u8,
     *,
     diff_thresh=DEFAULT_GRT9_CHECKER_DIFF_THRESH,
     patch_div=DEFAULT_GRT9_CHECKER_PATCH_DIV,
+    peak_thresh=DEFAULT_GRT9_CHECKER_PATCH_PEAK,
+    nyq_thresh=DEFAULT_GRT9_CHECKER_NYQ_RATIO,
 ):
     """Detect phase-locked 1px screen-door checkerboard fade artifacts (e.g. near-camera dither).
 
-    Returns ``(global_coh_frac, peak_patch_coh_frac, peak_patch_nyq_ratio)`` as unrounded floats:
-    - ``global_coh_frac``: fraction of pixels belonging to a phase-locked 3x3 alternating 2x2 saddle
-      (same RGB channel flipping sign across adjacent 2x2 blocks); rejects vertical/horizontal fences,
-      blinds, shelves, and isolated speckles.
-    - ``peak_patch_coh_frac``: maximum coherent fraction over a proportional sliding angular window
-      (``1/patch_div`` of frame height/width), ensuring translation and resolution invariance.
-    - ``peak_patch_nyq_ratio``: exact Parseval Nyquist ``(pi, pi)`` energy fraction on the peak patch
-      computed across 2x2 sub-tiles (energy-weighted so bright/dark background horizon flips cannot
-      cancel the checkerboard carrier), cleanly rejecting heavy random noise and natural foliage.
+    Returns ``(global_coh_frac, selected_patch_coh_frac, selected_patch_nyq_ratio)`` as unrounded floats:
+    - Evaluates exact Parseval Nyquist ``(pi, pi)`` energy across ALL candidate sliding angular windows
+      exceeding ``peak_thresh`` (eliminating ``argmax`` tie bias and guaranteeing strict H/V mirror
+      invariance). If any window jointly satisfies ``patch_coh > peak_thresh`` AND ``nyq > nyq_thresh``,
+      returns the maximum ``(patch_coh, nyq)`` among violating windows; otherwise returns the maximum
+      ``(patch_coh, nyq)`` across all tied peak-coherence windows.
     """
     arr = rgb_u8.astype(np.float32)
     h, w = arr.shape[:2]
@@ -3679,40 +3822,28 @@ def _checkerboard_dither_metrics(
     cs = np.zeros((ch + 1, cw + 1), dtype=np.int64)
     cs[1:, 1:] = coh_rgb.astype(np.int64).cumsum(axis=0).cumsum(axis=1)
     win = cs[wh:, ww:] - cs[:-wh, ww:] - cs[wh:, :-ww] + cs[:-wh, :-ww]
-    flat_idx = int(np.argmax(win))
-    py, px = divmod(flat_idx, win.shape[1])
-    peak_coh = float(win[py, px]) / float(wh * ww)
+    max_cnt = int(win.max())
+    if max_cnt <= 0:
+        return global_coh, 0.0, 0.0
 
-    patch = arr[py : py + wh + 2, px : px + ww + 2, :]
-    ph, pw = patch.shape[:2]
-    carrier = np.where(((np.arange(ph)[:, None] + np.arange(pw)[None, :]) & 1) == 0, 1.0, -1.0)
-    lum_p = 0.299 * patch[..., 0] + 0.587 * patch[..., 1] + 0.114 * patch[..., 2]
+    area = float(wh * ww)
+    ph, pw = wh + 2, ww + 2
+    cand_ys, cand_xs = np.nonzero(win > (peak_thresh * area))
+    if cand_ys.size > 0:
+        nyqs = _eval_nyq_exact_on_coords(rgb_u8, cand_ys, cand_xs, ph, pw)
+        viol = nyqs > nyq_thresh
+        if np.any(viol):
+            v_peaks = win[cand_ys[viol], cand_xs[viol]].astype(np.float64) / area
+            v_nyqs = nyqs[viol]
+            max_vp = float(v_peaks.max())
+            best_nyq = float(v_nyqs[v_peaks == max_vp].max())
+            return global_coh, max_vp, best_nyq
+        top_mask = win[cand_ys, cand_xs] == max_cnt
+        return global_coh, float(max_cnt) / area, float(nyqs[top_mask].max())
 
-    def _nyq_subtile_ratio(ch2d, splits=2):
-        p_all = ch2d.astype(np.float64)
-        total_ac = 0.0
-        total_nyq = 0.0
-        for iy in range(splits):
-            y0, y1 = (iy * ph) // splits, ((iy + 1) * ph) // splits
-            for ix in range(splits):
-                x0, x1 = (ix * pw) // splits, ((ix + 1) * pw) // splits
-                if y1 - y0 < 2 or x1 - x0 < 2:
-                    continue
-                sub = p_all[y0:y1, x0:x1]
-                s0 = sub - float(sub.mean())
-                ac = float(np.sum(s0 * s0))
-                if ac > 1e-6:
-                    amp = float(np.sum(s0 * carrier[y0:y1, x0:x1]))
-                    total_nyq += (amp * amp) / float((y1 - y0) * (x1 - x0))
-                    total_ac += ac
-        return (total_nyq / total_ac) if total_ac > 1e-6 else 0.0
-
-    nyq_best = 0.0
-    for ch2d in (lum_p, patch[..., 0], patch[..., 1], patch[..., 2]):
-        r = _nyq_subtile_ratio(ch2d, splits=2)
-        if r > nyq_best:
-            nyq_best = r
-    return global_coh, peak_coh, nyq_best
+    top_ys, top_xs = np.nonzero(win == max_cnt)
+    nyqs = _eval_nyq_exact_on_coords(rgb_u8, top_ys, top_xs, ph, pw)
+    return global_coh, float(max_cnt) / area, float(nyqs.max())
 
 
 def evaluate_grt9_framing_wall_blur(
@@ -3772,6 +3903,8 @@ def evaluate_grt9_framing_wall_blur(
             rgb,
             diff_thresh=checker_diff_thresh,
             patch_div=checker_patch_div,
+            peak_thresh=checker_patch_peak_thresh,
+            nyq_thresh=checker_nyq_thresh,
         )
 
         d_p50_all = None
@@ -3901,11 +4034,22 @@ def evaluate_grt9_framing_wall_blur(
         rows,
         key=lambda r: ((r["dP50_nonsky"] or 0.0) * 2.0 + r["flatE_frac"] + (r["flatE_depth_frac"] or 0.0) * 0.5),
     )
-    worst_checker_row = max(rows, key=lambda r: (r["checker_patch_peak"], r["checker_nyq_ratio"]))
     tail_row = rows[-1]
+
+    def _is_checker_dither(r):
+        return (
+            r["checker_patch_peak"] > checker_patch_peak_thresh
+            and r["checker_nyq_ratio"] > checker_nyq_thresh
+        )
+
+    # Prioritize genuine violating checkerboard frames over high-peak/low-Nyquist non-violating frames
+    worst_checker_row = max(
+        rows,
+        key=lambda r: (1 if _is_checker_dither(r) else 0, r["checker_patch_peak"], r["checker_nyq_ratio"]),
+    )
     adv_target_indices = []
     cand_indices = [worst_lap_row["idx"], worst_wall_row["idx"], tail_row["idx"]]
-    if worst_checker_row["checker_patch_peak"] > 0.05:
+    if _is_checker_dither(worst_checker_row) or worst_checker_row["checker_patch_peak"] > 0.05:
         cand_indices.insert(2, worst_checker_row["idx"])
     for cand_idx in cand_indices:
         if cand_idx not in adv_target_indices:
@@ -3966,12 +4110,6 @@ def evaluate_grt9_framing_wall_blur(
 
     def _is_rel_blur(r):
         return r["lap14"] < (rel_blur_ratio * med_lap14) and r["lap14"] < rel_blur_ceil
-
-    def _is_checker_dither(r):
-        return (
-            r["checker_patch_peak"] > checker_patch_peak_thresh
-            and r["checker_nyq_ratio"] > checker_nyq_thresh
-        )
 
     for r in rows:
         if _is_wall_severe(r):
