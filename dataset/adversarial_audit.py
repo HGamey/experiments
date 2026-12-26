@@ -3572,38 +3572,55 @@ def _sliding_window_2d(arr, ky, kx, op):
     return _sliding_window_1d(_sliding_window_1d(arr, kx, op, axis=1), ky, op, axis=0)
 
 
-def _eroded_flat_depth_fraction(d_rev, rel_thresh=DEFAULT_GRT9_WALL_DEPTH_REL_TOL, sky_tol=DEPTH_UNIT_TOL):
+def _eroded_flat_depth_fraction(
+    d_rev,
+    rel_thresh=DEFAULT_GRT9_WALL_DEPTH_REL_TOL,
+    sky_tol=DEPTH_UNIT_TOL,
+    non_sky_mask=None,
+):
     """Fraction of interior pixels belonging to a locally smooth non-sky depth surface.
 
     Uses full-resolution separable sliding-window min/max/erosion scaled to a constant angular
     footprint (total span = short_side / 120, matching 3x3 gradient + 3x3 erosion at 480p),
-    eliminating fixed-stride point-sampling aliasing across 720p/1080p/1440p/4K resolutions.
+    with the relative gradient threshold normalized to the exact gradient window angular span
+    (span_grad / short_side vs reference 2 / 480) to eliminate odd-span resolution flips.
     """
     h, w = d_rev.shape
     if h < 5 or w < 5:
         return 0.0
     short_side = min(h, w)
     if short_side <= 480:
-        k_grad, k_erode = 3, 3
+        span_grad, span_erode = 2, 2
+        eff_rel_thresh = rel_thresh
     else:
         total_span = max(4, int(round(4.0 * short_side / 480.0)))
         span_grad = total_span // 2
         span_erode = total_span - span_grad
-        k_grad = span_grad + 1
-        k_erode = span_erode + 1
+        # Normalize relative gradient threshold to exact reference angular span (2 / 480)
+        eff_rel_thresh = rel_thresh * ((span_grad / float(short_side)) / (2.0 / 480.0))
+    k_grad = span_grad + 1
+    k_erode = span_erode + 1
     if h < k_grad + k_erode - 1 or w < k_grad + k_erode - 1:
         k_grad, k_erode = 3, 3
+        eff_rel_thresh = rel_thresh
 
-    finite = np.isfinite(d_rev)
-    ns = finite & (d_rev > sky_tol)
-    safe = np.where(ns, d_rev, 0.0)
+    if non_sky_mask is not None and non_sky_mask.shape == (h, w):
+        ns = np.asarray(non_sky_mask, dtype=bool)
+    else:
+        ns = np.isfinite(d_rev) & (d_rev > sky_tol)
+    d_dtype = d_rev.dtype if np.issubdtype(d_rev.dtype, np.floating) else np.float32
+    zero_val = d_dtype.type(0.0)
+    half_val = d_dtype.type(0.5)
+    tol_val = d_dtype.type(sky_tol)
+    thr_val = d_dtype.type(eff_rel_thresh)
+    safe = np.where(ns, d_rev, zero_val)
 
     all_ns = _sliding_window_2d(ns, k_grad, k_grad, np.logical_and)
     dmax = _sliding_window_2d(safe, k_grad, k_grad, np.maximum)
     dmin = _sliding_window_2d(safe, k_grad, k_grad, np.minimum)
     # Symmetric window midpoint reference (well-defined for both even and odd k_grad)
-    center = 0.5 * (dmin + dmax)
-    smooth = all_ns & ((dmax - dmin) <= rel_thresh * np.maximum(center, sky_tol))
+    center = half_val * (dmin + dmax)
+    smooth = all_ns & ((dmax - dmin) <= thr_val * np.maximum(center, tol_val))
     eroded = _sliding_window_2d(smooth, k_erode, k_erode, np.logical_and)
     return float(eroded.mean())
 
@@ -3679,33 +3696,40 @@ def evaluate_grt9_framing_wall_blur(
                         finite = np.isfinite(d_arr)
                         if finite.any():
                             # Normalize to reverse-Z view if explicitly standard-Z so near=large, far=0.
-                            # Standard-Z float32 storage of (1.0 - 1e-4) loses ~1.66e-8 precision near 1.0,
-                            # so add a 1e-6 float32 ULP cushion to sky_tol when inverting standard-Z depth.
+                            # Classify standard-Z sky in the raw float32 storage domain (>= 1.0f - 1e-4f)
+                            # so boundary classification matches reverse-Z (<= 1e-4f) to 1 ULP with zero drift.
                             decl = _infer_declared_depth_convention(f["meta"], d_item)
                             cm_c, proj_c = _infer_camera_depth_convention(f["meta"])
                             is_std_z = (decl == "standard_z") or (decl is None and (cm_c == "standard_z" or proj_c == "standard_z"))
-                            sky_tol = (DEPTH_UNIT_TOL + 1e-6) if is_std_z else DEPTH_UNIT_TOL
-                            d_rev = (np.float32(1.0) - d_arr) if is_std_z else d_arr
+                            if is_std_z:
+                                stdz_sky_floor = np.float32(1.0) - np.float32(DEPTH_UNIT_TOL)
+                                non_sky_full = finite & (d_arr < stdz_sky_floor)
+                                d_rev = np.float32(1.0) - d_arr
+                            else:
+                                non_sky_full = finite & (d_arr > DEPTH_UNIT_TOL)
+                                d_rev = d_arr
                             dv = d_rev[finite]
                             p25, p50_all, p75 = [float(x) for x in np.percentile(dv, [25, 50, 75])]
                             d_p50_all = p50_all
                             depth_iqr = p75 - p25
-                            sky_frac = float((dv <= sky_tol).mean())
-                            ns = dv[dv > sky_tol]
-                            # Strictly exclude sky (depth <= sky_tol) from foreground median depth; all-sky -> None
+                            sky_frac = float((~non_sky_full[finite]).mean())
+                            ns = d_rev[non_sky_full]
+                            # Strictly exclude sky from foreground median depth; all-sky -> None
                             d_p50_ns = float(np.median(ns)) if ns.size > 0 else None
                             near_wall_frac = float((dv > near_wall_depth).mean())
                             dh = d_rev.shape[0]
                             band_h = max(1, dh // 3)
-                            t3 = d_rev[:band_h, :]
-                            b3 = d_rev[dh - band_h :, :]
-                            t_ns = t3[np.isfinite(t3) & (t3 > sky_tol)]
-                            b_ns = b3[np.isfinite(b3) & (b3 > sky_tol)]
+                            t_ns = d_rev[:band_h, :][non_sky_full[:band_h, :]]
+                            b_ns = d_rev[dh - band_h :, :][non_sky_full[dh - band_h :, :]]
                             if t_ns.size > 0 and b_ns.size > 0:
                                 bot_top = float(np.median(b_ns) / max(1e-6, float(np.median(t_ns))))
-                            flat_e_depth = _eroded_flat_depth_fraction(d_rev, rel_thresh=wall_depth_rel_tol, sky_tol=sky_tol)
+                            flat_e_depth = _eroded_flat_depth_fraction(
+                                d_rev,
+                                rel_thresh=wall_depth_rel_tol,
+                                non_sky_mask=non_sky_full,
+                            )
                             if d_rev.shape == (h, w):
-                                non_sky = finite & (d_rev > sky_tol)
+                                non_sky = non_sky_full
                     except Exception:
                         pass
 

@@ -1703,6 +1703,77 @@ class TestAdversarialRegressionHarness(unittest.TestCase):
             self.assertLess(wall_std[0]["worst"]["dP50_all"], 0.12)
             self.assertGreater(wall_std[0]["worst"]["dP50_nonsky"], 0.12)
 
+            # 4. End-to-end 1080p vs 2x NN 2160p critical triangle-slope resolution consistency
+            #    (odd total_span=9 at 1080p must NOT flip PASS <-> FAIL against 2160p!)
+            h1080, w1080 = 1080, 1920
+            x1080 = np.arange(w1080, dtype=np.float64)
+            t_tri = ((x1080 + 0.5) * 1080.0 / h1080) % 32.0
+            row_tri = (0.052 * (1.01125 ** np.minimum(t_tri, 32.0 - t_tri))).astype(np.float32)
+            d1080_tri = np.broadcast_to(row_tri, (h1080, w1080)).copy()
+            d2160_tri = np.repeat(np.repeat(d1080_tri, 2, axis=0), 2, axis=1)
+            rng_tri = np.random.default_rng(911)
+            tm1080 = np.clip(120.0 + rng_tri.normal(0.0, 12.0, (h1080, w1080, 3)), 30, 220).astype(np.uint8)
+            tm2160 = np.repeat(np.repeat(tm1080, 2, axis=0), 2, axis=1)
+            tri_results = []
+            for tag, (w_cur, h_cur), d_cur, tm_cur in (
+                ("1080p", (w1080, h1080), d1080_tri, tm1080),
+                ("2160p", (w1080 * 2, h1080 * 2), d2160_tri, tm2160),
+            ):
+                fdir = Path(td) / f"tri_{tag}" / "frame_0000"
+                tier = f"{w_cur}x{h_cur}"
+                tm_b, tm_s = _save_png(fdir / tier / "tonemapped.png", tm_cur)
+                _write_exr(fdir / tier / "depth.exr", {"Y": d_cur})
+                meta = {
+                    "frame": 0, "job": "fixture", "segment": "seg",
+                    "depth_convention": "reverse_z",
+                    "tiers": {
+                        tier: {
+                            "tonemapped": {"file": f"{tier}/tonemapped.png", "size": [w_cur, h_cur], "bytes": tm_b, "sha256": tm_s},
+                            "depth": {"file": f"{tier}/depth.exr", "size": [w_cur, h_cur], "depth_convention": "reverse_z"},
+                        }
+                    },
+                }
+                (fdir / "frame.json").write_text(json.dumps(meta), encoding="utf-8")
+                tri_results.append(aa.evaluate_grt9_framing_wall_blur(da.discover_frames([fdir.parent], [])))
+            self.assertEqual(tri_results[0]["status"], "PASS", tri_results[0])
+            self.assertEqual(tri_results[1]["status"], "PASS", tri_results[1])
+            self.assertLess(tri_results[0]["summary"]["max_flatE_depth_frac"], 0.15)
+            self.assertLess(tri_results[1]["summary"]["max_flatE_depth_frac"], 0.15)
+
+            # 5. Reverse-Z vs Standard-Z 1-ULP round-trip consistency at d=0.0001005 (must be foreground in BOTH!)
+            #    Top 10% at d=0.0001005 (> 1e-4) must yield sky_frac == 0.0 in BOTH reverse_z and standard_z,
+            #    while d=0.0001000 (== 1e-4) must yield sky_frac == 0.10 in BOTH.
+            for d_band, expected_sky in ((0.0001005, 0.0), (0.0001000, 0.1)):
+                skies = {}
+                for conv in ("reverse_z", "standard_z"):
+                    def make_rt(state, _fdir, _db=d_band, _cv=conv):
+                        h, w = state["d_hi"].shape
+                        rev_arr = np.full((h, w), 0.025, dtype=np.float32)
+                        rev_arr[: h // 10, :] = np.float32(_db)
+                        if _cv == "standard_z":
+                            state["d_hi"] = np.float32(1.0) - rev_arr
+                            state["depth_meaning"] = "Standard-Z depth, 0=near, 1=far/sky"
+                            state["extra_meta"] = {
+                                "depth_convention": "standard_z",
+                                "qc": {"restore": "ok"},
+                                "gl_errors": 0,
+                                "camera_meta": {"reverse_z": False},
+                            }
+                        else:
+                            state["d_hi"] = rev_arr
+                            state["extra_meta"] = {
+                                "depth_convention": "reverse_z",
+                                "qc": {"restore": "ok"},
+                                "gl_errors": 0,
+                                "camera_meta": {"reverse_z": True},
+                            }
+                    ds_rt = Path(td) / f"rt_{conv}_{str(d_band).replace('.', '_')}"
+                    _build_clean_redteam_dataset(ds_rt, n_frames=2, hi_size=(160, 80), mutate_fn=make_rt)
+                    g9_rt = aa.evaluate_grt9_framing_wall_blur(da.discover_frames([ds_rt], []))
+                    skies[conv] = g9_rt["summary"]["min_sky_frac"]
+                self.assertEqual(skies["reverse_z"], expected_sky, f"d={d_band}: {skies}")
+                self.assertEqual(skies["standard_z"], expected_sky, f"d={d_band}: {skies}")
+
 
 if __name__ == "__main__":
     unittest.main()
