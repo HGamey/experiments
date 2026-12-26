@@ -1382,6 +1382,148 @@ class TestAdversarialRegressionHarness(unittest.TestCase):
                 self.assertEqual(g8_ce["status"], "FAIL", g8_ce)
                 self.assertIn("stereo_depth_decode_error", {v["kind"] for v in g8_ce["violations"]})
 
+    @unittest.skipIf(OpenEXR is None, "OpenEXR not installed")
+    def test_grt9_nonsky_dp50_allsky_high_texture_rockwall_and_indoor_zero_fp(self):
+        """Regression suite for:
+        (1) Sky-diluted dP50: all-pixel dP50 < 0.12 while non-sky foreground dP50_nonsky > 0.12 MUST FAIL;
+        (2) All-sky degenerate frame & dominant-sky upward shot MUST NOT crash, emit NaN, or false-positive;
+        (3) High-texture vertical rock-wall dead-end (lap14 >= 150) MUST FAIL via near_plane_wall_dead_end;
+        (4) Open-room indoor & multi-depth close indoor scenes MUST PASS with zero false positives;
+        (5) _eroded_flat_depth_fraction is resolution-invariant and NaN/Inf-safe.
+        """
+        # 5. Resolution invariance & NaN/Inf safety of _eroded_flat_depth_fraction
+        for h, w in ((480, 854), (1440, 2560)):
+            gy = np.linspace(0.050, 0.065, h, dtype=np.float32)[:, None]
+            plane = np.repeat(gy, w, axis=1)
+            fl = aa._eroded_flat_depth_fraction(plane)
+            self.assertGreater(fl, 0.90, f"{h}x{w}: {fl}")
+        nan_plane = np.full((64, 96), 0.06, dtype=np.float32)
+        nan_plane[10:20, 10:20] = np.nan
+        nan_plane[30:35, 30:35] = np.inf
+        fl_nan = aa._eroded_flat_depth_fraction(nan_plane)
+        self.assertTrue(np.isfinite(fl_nan))
+        self.assertGreater(fl_nan, 0.50)
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Sky-diluted dP50: 12% sky (0.0), 42% foreground at 0.115, 46% foreground at 0.145
+            #    -> dP50_all = 0.115 (< 0.12), dP50_nonsky = 0.145 (> 0.12) -> MUST FAIL!
+            def inject_sky_diluted_boulder(state, _fdir):
+                h, w = state["d_hi"].shape
+                if state["idx"] == 4:
+                    d = np.empty((h, w), dtype=np.float32)
+                    r_sky = int(round(h * 0.12))
+                    r_mid = int(round(h * 0.54))
+                    d[:r_sky, :] = 0.0
+                    d[r_sky:r_mid, :] = 0.115
+                    d[r_mid:, :] = 0.145
+                    state["d_hi"] = d
+                    # Moderate boulder texture (lap14 ~ 110 < 150) + flat rock surface
+                    rng = np.random.default_rng(77)
+                    rock = np.clip(65.0 + rng.normal(0.0, 2.5, (h, w)), 15, 220).astype(np.uint8)
+                    state["tm_hi"] = np.stack([rock, rock, rock], axis=-1)
+                else:
+                    # Realistic open-world hyperbolic depth on clean frames (dP50 ~ 0.025)
+                    gy = np.mgrid[0:h, 0:w][0]
+                    state["d_hi"] = np.where(gy < h // 3, 0.0, 0.025).astype(np.float32)
+
+            ds_dil = Path(td) / "gi-sky-diluted-boulder-compact"
+            _build_clean_redteam_dataset(ds_dil, n_frames=12, mutate_fn=inject_sky_diluted_boulder)
+            rep_dil = aa.run_adversarial_audit([ds_dil])
+            g9_dil = rep_dil["gates"]["G-RT9_framing_wall_blur"]
+            self.assertEqual(g9_dil["status"], "FAIL", g9_dil)
+            wall_v = [v for v in g9_dil["violations"] if v["kind"] == "wall_clip_or_rock_face"]
+            self.assertTrue(wall_v, g9_dil["violations"])
+            self.assertLess(wall_v[0]["worst"]["dP50_all"], 0.12)
+            self.assertGreater(wall_v[0]["worst"]["dP50_nonsky"], 0.12)
+            self.assertLess(g9_dil["summary"]["max_dP50_all"], 0.12)
+            self.assertGreater(g9_dil["summary"]["max_dP50_nonsky"], 0.12)
+
+            # 2a. All-sky degenerate dataset (depth == 0.0 everywhere) -> safe, no crash/NaN, dP50_nonsky is None
+            def inject_all_sky(state, _fdir):
+                state["d_hi"] = np.zeros_like(state["d_hi"], dtype=np.float32)
+                state["d_lo"] = np.zeros_like(state["d_lo"], dtype=np.float32)
+
+            ds_allsky = Path(td) / "gi-all-sky-boundary-compact"
+            _build_clean_redteam_dataset(ds_allsky, n_frames=6, mutate_fn=inject_all_sky)
+            frames_as = da.discover_frames([ds_allsky], [])
+            g9_as = aa.evaluate_grt9_framing_wall_blur(frames_as)
+            self.assertEqual(g9_as["status"], "PASS", g9_as)
+            self.assertIsNone(g9_as["summary"]["max_dP50_nonsky"])
+            self.assertEqual(g9_as["summary"]["max_dP50_all"], 0.0)
+            self.assertIsNone(g9_as["summary"]["min_bot_top"])
+
+            # 2b. Dominant-sky upward shot (85% sky, 15% foreground spire at 0.18) -> MUST NOT false-positive wall_clip
+            def inject_upward_sky(state, _fdir):
+                if state["idx"] == 3:
+                    h, w = state["d_hi"].shape
+                    d = np.zeros((h, w), dtype=np.float32)
+                    d[int(h * 0.85) :, :] = 0.18
+                    state["d_hi"] = d
+                    rng = np.random.default_rng(101)
+                    sky_img = np.clip(160.0 + rng.normal(0.0, 2.0, (h, w)), 40, 240).astype(np.uint8)
+                    state["tm_hi"] = np.stack([sky_img, sky_img, np.clip(sky_img + 20, 0, 255)], axis=-1)
+
+            ds_upsky = Path(td) / "gi-upward-sky-control-compact"
+            _build_clean_redteam_dataset(ds_upsky, n_frames=12, mutate_fn=inject_upward_sky)
+            rep_up = aa.run_adversarial_audit([ds_upsky])
+            g9_up = rep_up["gates"]["G-RT9_framing_wall_blur"]
+            self.assertNotIn("wall_clip_or_rock_face", {v["kind"] for v in g9_up["violations"]}, g9_up)
+
+            # 3. High-texture vertical rock-wall dead-end (lap14 > 200 >= 150, low flatE_luma, smooth close vertical depth) -> MUST FAIL!
+            def inject_high_texture_rockwall(state, _fdir):
+                if state["idx"] >= 6:  # 6/12 = 50% frames stuck facing vertical textured rock wall
+                    h, w = state["d_hi"].shape
+                    # 1% sliver of sky at very top, 99% continuous close vertical rock wall (bot/top ~ 1.25, dP50_ns ~ 0.058)
+                    gy = np.linspace(0.052, 0.065, h, dtype=np.float32)[:, None]
+                    d = np.repeat(gy, w, axis=1)
+                    d[:1, :] = 0.0
+                    state["d_hi"] = d
+                    # High-frequency grainy rock texture so lap14 >> 150 and flatE_luma ~ 0
+                    rng = np.random.default_rng(500 + state["idx"])
+                    grain = np.clip(120.0 + rng.normal(0.0, 12.0, (h, w, 3)), 30, 220).astype(np.uint8)
+                    state["tm_hi"] = grain
+
+            ds_rock = Path(td) / "gi-high-texture-rockwall-compact"
+            _build_clean_redteam_dataset(ds_rock, n_frames=12, mutate_fn=inject_high_texture_rockwall)
+            rep_rock = aa.run_adversarial_audit([ds_rock])
+            g9_rock = rep_rock["gates"]["G-RT9_framing_wall_blur"]
+            self.assertEqual(g9_rock["status"], "FAIL", g9_rock)
+            kinds_rock = {v["kind"] for v in g9_rock["violations"]}
+            self.assertIn("near_plane_wall_dead_end", kinds_rock)
+            self.assertIn("tail_frame_collapse", kinds_rock)
+            self.assertGreater(g9_rock["summary"]["lap14_min"], 150.0)
+
+            # 4a. Open-room indoor scene zero-FP control (sky=0%, bot/top ~ 1.2, smooth walls flatE_depth > 0.90, dP50_ns ~ 0.025 <= 0.04) -> PASS!
+            def make_indoor_room(state, _fdir):
+                h, w = state["d_hi"].shape
+                gy = np.linspace(0.022, 0.029, h, dtype=np.float32)[:, None]
+                state["d_hi"] = np.repeat(gy, w, axis=1)
+                state["d_lo"] = np.repeat(np.linspace(0.022, 0.029, 40, dtype=np.float32)[:, None], 80, axis=1)
+
+            ds_indoor = Path(td) / "yh-indoor-room-control-compact"
+            _build_clean_redteam_dataset(ds_indoor, n_frames=12, mutate_fn=make_indoor_room)
+            rep_in = aa.run_adversarial_audit([ds_indoor])
+            g9_in = rep_in["gates"]["G-RT9_framing_wall_blur"]
+            self.assertEqual(g9_in["status"], "PASS", g9_in)
+            self.assertEqual(g9_in["summary"]["min_sky_frac"], 0.0)
+
+            # 4b. Close-up multi-depth indoor shelves/furniture (sky=0%, bot/top ~ 1.2, dP50_ns ~ 0.055, discontinuous depths so flatE_depth < 0.70) -> PASS!
+            def make_indoor_shelves(state, _fdir):
+                h, w = state["d_hi"].shape
+                # Alternating depth strips (shelves/furniture/corridor edges) -> discontinuous depth, low flatE_depth
+                yy, xx = np.mgrid[0:h, 0:w]
+                d = np.where(((xx // 4) + (yy // 4)) % 2 == 0, 0.052, 0.075).astype(np.float32)
+                state["d_hi"] = d
+                yy2, xx2 = np.mgrid[0:40, 0:80]
+                state["d_lo"] = np.where(((xx2 // 4) + (yy2 // 4)) % 2 == 0, 0.052, 0.075).astype(np.float32)
+
+            ds_shelf = Path(td) / "yh-indoor-shelves-control-compact"
+            _build_clean_redteam_dataset(ds_shelf, n_frames=12, mutate_fn=make_indoor_shelves)
+            rep_sh = aa.run_adversarial_audit([ds_shelf])
+            g9_sh = rep_sh["gates"]["G-RT9_framing_wall_blur"]
+            self.assertEqual(g9_sh["status"], "PASS", g9_sh)
+            self.assertLess(g9_sh["summary"]["max_flatE_depth_frac"], 0.70)
+
 
 if __name__ == "__main__":
     unittest.main()
