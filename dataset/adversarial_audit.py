@@ -71,6 +71,9 @@ DEFAULT_TM_MAX_BLACK_FRAC = 0.35
 # G-RT2 defaults
 DEFAULT_EXPECTED_DEPTH_CONVENTION = "reverse_z"
 DEPTH_UNIT_TOL = 1e-4
+# Unified reverse-Z sky threshold matching exact float32 round-trip 1.0f - float32(1.0 - 1e-4)
+# so reverse-Z and inverted standard-Z classify every float32 value identically.
+SKY_REV_TOL = float(np.float32(1.0) - np.float32(1.0 - DEPTH_UNIT_TOL))
 
 # G-RT3 TAA regex (matches TAA pass names while ignoring explicit bypass notes)
 TAA_PASS_RE = re.compile(r"(?<![a-z0-9])(taa|temporal[_ -]?aa|taa[_ -]?resolve|taa[_ -]?pass)(?![a-z0-9])", re.I)
@@ -143,6 +146,7 @@ DEFAULT_GRT9_WALL_PLANE_FLATD = 0.70
 DEFAULT_GRT9_WALL_PLANE_BOT_TOP = 1.80
 DEFAULT_GRT9_WALL_PLANE_MAX_SKY = 0.05
 DEFAULT_GRT9_WALL_DEPTH_REL_TOL = 0.05
+DEFAULT_GRT9_DEPTH_CANON_SHORT_SIDE = 180
 DEFAULT_GRT9_MAX_WALL_PLANE_FRAC = 0.04
 DEFAULT_GRT9_NEAR_WALL_DEPTH = 0.90
 DEFAULT_GRT9_NEAR_WALL_FRAC = 0.55
@@ -3539,89 +3543,88 @@ def _eroded_flat_fraction(luma_f32, range_thresh=8.0):
     return float(eroded.mean())
 
 
-def _sliding_window_1d(arr, k, op, axis):
-    """Exact separable 1D sliding-window reduction of width k (valid length n - k + 1) in O(log k) array ops."""
-    if k <= 1:
-        return arr
+def _area_pool_1d(arr, target_len, axis):
+    """Exact continuous-coordinate area-average resampling along one axis via piecewise-linear prefix integral.
+
+    Mathematically invariant (to float64 machine precision) under arbitrary integer k-times
+    nearest-neighbor upsampling for any input length and target length.
+    """
     n = arr.shape[axis]
-    out_len = n - k + 1
-    cur = arr
-    step = 1
-    res = None
-    acc = 0
-    rem = k
-    while rem > 0:
-        if rem & 1:
-            sl_c = [slice(None)] * arr.ndim
-            sl_c[axis] = slice(acc, acc + out_len)
-            part = cur[tuple(sl_c)]
-            res = part if res is None else op(res, part)
-            acc += step
-        rem >>= 1
-        if rem > 0:
-            sl0 = [slice(None)] * arr.ndim
-            sl1 = [slice(None)] * arr.ndim
-            sl0[axis] = slice(0, cur.shape[axis] - step)
-            sl1[axis] = slice(step, cur.shape[axis])
-            cur = op(cur[tuple(sl0)], cur[tuple(sl1)])
-            step <<= 1
-    return res
+    if n == target_len:
+        return arr.astype(np.float64, copy=False)
+    pad_shape = list(arr.shape)
+    pad_shape[axis] = 1
+    cs = np.concatenate(
+        [np.zeros(pad_shape, dtype=np.float64), np.cumsum(arr, axis=axis, dtype=np.float64)],
+        axis=axis,
+    )
+    coords = np.linspace(0.0, float(n), target_len + 1, dtype=np.float64)
+    idx0 = np.clip(np.floor(coords).astype(np.intp), 0, n - 1)
+    frac = coords - idx0
+    f0 = np.take(cs, idx0, axis=axis)
+    f1 = np.take(cs, idx0 + 1, axis=axis)
+    bshape = [1] * arr.ndim
+    bshape[axis] = target_len + 1
+    F = f0 + (f1 - f0) * frac.reshape(bshape)
+    sl_hi = [slice(None)] * arr.ndim
+    sl_lo = [slice(None)] * arr.ndim
+    sl_hi[axis] = slice(1, target_len + 1)
+    sl_lo[axis] = slice(0, target_len)
+    return (F[tuple(sl_hi)] - F[tuple(sl_lo)]) / (float(n) / float(target_len))
 
 
-def _sliding_window_2d(arr, ky, kx, op):
-    return _sliding_window_1d(_sliding_window_1d(arr, kx, op, axis=1), ky, op, axis=0)
+def _area_pool_2d(arr, th, tw):
+    return _area_pool_1d(_area_pool_1d(arr, tw, axis=1), th, axis=0)
 
 
 def _eroded_flat_depth_fraction(
     d_rev,
     rel_thresh=DEFAULT_GRT9_WALL_DEPTH_REL_TOL,
-    sky_tol=DEPTH_UNIT_TOL,
+    sky_tol=SKY_REV_TOL,
     non_sky_mask=None,
+    canon_short_side=DEFAULT_GRT9_DEPTH_CANON_SHORT_SIDE,
 ):
     """Fraction of interior pixels belonging to a locally smooth non-sky depth surface.
 
-    Uses full-resolution separable sliding-window min/max/erosion scaled to a constant angular
-    footprint (total span = short_side / 120, matching 3x3 gradient + 3x3 erosion at 480p),
-    with the relative gradient threshold normalized to the exact gradient window angular span
-    (span_grad / short_side vs reference 2 / 480) to eliminate odd-span resolution flips.
+    Area-pools inputs larger than ``canon_short_side`` (default 180 = GCD(540, 720, 1080, 1440, 2160))
+    via exact continuous-coordinate box averaging onto a fixed canonical angular grid before applying
+    fixed 3x3 relative-gradient smoothness + 3x3 erosion, guaranteeing exact invariance under arbitrary
+    k-times nearest-neighbor resolution scaling.
     """
     h, w = d_rev.shape
     if h < 5 or w < 5:
         return 0.0
-    short_side = min(h, w)
-    if short_side <= 480:
-        span_grad, span_erode = 2, 2
-        eff_rel_thresh = rel_thresh
-    else:
-        total_span = max(4, int(round(4.0 * short_side / 480.0)))
-        span_grad = total_span // 2
-        span_erode = total_span - span_grad
-        # Normalize relative gradient threshold to exact reference angular span (2 / 480)
-        eff_rel_thresh = rel_thresh * ((span_grad / float(short_side)) / (2.0 / 480.0))
-    k_grad = span_grad + 1
-    k_erode = span_erode + 1
-    if h < k_grad + k_erode - 1 or w < k_grad + k_erode - 1:
-        k_grad, k_erode = 3, 3
-        eff_rel_thresh = rel_thresh
-
     if non_sky_mask is not None and non_sky_mask.shape == (h, w):
         ns = np.asarray(non_sky_mask, dtype=bool)
     else:
         ns = np.isfinite(d_rev) & (d_rev > sky_tol)
-    d_dtype = d_rev.dtype if np.issubdtype(d_rev.dtype, np.floating) else np.float32
-    zero_val = d_dtype.type(0.0)
-    half_val = d_dtype.type(0.5)
-    tol_val = d_dtype.type(sky_tol)
-    thr_val = d_dtype.type(eff_rel_thresh)
-    safe = np.where(ns, d_rev, zero_val)
+    safe = np.where(ns, d_rev, np.float32(0.0))
 
-    all_ns = _sliding_window_2d(ns, k_grad, k_grad, np.logical_and)
-    dmax = _sliding_window_2d(safe, k_grad, k_grad, np.maximum)
-    dmin = _sliding_window_2d(safe, k_grad, k_grad, np.minimum)
-    # Symmetric window midpoint reference (well-defined for both even and odd k_grad)
-    center = half_val * (dmin + dmax)
-    smooth = all_ns & ((dmax - dmin) <= thr_val * np.maximum(center, tol_val))
-    eroded = _sliding_window_2d(smooth, k_erode, k_erode, np.logical_and)
+    short_side = min(h, w)
+    if short_side > canon_short_side:
+        scale = float(canon_short_side) / float(short_side)
+        th = max(5, int(round(h * scale)))
+        tw = max(5, int(round(w * scale)))
+        d_c = _area_pool_2d(safe, th, tw)
+        ns_c = _area_pool_2d(ns.astype(np.float64), th, tw) >= (1.0 - 1e-9)
+    else:
+        d_c = safe.astype(np.float64, copy=False)
+        ns_c = ns
+        th, tw = h, w
+
+    slices = [d_c[dy : th - 2 + dy, dx : tw - 2 + dx] for dy in range(3) for dx in range(3)]
+    ns_slices = [ns_c[dy : th - 2 + dy, dx : tw - 2 + dx] for dy in range(3) for dx in range(3)]
+    all_ns = np.logical_and.reduce(ns_slices)
+    dmax = np.maximum.reduce(slices)
+    dmin = np.minimum.reduce(slices)
+    center = 0.5 * (dmin + dmax)
+    smooth = all_ns & ((dmax - dmin) <= rel_thresh * np.maximum(center, sky_tol))
+    sh, sw = smooth.shape
+    eroded = (
+        smooth[0 : sh - 2, 0 : sw - 2] & smooth[0 : sh - 2, 1 : sw - 1] & smooth[0 : sh - 2, 2:sw]
+        & smooth[1 : sh - 1, 0 : sw - 2] & smooth[1 : sh - 1, 1 : sw - 1] & smooth[1 : sh - 1, 2:sw]
+        & smooth[2:sh, 0 : sw - 2] & smooth[2:sh, 1 : sw - 1] & smooth[2:sh, 2:sw]
+    )
     return float(eroded.mean())
 
 
@@ -3696,18 +3699,13 @@ def evaluate_grt9_framing_wall_blur(
                         finite = np.isfinite(d_arr)
                         if finite.any():
                             # Normalize to reverse-Z view if explicitly standard-Z so near=large, far=0.
-                            # Classify standard-Z sky in the raw float32 storage domain (>= 1.0f - 1e-4f)
-                            # so boundary classification matches reverse-Z (<= 1e-4f) to 1 ULP with zero drift.
+                            # Both conventions share the exact unified SKY_REV_TOL = float32(1.0) - float32(1.0 - 1e-4)
+                            # threshold on d_rev, guaranteeing bit-exact agreement on every float32 round-trip value.
                             decl = _infer_declared_depth_convention(f["meta"], d_item)
                             cm_c, proj_c = _infer_camera_depth_convention(f["meta"])
                             is_std_z = (decl == "standard_z") or (decl is None and (cm_c == "standard_z" or proj_c == "standard_z"))
-                            if is_std_z:
-                                stdz_sky_floor = np.float32(1.0) - np.float32(DEPTH_UNIT_TOL)
-                                non_sky_full = finite & (d_arr < stdz_sky_floor)
-                                d_rev = np.float32(1.0) - d_arr
-                            else:
-                                non_sky_full = finite & (d_arr > DEPTH_UNIT_TOL)
-                                d_rev = d_arr
+                            d_rev = (np.float32(1.0) - d_arr) if is_std_z else d_arr
+                            non_sky_full = finite & (d_rev > SKY_REV_TOL)
                             dv = d_rev[finite]
                             p25, p50_all, p75 = [float(x) for x in np.percentile(dv, [25, 50, 75])]
                             d_p50_all = p50_all

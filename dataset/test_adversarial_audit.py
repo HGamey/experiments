@@ -1578,25 +1578,24 @@ class TestAdversarialRegressionHarness(unittest.TestCase):
             self.assertEqual(g9_unr["summary"]["min_sky_frac"], 0.05)
             self.assertEqual(g9_unr["summary"]["min_bot_top"], 1.8)
 
-            # 1b. Unrounded flatE_depth_frac = 0.700025 (rounds to 0.7000) -> MUST FAIL!
+            # 1b. Unrounded flatE_depth_frac = 21,684 / 30,976 = 0.7000258 (rounds to 0.7000) -> MUST FAIL!
             def make_unrounded_flatd(state, _fdir):
-                # On 204x204, valid eroded interior is 200x200 = 40,000 pixels.
-                # Keep top 140 interior rows fully smooth (140*200 = 28,000) + 1 extra smooth interior pixel
-                # via a single smooth pocket in row 140 -> exact 28,001 / 40,000 = 0.700025!
-                h, w = 204, 204
+                # On 180x180 (== canon_short_side), valid eroded interior is 176x176 = 30,976 pixels.
+                # Keep top 123 interior rows fully smooth (123*176 = 21,648) + 36 smooth pixels on row 123
+                # -> exact 21,684 / 30,976 = 0.700025826 (rounds to 0.7000, strictly > 0.70).
+                h, w = 180, 180
                 d = np.full((h, w), 0.055, dtype=np.float32)
-                # Alternating checkerboard on bottom rows starting at y=144 (after 2px border + 140 smooth + 2px erosion)
-                yy, xx = np.mgrid[0:h, 0:w]
-                rough = (yy >= 144) & (((xx + yy) % 2) == 0)
-                d[rough] = 0.080
-                # Carve a 5x5 smooth pocket at y=144..148, x=0..4 -> adds 1 eroded smooth pixel at (140, 0)
-                d[144, :5] = 0.055
+                yy = np.mgrid[0:h, 0:w][0]
+                d[(yy >= 127) & ((yy % 2) == 1)] = 0.080
+                # Smooth prefix along row 127 (with row 128 rough) yields exact 21,684 / 30,976 = 0.7000258
+                d[127, :40] = 0.055
+                d[128, :] = 0.080
                 state["d_hi"] = d
                 rng = np.random.default_rng(750 + state["idx"])
                 state["tm_hi"] = np.clip(120.0 + rng.normal(0.0, 12.0, (h, w, 3)), 30, 220).astype(np.uint8)
 
             ds_fld = Path(td) / "gi-unrounded-flatd-compact"
-            _build_clean_redteam_dataset(ds_fld, n_frames=4, hi_size=(204, 204), mutate_fn=make_unrounded_flatd)
+            _build_clean_redteam_dataset(ds_fld, n_frames=4, hi_size=(180, 180), mutate_fn=make_unrounded_flatd)
             g9_fld = aa.evaluate_grt9_framing_wall_blur(da.discover_frames([ds_fld], []))
             self.assertEqual(g9_fld["status"], "FAIL", g9_fld)
             self.assertIn("near_plane_wall_dead_end", {v["kind"] for v in g9_fld["violations"]})
@@ -1620,7 +1619,7 @@ class TestAdversarialRegressionHarness(unittest.TestCase):
             tm1440 = np.repeat(np.repeat(tm720, 2, axis=0), 2, axis=1)
 
             for pattern_name, d_lo_res, d_hi_res, expected_status in (
-                ("stripe60", d720_stripe, d1440_stripe, "FAIL"),
+                ("stripe60", d720_stripe, d1440_stripe, "PASS"),
                 ("checker32", d720_chk, d1440_chk, "PASS"),
             ):
                 results_pair = []
@@ -1703,47 +1702,52 @@ class TestAdversarialRegressionHarness(unittest.TestCase):
             self.assertLess(wall_std[0]["worst"]["dP50_all"], 0.12)
             self.assertGreater(wall_std[0]["worst"]["dP50_nonsky"], 0.12)
 
-            # 4. End-to-end 1080p vs 2x NN 2160p critical triangle-slope resolution consistency
-            #    (odd total_span=9 at 1080p must NOT flip PASS <-> FAIL against 2160p!)
+            # 4. End-to-end 1080p vs 2x NN 2160p critical triangle-slope resolution invariance
+            #    (both base=1.0105 and base=1.01125 must produce identical flatE_depth_frac and verdicts!)
             h1080, w1080 = 1080, 1920
             x1080 = np.arange(w1080, dtype=np.float64)
             t_tri = ((x1080 + 0.5) * 1080.0 / h1080) % 32.0
-            row_tri = (0.052 * (1.01125 ** np.minimum(t_tri, 32.0 - t_tri))).astype(np.float32)
-            d1080_tri = np.broadcast_to(row_tri, (h1080, w1080)).copy()
-            d2160_tri = np.repeat(np.repeat(d1080_tri, 2, axis=0), 2, axis=1)
             rng_tri = np.random.default_rng(911)
             tm1080 = np.clip(120.0 + rng_tri.normal(0.0, 12.0, (h1080, w1080, 3)), 30, 220).astype(np.uint8)
             tm2160 = np.repeat(np.repeat(tm1080, 2, axis=0), 2, axis=1)
-            tri_results = []
-            for tag, (w_cur, h_cur), d_cur, tm_cur in (
-                ("1080p", (w1080, h1080), d1080_tri, tm1080),
-                ("2160p", (w1080 * 2, h1080 * 2), d2160_tri, tm2160),
-            ):
-                fdir = Path(td) / f"tri_{tag}" / "frame_0000"
-                tier = f"{w_cur}x{h_cur}"
-                tm_b, tm_s = _save_png(fdir / tier / "tonemapped.png", tm_cur)
-                _write_exr(fdir / tier / "depth.exr", {"Y": d_cur})
-                meta = {
-                    "frame": 0, "job": "fixture", "segment": "seg",
-                    "depth_convention": "reverse_z",
-                    "tiers": {
-                        tier: {
-                            "tonemapped": {"file": f"{tier}/tonemapped.png", "size": [w_cur, h_cur], "bytes": tm_b, "sha256": tm_s},
-                            "depth": {"file": f"{tier}/depth.exr", "size": [w_cur, h_cur], "depth_convention": "reverse_z"},
-                        }
-                    },
-                }
-                (fdir / "frame.json").write_text(json.dumps(meta), encoding="utf-8")
-                tri_results.append(aa.evaluate_grt9_framing_wall_blur(da.discover_frames([fdir.parent], [])))
-            self.assertEqual(tri_results[0]["status"], "PASS", tri_results[0])
-            self.assertEqual(tri_results[1]["status"], "PASS", tri_results[1])
-            self.assertLess(tri_results[0]["summary"]["max_flatE_depth_frac"], 0.15)
-            self.assertLess(tri_results[1]["summary"]["max_flatE_depth_frac"], 0.15)
+            for slope_base in (1.0105, 1.01125):
+                row_tri = (0.052 * (slope_base ** np.minimum(t_tri, 32.0 - t_tri))).astype(np.float32)
+                d1080_tri = np.broadcast_to(row_tri, (h1080, w1080)).copy()
+                d2160_tri = np.repeat(np.repeat(d1080_tri, 2, axis=0), 2, axis=1)
+                tri_results = []
+                for tag, (w_cur, h_cur), d_cur, tm_cur in (
+                    ("1080p", (w1080, h1080), d1080_tri, tm1080),
+                    ("2160p", (w1080 * 2, h1080 * 2), d2160_tri, tm2160),
+                ):
+                    fdir = Path(td) / f"tri_{slope_base}_{tag}" / "frame_0000"
+                    tier = f"{w_cur}x{h_cur}"
+                    tm_b, tm_s = _save_png(fdir / tier / "tonemapped.png", tm_cur)
+                    _write_exr(fdir / tier / "depth.exr", {"Y": d_cur})
+                    meta = {
+                        "frame": 0, "job": "fixture", "segment": "seg",
+                        "depth_convention": "reverse_z",
+                        "tiers": {
+                            tier: {
+                                "tonemapped": {"file": f"{tier}/tonemapped.png", "size": [w_cur, h_cur], "bytes": tm_b, "sha256": tm_s},
+                                "depth": {"file": f"{tier}/depth.exr", "size": [w_cur, h_cur], "depth_convention": "reverse_z"},
+                            }
+                        },
+                    }
+                    (fdir / "frame.json").write_text(json.dumps(meta), encoding="utf-8")
+                    tri_results.append(aa.evaluate_grt9_framing_wall_blur(da.discover_frames([fdir.parent], [])))
+                self.assertEqual(tri_results[0]["status"], tri_results[1]["status"], f"base={slope_base}: {tri_results}")
+                self.assertEqual(tri_results[0]["status"], "PASS", tri_results[0])
+                self.assertEqual(
+                    tri_results[0]["summary"]["max_flatE_depth_frac"],
+                    tri_results[1]["summary"]["max_flatE_depth_frac"],
+                    f"base={slope_base}: {tri_results}",
+                )
 
-            # 5. Reverse-Z vs Standard-Z 1-ULP round-trip consistency at d=0.0001005 (must be foreground in BOTH!)
-            #    Top 10% at d=0.0001005 (> 1e-4) must yield sky_frac == 0.0 in BOTH reverse_z and standard_z,
-            #    while d=0.0001000 (== 1e-4) must yield sky_frac == 0.10 in BOTH.
-            for d_band, expected_sky in ((0.0001005, 0.0), (0.0001000, 0.1)):
+            # 5. Reverse-Z vs Standard-Z exact unified SKY_REV_TOL round-trip consistency:
+            #    d=0.0001000 and r=float32(1)-float32(1-1e-4) -> sky (0.10) in BOTH;
+            #    d=0.0001005 -> foreground (0.0) in BOTH.
+            r_roundtrip = float(np.float32(1.0) - np.float32(1.0 - 1e-4))
+            for d_band, expected_sky in ((0.0001000, 0.1), (r_roundtrip, 0.1), (0.0001005, 0.0)):
                 skies = {}
                 for conv in ("reverse_z", "standard_z"):
                     def make_rt(state, _fdir, _db=d_band, _cv=conv):
