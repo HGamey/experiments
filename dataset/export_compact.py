@@ -38,7 +38,7 @@ from pathlib import Path, PurePosixPath
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import numpy as np  # noqa: E402
 from PIL import Image  # noqa: E402
-from read_frame import _items, _listing, _name, _relative, decode, depth_format_kind  # noqa: E402
+from read_frame import _items, _listing, _name, _relative, decode, depth_format_kind, parse_depth_format  # noqa: E402
 
 try:
     import OpenEXR
@@ -524,14 +524,16 @@ def depth(item, data, channel="depth", unify_reverse_z=False):
             src_conv = standard_z_source_label(None, item)
             y = convert_depth_standard_to_reverse_z(y)
             base = (
-                f"深度, {src_label} 32 位浮点原值并由 {src_conv} 无损翻转 (d_rev = 1.0 - d) 统一至 reverse-Z (0–1): "
+                f"深度, {src_label} 32 位浮点原值由 {src_conv} 按 float32 翻转 (d_rev = 1.0 - d，含 float32 减法舍入) 统一至 reverse-Z (0–1): "
                 "越近越大, 0 是远平面 (天空), 1 是近平面 (camera_proj 已同步按 row2' = row3 - row2 变换); 无打包 stencil"
             )
         elif is_std:
-            base = f"深度, {src_label} 32 位浮点原值, standard-Z: 越远越大, 0 是近平面, 1 是远平面 (天空); 无打包 stencil"
+            base = f"深度, {src_label} 32 位浮点原值（逐位无损保存）, standard-Z: 越远越大, 0 是近平面, 1 是远平面 (天空); 无打包 stencil"
         else:
-            base = f"深度, {src_label} 32 位浮点原值, reverse-Z: 越近越大, 0 是远平面 (天空); 无打包 stencil"
+            base = f"深度, {src_label} 32 位浮点原值（逐位无损保存）, reverse-Z: 越近越大, 0 是远平面 (天空); 无打包 stencil"
         return ({"Y": y}, np.float32, ("OpenEXR ZIP, Y float32", base))
+    # D24_UNORM_S8_UINT: low 24 bits = depth; upper 8 bits [31:24] are preserved as S only when non-zero
+    # (for vendor drivers such as Maleoon 920 that pack stencil into the upper byte of D24S8 raw words).
     stencil = (np.frombuffer(data, "<u4").reshape(h, w) >> 24)
     if not top_first:
         stencil = stencil[::-1]
@@ -1095,22 +1097,45 @@ def repack_compact_frame(
                         ch_map = {k: c.pixels.astype(np.float32) for k, c in f.channels().items()}
                     if "Y" not in ch_map:
                         raise ExportError(f"{rel}: depth EXR 缺少 Y 通道")
+                    if not np.all(np.isfinite(ch_map["Y"])):
+                        raise ExportError(f"{rel}: depth EXR Y 通道含非有限像素 (NaN/Inf)")
                     y_rev = convert_depth_standard_to_reverse_z(ch_map["Y"])
                     out_ch = {"Y": y_rev}
                     if "S" in ch_map:
                         out_ch["S"] = np.ascontiguousarray(ch_map["S"], dtype=np.float32)
                     write_exr(dst_file, out_ch, np.float32)
                     out_len, out_sha = _file_size_and_sha256(dst_file)
-                    base = (
-                        f"深度, D24 的低 24 位除以 2^24−1 并由 {src_conv} 无损翻转 (d_rev = 1.0 - d) 统一至 reverse-Z (0–1): "
-                        "越近越大, 0 是远平面 (天空), 1 是近平面 (camera_proj 已同步按 row2' = row3 - row2 变换)"
-                    )
-                    if "S" in out_ch:
-                        new_item["format"] = "OpenEXR ZIP, Y S float32"
-                        new_item["meaning"] = base + "。S: raw 高 8 位 stencil 整数原值 (0–255, float32 精确存储, 行序同 Y 为 top_first)"
-                    else:
+                    raw_src_fmt = str((new_item.get("raw") or {}).get("format") or "")
+                    src_kind = "d24s8"
+                    src_name = ""
+                    if raw_src_fmt:
+                        try:
+                            src_kind, src_name, _ = parse_depth_format(raw_src_fmt)
+                        except ValueError as exc:
+                            raise ExportError(f"{rel}: {exc}") from exc
+                    if src_kind == "d32f":
+                        src_label = (
+                            "D32_SFLOAT_S8_UINT (depth aspect)"
+                            if src_name == "D32_SFLOAT_S8_UINT"
+                            else "D32_SFLOAT"
+                        )
+                        base = (
+                            f"深度, {src_label} 32 位浮点原值由 {src_conv} 按 float32 翻转 (d_rev = 1.0 - d，含 float32 减法舍入) 统一至 reverse-Z (0–1): "
+                            "越近越大, 0 是远平面 (天空), 1 是近平面 (camera_proj 已同步按 row2' = row3 - row2 变换); 无打包 stencil"
+                        )
                         new_item["format"] = "OpenEXR ZIP, Y float32"
-                        new_item["meaning"] = base + "。raw 的 stencil 全是 0, 没存"
+                        new_item["meaning"] = base
+                    else:
+                        base = (
+                            f"深度, D24 的低 24 位除以 2^24−1 并由 {src_conv} 无损翻转 (d_rev = 1.0 - d) 统一至 reverse-Z (0–1): "
+                            "越近越大, 0 是远平面 (天空), 1 是近平面 (camera_proj 已同步按 row2' = row3 - row2 变换)"
+                        )
+                        if "S" in out_ch:
+                            new_item["format"] = "OpenEXR ZIP, Y S float32"
+                            new_item["meaning"] = base + "。S: raw 高 8 位 stencil 整数原值 (0–255, float32 精确存储, 行序同 Y 为 top_first)"
+                        else:
+                            new_item["format"] = "OpenEXR ZIP, Y float32"
+                            new_item["meaning"] = base + "。raw 的 stencil 全是 0, 没存"
                     new_item["depth_convention"] = "reverse_z"
                     new_item["depth_converted_from"] = src_conv
                     new_item["bytes"] = out_len

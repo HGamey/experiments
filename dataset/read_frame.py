@@ -65,23 +65,47 @@ FORMATS = {"tonemapped": ("R8G8B8A8_", "B8G8R8A8_"), "albedo": "R8G8B8A8_", "nor
            "right_depth": ("D24_UNORM_S8_UINT", "D32_SFLOAT_S8_UINT", "D32_SFLOAT"),
            "right_dynamic_mask": "R8_UNORM"}
 RGBA8_KEEP_ALPHA = ("normal", "material", "ui_layer", "right_normal", "right_material")
-_D24S8_RE = re.compile(r"^D24_UNORM_S8_UINT(?:$|[(\s])")
-_D32F_RE = re.compile(r"^D32_SFLOAT(?:_S8_UINT)?(?:$|[(\s])")
+DEPTH_FORMAT_SPECS = {
+    "D24_UNORM_S8_UINT": ("d24s8", 129),
+    "D32_SFLOAT": ("d32f", 126),
+    "D32_SFLOAT_S8_UINT": ("d32f", 130),
+}
+_DEPTH_FMT_RE = re.compile(
+    r"^(D24_UNORM_S8_UINT|D32_SFLOAT_S8_UINT|D32_SFLOAT)"
+    r"(?:\((\d+)\))?"
+    r"(?: depth aspect)?"
+    r"(?:, sample 0)?$"
+)
+
+
+def parse_depth_format(fmt):
+    """Strictly parse a raw depth format label and cross-check name vs Vulkan numeric enum ID.
+
+    Returns (kind, canonical_name, vk_format_id) where:
+      - 'd24s8' = D24_UNORM_S8_UINT(129) (low 24-bit unorm depth; high byte may carry vendor stencil)
+      - 'd32f'  = D32_SFLOAT(126) or D32_SFLOAT_S8_UINT(130) depth aspect (32-bit IEEE 754 float, no packed stencil)
+    Fails closed on unknown format names, name/ID conflicts (e.g. D24_UNORM_S8_UINT(130)),
+    malformed parentheses, or unrecognized suffixes.
+    """
+    text = str(fmt or "").strip()
+    m = _DEPTH_FMT_RE.fullmatch(text)
+    if not m:
+        raise ValueError(
+            f"不支持的深度格式: {fmt!r}（仅支持 D24_UNORM_S8_UINT(129) / D32_SFLOAT(126) / D32_SFLOAT_S8_UINT(130)）"
+        )
+    name, num_str = m.group(1), m.group(2)
+    kind, expected_id = DEPTH_FORMAT_SPECS[name]
+    if num_str is not None and int(num_str) != expected_id:
+        raise ValueError(
+            f"深度格式名称与 Vulkan 枚举号冲突: {fmt!r}（{name} 应为 {expected_id}，收到 {num_str}）"
+        )
+    return kind, name, expected_id
 
 
 def depth_format_kind(fmt):
-    """Classify supported 4-byte raw depth formats or fail closed on unknown formats.
-
-    Returns:
-      - 'd24s8' for D24_UNORM_S8_UINT (low 24-bit unorm depth + high 8-bit packed stencil)
-      - 'd32f'  for D32_SFLOAT or D32_SFLOAT_S8_UINT depth aspect (32-bit IEEE 754 float, no packed stencil)
-    """
-    text = str(fmt or "").strip()
-    if _D24S8_RE.match(text):
-        return "d24s8"
-    if _D32F_RE.match(text):
-        return "d32f"
-    raise ValueError(f"不支持的深度格式: {fmt!r}（仅支持 D24_UNORM_S8_UINT / D32_SFLOAT / D32_SFLOAT_S8_UINT）")
+    """Classify supported 4-byte raw depth formats or fail closed on unknown/conflicting formats."""
+    kind, _, _ = parse_depth_format(fmt)
+    return kind
 
 
 def decode_a2b10g10r10(raw, w, h, top_first=True):
@@ -214,7 +238,10 @@ def read_file(channel, item, path, sidecar_path=None):
     with OpenEXR.File(str(path), separate_channels=True) as f:
         pixels = {name: c.pixels for name, c in f.channels().items()}
     if channel in ("depth", "right_depth"):
-        return pixels["Y"].astype(np.float32)
+        y = pixels["Y"].astype(np.float32)
+        if not np.all(np.isfinite(y)):
+            raise ValueError(f"{path}: depth EXR Y 通道含非有限像素 (NaN/Inf)")
+        return y
     if channel in ("normal", "right_normal"):
         return np.dstack([pixels[c] for c in "RGBA"]).astype(np.float32)
     return np.dstack([pixels[c] for c in ("RGB" if channel in ("lit_hdr", "right_lit_hdr") else "RG")]).astype(np.float32)

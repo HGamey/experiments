@@ -35,6 +35,7 @@ from capture_run import (
     verify_segment_metadata,
 )
 import gi_replay as replay
+import read_frame
 
 PACKAGE = "com.hottagames.yh.laohu"
 DEFAULT_SIG = "3c1aa2d4cfdfbccc"
@@ -114,18 +115,23 @@ KNOB_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
 SIG_VALUE_RE = re.compile(r"^[A-Za-z0-9_:,.-]+$")
 TONE_FORMAT_RE = re.compile(r"^(?:R8G8B8A8_|B8G8R8A8_)[A-Za-z0-9_()]+$")
 LIT_FORMAT_RE = re.compile(r"^(?:B10G11R11_UFLOAT|R16G16B16A16_SFLOAT)[A-Za-z0-9_()]*$")
-DEPTH_FORMAT_RE = re.compile(r"^(?:D24_UNORM_S8_UINT|D32_SFLOAT_S8_UINT|D32_SFLOAT)(?:$|[(\s])[A-Za-z0-9_() ]*$")
 BURST_MOTION_CHOICES = ("pan", "pan_right", "pan_left", "orbit", "walk", "combat", "rotate", "static")
 
 
 def _depth_kind(fmt=""):
-    """Classify supported 4-byte raw depth formats or fail closed on unknown formats."""
+    """Classify supported 4-byte raw depth formats via read_frame's strict name/ID parser."""
     s = str(fmt or "").strip()
-    if not s or re.match(r"^D24_UNORM_S8_UINT(?:$|[(\s])", s):
+    if not s:
         return "d24s8"
-    if re.match(r"^D32_SFLOAT(?:_S8_UINT)?(?:$|[(\s])", s):
-        return "d32f"
-    raise ValueError(f"unsupported depth format {fmt!r} (expected D24_UNORM_S8_UINT, D32_SFLOAT, or D32_SFLOAT_S8_UINT)")
+    return read_frame.depth_format_kind(s)
+
+
+def _validate_depth_format(fmt):
+    s = str(fmt or "").strip()
+    if not s:
+        return ""
+    read_frame.parse_depth_format(s)
+    return s
 
 
 def _burst_motion_cmd(mode, k, mw, mh):
@@ -717,8 +723,7 @@ def check_raw(path, width, height, depth=False, channel=None, fmt=""):
             raise ValueError(f"{path.name}: constant RGBA16F HDR color")
         return
     if ch == "depth":
-        dk = _depth_kind(fmt)
-        if dk == "d32f":
+        if depth_kind == "d32f":
             if np is not None:
                 vals = np.fromfile(path, dtype="<f4")
                 if vals.size != pixels:
@@ -963,9 +968,7 @@ def _capture_metadata(args):
     lit_format = (getattr(args, "lit_format", "") or "").strip()
     if lit_format and not LIT_FORMAT_RE.fullmatch(lit_format):
         raise ValueError(f"invalid --lit-format value: {lit_format!r}")
-    depth_format = (getattr(args, "depth_format", "") or "").strip()
-    if depth_format and not DEPTH_FORMAT_RE.fullmatch(depth_format):
-        raise ValueError(f"invalid --depth-format value: {depth_format!r}")
+    depth_format = _validate_depth_format(getattr(args, "depth_format", ""))
     cam_delta = _validate_cam_delta(getattr(args, "cam_delta", ""))
     pre_taps = _parse_pre_taps(getattr(args, "pre_tap", []) or [])
     extra_knobs = _parse_extra_knobs(getattr(args, "knob", []) or [])
@@ -1046,9 +1049,7 @@ def capture(args, out):
     lit_format = (getattr(args, "lit_format", "") or "").strip()
     if lit_format and not LIT_FORMAT_RE.fullmatch(lit_format):
         raise ValueError(f"invalid --lit-format value: {lit_format!r}")
-    depth_format = (getattr(args, "depth_format", "") or "").strip()
-    if depth_format and not DEPTH_FORMAT_RE.fullmatch(depth_format):
-        raise ValueError(f"invalid --depth-format value: {depth_format!r}")
+    depth_format = _validate_depth_format(getattr(args, "depth_format", ""))
     cam_delta = _validate_cam_delta(getattr(args, "cam_delta", ""))
     cam_delta_pair = bool(cam_delta) and cam_delta_pair_active({"debug.knobs.framedump_cam_delta": cam_delta})
     pre_taps = _parse_pre_taps(getattr(args, "pre_tap", []) or [])
@@ -1998,8 +1999,7 @@ def main():
             raise ValueError(f"invalid --tone-format value: {args.tone_format!r}")
         if args.lit_format and not LIT_FORMAT_RE.fullmatch(args.lit_format.strip()):
             raise ValueError(f"invalid --lit-format value: {args.lit_format!r}")
-        if args.depth_format and not DEPTH_FORMAT_RE.fullmatch(args.depth_format.strip()):
-            raise ValueError(f"invalid --depth-format value: {args.depth_format!r}")
+        _validate_depth_format(args.depth_format)
         for cname, cval in (
             ("chain-decal", args.chain_decal),
             ("chain-light", args.chain_light),

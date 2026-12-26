@@ -28,6 +28,7 @@ import yh_replay  # noqa: E402
 
 PACKAGE = yh_replay.PACKAGE
 
+# Vulkan VkFormat numeric enum IDs (https://docs.vulkan.org/refpages/latest/refpages/source/VkFormat.html)
 VK_FORMAT_NAMES = {
     23: "R8G8B8_UNORM",
     37: "R8G8B8A8_UNORM",
@@ -40,17 +41,30 @@ VK_FORMAT_NAMES = {
     97: "R16G16B16A16_SFLOAT",
     122: "B10G11R11_UFLOAT_PACK32",
     124: "D16_UNORM",
+    125: "X8_D24_UNORM_PACK32",
     126: "D32_SFLOAT",
-    128: "X8_D24_UNORM_PACK32",
+    127: "S8_UINT",
+    128: "D16_UNORM_S8_UINT",
     129: "D24_UNORM_S8_UINT",
     130: "D32_SFLOAT_S8_UINT",
 }
-DEPTH_VK_FORMATS = frozenset({124, 126, 128, 129, 130})
+DEPTH_VK_FORMATS = frozenset({124, 125, 126, 128, 129, 130})
 SUPPORTED_DEPTH_VK_FORMATS = frozenset({126, 129, 130})
 HDR_VK_FORMATS = frozenset({97, 122})
 LDR_RGBA_VK_FORMATS = frozenset({37, 43, 44, 50})
 GBUF_COLOR_VK_FORMATS = frozenset({37, 43, 64})
-STORE_OP_NAMES = {0: "STORE", 1: "DONT_CARE", 2: "NONE"}
+# Vulkan VkAttachmentStoreOp numeric enum IDs
+STORE_OP_NAMES = {0: "STORE", 1: "DONT_CARE", 1000301000: "NONE"}
+HEX_SIG_RE = re.compile(r"^[0-9a-fA-F]{8,16}$")
+
+# Fixed attachment-index -> expected format set for yh_replay.YH_ATT_ROLES
+YH_REPLAY_ROLE_FORMATS = {
+    0: HDR_VK_FORMATS,
+    1: frozenset({64}),
+    2: frozenset({37}),
+    3: frozenset({43}),
+    4: DEPTH_VK_FORMATS,
+}
 
 
 def vk_format_label(fmt_id):
@@ -58,119 +72,200 @@ def vk_format_label(fmt_id):
     return f"{name}({fmt_id})" if name else f"VK_FORMAT_{fmt_id}({fmt_id})"
 
 
-def _iter_passes(frame):
+def _require_dict(val, path):
+    if not isinstance(val, dict):
+        raise ValueError(f"invalid frameaudit JSON at {path}: expected object, got {type(val).__name__}")
+    return val
+
+
+def _require_list(val, path):
+    if not isinstance(val, list):
+        raise ValueError(f"invalid frameaudit JSON at {path}: expected list, got {type(val).__name__}")
+    return val
+
+
+def _opt_int(d, key, path, *, required=False):
+    if key not in d or d[key] is None:
+        if required:
+            raise ValueError(f"invalid frameaudit JSON at {path}: missing integer field {key!r}")
+        return None
+    v = d[key]
+    if isinstance(v, bool) or not isinstance(v, int):
+        raise ValueError(f"invalid frameaudit JSON at {path}.{key}: expected int, got {type(v).__name__}")
+    return v
+
+
+def _iter_passes(frame, frame_path):
     out = []
-    for si, sub in enumerate(frame.get("submits") or []):
-        for cb in sub.get("cbs") or []:
-            for ev in cb.get("ev") or []:
-                if ev.get("k") == "pass":
-                    out.append((si, ev))
+    submits = _require_list(frame.get("submits", []), f"{frame_path}.submits")
+    for si, sub in enumerate(submits):
+        sub_d = _require_dict(sub, f"{frame_path}.submits[{si}]")
+        cbs = _require_list(sub_d.get("cbs", []), f"{frame_path}.submits[{si}].cbs")
+        for ci, cb in enumerate(cbs):
+            cb_d = _require_dict(cb, f"{frame_path}.submits[{si}].cbs[{ci}]")
+            evs = _require_list(cb_d.get("ev", []), f"{frame_path}.submits[{si}].cbs[{ci}].ev")
+            for ei, ev in enumerate(evs):
+                ev_d = _require_dict(ev, f"{frame_path}.submits[{si}].cbs[{ci}].ev[{ei}]")
+                if ev_d.get("k") == "pass":
+                    ev_path = f"{frame_path}.submits[{si}].cbs[{ci}].ev[{ei}]"
+                    atts = _require_list(ev_d.get("att", []), f"{ev_path}.att")
+                    for ai, a in enumerate(atts):
+                        _require_dict(a, f"{ev_path}.att[{ai}]")
+                    out.append((si, ev_d, ev_path))
     return out
 
 
 def _draws(ev):
-    return int(ev.get("dr") or 0) + int(ev.get("dri") or 0)
+    dr = _opt_int(ev, "dr", "pass") or 0
+    dri = _opt_int(ev, "dri", "pass") or 0
+    return dr + dri
 
 
-def _sig8(ev):
-    return str(ev.get("sig") or "")[:8]
+def _sig_clean(ev, path, *, required=False):
+    raw = ev.get("sig")
+    if raw is None or raw == "":
+        if required:
+            raise ValueError(f"invalid frameaudit JSON at {path}: missing pass signature 'sig'")
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError(f"invalid frameaudit JSON at {path}.sig: expected string, got {type(raw).__name__}")
+    s = raw.strip()
+    if required and not HEX_SIG_RE.fullmatch(s):
+        raise ValueError(f"invalid frameaudit JSON at {path}.sig: expected 8-16 hex chars, got {raw!r}")
+    return s
 
 
-def _sig16(ev):
-    return str(ev.get("sig") or "")[:16]
+def _sig8(ev, path="pass"):
+    s = _sig_clean(ev, path, required=False)
+    return s[:8] if HEX_SIG_RE.fullmatch(s) else None
 
 
 def _is_full_landscape(ev, main_w, main_h):
-    return int(ev.get("w") or 0) == main_w and int(ev.get("h") or 0) == main_h
+    return (_opt_int(ev, "w", "pass") or 0) == main_w and (_opt_int(ev, "h", "pass") or 0) == main_h
 
 
 def analyze_frameaudit(doc):
     """Extract UE5 YH pass signatures, deferred architecture, tonemap mode, and depth VkFormat."""
-    frames = doc.get("frames") or []
+    doc = _require_dict(doc, "root")
+    frames = _require_list(doc.get("frames"), "frames")
     if not frames:
-        raise ValueError("knobs_frameaudit.json contains no frames")
-    fr = frames[-1]
-    passes = _iter_passes(fr)
+        raise ValueError("invalid frameaudit JSON at frames: contains no frames")
+    fr_idx = len(frames) - 1
+    fr_path = f"frames[{fr_idx}]"
+    fr = _require_dict(frames[-1], fr_path)
+    passes = _iter_passes(fr, fr_path)
     if not passes:
-        raise ValueError("last frameaudit frame contains no render passes")
+        raise ValueError(f"invalid frameaudit JSON at {fr_path}: contains no render passes")
 
-    # 1. Identify main 3D deferred pass:
-    #    Case A: TBDR single-pass multi-subpass (sp >= 3, >=4 attachments with HDR + G-Buffer + Depth)
-    #    Case B: Explicit multi-pass deferred (sp == 1, >=4 attachments with G-Buffer + Depth, high draw count)
-    tbdr_candidates = []
-    explicit_candidates = []
-    for idx, (si, ev) in enumerate(passes):
+    diag = doc.get("diag")
+    if diag is not None and not isinstance(diag, dict):
+        raise ValueError(f"invalid frameaudit JSON at diag: expected object, got {type(diag).__name__}")
+    submit2 = diag.get("submit2") if (isinstance(diag, dict) and "submit2" in diag) else doc.get("submit2")
+
+    # 1. Identify main 3D deferred pass across BOTH TBDR single-pass (sp>=3) and explicit multi-pass (sp==1).
+    #    Rank all candidates jointly so a tiny sp=3 helper pass cannot outrank a real full-res main pass.
+    candidates = []
+    for idx, (si, ev, ev_path) in enumerate(passes):
         atts = ev.get("att") or []
-        fmts = [int(a.get("f") or 0) for a in atts]
+        fmts = [_opt_int(a, "f", f"{ev_path}.att[{ai}]") or 0 for ai, a in enumerate(atts)]
         has_depth = any(f in DEPTH_VK_FORMATS for f in fmts)
         has_gbuf = sum(1 for f in fmts if f in GBUF_COLOR_VK_FORMATS) >= 2
-        w, h = int(ev.get("w") or 0), int(ev.get("h") or 0)
+        w = _opt_int(ev, "w", ev_path) or 0
+        h = _opt_int(ev, "h", ev_path) or 0
         if not has_depth or not has_gbuf or len(atts) < 4 or w < 320 or h < 200:
             continue
-        sp = int(ev.get("sp") or 1)
+        sp = _opt_int(ev, "sp", ev_path) or 1
         if sp >= 3 and any(f in HDR_VK_FORMATS for f in fmts):
-            tbdr_candidates.append((idx, si, ev))
+            arch = "tbdr_single_pass_deferred"
         elif sp == 1:
-            explicit_candidates.append((idx, si, ev))
+            arch = "explicit_multipass_deferred"
+        else:
+            continue
+        prims = _opt_int(ev, "prims", ev_path) or 0
+        draws = _draws(ev)
+        score = (1 if (w * h >= 480 * 240) else 0, draws, prims, w * h, 1 if sp >= 3 else 0)
+        candidates.append((score, idx, si, ev, ev_path, arch))
 
-    architecture = None
-    main_idx = None
-    main_ev = None
-    if tbdr_candidates:
-        main_idx, _, main_ev = max(tbdr_candidates, key=lambda item: (_draws(item[2]), item[2].get("prims") or 0))
-        architecture = "tbdr_single_pass_deferred"
-    elif explicit_candidates:
-        main_idx, _, main_ev = max(explicit_candidates, key=lambda item: (_draws(item[2]), item[2].get("prims") or 0))
-        architecture = "explicit_multipass_deferred"
-    else:
+    if not candidates:
         raise ValueError("could not identify UE5 main 3D deferred pass in knobs_frameaudit.json")
 
-    main_w, main_h = int(main_ev["w"]), int(main_ev["h"])
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    _, main_idx, _, main_ev, main_path, architecture = candidates[0]
+    main_sig = _sig_clean(main_ev, main_path, required=True)[:16]
+    main_w = _opt_int(main_ev, "w", main_path, required=True)
+    main_h = _opt_int(main_ev, "h", main_path, required=True)
     main_atts = main_ev.get("att") or []
 
-    # 2. Depth attachment & VkFormat report (fail-closed flag if unsupported by pipeline).
-    depth_info = None
-    for ai, a in enumerate(main_atts):
-        fid = int(a.get("f") or 0)
-        if fid in DEPTH_VK_FORMATS:
-            supported = fid in SUPPORTED_DEPTH_VK_FORMATS
-            override = None
-            if fid == 126:
-                override = "D32_SFLOAT(126) depth aspect"
-            elif fid == 130:
-                override = "D32_SFLOAT_S8_UINT(130) depth aspect"
-            depth_info = {
-                "attachment_index": ai,
-                "vk_format": fid,
-                "format_name": vk_format_label(fid),
-                "store_op": STORE_OP_NAMES.get(int(a.get("st") or 0), str(a.get("st"))),
-                "supported_by_pipeline": supported,
-                "depth_format_arg": override,
-            }
-            break
+    warnings = []
+    fullres_cands = [c for c in candidates if c[0][0] == 1 and c[1] != main_idx]
+    if fullres_cands:
+        alt_sigs = sorted({_sig_clean(c[3], c[4])[:8] for c in fullres_cands if _sig_clean(c[3], c[4])})
+        if alt_sigs:
+            warnings.append(f"Multiple full-res deferred main-pass candidates seen ({alt_sigs}); selected {main_sig[:8]}")
 
-    # 3. Inspect G-Buffer storeOps (critical for TBDR sp=3 a1..a3 DONT_CARE detection).
+    # 2. Inspect EVERY attachment dynamically (never hardcode indices 1..3 or 0,4; never default missing st to STORE).
     att_summary = []
+    hdr_indices = []
+    gbuf_indices = []
     gbuf_non_store = []
+    depth_info = None
     lit_format = None
+    missing_st_indices = []
+    att_st_by_idx = {}
+    att_fmt_by_idx = {}
+
     for ai, a in enumerate(main_atts):
-        fid = int(a.get("f") or 0)
-        st_raw = int(a.get("st") or 0)
-        st_name = STORE_OP_NAMES.get(st_raw, str(st_raw))
+        a_path = f"{main_path}.att[{ai}]"
+        fid = _opt_int(a, "f", a_path) or 0
+        lo = _opt_int(a, "lo", a_path)
+        st_raw = _opt_int(a, "st", a_path)
+        if st_raw is None:
+            st_name = "UNKNOWN"
+            missing_st_indices.append(ai)
+        else:
+            st_name = STORE_OP_NAMES.get(st_raw, f"UNKNOWN({st_raw})")
+        att_st_by_idx[ai] = st_raw
+        att_fmt_by_idx[ai] = fid
         att_summary.append({
             "index": ai,
             "vk_format": fid,
             "format_name": vk_format_label(fid),
-            "load_op": int(a.get("lo") or 0),
+            "load_op": lo,
             "store_op": st_name,
             "is_input": bool(a.get("in")),
         })
-        if ai == 0 and fid in HDR_VK_FORMATS:
-            lit_format = vk_format_label(fid)
-        if ai in (1, 2, 3) and st_raw != 0:
-            gbuf_non_store.append(ai)
+        if fid in HDR_VK_FORMATS:
+            hdr_indices.append(ai)
+            if lit_format is None:
+                lit_format = vk_format_label(fid)
+        elif fid in DEPTH_VK_FORMATS:
+            if depth_info is None:
+                supported = fid in SUPPORTED_DEPTH_VK_FORMATS
+                override = None
+                if fid == 126:
+                    override = "D32_SFLOAT(126) depth aspect"
+                elif fid == 130:
+                    override = "D32_SFLOAT_S8_UINT(130) depth aspect"
+                depth_info = {
+                    "attachment_index": ai,
+                    "vk_format": fid,
+                    "format_name": vk_format_label(fid),
+                    "store_op": st_name,
+                    "readable": (st_raw == 0),
+                    "supported_by_pipeline": supported,
+                    "depth_format_arg": override,
+                }
+        elif fid in GBUF_COLOR_VK_FORMATS:
+            gbuf_indices.append(ai)
+            if st_raw != 0:
+                gbuf_non_store.append(ai)
 
-    # 4. Scan subsequent full-res landscape passes for decal/light (if explicit), MV, TAA, pretone/tone, UI.
+    if missing_st_indices:
+        warnings.append(
+            f"Main pass attachment(s) {missing_st_indices} missing storeOp ('st'); cannot assume STORE"
+        )
+
+    # 3. Scan subsequent full-res landscape passes for decal/light (if explicit), MV, TAA, pretone/tone, UI.
     decal_sig = None
     light_sig = None
     mv_sig = None
@@ -185,97 +280,170 @@ def analyze_frameaudit(doc):
 
     post_passes = []
     for idx in range(main_idx + 1, len(passes)):
-        si, ev = passes[idx]
+        si, ev, ev_path = passes[idx]
         if not _is_full_landscape(ev, main_w, main_h):
             continue
-        post_passes.append((idx, si, ev))
+        post_passes.append((idx, si, ev, ev_path))
 
-    # Explicit multi-pass deferred: find decal (optional G-Buffer continuation) and lighting pass (writes HDR).
     after_lighting_pos = 0
     if architecture == "explicit_multipass_deferred":
-        for pos, (_, _, ev) in enumerate(post_passes):
+        for pos, (_, _, ev, ev_path) in enumerate(post_passes):
             atts = ev.get("att") or []
-            fmts = [int(a.get("f") or 0) for a in atts]
-            if decal_sig is None and len(atts) >= 4 and sum(1 for f in fmts if f in GBUF_COLOR_VK_FORMATS) >= 2 and any(int(a.get("lo") or 0) == 0 for a in atts):
-                decal_sig = _sig8(ev)
+            fmts = [_opt_int(a, "f", f"{ev_path}.att[{ai}]") or 0 for ai, a in enumerate(atts)]
+            if (
+                decal_sig is None
+                and len(atts) >= 4
+                and sum(1 for f in fmts if f in GBUF_COLOR_VK_FORMATS) >= 2
+                and any(_opt_int(a, "lo", f"{ev_path}.att[{ai}]") == 0 for ai, a in enumerate(atts))
+            ):
+                decal_sig = _sig8(ev, ev_path)
                 after_lighting_pos = pos + 1
             elif light_sig is None and len(atts) >= 1 and fmts[0] in HDR_VK_FORMATS and any(f in DEPTH_VK_FORMATS for f in fmts):
-                light_sig = _sig8(ev)
+                light_sig = _sig8(ev, ev_path)
                 lit_format = vk_format_label(fmts[0])
                 after_lighting_pos = pos + 1
                 break
 
-    # MV pass: full-res pass writing R16G16_UNORM(77) or R16G16_SFLOAT(83) with depth attachment.
     mv_pos = after_lighting_pos
     for pos in range(after_lighting_pos, len(post_passes)):
-        _, _, ev = post_passes[pos]
+        _, _, ev, ev_path = post_passes[pos]
         atts = ev.get("att") or []
-        fmts = [int(a.get("f") or 0) for a in atts]
+        fmts = [_opt_int(a, "f", f"{ev_path}.att[{ai}]") or 0 for ai, a in enumerate(atts)]
         if len(fmts) >= 1 and fmts[0] in (77, 83):
-            mv_sig = _sig8(ev)
+            mv_sig = _sig8(ev, ev_path)
             mv_format = vk_format_label(fmts[0])
             mv_pos = pos + 1
             break
 
-    # TAA pass: single-draw full-res pass writing R16G16B16A16_SFLOAT(97) after MV/Main.
     post_taa_pos = mv_pos
     for pos in range(mv_pos, len(post_passes)):
-        _, _, ev = post_passes[pos]
+        _, _, ev, ev_path = post_passes[pos]
         atts = ev.get("att") or []
-        fmts = [int(a.get("f") or 0) for a in atts]
+        fmts = [_opt_int(a, "f", f"{ev_path}.att[{ai}]") or 0 for ai, a in enumerate(atts)]
         if len(fmts) == 1 and fmts[0] == 97 and _draws(ev) == 1:
-            taa_sig = _sig8(ev)
+            taa_sig = _sig8(ev, ev_path)
             post_taa_pos = pos + 1
             break
 
-    # Tonemap (single vs split pretone -> tone) and UI pass after TAA.
-    tone_pos = None
+    # Identify UI pass (first multi-draw full-res LDR pass after TAA/MV, or LOAD LDR pass after at least one single-draw pass).
+    ui_pos = len(post_passes)
+    seen_single_draw = False
     for pos in range(post_taa_pos, len(post_passes)):
-        _, _, ev = post_passes[pos]
+        _, _, ev, ev_path = post_passes[pos]
         atts = ev.get("att") or []
-        fmts = [int(a.get("f") or 0) for a in atts]
-        if len(fmts) != 1:
+        if len(atts) != 1:
             continue
-        fid = fmts[0]
+        fid = _opt_int(atts[0], "f", f"{ev_path}.att[0]") or 0
         dr = _draws(ev)
-        lo = int(atts[0].get("lo") or 0)
-        if tone_sig is None:
-            if dr == 1 and fid == 23 and pretone_sig is None:
-                pretone_sig = _sig8(ev)
-                pretone_format = vk_format_label(fid)
-            elif dr == 1 and fid in LDR_RGBA_VK_FORMATS:
-                tone_sig = _sig8(ev)
-                tone_format = vk_format_label(fid)
-                tone_pos = pos
-                break
-        # Stop if we hit a multi-draw pass before finding tonemap
-        if dr > 1 and fid in LDR_RGBA_VK_FORMATS and lo == 0:
+        lo = _opt_int(atts[0], "lo", f"{ev_path}.att[0]")
+        if fid in LDR_RGBA_VK_FORMATS and (dr >= 2 or (seen_single_draw and lo == 0)):
+            ui_pos = pos
+            ui_sig = _sig8(ev, ev_path)
+            ui_format = vk_format_label(fid)
             break
+        if dr == 1 and (fid == 23 or fid in LDR_RGBA_VK_FORMATS):
+            seen_single_draw = True
 
-    if tone_pos is not None:
-        for pos in range(tone_pos + 1, len(post_passes)):
-            _, _, ev = post_passes[pos]
-            atts = ev.get("att") or []
-            fmts = [int(a.get("f") or 0) for a in atts]
-            if len(fmts) == 1 and fmts[0] in LDR_RGBA_VK_FORMATS and (_draws(ev) >= 2 or int(atts[0].get("lo") or 0) == 0):
-                ui_sig = _sig8(ev)
-                ui_format = vk_format_label(fmts[0])
-                break
+    # Inspect ALL single-draw LDR candidates before UI so an earlier single-draw 37 cannot hide a real 23->37 split tonemap.
+    pre_ui_singles = []
+    for pos in range(post_taa_pos, ui_pos):
+        _, _, ev, ev_path = post_passes[pos]
+        atts = ev.get("att") or []
+        if len(atts) != 1 or _draws(ev) != 1:
+            continue
+        fid = _opt_int(atts[0], "f", f"{ev_path}.att[0]") or 0
+        if fid == 23 or fid in LDR_RGBA_VK_FORMATS:
+            pre_ui_singles.append((pos, fid, _sig8(ev, ev_path)))
 
-    tonemap_mode = "split_pretone" if (pretone_sig and tone_sig) else ("single" if tone_sig else "unknown")
-    gbuf_direct_ready = (len(gbuf_non_store) == 0)
-    recommended_atts = "0,1,2,3,4" if gbuf_direct_ready else "0,4"
+    split_pairs = []
+    for i in range(len(pre_ui_singles) - 1):
+        _, f_a, s_a = pre_ui_singles[i]
+        _, f_b, s_b = pre_ui_singles[i + 1]
+        if f_a == 23 and f_b in LDR_RGBA_VK_FORMATS and s_a and s_b:
+            split_pairs.append((s_a, f_a, s_b, f_b))
 
-    warnings = []
-    if not gbuf_direct_ready:
+    if split_pairs:
+        pretone_sig, pt_fid, tone_sig, t_fid = split_pairs[-1]
+        pretone_format = vk_format_label(pt_fid)
+        tone_format = vk_format_label(t_fid)
+        tonemap_mode = "split_pretone"
+        if len(split_pairs) > 1 or len(pre_ui_singles) > 2:
+            warnings.append(
+                f"Multiple pre-UI single-draw passes detected; selected split tonemap pair {pretone_sig} -> {tone_sig}"
+            )
+    else:
+        ldr_singles = [(s, fid) for (_, fid, s) in pre_ui_singles if fid in LDR_RGBA_VK_FORMATS and s]
+        if ldr_singles:
+            tone_sig, t_fid = ldr_singles[-1]
+            tone_format = vk_format_label(t_fid)
+            tonemap_mode = "single"
+            if len(ldr_singles) > 1:
+                warnings.append(
+                    f"Multiple single-draw LDR passes before UI ({[s for s, _ in ldr_singles]}); selected {tone_sig}"
+                )
+        else:
+            tonemap_mode = "unknown"
+            orphan_pt = [(s, fid) for (_, fid, s) in pre_ui_singles if fid == 23 and s]
+            if orphan_pt:
+                pretone_sig, pt_fid = orphan_pt[-1]
+                pretone_format = vk_format_label(pt_fid)
+                warnings.append(
+                    f"Orphan pretone pass {pretone_sig} ({pretone_format}) without a following LDR tonemap pass; "
+                    "omitting --chain-pretone/--chain-taa/--chain-ui from recommended CLI"
+                )
+            else:
+                warnings.append("Could not identify a full-res single-draw LDR tonemap pass")
+
+    # 4. Compute readable recommended attachments dynamically and verify against yh_replay.YH_ATT_ROLES.
+    gbuf_direct_ready = bool(gbuf_indices) and (len(gbuf_non_store) == 0)
+    rec_att_indices = []
+    if hdr_indices and att_st_by_idx.get(hdr_indices[0]) == 0:
+        rec_att_indices.append(hdr_indices[0])
+    elif hdr_indices:
+        warnings.append(f"HDR attachment a{hdr_indices[0]} has storeOp={att_summary[hdr_indices[0]]['store_op']} (not STORE)")
+
+    if gbuf_direct_ready:
+        rec_att_indices.extend(gbuf_indices)
+    elif gbuf_indices:
         warnings.append(
-            f"TBDR single-pass sp={main_ev.get('sp')} has storeOp!=STORE on G-Buffer atts {gbuf_non_store}: "
-            "use --atts 0,4 on current gray-layer or enable replay force_store knob for 7-9ch G-Buffer"
+            f"Main pass (sp={main_ev.get('sp')}) has non-STORE G-Buffer atts {gbuf_non_store}: "
+            "direct G-Buffer readback unavailable without replay force_store knob"
         )
-    if depth_info and not depth_info["supported_by_pipeline"]:
+
+    depth_ok_for_cli = False
+    if depth_info is None:
+        warnings.append("Main pass has no recognized depth attachment")
+    elif not depth_info["supported_by_pipeline"]:
         warnings.append(
-            f"Unsupported depth VkFormat {depth_info['format_name']}: pipeline will fail-closed until decoder support is added"
+            f"Unsupported depth VkFormat {depth_info['format_name']} at a{depth_info['attachment_index']}: "
+            "omitting depth from recommended_atts (pipeline will fail-closed)"
         )
+    elif not depth_info["readable"]:
+        warnings.append(
+            f"Depth attachment a{depth_info['attachment_index']} ({depth_info['format_name']}) has "
+            f"storeOp={depth_info['store_op']} (not STORE): omitting depth from recommended_atts"
+        )
+    else:
+        rec_att_indices.append(depth_info["attachment_index"])
+        depth_ok_for_cli = True
+
+    rec_att_indices = sorted(set(rec_att_indices))
+    recommended_atts = ",".join(str(i) for i in rec_att_indices)
+
+    # Check whether every recommended attachment index aligns with yh_replay.YH_ATT_ROLES
+    role_mismatches = []
+    for ai in rec_att_indices:
+        expected_fmts = YH_REPLAY_ROLE_FORMATS.get(ai)
+        actual_fid = att_fmt_by_idx.get(ai, 0)
+        if expected_fmts is None or actual_fid not in expected_fmts:
+            role_mismatches.append(f"a{ai}={vk_format_label(actual_fid)}")
+    layout_matches_yh_replay = (len(role_mismatches) == 0)
+    if not layout_matches_yh_replay:
+        warnings.append(
+            f"Main pass attachment layout diverges from yh_replay.YH_ATT_ROLES (0=lit_hdr,1=normal,2=material,3=albedo,4=depth): "
+            f"mismatched {role_mismatches}; refusing to emit unsafe recommended_yh_replay_args"
+        )
+
     if mv_format and not mv_format.startswith("R16G16_UNORM"):
         warnings.append(f"Unexpected MV format {mv_format}: UE5 SceneVelocity decoder expects R16G16_UNORM(77)")
     if tonemap_mode == "split_pretone":
@@ -285,47 +453,55 @@ def analyze_frameaudit(doc):
     if ui_format and not ui_format.startswith("R8G8B8A8_"):
         warnings.append(f"UI pass format is {ui_format} (default yh_replay expects R8G8B8A8_UNORM(37))")
 
-    cli = ["--sig", _sig16(main_ev), "--heights", "540,720,1080,1440", "--atts", recommended_atts]
-    if decal_sig:
-        cli += ["--chain-decal", decal_sig]
-    if light_sig:
-        cli += ["--chain-light", light_sig]
-    if mv_sig:
-        cli += ["--chain-mv", mv_sig]
-    if taa_sig:
-        cli += ["--chain-taa", taa_sig]
-    if pretone_sig:
-        cli += ["--chain-pretone", pretone_sig]
-    if tone_sig:
-        cli += ["--chain-tone", tone_sig]
-    if ui_sig:
-        cli += ["--chain-ui", ui_sig]
-    if tone_format and not tone_format.startswith("R8G8B8A8_UNORM"):
-        cli += ["--tone-format", tone_format]
-    if lit_format and lit_format.startswith("R16G16B16A16_SFLOAT"):
-        cli += ["--lit-format", lit_format]
-    if depth_info and depth_info.get("depth_format_arg"):
-        cli += ["--depth-format", depth_info["depth_format_arg"]]
+    # Only emit executable recommended_yh_replay_args when attachment indices match yh_replay roles & at least one att is readable.
+    recommended_cli_ready = bool(rec_att_indices) and layout_matches_yh_replay and (
+        depth_info is None or depth_ok_for_cli
+    )
+    cli = []
+    if recommended_cli_ready:
+        cli = ["--sig", main_sig, "--heights", "540,720,1080,1440", "--atts", recommended_atts]
+        if decal_sig:
+            cli += ["--chain-decal", decal_sig]
+        if light_sig:
+            cli += ["--chain-light", light_sig]
+        if mv_sig and mv_format and mv_format.startswith("R16G16_UNORM"):
+            cli += ["--chain-mv", mv_sig]
+        if tone_sig:
+            if taa_sig:
+                cli += ["--chain-taa", taa_sig]
+            if pretone_sig and tonemap_mode == "split_pretone":
+                cli += ["--chain-pretone", pretone_sig]
+            cli += ["--chain-tone", tone_sig]
+            if ui_sig:
+                cli += ["--chain-ui", ui_sig]
+            if tone_format and not tone_format.startswith("R8G8B8A8_UNORM"):
+                cli += ["--tone-format", tone_format]
+        if lit_format and lit_format.startswith("R16G16B16A16_SFLOAT"):
+            cli += ["--lit-format", lit_format]
+        if depth_ok_for_cli and depth_info and depth_info.get("depth_format_arg"):
+            cli += ["--depth-format", depth_info["depth_format_arg"]]
 
     return {
         "swapchain": doc.get("swapchain"),
         "frames_recorded": len(frames),
-        "submit2": doc.get("submit2"),
+        "submit2": submit2,
         "architecture": architecture,
         "main_pass": {
-            "sig": _sig16(main_ev),
+            "sig": main_sig,
             "w": main_w,
             "h": main_h,
-            "subpasses": int(main_ev.get("sp") or 1),
+            "subpasses": _opt_int(main_ev, "sp", main_path) or 1,
             "draws": _draws(main_ev),
             "attachments": att_summary,
         },
         "depth": depth_info,
         "gbuffer_direct_readback_ready": gbuf_direct_ready,
         "gbuffer_non_store_atts": gbuf_non_store,
+        "layout_matches_yh_replay": layout_matches_yh_replay,
+        "recommended_cli_ready": recommended_cli_ready,
         "tonemap_mode": tonemap_mode,
         "passes": {
-            "main": _sig16(main_ev),
+            "main": main_sig,
             "decal": decal_sig,
             "light": light_sig,
             "mv": mv_sig,
@@ -354,6 +530,17 @@ def _adb(serial, *args, binary=False, timeout=90):
         pass_fds=replay.lock_fds(),
     )
     return res.stdout if binary else res.stdout.decode(errors="replace").strip()
+
+
+def _load_complete_frameaudit(path):
+    """Return parsed dict if path holds a complete knobs_frameaudit.json (guards against torn writes)."""
+    try:
+        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if isinstance(doc, dict) and isinstance(doc.get("frames"), list) and doc["frames"]:
+        return doc
+    return None
 
 
 def run_probe(args):
@@ -387,6 +574,7 @@ def run_probe(args):
 
     proc = None
     got = False
+    parsed_doc = None
     try:
         shell("input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; settings put system screen_off_timeout 600000")
         shell(f"am force-stop {shlex.quote(pkg)}")
@@ -422,7 +610,8 @@ def run_probe(args):
         step("session ready")
 
         time.sleep(args.enter_wait)
-        pid = shell(f"pidof {shlex.quote(pkg)} || true").strip()
+        pid_raw = shell(f"pidof {shlex.quote(pkg)} || true").strip()
+        pid = pid_raw.split()[0] if pid_raw else ""
         if not pid:
             raise RuntimeError("game exited before title screen")
         report["pid"] = pid
@@ -435,16 +624,20 @@ def run_probe(args):
             shell(f"input tap {tx} {ty}")
             step(f"tapped enter game at ({tx}, {ty}) on {w}x{h}")
             time.sleep(args.ingame_wait)
-            if shell(f"pidof {shlex.quote(pkg)} || true").strip() != pid:
+            cur_pid_raw = shell(f"pidof {shlex.quote(pkg)} || true").strip()
+            cur_pid = cur_pid_raw.split()[0] if cur_pid_raw else ""
+            if cur_pid != pid:
                 raise RuntimeError("game exited while entering world")
             (out / "ingame.png").write_bytes(_adb(serial, "exec-out", "screencap -p", binary=True))
             step("in-game screen captured")
 
-        go_id = int(time.time()) % 1000000
+        # Strictly positive 1..999999 so frameaudit_go > 0 guard never drops go_id == 0.
+        go_id = (int(time.time()) % 999999) + 1
         shell(f"setprop debug.knobs.frameaudit_go {go_id}")
         step(f"triggered debug.knobs.frameaudit_go={go_id}")
 
         fa_path = out / "knobs_frameaudit.json"
+        fa_tmp = out / ".knobs_frameaudit.tmp.json"
         for _ in range(args.audit_wait):
             time.sleep(1)
             for cand in cands:
@@ -453,7 +646,7 @@ def run_probe(args):
                     try:
                         root(f"cp {shlex.quote(cand)} {shlex.quote(stage)} && chmod 644 {shlex.quote(stage)}")
                         subprocess.run(
-                            ["adb", "-s", serial, "pull", stage, str(fa_path)],
+                            ["adb", "-s", serial, "pull", stage, str(fa_tmp)],
                             check=True,
                             capture_output=True,
                             timeout=120,
@@ -461,12 +654,21 @@ def run_probe(args):
                         )
                     finally:
                         root(f"rm -f {shlex.quote(stage)}")
-                    report["fa_device_path"] = cand
-                    report["fa_bytes"] = fa_path.stat().st_size
-                    got = True
-                    break
+                    doc_try = _load_complete_frameaudit(fa_tmp)
+                    if doc_try is not None:
+                        os.replace(fa_tmp, fa_path)
+                        parsed_doc = doc_try
+                        report["fa_device_path"] = cand
+                        report["fa_bytes"] = fa_path.stat().st_size
+                        got = True
+                        break
             if got:
                 break
+        if fa_tmp.exists():
+            try:
+                fa_tmp.unlink()
+            except OSError:
+                pass
         step(f"frameaudit {'captured' if got else 'missed'} ({report.get('fa_bytes', 0)} bytes)")
 
         if pid.isdigit():
@@ -513,10 +715,9 @@ def run_probe(args):
             report["restore_error"] = str(exc)
             report["restored"] = False
 
-    if got:
+    if got and parsed_doc is not None:
         try:
-            doc = json.loads((out / "knobs_frameaudit.json").read_text(encoding="utf-8"))
-            analysis = analyze_frameaudit(doc)
+            analysis = analyze_frameaudit(parsed_doc)
             (out / "analysis.json").write_text(json.dumps(analysis, ensure_ascii=False, indent=2), encoding="utf-8")
             report["analysis"] = analysis
         except Exception as exc:
@@ -546,8 +747,12 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     if args.analyze is not None:
-        doc = json.loads(args.analyze.read_text(encoding="utf-8"))
-        analysis = analyze_frameaudit(doc)
+        try:
+            doc = json.loads(args.analyze.read_text(encoding="utf-8"))
+            analysis = analyze_frameaudit(doc)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            print(f"yh_fa_probe: {exc}", file=sys.stderr)
+            return 1
         print(json.dumps(analysis, ensure_ascii=False, indent=2))
         return 0
 

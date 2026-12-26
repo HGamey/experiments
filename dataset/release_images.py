@@ -115,8 +115,10 @@ def display(tiers, read, hide=None):
             data = read(tier, channel)
             array = isinstance(data, np.ndarray)   # 行序已是从上往下
             top_first = artifact.get("row_order") == "top_first"
-            if channel in ("depth", "right_depth"):   # 深度统一转成 0..0xFFFFFF 整数做百分位拉伸; 未知格式 fail-closed
+            if channel in ("depth", "right_depth"):   # 深度统一转成 0..0xFFFFFF 整数做百分位拉伸; 未知格式/非有限值 fail-closed
                 if array:
+                    if not np.all(np.isfinite(data)):
+                        raise ValueError(f"{tier}/{channel}: non-finite depth values in array")
                     depths[(tier, channel)] = np.rint(np.clip(data.astype(np.float64), 0.0, 1.0) * 0xFFFFFF).astype(np.uint32)
                 else:
                     from read_frame import depth_format_kind
