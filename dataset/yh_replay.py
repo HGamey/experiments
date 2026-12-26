@@ -114,6 +114,60 @@ KNOB_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
 SIG_VALUE_RE = re.compile(r"^[A-Za-z0-9_:,.-]+$")
 TONE_FORMAT_RE = re.compile(r"^(?:R8G8B8A8_|B8G8R8A8_)[A-Za-z0-9_()]+$")
 LIT_FORMAT_RE = re.compile(r"^(?:B10G11R11_UFLOAT|R16G16B16A16_SFLOAT)[A-Za-z0-9_()]*$")
+DEPTH_FORMAT_RE = re.compile(r"^(?:D24_UNORM_S8_UINT|D32_SFLOAT_S8_UINT|D32_SFLOAT)(?:$|[(\s])[A-Za-z0-9_() ]*$")
+BURST_MOTION_CHOICES = ("pan", "pan_right", "pan_left", "orbit", "walk", "combat", "rotate", "static")
+
+
+def _depth_kind(fmt=""):
+    """Classify supported 4-byte raw depth formats or fail closed on unknown formats."""
+    s = str(fmt or "").strip()
+    if not s or re.match(r"^D24_UNORM_S8_UINT(?:$|[(\s])", s):
+        return "d24s8"
+    if re.match(r"^D32_SFLOAT(?:_S8_UINT)?(?:$|[(\s])", s):
+        return "d32f"
+    raise ValueError(f"unsupported depth format {fmt!r} (expected D24_UNORM_S8_UINT, D32_SFLOAT, or D32_SFLOAT_S8_UINT)")
+
+
+def _burst_motion_cmd(mode, k, mw, mh):
+    """Build the adb shell input command for burst motion step k (pure helper for unit tests).
+
+    Unidirectional modes ('pan_right', 'pan_left', 'orbit') never reverse yaw direction,
+    preventing back-and-forth viewpoint repetition under G-RT5 / G-RT10 audits.
+    """
+    jx, jy = int(mw * 0.185), int(mh * 0.75)
+    px0, px1, py = int(mw * 0.54), int(mw * 0.80), int(mh * 0.45)
+    if mode == "pan":
+        a, b = (px0, px1) if k % 2 == 0 else (px1, px0)
+        return f"input swipe {a} {py} {b} {py} 950"
+    if mode == "pan_right":
+        # Drag right-to-left continuously -> smooth unidirectional clockwise (right) camera sweep.
+        return f"input swipe {px1} {py} {px0} {py} 950"
+    if mode == "pan_left":
+        # Drag left-to-right continuously -> smooth unidirectional counter-clockwise (left) camera sweep.
+        return f"input swipe {px0} {py} {px1} {py} 950"
+    if mode == "orbit":
+        # Unidirectional right camera sweep interleaved with forward-diagonal walk (0 yaw reversal).
+        if k % 2 == 0:
+            return f"input swipe {px1} {py} {px0} {py} 850"
+        dx = 0.06 if (k // 2) % 2 == 0 else -0.06
+        return f"input swipe {jx} {jy} {int(jx + mw * dx)} {int(mh * 0.57)} 900"
+    if mode == "walk":
+        if k % 3 == 2:
+            a, b = (px0, px1) if (k // 3) % 2 == 0 else (px1, px0)
+            return f"input swipe {a} {py} {b} {py} 700"
+        dx = 0.07 if k % 2 == 0 else -0.07
+        return f"input swipe {jx} {jy} {int(jx + mw * dx)} {int(mh * 0.57)} 850"
+    if mode == "combat":
+        if k % 4 == 0:
+            return f"input tap {int(mw * 0.665)} {int(mh * 0.78)}"
+        if k % 4 == 2:
+            a, b = (px0, px1) if (k // 4) % 2 == 0 else (px1, px0)
+            return f"input swipe {a} {py} {b} {py} 650"
+        return f"input tap {int(mw * 0.795)} {int(mh * 0.77)}"
+    if mode == "rotate":
+        rx0, rx1, ry = int(mw * 0.35), int(mw * 0.55), int(mh * 0.50)
+        return f"input swipe {rx0} {ry} {rx1} {ry} 600"
+    raise ValueError(f"unsupported burst motion mode: {mode!r}")
 
 
 def _channel_bpp(channel, fmt=""):
@@ -623,6 +677,7 @@ def check_raw(path, width, height, depth=False, channel=None, fmt=""):
     if ch.startswith("right_"):
         ch = ch[6:]
     is_rgba16f = ch == "lit_hdr" and (fmt or "").startswith("R16G16B16A16_SFLOAT")
+    depth_kind = _depth_kind(fmt) if ch == "depth" else None
     bpp = 8 if is_rgba16f else 4
     pixels = width * height
     if path.stat().st_size != pixels * bpp:
@@ -661,6 +716,32 @@ def check_raw(path, width, height, depth=False, channel=None, fmt=""):
         if not any_nz or lo == hi:
             raise ValueError(f"{path.name}: constant RGBA16F HDR color")
         return
+    if ch == "depth":
+        dk = _depth_kind(fmt)
+        if dk == "d32f":
+            if np is not None:
+                vals = np.fromfile(path, dtype="<f4")
+                if vals.size != pixels:
+                    raise ValueError(f"{path.name}: expected {pixels} float32 depth pixels, got {vals.size}")
+                nonfinite = int(np.count_nonzero(~np.isfinite(vals)))
+                if nonfinite:
+                    raise ValueError(f"{path.name}: {nonfinite} nonfinite D32_SFLOAT depth pixels")
+                if float(vals.min()) == float(vals.max()):
+                    raise ValueError(f"{path.name}: constant D32_SFLOAT depth {float(vals[0])}")
+                return
+            raw_bytes = path.read_bytes()
+            first = None
+            varies = False
+            for (v,) in struct.iter_unpack("<f", raw_bytes):
+                if not math.isfinite(v):
+                    raise ValueError(f"{path.name}: nonfinite D32_SFLOAT depth pixel")
+                if first is None:
+                    first = v
+                elif v != first:
+                    varies = True
+            if not varies:
+                raise ValueError(f"{path.name}: constant D32_SFLOAT depth {first}")
+            return
     if np is not None:
         words = np.fromfile(path, dtype="<u4")
         if words.size != pixels:
@@ -757,6 +838,7 @@ def preview_grid(path, width, height, depth=False, channel=None, fmt=""):
     if ch.startswith("right_"):
         ch = ch[6:]
     is_rgba16f = ch == "lit_hdr" and (fmt or "").startswith("R16G16B16A16_SFLOAT")
+    depth_kind = _depth_kind(fmt) if ch == "depth" else None
 
     def tone_f(linear):
         if not math.isfinite(linear):
@@ -785,7 +867,13 @@ def preview_grid(path, width, height, depth=False, channel=None, fmt=""):
                 pos = 4 * (row + (2 * i + 1) * width // 256)
                 pixel = struct.unpack_from("<I", data, pos)[0]
                 if ch == "depth":
-                    values.append((pixel & 0xFFFFFF) / 0xFFFFFF)
+                    if depth_kind == "d32f":
+                        val = struct.unpack_from("<f", data, pos)[0]
+                        if not math.isfinite(val):
+                            raise ValueError(f"{path.name}: nonfinite D32_SFLOAT depth pixel in preview grid")
+                        values.append(val)
+                    else:
+                        values.append((pixel & 0xFFFFFF) / 0xFFFFFF)
                 elif ch in ("tonemapped", "albedo", "material", "ui"):
                     values.extend((pixel & 0xFF, (pixel >> 8) & 0xFF, (pixel >> 16) & 0xFF))
                 elif ch == "normal":
@@ -875,6 +963,9 @@ def _capture_metadata(args):
     lit_format = (getattr(args, "lit_format", "") or "").strip()
     if lit_format and not LIT_FORMAT_RE.fullmatch(lit_format):
         raise ValueError(f"invalid --lit-format value: {lit_format!r}")
+    depth_format = (getattr(args, "depth_format", "") or "").strip()
+    if depth_format and not DEPTH_FORMAT_RE.fullmatch(depth_format):
+        raise ValueError(f"invalid --depth-format value: {depth_format!r}")
     cam_delta = _validate_cam_delta(getattr(args, "cam_delta", ""))
     pre_taps = _parse_pre_taps(getattr(args, "pre_tap", []) or [])
     extra_knobs = _parse_extra_knobs(getattr(args, "knob", []) or [])
@@ -891,6 +982,8 @@ def _capture_metadata(args):
     }
     if chain_ui:
         meta["ui_matte"] = ui_matte
+    if depth_format:
+        meta["depth_format"] = depth_format
     if cam_delta:
         meta["cam_delta"] = cam_delta
     return meta
@@ -953,6 +1046,9 @@ def capture(args, out):
     lit_format = (getattr(args, "lit_format", "") or "").strip()
     if lit_format and not LIT_FORMAT_RE.fullmatch(lit_format):
         raise ValueError(f"invalid --lit-format value: {lit_format!r}")
+    depth_format = (getattr(args, "depth_format", "") or "").strip()
+    if depth_format and not DEPTH_FORMAT_RE.fullmatch(depth_format):
+        raise ValueError(f"invalid --depth-format value: {depth_format!r}")
     cam_delta = _validate_cam_delta(getattr(args, "cam_delta", ""))
     cam_delta_pair = bool(cam_delta) and cam_delta_pair_active({"debug.knobs.framedump_cam_delta": cam_delta})
     pre_taps = _parse_pre_taps(getattr(args, "pre_tap", []) or [])
@@ -1042,6 +1138,10 @@ def capture(args, out):
         channel_formats["lit_hdr"] = lit_format
     if lit_format and "right_lit_hdr" in channel_formats:
         channel_formats["right_lit_hdr"] = lit_format
+    if depth_format and "depth" in channel_formats:
+        channel_formats["depth"] = depth_format
+    if depth_format and "right_depth" in channel_formats:
+        channel_formats["right_depth"] = depth_format
     report = {
         "run_id": run.run_id,
         "package": PACKAGE,
@@ -1210,8 +1310,6 @@ def capture(args, out):
 
             def motion_worker():
                 try:
-                    jx, jy = int(mw * 0.185), int(mh * 0.75)
-                    px0, px1, py = int(mw * 0.54), int(mw * 0.80), int(mh * 0.45)
                     motion_ready.set()
                     while not burst_triggered.wait(0.05):
                         if stop_move.is_set():
@@ -1219,27 +1317,8 @@ def capture(args, out):
                     k = 0
                     while not stop_move.is_set():
                         act_start = time.monotonic()
-                        if args.burst_motion == "pan":
-                            a, b = (px0, px1) if k % 2 == 0 else (px1, px0)
-                            shell(f"input swipe {a} {py} {b} {py} 950", timeout=10)
-                        elif args.burst_motion == "walk":
-                            if k % 3 == 2:
-                                a, b = (px0, px1) if (k // 3) % 2 == 0 else (px1, px0)
-                                shell(f"input swipe {a} {py} {b} {py} 700", timeout=10)
-                            else:
-                                dx = 0.07 if k % 2 == 0 else -0.07
-                                shell(f"input swipe {jx} {jy} {int(jx + mw * dx)} {int(mh * 0.57)} 850", timeout=10)
-                        elif args.burst_motion == "combat":
-                            if k % 4 == 0:
-                                shell(f"input tap {int(mw * 0.665)} {int(mh * 0.78)}", timeout=10)
-                            elif k % 4 == 2:
-                                a, b = (px0, px1) if (k // 4) % 2 == 0 else (px1, px0)
-                                shell(f"input swipe {a} {py} {b} {py} 650", timeout=10)
-                            else:
-                                shell(f"input tap {int(mw * 0.795)} {int(mh * 0.77)}", timeout=10)
-                        elif args.burst_motion == "rotate":
-                            rx0, rx1, ry = int(mw * 0.35), int(mw * 0.55), int(mh * 0.50)
-                            shell(f"input swipe {rx0} {ry} {rx1} {ry} 600", timeout=10)
+                        cmd = _burst_motion_cmd(args.burst_motion, k, mw, mh)
+                        shell(cmd, timeout=10)
                         act_end = time.monotonic()
                         action_windows.append((act_start, act_end))
                         k += 1
@@ -1869,6 +1948,7 @@ def main():
     ap.add_argument("--chain-tone", default="", help="Tonemap UI-free pass signature prefix (outputs t_a0 R8G8B8A8_UNORM)")
     ap.add_argument("--tone-format", default="", help="Override tonemapped VkFormat label (e.g. B8G8R8A8_SRGB(50) for 3D character menu af0b5498)")
     ap.add_argument("--lit-format", default="", help="Override lit_hdr VkFormat label (e.g. R16G16B16A16_SFLOAT(97) for 3D character menu e257b35c)")
+    ap.add_argument("--depth-format", default="", help="Override depth VkFormat label (D24_UNORM_S8_UINT(129), D32_SFLOAT(126), or D32_SFLOAT_S8_UINT(130))")
     ap.add_argument("--chain-ui", default="", help="Optional independent Slate UI pass signature prefix (outputs u_a0 ui and h_a0 ui_layer)")
     ap.add_argument("--no-ui-matte", action="store_true", help="When --chain-ui is set, skip black/white matte h_a0 and emit composited u_a0 only")
     ap.add_argument("--cam-delta", default="", help="Opt-in frozen-frame camera perturbation knob framedump_cam_delta (e.g. 0.15,0,0,0,0,pair for 0.00ms UE5 stereo)")
@@ -1882,7 +1962,7 @@ def main():
     ap.add_argument("--ingame-wait", type=float, default=22.0, help="Seconds to wait after tapping Enter Game")
     ap.add_argument("--frames", type=int, default=1, help="Number of replay segments to capture (non-burst mode)")
     ap.add_argument("--burst", type=int, default=0, help="Capture N consecutive frames in one continuous burst")
-    ap.add_argument("--burst-motion", choices=["pan", "walk", "combat", "rotate", "static"], default="pan", help="Touch motion profile during continuous burst")
+    ap.add_argument("--burst-motion", choices=list(BURST_MOTION_CHOICES), default="pan", help="Touch motion profile during continuous burst (pan_right/pan_left/orbit are unidirectional)")
     ap.add_argument("--pre-tap", action="append", default=[], metavar="X,Y[:WAIT]", help="Fractional landscape tap(s) after entering world (repeatable, e.g. 0.878,0.067:4.5 for 3D character menu)")
     ap.add_argument("--pre-walk", type=int, default=0, help="Joystick walk steps to reposition before capture")
     ap.add_argument("--interval", type=float, default=6.0, help="Seconds between segments")
@@ -1918,6 +1998,8 @@ def main():
             raise ValueError(f"invalid --tone-format value: {args.tone_format!r}")
         if args.lit_format and not LIT_FORMAT_RE.fullmatch(args.lit_format.strip()):
             raise ValueError(f"invalid --lit-format value: {args.lit_format!r}")
+        if args.depth_format and not DEPTH_FORMAT_RE.fullmatch(args.depth_format.strip()):
+            raise ValueError(f"invalid --depth-format value: {args.depth_format!r}")
         for cname, cval in (
             ("chain-decal", args.chain_decal),
             ("chain-light", args.chain_light),

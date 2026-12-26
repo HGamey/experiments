@@ -862,6 +862,8 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None,
                     expected = read_frame.FORMATS.get(ch)
                     if expected and not fmt.startswith(expected):
                         raise ValueError(f"{report_file}: unsupported format {fmt!r} for channel {ch}")
+                    if ch in ("depth", "right_depth"):
+                        read_frame.depth_format_kind(fmt)
         if package == YH_PACKAGE and "tonemapped" in channels:
             owner_meta = (verified_run.get("owner") or {}).get("metadata") if verified_run is not None else None
             knob_maps = []

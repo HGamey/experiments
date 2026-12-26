@@ -38,7 +38,7 @@ from pathlib import Path, PurePosixPath
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import numpy as np  # noqa: E402
 from PIL import Image  # noqa: E402
-from read_frame import _items, _listing, _name, _relative, decode  # noqa: E402
+from read_frame import _items, _listing, _name, _relative, decode, depth_format_kind  # noqa: E402
 
 try:
     import OpenEXR
@@ -511,11 +511,30 @@ def lit_hdr(item, data, channel="lit_hdr"):
 def depth(item, data, channel="depth", unify_reverse_z=False):
     w, h = item["size"]
     top_first = item.get("row_order") == "top_first"
+    raw_fmt = item.get("format", "")
+    try:
+        kind = depth_format_kind(raw_fmt)
+    except ValueError as exc:
+        raise ExportError(f"{item.get('file', channel)}: {exc}") from exc
     y = decode(channel, item, data)
+    is_std = is_standard_z_depth(None, item)
+    if kind == "d32f":
+        src_label = "D32_SFLOAT_S8_UINT (depth aspect)" if raw_fmt.startswith("D32_SFLOAT_S8_UINT") else "D32_SFLOAT"
+        if is_std and unify_reverse_z:
+            src_conv = standard_z_source_label(None, item)
+            y = convert_depth_standard_to_reverse_z(y)
+            base = (
+                f"深度, {src_label} 32 位浮点原值并由 {src_conv} 无损翻转 (d_rev = 1.0 - d) 统一至 reverse-Z (0–1): "
+                "越近越大, 0 是远平面 (天空), 1 是近平面 (camera_proj 已同步按 row2' = row3 - row2 变换); 无打包 stencil"
+            )
+        elif is_std:
+            base = f"深度, {src_label} 32 位浮点原值, standard-Z: 越远越大, 0 是近平面, 1 是远平面 (天空); 无打包 stencil"
+        else:
+            base = f"深度, {src_label} 32 位浮点原值, reverse-Z: 越近越大, 0 是远平面 (天空); 无打包 stencil"
+        return ({"Y": y}, np.float32, ("OpenEXR ZIP, Y float32", base))
     stencil = (np.frombuffer(data, "<u4").reshape(h, w) >> 24)
     if not top_first:
         stencil = stencil[::-1]
-    is_std = is_standard_z_depth(None, item)
     if is_std and unify_reverse_z:
         src_conv = standard_z_source_label(None, item)
         y = convert_depth_standard_to_reverse_z(y)

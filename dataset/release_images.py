@@ -115,12 +115,21 @@ def display(tiers, read, hide=None):
             data = read(tier, channel)
             array = isinstance(data, np.ndarray)   # 行序已是从上往下
             top_first = artifact.get("row_order") == "top_first"
-            if channel in ("depth", "right_depth"):   # D24 的整数值; 数组是它除以 2^24−1 的 float32, 乘回去取整就是原值
+            if channel in ("depth", "right_depth"):   # 深度统一转成 0..0xFFFFFF 整数做百分位拉伸; 未知格式 fail-closed
                 if array:
-                    depths[(tier, channel)] = np.rint(data.astype(np.float64) * 0xFFFFFF).astype(np.uint32)
+                    depths[(tier, channel)] = np.rint(np.clip(data.astype(np.float64), 0.0, 1.0) * 0xFFFFFF).astype(np.uint32)
                 else:
-                    words = np.frombuffer(data, "<u4").reshape(h, w)
-                    depths[(tier, channel)] = (words if top_first else words[::-1]) & 0xFFFFFF
+                    from read_frame import depth_format_kind
+                    dkind = depth_format_kind(artifact.get("format", "D24_UNORM_S8_UINT"))
+                    if dkind == "d32f":
+                        arr = np.frombuffer(data, "<f4").reshape(h, w)
+                        if not np.all(np.isfinite(arr)):
+                            raise ValueError(f"{tier}/{channel}: non-finite D32_SFLOAT depth pixels")
+                        arr = arr if top_first else arr[::-1]
+                        depths[(tier, channel)] = np.rint(np.clip(arr.astype(np.float64), 0.0, 1.0) * 0xFFFFFF).astype(np.uint32)
+                    else:
+                        words = np.frombuffer(data, "<u4").reshape(h, w)
+                        depths[(tier, channel)] = (words if top_first else words[::-1]) & 0xFFFFFF
             elif channel in ("lit_hdr", "right_lit_hdr"):   # tonemap_png 收从下往上的行序并翻成从上往下
                 if array:
                     lit = data[::-1].astype(np.float64)

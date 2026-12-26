@@ -56,13 +56,32 @@ except ImportError:
 FORMATS = {"tonemapped": ("R8G8B8A8_", "B8G8R8A8_"), "albedo": "R8G8B8A8_", "normal": ("R8G8B8A8_", "A2B10G10R10_UNORM"),
            "material": "R8G8B8A8_", "ui": "R8G8B8A8_", "ui_layer": "R8G8B8A8_",
            "dynamic_mask": "R8_UNORM",
-           "lit_hdr": ("B10G11R11_UFLOAT", "R16G16B16A16_SFLOAT"), "depth": "D24_UNORM_S8_UINT",
+           "lit_hdr": ("B10G11R11_UFLOAT", "R16G16B16A16_SFLOAT"),
+           "depth": ("D24_UNORM_S8_UINT", "D32_SFLOAT_S8_UINT", "D32_SFLOAT"),
            "motion_vectors": ("A2R10G10B10_UNORM", "R16G16_UNORM"),
            "right_tonemapped": ("R8G8B8A8_", "B8G8R8A8_"), "right_albedo": "R8G8B8A8_",
            "right_normal": ("R8G8B8A8_", "A2B10G10R10_UNORM"), "right_material": "R8G8B8A8_",
-           "right_lit_hdr": ("B10G11R11_UFLOAT", "R16G16B16A16_SFLOAT"), "right_depth": "D24_UNORM_S8_UINT",
+           "right_lit_hdr": ("B10G11R11_UFLOAT", "R16G16B16A16_SFLOAT"),
+           "right_depth": ("D24_UNORM_S8_UINT", "D32_SFLOAT_S8_UINT", "D32_SFLOAT"),
            "right_dynamic_mask": "R8_UNORM"}
 RGBA8_KEEP_ALPHA = ("normal", "material", "ui_layer", "right_normal", "right_material")
+_D24S8_RE = re.compile(r"^D24_UNORM_S8_UINT(?:$|[(\s])")
+_D32F_RE = re.compile(r"^D32_SFLOAT(?:_S8_UINT)?(?:$|[(\s])")
+
+
+def depth_format_kind(fmt):
+    """Classify supported 4-byte raw depth formats or fail closed on unknown formats.
+
+    Returns:
+      - 'd24s8' for D24_UNORM_S8_UINT (low 24-bit unorm depth + high 8-bit packed stencil)
+      - 'd32f'  for D32_SFLOAT or D32_SFLOAT_S8_UINT depth aspect (32-bit IEEE 754 float, no packed stencil)
+    """
+    text = str(fmt or "").strip()
+    if _D24S8_RE.match(text):
+        return "d24s8"
+    if _D32F_RE.match(text):
+        return "d32f"
+    raise ValueError(f"不支持的深度格式: {fmt!r}（仅支持 D24_UNORM_S8_UINT / D32_SFLOAT / D32_SFLOAT_S8_UINT）")
 
 
 def decode_a2b10g10r10(raw, w, h, top_first=True):
@@ -112,6 +131,12 @@ def decode(channel, item, data):
         arr = np.frombuffer(data, np.uint8).reshape(h, w)
         return (arr if top_first else arr[::-1]).copy()
     if channel in ("depth", "right_depth"):
+        kind = depth_format_kind(fmt)
+        if kind == "d32f":
+            arr = np.frombuffer(data, "<f4").reshape(h, w)
+            if not np.all(np.isfinite(arr)):
+                raise ValueError(f"{channel}: 含非有限 {fmt!r} 深度像素 (NaN/Inf)")
+            return (arr if top_first else arr[::-1]).copy()
         if top_first:
             words = np.frombuffer(data, "<u4").reshape(h, w) & 0x00FFFFFF
             return (words.astype(np.float64) / float(0x00FFFFFF)).astype(np.float32)
