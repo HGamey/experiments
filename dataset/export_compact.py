@@ -38,7 +38,7 @@ from pathlib import Path, PurePosixPath
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import numpy as np  # noqa: E402
 from PIL import Image  # noqa: E402
-from read_frame import _items, _listing, _name, _relative, decode  # noqa: E402
+from read_frame import _items, _listing, _name, _relative, decode, depth_format_kind, parse_depth_format  # noqa: E402
 
 try:
     import OpenEXR
@@ -169,7 +169,7 @@ depth.exr 用 OpenCV 读出来是 (H, W) float32；lit_hdr.exr 读出来是 floa
 
 DEPTH_ROW = "| depth.exr | 深度，通道 Y，float32，0–1，reverse-Z：越近越大，0 是远平面（天空）；若 raw 高 8 位 stencil 不全为 0（如 Maleoon 920 D24S8），另附通道 S（0–255 整数 stencil 原值，frame.json 的 format 会写明） |"
 DEPTH_ROW_STANDARD_Z = "| depth.exr | 深度，通道 Y，float32，0–1，standard-Z（OpenGL ES）：越远越大，0 是近平面，1 是远平面（天空）；若 raw 高 8 位 stencil 不全为 0，另附通道 S（0–255 整数 stencil 原值，frame.json 的 format 会写明） |"
-DEPTH_ROW_UNIFIED_REVERSE_Z = "| depth.exr | 深度，通道 Y，float32，0–1，reverse-Z（越近越大，0 是远平面/天空，1 是近平面；已由 `{src}` 无损翻转 `d_rev = 1.0 - d` 统一，每帧 `camera_proj`/`camera_vp`/`camera_zbuffer_params` 已同步变换）；若 raw 高 8 位 stencil 不全为 0，另附通道 S（0–255 整数 stencil 原值，frame.json 的 format 会写明） |"
+DEPTH_ROW_UNIFIED_REVERSE_Z = "| depth.exr | 深度，通道 Y，float32，0–1，reverse-Z（越近越大，0 是远平面/天空，1 是近平面；已由 `{src}` 在 float32 域执行 `d_rev = 1.0 - d` 翻转统一，含 float32 减法舍入、非逐位可逆，每帧 `camera_proj`/`camera_vp`/`camera_zbuffer_params` 已同步变换）；仅 D24S8 源且 raw 高 8 位 stencil 不全为 0 时另附通道 S（0–255 整数 stencil 原值，frame.json 的 format 会写明） |"
 CAM_DELTA_STEREO_SECTION = """
 ## 零时间差双视角立体配对（`cam_delta`）
 
@@ -511,16 +511,37 @@ def lit_hdr(item, data, channel="lit_hdr"):
 def depth(item, data, channel="depth", unify_reverse_z=False):
     w, h = item["size"]
     top_first = item.get("row_order") == "top_first"
+    raw_fmt = item.get("format", "")
+    try:
+        kind = depth_format_kind(raw_fmt)
+    except ValueError as exc:
+        raise ExportError(f"{item.get('file', channel)}: {exc}") from exc
     y = decode(channel, item, data)
+    is_std = is_standard_z_depth(None, item)
+    if kind == "d32f":
+        src_label = "D32_SFLOAT_S8_UINT (depth aspect)" if raw_fmt.startswith("D32_SFLOAT_S8_UINT") else "D32_SFLOAT"
+        if is_std and unify_reverse_z:
+            src_conv = standard_z_source_label(None, item)
+            y = convert_depth_standard_to_reverse_z(y)
+            base = (
+                f"深度, {src_label} 32 位浮点原值由 {src_conv} 按 float32 翻转 (d_rev = 1.0 - d，含 float32 减法舍入) 统一至 reverse-Z (0–1): "
+                "越近越大, 0 是远平面 (天空), 1 是近平面 (camera_proj 已同步按 row2' = row3 - row2 变换); 无打包 stencil"
+            )
+        elif is_std:
+            base = f"深度, {src_label} 32 位浮点原值（逐位无损保存）, standard-Z: 越远越大, 0 是近平面, 1 是远平面 (天空); 无打包 stencil"
+        else:
+            base = f"深度, {src_label} 32 位浮点原值（逐位无损保存）, reverse-Z: 越近越大, 0 是远平面 (天空); 无打包 stencil"
+        return ({"Y": y}, np.float32, ("OpenEXR ZIP, Y float32", base))
+    # D24_UNORM_S8_UINT: low 24 bits = depth; upper 8 bits [31:24] are preserved as S only when non-zero
+    # (for vendor drivers such as Maleoon 920 that pack stencil into the upper byte of D24S8 raw words).
     stencil = (np.frombuffer(data, "<u4").reshape(h, w) >> 24)
     if not top_first:
         stencil = stencil[::-1]
-    is_std = is_standard_z_depth(None, item)
     if is_std and unify_reverse_z:
         src_conv = standard_z_source_label(None, item)
         y = convert_depth_standard_to_reverse_z(y)
         base = (
-            f"深度, D24 的低 24 位除以 2^24−1 并由 {src_conv} 无损翻转 (d_rev = 1.0 - d) 统一至 reverse-Z (0–1): "
+            f"深度, D24 的低 24 位除以 2^24−1 并由 {src_conv} 在 float32 域翻转 (d_rev = 1.0 - d，含 float32 减法舍入、非逐位可逆) 统一至 reverse-Z (0–1): "
             "越近越大, 0 是远平面 (天空), 1 是近平面 (camera_proj 已同步按 row2' = row3 - row2 变换)"
         )
     elif is_std:
@@ -964,8 +985,8 @@ def repack_compact_frame(
        - alpha 恒为 0/255 -> 逐像素无损转为 8-bit RGB PNG (A=0 标注 alpha_omitted_constant=0)；
        - alpha 非常值 -> 逐像素无损拆分为纯 8-bit RGB PNG + 独立 8-bit 灰度 <ch>_alpha.png sidecar，
          严格校验 dstack([rgb_back, a_back]) == orig_rgba 逐位一致。
-    2. 可选 unify_depth_reverse_z=True：将 OpenGL ES Standard-Z depth.exr / right_depth.exr 无损翻转
-       (d_rev = 1.0 - d，保留 S stencil)，并同步变换 camera_proj / camera_vp / camera_zbuffer_params / cam_delta。
+    2. 可选 unify_depth_reverse_z=True：将 OpenGL ES Standard-Z depth.exr / right_depth.exr 在 float32 域执行翻转
+       (d_rev = 1.0 - d，含 float32 减法舍入、非逐位可逆；D24S8 保留 S stencil)，并同步变换 camera_proj / camera_vp / camera_zbuffer_params / cam_delta。
     3. 其余未改动文件（lit_hdr/mv/ui_layer/UE5 normal.exr/Reverse-Z depth 等）校验字节数与 sha256 后优先硬链接复用
        （零额外占盘，跨盘自动回退拷贝），原目录只读不改。"""
     _validate_png_compress_level(png_compress_level)
@@ -1068,30 +1089,63 @@ def repack_compact_frame(
                 channel in ("depth", "right_depth")
                 and rel.suffix == ".exr"
             ):
-                resolved_conv, resolved_lbl = resolve_depth_convention(meta, item)
-                if unify_depth_reverse_z and resolved_conv == "standard_z":
-                    require_openexr()
-                    src_conv = resolved_lbl or "standard_z"
+                raw_src_fmt = str((new_item.get("raw") or {}).get("format") or "")
+                src_kind = "d24s8"
+                src_name = ""
+                if raw_src_fmt:
+                    try:
+                        src_kind, src_name, _ = parse_depth_format(raw_src_fmt)
+                    except ValueError as exc:
+                        raise ExportError(f"{rel}: {exc}") from exc
+                require_openexr()
+                try:
                     with OpenEXR.File(str(src_file), separate_channels=True) as f:
                         ch_map = {k: c.pixels.astype(np.float32) for k, c in f.channels().items()}
-                    if "Y" not in ch_map:
-                        raise ExportError(f"{rel}: depth EXR 缺少 Y 通道")
+                except Exception as exc:
+                    raise ExportError(f"{rel}: 读取 depth EXR 失败: {exc}") from exc
+                if "Y" not in ch_map:
+                    raise ExportError(f"{rel}: depth EXR 缺少 Y 通道")
+                if not np.all(np.isfinite(ch_map["Y"])):
+                    raise ExportError(f"{rel}: depth EXR Y 通道含非有限像素 (NaN/Inf)")
+                if "S" in ch_map:
+                    if src_kind == "d32f":
+                        raise ExportError(
+                            f"{rel}: {raw_src_fmt} 为 32 位浮点深度，不应包含打包 stencil 通道 S"
+                        )
+                    if not np.all(np.isfinite(ch_map["S"])):
+                        raise ExportError(f"{rel}: depth EXR S 通道含非有限像素 (NaN/Inf)")
+                resolved_conv, resolved_lbl = resolve_depth_convention(meta, item)
+                if unify_depth_reverse_z and resolved_conv == "standard_z":
+                    src_conv = resolved_lbl or "standard_z"
                     y_rev = convert_depth_standard_to_reverse_z(ch_map["Y"])
                     out_ch = {"Y": y_rev}
                     if "S" in ch_map:
                         out_ch["S"] = np.ascontiguousarray(ch_map["S"], dtype=np.float32)
                     write_exr(dst_file, out_ch, np.float32)
                     out_len, out_sha = _file_size_and_sha256(dst_file)
-                    base = (
-                        f"深度, D24 的低 24 位除以 2^24−1 并由 {src_conv} 无损翻转 (d_rev = 1.0 - d) 统一至 reverse-Z (0–1): "
-                        "越近越大, 0 是远平面 (天空), 1 是近平面 (camera_proj 已同步按 row2' = row3 - row2 变换)"
-                    )
-                    if "S" in out_ch:
-                        new_item["format"] = "OpenEXR ZIP, Y S float32"
-                        new_item["meaning"] = base + "。S: raw 高 8 位 stencil 整数原值 (0–255, float32 精确存储, 行序同 Y 为 top_first)"
-                    else:
+                    if src_kind == "d32f":
+                        src_label = (
+                            "D32_SFLOAT_S8_UINT (depth aspect)"
+                            if src_name == "D32_SFLOAT_S8_UINT"
+                            else "D32_SFLOAT"
+                        )
+                        base = (
+                            f"深度, {src_label} 32 位浮点原值由 {src_conv} 按 float32 翻转 (d_rev = 1.0 - d，含 float32 减法舍入) 统一至 reverse-Z (0–1): "
+                            "越近越大, 0 是远平面 (天空), 1 是近平面 (camera_proj 已同步按 row2' = row3 - row2 变换); 无打包 stencil"
+                        )
                         new_item["format"] = "OpenEXR ZIP, Y float32"
-                        new_item["meaning"] = base + "。raw 的 stencil 全是 0, 没存"
+                        new_item["meaning"] = base
+                    else:
+                        base = (
+                            f"深度, D24 的低 24 位除以 2^24−1 并由 {src_conv} 在 float32 域翻转 (d_rev = 1.0 - d，含 float32 减法舍入、非逐位可逆) 统一至 reverse-Z (0–1): "
+                            "越近越大, 0 是远平面 (天空), 1 是近平面 (camera_proj 已同步按 row2' = row3 - row2 变换)"
+                        )
+                        if "S" in out_ch:
+                            new_item["format"] = "OpenEXR ZIP, Y S float32"
+                            new_item["meaning"] = base + "。S: raw 高 8 位 stencil 整数原值 (0–255, float32 精确存储, 行序同 Y 为 top_first)"
+                        else:
+                            new_item["format"] = "OpenEXR ZIP, Y float32"
+                            new_item["meaning"] = base + "。raw 的 stencil 全是 0, 没存"
                     new_item["depth_convention"] = "reverse_z"
                     new_item["depth_converted_from"] = src_conv
                     new_item["bytes"] = out_len
@@ -1315,7 +1369,7 @@ def main(argv=None):
         "--unify-depth-reverse-z",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="将 OpenGL ES Standard-Z (0=near, 1=far) depth.exr 无损翻转 (d_rev = 1.0 - d) 统一至 Reverse-Z (0=far, 1=near)，并同步变换 camera_proj / camera_vp / camera_zbuffer_params（原始 raw 导出默认开启，--repack-compact 默认关闭，可用 --no-unify-depth-reverse-z 显式关闭）",
+        help="将 OpenGL ES Standard-Z (0=near, 1=far) depth.exr 在 float32 域执行翻转 (d_rev = 1.0 - d，含 float32 减法舍入、非逐位可逆) 统一至 Reverse-Z (0=far, 1=near)，并同步变换 camera_proj / camera_vp / camera_zbuffer_params（原始 raw 导出默认开启，--repack-compact 默认关闭，可用 --no-unify-depth-reverse-z 显式关闭）",
     )
     ap.add_argument(
         "--exclude-frames",

@@ -586,11 +586,11 @@ class ExportTests(unittest.TestCase):
         tdir.mkdir(parents=True)
         tm_path = tdir / "tonemapped.png"
         alb_path = tdir / "albedo.png"
-        depth_path = tdir / "depth.exr"
+        lit_path = tdir / "lit_hdr.exr"
         Image.fromarray(tm_a0, "RGBA").save(tm_path, format="PNG")
         Image.fromarray(alb_a0, "RGBA").save(alb_path, format="PNG")
-        depth_fake = b"FAKE-EXR-PAYLOAD-0123456789"
-        depth_path.write_bytes(depth_fake)
+        lit_fake = b"FAKE-EXR-PAYLOAD-0123456789"
+        lit_path.write_bytes(lit_fake)
 
         tm_raw_sha = hashlib.sha256(tm_a0.tobytes()).hexdigest()
         alb_raw_sha = hashlib.sha256(alb_a0.tobytes()).hexdigest()
@@ -618,15 +618,15 @@ class ExportTests(unittest.TestCase):
                         "sha256": hashlib.sha256(alb_path.read_bytes()).hexdigest(),
                         "raw": {"format": "R8G8B8A8_UNORM(37)", "bytes": len(alb_a0.tobytes()), "sha256": alb_raw_sha, "row_order": "top_first"},
                     },
-                    "depth": {
-                        "file": f"{w}x{h}/depth.exr",
+                    "lit_hdr": {
+                        "file": f"{w}x{h}/lit_hdr.exr",
                         "size": [w, h],
-                        "format": "OpenEXR ZIP, Y float32",
-                        "meaning": "深度",
+                        "format": "OpenEXR ZIP, R G B half",
+                        "meaning": "光照 HDR",
                         "row_order": "top_first",
-                        "bytes": len(depth_fake),
-                        "sha256": hashlib.sha256(depth_fake).hexdigest(),
-                        "raw": {"format": "D24_UNORM_S8_UINT(129)", "bytes": w * h * 4, "sha256": "0" * 64, "row_order": "top_first"},
+                        "bytes": len(lit_fake),
+                        "sha256": hashlib.sha256(lit_fake).hexdigest(),
+                        "raw": {"format": "B10G11R11_UFLOAT_PACK32(122)", "bytes": w * h * 4, "sha256": "0" * 64, "row_order": "top_first"},
                     },
                 }
             },
@@ -648,11 +648,11 @@ class ExportTests(unittest.TestCase):
             self.assertEqual(im.mode, "RGB")
             np.testing.assert_array_equal(np.asarray(im), tm_a0[..., :3])
         self.assertEqual(rebuild_raw(tier["tonemapped"], folder), tm_a0.tobytes())
-        # albedo with constant A=0 is also converted to pure 8-bit RGB, depth copied bit-exact
+        # albedo with constant A=0 is also converted to pure 8-bit RGB, lit_hdr copied bit-exact
         self.assertEqual(tier["albedo"]["format"], "PNG 8 位 RGB")
         self.assertEqual(tier["albedo"]["alpha_omitted_constant"], 0)
         self.assertEqual(rebuild_raw(tier["albedo"], folder), alb_a0.tobytes())
-        self.assertEqual((folder / tier["depth"]["file"]).read_bytes(), depth_fake)
+        self.assertEqual((folder / tier["lit_hdr"]["file"]).read_bytes(), lit_fake)
         # README includes NDC formulas
         readme = (new_root / "README.md").read_text(encoding="utf-8")
         self.assertIn("P[1, 1] < 0", readme)

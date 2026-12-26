@@ -42,6 +42,7 @@ from pathlib import Path, PurePosixPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import numpy as np  # noqa: E402
+from depth_format import DEPTH_FORMAT_SPECS, depth_format_kind, parse_depth_format  # noqa: E402
 from beauty_batch import (NATIVE_SHARE, NATIVE_VIEWS, decode_depth, decode_lit, decode_rgba8,  # noqa: E402
                           decode_rgba16f, native_ratio, native_shortfall, sha256_of, tonemap_png)
 from gi_mv_check import mv_pixels  # noqa: E402
@@ -56,11 +57,13 @@ except ImportError:
 FORMATS = {"tonemapped": ("R8G8B8A8_", "B8G8R8A8_"), "albedo": "R8G8B8A8_", "normal": ("R8G8B8A8_", "A2B10G10R10_UNORM"),
            "material": "R8G8B8A8_", "ui": "R8G8B8A8_", "ui_layer": "R8G8B8A8_",
            "dynamic_mask": "R8_UNORM",
-           "lit_hdr": ("B10G11R11_UFLOAT", "R16G16B16A16_SFLOAT"), "depth": "D24_UNORM_S8_UINT",
+           "lit_hdr": ("B10G11R11_UFLOAT", "R16G16B16A16_SFLOAT"),
+           "depth": ("D24_UNORM_S8_UINT", "D32_SFLOAT_S8_UINT", "D32_SFLOAT"),
            "motion_vectors": ("A2R10G10B10_UNORM", "R16G16_UNORM"),
            "right_tonemapped": ("R8G8B8A8_", "B8G8R8A8_"), "right_albedo": "R8G8B8A8_",
            "right_normal": ("R8G8B8A8_", "A2B10G10R10_UNORM"), "right_material": "R8G8B8A8_",
-           "right_lit_hdr": ("B10G11R11_UFLOAT", "R16G16B16A16_SFLOAT"), "right_depth": "D24_UNORM_S8_UINT",
+           "right_lit_hdr": ("B10G11R11_UFLOAT", "R16G16B16A16_SFLOAT"),
+           "right_depth": ("D24_UNORM_S8_UINT", "D32_SFLOAT_S8_UINT", "D32_SFLOAT"),
            "right_dynamic_mask": "R8_UNORM"}
 RGBA8_KEEP_ALPHA = ("normal", "material", "ui_layer", "right_normal", "right_material")
 
@@ -112,6 +115,12 @@ def decode(channel, item, data):
         arr = np.frombuffer(data, np.uint8).reshape(h, w)
         return (arr if top_first else arr[::-1]).copy()
     if channel in ("depth", "right_depth"):
+        kind = depth_format_kind(fmt)
+        if kind == "d32f":
+            arr = np.frombuffer(data, "<f4").reshape(h, w)
+            if not np.all(np.isfinite(arr)):
+                raise ValueError(f"{channel}: 含非有限 {fmt!r} 深度像素 (NaN/Inf)")
+            return (arr if top_first else arr[::-1]).copy()
         if top_first:
             words = np.frombuffer(data, "<u4").reshape(h, w) & 0x00FFFFFF
             return (words.astype(np.float64) / float(0x00FFFFFF)).astype(np.float32)
@@ -189,7 +198,10 @@ def read_file(channel, item, path, sidecar_path=None):
     with OpenEXR.File(str(path), separate_channels=True) as f:
         pixels = {name: c.pixels for name, c in f.channels().items()}
     if channel in ("depth", "right_depth"):
-        return pixels["Y"].astype(np.float32)
+        y = pixels["Y"].astype(np.float32)
+        if not np.all(np.isfinite(y)):
+            raise ValueError(f"{path}: depth EXR Y 通道含非有限像素 (NaN/Inf)")
+        return y
     if channel in ("normal", "right_normal"):
         return np.dstack([pixels[c] for c in "RGBA"]).astype(np.float32)
     return np.dstack([pixels[c] for c in ("RGB" if channel in ("lit_hdr", "right_lit_hdr") else "RG")]).astype(np.float32)

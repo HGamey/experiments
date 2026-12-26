@@ -334,6 +334,20 @@ def inventory(root, path, replay, channels, heights, beauty_pass, evidence, job_
             raise ValueError(f"{path}: duplicate {tier}/{channel}")
         if not beauty_pass and channel == "depth" and (samples is None or samples > 1) and ", sample 0" not in fmt:
             fmt += ", sample 0"
+        if channel in ("depth", "right_depth"):
+            dkind = read_frame.depth_format_kind(fmt)
+            if dkind == "d32f":
+                raw_bytes = source.read_bytes()
+                if beauty.HAVE_NP:
+                    vals = beauty.np.frombuffer(raw_bytes, "<f4")
+                    if not beauty.np.all(beauty.np.isfinite(vals)):
+                        raise ValueError(f"{source}: non-finite {fmt!r} depth pixel(s) (NaN/Inf)")
+                else:
+                    import math
+                    import struct
+                    for (v,) in struct.iter_unpack("<f", raw_bytes):
+                        if not math.isfinite(v):
+                            raise ValueError(f"{source}: non-finite {fmt!r} depth pixel (NaN/Inf)")
         if channel == "motion_vectors":
             if fmt.startswith("R16G16_UNORM") and not top_first:
                 raise ValueError(f"{path}: R16G16_UNORM motion_vectors requires row_order=top_first")
@@ -862,6 +876,8 @@ def capture(root, game_id, scene_name, include_rejected, workers=1, job_id=None,
                     expected = read_frame.FORMATS.get(ch)
                     if expected and not fmt.startswith(expected):
                         raise ValueError(f"{report_file}: unsupported format {fmt!r} for channel {ch}")
+                    if ch in ("depth", "right_depth"):
+                        read_frame.depth_format_kind(fmt)
         if package == YH_PACKAGE and "tonemapped" in channels:
             owner_meta = (verified_run.get("owner") or {}).get("metadata") if verified_run is not None else None
             knob_maps = []
