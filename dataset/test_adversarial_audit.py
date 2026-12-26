@@ -1786,6 +1786,253 @@ class TestAdversarialRegressionHarness(unittest.TestCase):
                 self.assertEqual(skies["reverse_z"], expected_sky, f"d={d_band}: {skies}")
                 self.assertEqual(skies["standard_z"], expected_sky, f"d={d_band}: {skies}")
 
+    def test_grt9_checkerboard_dither_fade_and_zero_fp_controls(self):
+        """End-to-end regression suite for 1px screen-door checkerboard near-camera fade detection:
+        (1) Single-frame 1px screen-door fade (including bright/dark horizon contrast flip) -> FAIL;
+        (2) Sample-role dataset with 1px checkerboard fade -> MUST STILL FAIL (zero tolerance);
+        (3) Unrounded raw float comparison right above 0.20 (rounds to 0.2000) -> MUST FAIL;
+        (4) Native cross-resolution consistency (540p, 720p, 1080p, 1440p) -> all FAIL with matching scores;
+        (5) Zero-FP high-frequency controls (1px vertical fence, 1px horizontal blinds, 4px indoor
+            checkerboard shelves, heavy random foliage noise std=45) -> ALL PASS.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Single-frame 1px screen-door fade with horizon contrast reversal (bright sky top + dark bench bottom)
+            def inject_horizon_fade(state, _fdir):
+                if state["idx"] == 5:
+                    h, w = state["tm_hi"].shape[:2]
+                    yy, xx = np.mgrid[0:h, 0:w]
+                    bg = np.where(yy[:, :, None] < h // 2, 220, 40).astype(np.uint8)
+                    im = np.repeat(bg, 3, axis=2)
+                    # Center faded silhouette (~15% of frame) alternating background and mid-tone character
+                    cm = (yy >= int(h * 0.25)) & (yy < int(h * 0.75)) & (xx >= int(w * 0.35)) & (xx < int(w * 0.65))
+                    im[cm & (((yy + xx) & 1) == 1)] = [75, 115, 195]
+                    state["tm_hi"] = im
+
+            ds_fade = Path(td) / "roco-checker-dither-fade-compact"
+            _build_clean_redteam_dataset(ds_fade, n_frames=12, hi_size=(320, 180), mutate_fn=inject_horizon_fade)
+            rep_f = aa.run_adversarial_audit([ds_fade])
+            g9_f = rep_f["gates"]["G-RT9_framing_wall_blur"]
+            self.assertEqual(g9_f["status"], "FAIL", g9_f)
+            chk_v = [v for v in g9_f["violations"] if v["kind"] == "checkerboard_dither_fade"]
+            self.assertTrue(chk_v, g9_f["violations"])
+            self.assertEqual(chk_v[0]["count"], 1)
+            self.assertEqual(chk_v[0]["frames"], ["abcd1234-1005"])
+            self.assertGreater(chk_v[0]["worst"]["checker_patch_peak"], 0.20)
+            self.assertGreater(chk_v[0]["worst"]["checker_nyq_ratio"], 0.15)
+
+            # 2. Sample-role dataset with 1px checkerboard fade -> MUST STILL FAIL!
+            ds_samp_fade = Path(td) / "samples" / "roco-sample-checker-fade-compact"
+            _build_clean_redteam_dataset(ds_samp_fade, n_frames=6, hi_size=(320, 180), mutate_fn=inject_horizon_fade)
+            g9_sf = aa.evaluate_grt9_framing_wall_blur(da.discover_frames([ds_samp_fade], []), dataset_role="sample")
+            self.assertEqual(g9_sf["status"], "FAIL", g9_sf)
+            self.assertIn("checkerboard_dither_fade", {v["kind"] for v in g9_sf["violations"]})
+
+            # 3. Unrounded boundary test: on 1202x1202, ch=cw=1200, wh=ww=150 (area=22,500).
+            #    Create exact 4,501 coherent checkerboard pixels inside the top-left 150x150 window
+            #    -> peak = 4,501 / 22,500 = 0.20004444 (rounds to 0.2000, strictly > 0.20) -> MUST FAIL!
+            h_b, w_b = 1202, 1202
+            im_b = np.full((h_b, w_b, 3), 200, dtype=np.uint8)
+            yy_b, xx_b = np.mgrid[0:h_b, 0:w_b]
+            chk_mask = np.zeros((h_b, w_b), dtype=bool)
+            chk_mask[:32, :152] = True
+            chk_mask[32, :3] = True
+            im_b[chk_mask & (((yy_b + xx_b) & 1) == 0)] = 40
+            im_b[32, 3] = 40  # break right neighbor so ONLY (30, 0) adds +1 -> exact 4,501 / 22,500 = 0.20004444
+            fdir_b = Path(td) / "unrounded_chk" / "frame_0000"
+            tier_b = f"{w_b}x{h_b}"
+            tm_b, tm_s = _save_png(fdir_b / tier_b / "tonemapped.png", im_b)
+            (fdir_b / "frame.json").write_text(json.dumps({
+                "frame": 0, "job": "fixture", "segment": "seg",
+                "tiers": {tier_b: {"tonemapped": {"file": f"{tier_b}/tonemapped.png", "size": [w_b, h_b], "bytes": tm_b, "sha256": tm_s}}},
+            }), encoding="utf-8")
+            g9_b = aa.evaluate_grt9_framing_wall_blur(da.discover_frames([fdir_b.parent], []))
+            self.assertEqual(g9_b["status"], "FAIL", g9_b)
+            self.assertIn("checkerboard_dither_fade", {v["kind"] for v in g9_b["violations"]})
+            self.assertEqual(g9_b["summary"]["max_checker_patch_peak"], 0.2)
+
+            # 4. Native cross-resolution consistency (540p, 720p, 1080p, 1440p) for identical angular fade region
+            res_scores = []
+            for h_r, w_r in ((540, 960), (720, 1280), (1080, 1920), (1440, 2560)):
+                yr, xr = np.mgrid[0:h_r, 0:w_r]
+                im_r = np.full((h_r, w_r, 3), 180, dtype=np.uint8)
+                cm_r = (yr >= int(h_r * 0.30)) & (yr < int(h_r * 0.70)) & (xr >= int(w_r * 0.35)) & (xr < int(w_r * 0.65))
+                im_r[cm_r & (((yr + xr) & 1) == 1)] = 65
+                fdir_r = Path(td) / f"native_{h_r}p" / "frame_0000"
+                tier_r = f"{w_r}x{h_r}"
+                tb, ts = _save_png(fdir_r / tier_r / "tonemapped.png", im_r)
+                (fdir_r / "frame.json").write_text(json.dumps({
+                    "frame": 0, "job": "fixture", "segment": "seg",
+                    "tiers": {tier_r: {"tonemapped": {"file": f"{tier_r}/tonemapped.png", "size": [w_r, h_r], "bytes": tb, "sha256": ts}}},
+                }), encoding="utf-8")
+                g9_r = aa.evaluate_grt9_framing_wall_blur(da.discover_frames([fdir_r.parent], []))
+                self.assertEqual(g9_r["status"], "FAIL", f"{h_r}p: {g9_r}")
+                self.assertIn("checkerboard_dither_fade", {v["kind"] for v in g9_r["violations"]})
+                res_scores.append((g9_r["summary"]["max_checker_frac"], g9_r["summary"]["max_checker_patch_peak"], g9_r["summary"]["max_checker_nyq_ratio"]))
+            # Verify tight cross-resolution consistency from 540p through 1440p
+            for frac, peak, nyq in res_scores:
+                self.assertAlmostEqual(frac, res_scores[0][0], delta=0.01)
+                self.assertGreater(peak, 0.95)
+                self.assertGreater(nyq, 0.95)
+
+            # 5. Zero-FP high-frequency texture controls (fences, blinds, 4px indoor shelves, heavy random foliage noise)
+            h_c, w_c = 360, 640
+            yc, xc = np.mgrid[0:h_c, 0:w_c]
+            rng_c = np.random.default_rng(2026)
+            controls = {
+                "vertical_fence_1px": np.repeat(np.where((xc & 1)[..., None] == 0, 40, 210).astype(np.uint8), 3, axis=2),
+                "horizontal_blinds_1px": np.repeat(np.where((yc & 1)[..., None] == 0, 40, 210).astype(np.uint8), 3, axis=2),
+                "indoor_shelves_4px": np.repeat(np.where((((xc // 4) + (yc // 4)) & 1)[..., None] == 0, 50, 200).astype(np.uint8), 3, axis=2),
+                "heavy_foliage_noise": np.clip(128.0 + rng_c.normal(0.0, 45.0, (h_c, w_c, 3)), 0, 255).astype(np.uint8),
+            }
+            for cname, im_c in controls.items():
+                fdir_c = Path(td) / f"ctrl_{cname}" / "frame_0000"
+                tier_c = f"{w_c}x{h_c}"
+                tb, ts = _save_png(fdir_c / tier_c / "tonemapped.png", im_c)
+                (fdir_c / "frame.json").write_text(json.dumps({
+                    "frame": 0, "job": "fixture", "segment": "seg",
+                    "tiers": {tier_c: {"tonemapped": {"file": f"{tier_c}/tonemapped.png", "size": [w_c, h_c], "bytes": tb, "sha256": ts}}},
+                }), encoding="utf-8")
+                g9_c = aa.evaluate_grt9_framing_wall_blur(da.discover_frames([fdir_c.parent], []))
+                self.assertEqual(g9_c["status"], "PASS", f"{cname}: {g9_c}")
+                self.assertNotIn("checkerboard_dither_fade", {v["kind"] for v in g9_c["violations"]})
+
+            # 6. Mirror invariance under tied peak_coh windows (original + H-flip + V-flip MUST all FAIL identically!)
+            #    Left region has peak=1.0 checkerboard on a strong ramp (low nyq ~0.08); right region has peak=1.0
+            #    pure checkerboard (nyq=1.0). Test both even (360x640) and odd (361x641) dimensions.
+            for hm, wm in ((360, 640), (361, 641)):
+                ym, xm = np.mgrid[0:hm, 0:wm]
+                im_m = np.full((hm, wm, 3), 120, dtype=np.uint8)
+                ramp_m = np.clip(20 + (xm * 200) // max(1, wm // 3), 0, 235).astype(np.uint8)
+                lbox = (ym >= 40) & (ym < 180) & (xm >= 20) & (xm < 220)
+                rbox = (ym >= 40) & (ym < 180) & (xm >= wm - 220) & (xm < wm - 20)
+                oddm = ((ym + xm) & 1) == 1
+                for ch_i in range(3):
+                    im_m[lbox, ch_i] = np.where(oddm[lbox], np.clip(ramp_m[lbox].astype(int) + 18, 0, 255), ramp_m[lbox])
+                    im_m[rbox, ch_i] = np.where(oddm[rbox], 200, 40)
+                m_outs = []
+                for variant, arr_v in (("orig", im_m), ("hflip", im_m[:, ::-1, :]), ("vflip", im_m[::-1, :, :])):
+                    fd_m = Path(td) / f"mirror_{hm}x{wm}_{variant}" / "frame_0000"
+                    t_m = f"{wm}x{hm}"
+                    tb, ts = _save_png(fd_m / t_m / "tonemapped.png", arr_v)
+                    (fd_m / "frame.json").write_text(json.dumps({
+                        "frame": 0, "job": "fixture", "segment": "seg",
+                        "tiers": {t_m: {"tonemapped": {"file": f"{t_m}/tonemapped.png", "size": [wm, hm], "bytes": tb, "sha256": ts}}},
+                    }), encoding="utf-8")
+                    g9_m = aa.evaluate_grt9_framing_wall_blur(da.discover_frames([fd_m.parent], []))
+                    self.assertEqual(g9_m["status"], "FAIL", f"{hm}x{wm} {variant}: {g9_m}")
+                    self.assertIn("checkerboard_dither_fade", {v["kind"] for v in g9_m["violations"]})
+                    m_outs.append((
+                        g9_m["summary"]["max_checker_frac"],
+                        g9_m["summary"]["max_checker_patch_peak"],
+                        g9_m["summary"]["max_checker_nyq_ratio"],
+                    ))
+                self.assertEqual(m_outs[0], m_outs[1], f"H-flip drift on {hm}x{wm}: {m_outs}")
+                self.assertEqual(m_outs[0], m_outs[2], f"V-flip drift on {hm}x{wm}: {m_outs}")
+
+            # 7. Exact integer luma shift-invariance at nyq == 0.15: gray AND gray+1 MUST both PASS identically!
+            ys_e, xs_e = np.mgrid[0:20, 0:20]
+            car_e = np.where(((ys_e + xs_e) & 1) == 0, 1, -1)
+            sig2_e = np.zeros((20, 20), dtype=np.int64)
+            sig2_e[:5, :] = 10
+            sig2_e[5, :2] = 10
+            sig2_e[10:15, :] = -10
+            sig2_e[15, :2] = -10
+            # Scale by 2 so 2*(3*car) = +/-6 -> 12 >= diff_thresh (12.0), preserving exact 3/20 = 0.15 Nyquist ratio!
+            sub_e = 120 + 2 * (3 * car_e + sig2_e)
+            # Tile into 306x306 (ch=304 -> wh=38 -> ph=40 -> exact 20x20 sub-tiles everywhere!)
+            tile_e = np.tile(sub_e, (16, 16))[:306, :306].astype(np.uint8)
+            rgb_e0 = np.stack([tile_e, tile_e, tile_e], axis=-1)
+            rgb_e1 = (rgb_e0.astype(np.int16) + 1).astype(np.uint8)
+            e_scores = []
+            for label_e, arr_e in (("gray0", rgb_e0), ("gray_plus1", rgb_e1)):
+                fd_e = Path(td) / f"exact015_{label_e}" / "frame_0000"
+                t_e = "306x306"
+                tb, ts = _save_png(fd_e / t_e / "tonemapped.png", arr_e)
+                (fd_e / "frame.json").write_text(json.dumps({
+                    "frame": 0, "job": "fixture", "segment": "seg",
+                    "tiers": {t_e: {"tonemapped": {"file": f"{t_e}/tonemapped.png", "size": [306, 306], "bytes": tb, "sha256": ts}}},
+                }), encoding="utf-8")
+                g9_e = aa.evaluate_grt9_framing_wall_blur(da.discover_frames([fd_e.parent], []))
+                self.assertEqual(g9_e["status"], "PASS", f"{label_e}: {g9_e}")
+                self.assertNotIn("checkerboard_dither_fade", {v["kind"] for v in g9_e["violations"]})
+                e_scores.append((g9_e["summary"]["max_checker_patch_peak"], g9_e["summary"]["max_checker_nyq_ratio"]))
+            self.assertEqual(e_scores[0], e_scores[1], e_scores)
+
+            # 8. adversarial_target_indices MUST prioritize genuine violating frame (idx=2) over non-violating
+            #    high-peak/low-Nyquist frame (idx=6)!
+            def inject_viol_vs_decoy(state, _fdir):
+                h, w = state["tm_hi"].shape[:2]
+                yy, xx = np.mgrid[0:h, 0:w]
+                if state["idx"] == 2:
+                    # Genuine violation: moderate peak (~0.41), high Nyquist (~0.95)
+                    im = state["tm_hi"].copy()
+                    box = (yy >= 40) & (yy < 56) & (xx >= 80) & (xx < 108)
+                    im[box] = 160
+                    im[box & (((yy + xx) & 1) == 1)] = 50
+                    state["tm_hi"] = im
+                elif state["idx"] == 6:
+                    # Non-violating decoy: peak == 1.0 everywhere, but strong smooth low-frequency
+                    # waves (exact sub-tile periods 12 & 21) keep Nyquist ratio ~0.10 <= 0.15 everywhere!
+                    base = (
+                        128.0
+                        + 42.0 * np.sin(2.0 * np.pi * yy / 12.0)
+                        + 62.0 * np.sin(2.0 * np.pi * xx / 21.0)
+                    )
+                    car = np.where(((yy + xx) & 1) == 0, 18.0, -18.0)
+                    g = np.clip(np.rint(base + car), 0, 255).astype(np.uint8)
+                    state["tm_hi"] = np.stack([g, g, g], axis=-1)
+
+            ds_pri = Path(td) / "roco-checker-priority-compact"
+            _build_clean_redteam_dataset(ds_pri, n_frames=8, hi_size=(320, 180), mutate_fn=inject_viol_vs_decoy)
+            g9_pri = aa.evaluate_grt9_framing_wall_blur(da.discover_frames([ds_pri], []))
+            self.assertEqual(g9_pri["status"], "FAIL", g9_pri)
+            chk_pri = [v for v in g9_pri["violations"] if v["kind"] == "checkerboard_dither_fade"]
+            self.assertTrue(chk_pri, g9_pri["violations"])
+            self.assertEqual(chk_pri[0]["frames"], ["abcd1234-1002"])
+            self.assertLess(chk_pri[0]["worst"]["checker_patch_peak"], 0.90)
+            self.assertAlmostEqual(g9_pri["summary"]["max_checker_patch_peak"], 1.0, places=3)
+            self.assertIn(2, g9_pri["adversarial_target_indices"], g9_pri["adversarial_target_indices"])
+
+            # 9. Exact rational 3/20 boundary (408^2 / (40 * 27744) == 3/20, whose float64 division
+            #    gives 0.15000000000000002 > 0.15): MUST PASS on both training & sample roles; nudging
+            #    one carrier pixel strictly above 3/20 MUST FAIL!
+            S_rat = np.array([28, 24, 23, 23, 23, -23, -23, -23, -24, -28], dtype=np.int64)
+            a_rat = np.array([10, 10, 10, 10, 11, 11, 10, 10, 10, 10], dtype=np.int64)
+            yy_r, xx_r = np.mgrid[0:4, 0:10]
+            car_r = np.where(((yy_r + xx_r) & 1) == 0, 1, -1)
+            tile_eq = (128 + S_rat[None, :] + a_rat[None, :] * car_r).astype(np.uint8)
+            im_eq = np.tile(tile_eq, (13, 15))[:50, :146]
+            rgb_eq = np.stack([im_eq, im_eq, im_eq], axis=-1)
+
+            for role_r in ("training", "sample"):
+                fd_eq = Path(td) / f"exact_rat320_{role_r}" / "frame_0000"
+                t_r = "146x50"
+                tb, ts = _save_png(fd_eq / t_r / "tonemapped.png", rgb_eq)
+                (fd_eq / "frame.json").write_text(json.dumps({
+                    "frame": 0, "job": "fixture", "segment": "seg",
+                    "tiers": {t_r: {"tonemapped": {"file": f"{t_r}/tonemapped.png", "size": [146, 50], "bytes": tb, "sha256": ts}}},
+                }), encoding="utf-8")
+                g9_eq = aa.evaluate_grt9_framing_wall_blur(da.discover_frames([fd_eq.parent], []), dataset_role=role_r)
+                self.assertEqual(g9_eq["status"], "PASS", f"{role_r} exact 3/20 should PASS: {g9_eq}")
+                self.assertNotIn("checkerboard_dither_fade", {v["kind"] for v in g9_eq["violations"]})
+                self.assertEqual(g9_eq["summary"]["max_checker_nyq_ratio"], 0.15)
+
+            # Strictly above 3/20 (increase carrier amplitude on one column from 10 to 11 -> ratio > 3/20): MUST FAIL!
+            a_gt = a_rat.copy()
+            a_gt[0] = 11
+            tile_gt = (128 + S_rat[None, :] + a_gt[None, :] * car_r).astype(np.uint8)
+            im_gt = np.tile(tile_gt, (13, 15))[:50, :146]
+            rgb_gt = np.stack([im_gt, im_gt, im_gt], axis=-1)
+            fd_gt = Path(td) / "exact_rat_gt320" / "frame_0000"
+            tb, ts = _save_png(fd_gt / "146x50" / "tonemapped.png", rgb_gt)
+            (fd_gt / "frame.json").write_text(json.dumps({
+                "frame": 0, "job": "fixture", "segment": "seg",
+                "tiers": {"146x50": {"tonemapped": {"file": "146x50/tonemapped.png", "size": [146, 50], "bytes": tb, "sha256": ts}}},
+            }), encoding="utf-8")
+            g9_gt = aa.evaluate_grt9_framing_wall_blur(da.discover_frames([fd_gt.parent], []))
+            self.assertEqual(g9_gt["status"], "FAIL", g9_gt)
+            self.assertIn("checkerboard_dither_fade", {v["kind"] for v in g9_gt["violations"]})
+
 
 if __name__ == "__main__":
     unittest.main()
