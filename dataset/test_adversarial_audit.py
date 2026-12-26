@@ -1993,6 +1993,46 @@ class TestAdversarialRegressionHarness(unittest.TestCase):
             self.assertAlmostEqual(g9_pri["summary"]["max_checker_patch_peak"], 1.0, places=3)
             self.assertIn(2, g9_pri["adversarial_target_indices"], g9_pri["adversarial_target_indices"])
 
+            # 9. Exact rational 3/20 boundary (408^2 / (40 * 27744) == 3/20, whose float64 division
+            #    gives 0.15000000000000002 > 0.15): MUST PASS on both training & sample roles; nudging
+            #    one carrier pixel strictly above 3/20 MUST FAIL!
+            S_rat = np.array([28, 24, 23, 23, 23, -23, -23, -23, -24, -28], dtype=np.int64)
+            a_rat = np.array([10, 10, 10, 10, 11, 11, 10, 10, 10, 10], dtype=np.int64)
+            yy_r, xx_r = np.mgrid[0:4, 0:10]
+            car_r = np.where(((yy_r + xx_r) & 1) == 0, 1, -1)
+            tile_eq = (128 + S_rat[None, :] + a_rat[None, :] * car_r).astype(np.uint8)
+            im_eq = np.tile(tile_eq, (13, 15))[:50, :146]
+            rgb_eq = np.stack([im_eq, im_eq, im_eq], axis=-1)
+
+            for role_r in ("training", "sample"):
+                fd_eq = Path(td) / f"exact_rat320_{role_r}" / "frame_0000"
+                t_r = "146x50"
+                tb, ts = _save_png(fd_eq / t_r / "tonemapped.png", rgb_eq)
+                (fd_eq / "frame.json").write_text(json.dumps({
+                    "frame": 0, "job": "fixture", "segment": "seg",
+                    "tiers": {t_r: {"tonemapped": {"file": f"{t_r}/tonemapped.png", "size": [146, 50], "bytes": tb, "sha256": ts}}},
+                }), encoding="utf-8")
+                g9_eq = aa.evaluate_grt9_framing_wall_blur(da.discover_frames([fd_eq.parent], []), dataset_role=role_r)
+                self.assertEqual(g9_eq["status"], "PASS", f"{role_r} exact 3/20 should PASS: {g9_eq}")
+                self.assertNotIn("checkerboard_dither_fade", {v["kind"] for v in g9_eq["violations"]})
+                self.assertEqual(g9_eq["summary"]["max_checker_nyq_ratio"], 0.15)
+
+            # Strictly above 3/20 (increase carrier amplitude on one column from 10 to 11 -> ratio > 3/20): MUST FAIL!
+            a_gt = a_rat.copy()
+            a_gt[0] = 11
+            tile_gt = (128 + S_rat[None, :] + a_gt[None, :] * car_r).astype(np.uint8)
+            im_gt = np.tile(tile_gt, (13, 15))[:50, :146]
+            rgb_gt = np.stack([im_gt, im_gt, im_gt], axis=-1)
+            fd_gt = Path(td) / "exact_rat_gt320" / "frame_0000"
+            tb, ts = _save_png(fd_gt / "146x50" / "tonemapped.png", rgb_gt)
+            (fd_gt / "frame.json").write_text(json.dumps({
+                "frame": 0, "job": "fixture", "segment": "seg",
+                "tiers": {"146x50": {"tonemapped": {"file": "146x50/tonemapped.png", "size": [146, 50], "bytes": tb, "sha256": ts}}},
+            }), encoding="utf-8")
+            g9_gt = aa.evaluate_grt9_framing_wall_blur(da.discover_frames([fd_gt.parent], []))
+            self.assertEqual(g9_gt["status"], "FAIL", g9_gt)
+            self.assertIn("checkerboard_dither_fade", {v["kind"] for v in g9_gt["violations"]})
+
 
 if __name__ == "__main__":
     unittest.main()

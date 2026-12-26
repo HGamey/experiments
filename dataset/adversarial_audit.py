@@ -30,6 +30,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from fractions import Fraction
 from pathlib import Path, PurePosixPath
 
 import numpy as np
@@ -3637,16 +3638,25 @@ def _eroded_flat_depth_fraction(
     return float(eroded.mean())
 
 
-def _eval_nyq_exact_on_coords(rgb_u8, ys, xs, ph, pw):
+def _eval_nyq_exact_on_coords(rgb_u8, ys, xs, ph, pw, *, nyq_thresh=DEFAULT_GRT9_CHECKER_NYQ_RATIO):
     """Exact 2x2 symmetric sub-tile Parseval Nyquist energy ratio on window origins (ys, xs).
 
-    Uses exact integer luma weights ``299*R + 587*G + 114*B`` in ``int64`` centered at the ROI
-    channel minimum, guaranteeing exact shift invariance (``rgb + c``), exact H/V mirror
-    invariance (even or odd ``ph``/``pw``), and O(ROI) vectorized speed.
+    Returns ``(best_nyq_f64, best_exceeds_exact)``:
+    - Uses exact integer luma weights ``299*R + 587*G + 114*B`` in ``int64`` centered at the ROI
+      channel minimum, guaranteeing exact shift invariance (``rgb + c``), exact H/V mirror
+      invariance (even or odd ``ph``/``pw``), and O(ROI) vectorized speed.
+    - For any candidate falling within ``1e-9`` of ``nyq_thresh``, verifies the strict inequality
+      using Python arbitrary-precision integers against ``Fraction(str(float(nyq_thresh)))``,
+      eliminating IEEE-754 1-ULP rounding flips on exact rational boundary ratios (e.g. ``3/20``).
     """
     n_pts = int(len(ys))
     if n_pts == 0:
-        return np.zeros(0, dtype=np.float64)
+        return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=bool)
+
+    hh = ph // 2
+    hw = pw // 2
+    if hh < 2 or hw < 2:
+        return np.zeros(n_pts, dtype=np.float64), np.zeros(n_pts, dtype=bool)
 
     y_min = int(ys.min())
     y_max = int(ys.max())
@@ -3661,17 +3671,25 @@ def _eval_nyq_exact_on_coords(rgb_u8, ys, xs, ph, pw):
     r_roi = roi_rgb[..., 0].astype(np.int64)
     g_roi = roi_rgb[..., 1].astype(np.int64)
     b_roi = roi_rgb[..., 2].astype(np.int64)
-    l_roi = 299 * r_roi + 587 * g_roi + 114 * b_roi
+    if np.array_equal(r_roi, g_roi) and np.array_equal(r_roi, b_roi):
+        # Grayscale: R == G == B and luma == 1000*R have identical Parseval Nyquist ratios
+        channels = (r_roi,)
+    else:
+        l_roi = 299 * r_roi + 587 * g_roi + 114 * b_roi
+        channels = (l_roi, r_roi, g_roi, b_roi)
 
-    hh = ph // 2
-    hw = pw // 2
-    # Symmetric 4-corner sub-tiles (disjoint for even ph/pw; mirror-symmetric for odd ph/pw)
+    # Symmetric 4-corner sub-tiles (all 4 share identical area n_sub = hh * hw; mirror-symmetric even for odd ph/pw)
     sub_boxes = (
         (0, hh, 0, hw),
         (0, hh, pw - hw, pw),
         (ph - hh, ph, 0, hw),
         (ph - hh, ph, pw - hw, pw),
     )
+    n_sub = int(hh * hw)
+    nyq_f = float(nyq_thresh)
+    nyq_frac = Fraction(str(nyq_f)) if math.isfinite(nyq_f) else None
+    num_f = nyq_frac.numerator if nyq_frac is not None else 0
+    den_f = nyq_frac.denominator if nyq_frac is not None else 1
 
     carrier = np.where(
         (
@@ -3689,7 +3707,8 @@ def _eval_nyq_exact_on_coords(rgb_u8, ys, xs, ph, pw):
     use_dense_2d = (n_pts * 4 >= win_h * win_w)
 
     best_nyq = np.zeros(n_pts, dtype=np.float64)
-    for ch_raw in (l_roi, r_roi, g_roi, b_roi):
+    best_exceeds = np.zeros(n_pts, dtype=bool)
+    for ch_raw in channels:
         ch = ch_raw - int(ch_raw.min())
         cs1 = np.zeros((roi_h + 1, roi_w + 1), dtype=np.int64)
         cs1[1:, 1:] = ch.cumsum(axis=0).cumsum(axis=1)
@@ -3701,12 +3720,9 @@ def _eval_nyq_exact_on_coords(rgb_u8, ys, xs, ph, pw):
         if use_dense_2d:
             total_ac = np.zeros((win_h, win_w), dtype=np.float64)
             total_nyq = np.zeros((win_h, win_w), dtype=np.float64)
+            area_i = n_sub
+            area = float(area_i)
             for dy0, dy1, dx0, dx1 in sub_boxes:
-                sh, sw = dy1 - dy0, dx1 - dx0
-                if sh < 2 or sw < 2:
-                    continue
-                area_i = sh * sw
-                area = float(area_i)
                 s1 = (
                     cs1[dy1 : dy1 + win_h, dx1 : dx1 + win_w]
                     - cs1[dy0 : dy0 + win_h, dx1 : dx1 + win_w]
@@ -3749,12 +3765,9 @@ def _eval_nyq_exact_on_coords(rgb_u8, ys, xs, ph, pw):
         else:
             total_ac = np.zeros(n_pts, dtype=np.float64)
             total_nyq = np.zeros(n_pts, dtype=np.float64)
+            area_i = n_sub
+            area = float(area_i)
             for dy0, dy1, dx0, dx1 in sub_boxes:
-                sh, sw = dy1 - dy0, dx1 - dx0
-                if sh < 2 or sw < 2:
-                    continue
-                area_i = sh * sw
-                area = float(area_i)
                 by0, by1 = ly + dy0, ly + dy1
                 bx0, bx1 = lx + dx0, lx + dx1
                 s1 = cs1[by1, bx1] - cs1[by0, bx1] - cs1[by1, bx0] + cs1[by0, bx0]
@@ -3777,8 +3790,44 @@ def _eval_nyq_exact_on_coords(rgb_u8, ys, xs, ph, pw):
         ratio = np.zeros(n_pts, dtype=np.float64)
         nz = t_ac > 1e-6
         ratio[nz] = t_nyq[nz] / t_ac[nz]
+
+        if nyq_frac is not None:
+            exceeds_ch = nz & (ratio > (nyq_f + 1e-9))
+            near_idx = np.flatnonzero(nz & (np.abs(ratio - nyq_f) <= 1e-9))
+            if near_idx.size > 0:
+                ny_b = ly[near_idx]
+                nx_b = lx[near_idx]
+                num_sum = np.zeros(near_idx.size, dtype=object)
+                den_sum = np.zeros(near_idx.size, dtype=object)
+                for dy0, dy1, dx0, dx1 in sub_boxes:
+                    by0, by1 = ny_b + dy0, ny_b + dy1
+                    bx0, bx1 = nx_b + dx0, nx_b + dx1
+                    s1_o = (cs1[by1, bx1] - cs1[by0, bx1] - cs1[by1, bx0] + cs1[by0, bx0]).astype(object)
+                    s2_o = (cs2[by1, bx1] - cs2[by0, bx1] - cs2[by1, bx0] + cs2[by0, bx0]).astype(object)
+                    sm_o = (csm[by1, bx1] - csm[by0, bx1] - csm[by1, bx0] + csm[by0, bx0]).astype(object)
+                    sc_o = (csc[by1, bx1] - csc[by0, bx1] - csc[by1, bx0] + csc[by0, bx0]).astype(object)
+                    ac_num = n_sub * s2_o - s1_o * s1_o
+                    pos = ac_num > 0
+                    if np.any(pos):
+                        amp_num = n_sub * sm_o[pos] - s1_o[pos] * sc_o[pos]
+                        num_sum[pos] = num_sum[pos] + (amp_num * amp_num)
+                        den_sum[pos] = den_sum[pos] + ac_num[pos]
+                exact_gt = np.zeros(near_idx.size, dtype=bool)
+                exact_pos = den_sum > 0
+                if np.any(exact_pos):
+                    lhs = den_f * num_sum[exact_pos]
+                    rhs = (num_f * n_sub * n_sub) * den_sum[exact_pos]
+                    exact_gt[exact_pos] = (lhs > rhs).astype(bool)
+                exceeds_ch[near_idx] = exact_gt
+                not_gt = near_idx[~exact_gt]
+                if not_gt.size > 0:
+                    ratio[not_gt] = np.minimum(ratio[not_gt], nyq_f)
+        else:
+            exceeds_ch = nz & (ratio > nyq_f)
+
+        best_exceeds |= exceeds_ch
         np.maximum(best_nyq, ratio, out=best_nyq)
-    return best_nyq
+    return best_nyq, best_exceeds
 
 
 def _checkerboard_dither_metrics(
@@ -3791,17 +3840,19 @@ def _checkerboard_dither_metrics(
 ):
     """Detect phase-locked 1px screen-door checkerboard fade artifacts (e.g. near-camera dither).
 
-    Returns ``(global_coh_frac, selected_patch_coh_frac, selected_patch_nyq_ratio)`` as unrounded floats:
+    Returns ``(global_coh_frac, selected_patch_coh_frac, selected_patch_nyq_ratio, exceeds_exact)``:
     - Evaluates exact Parseval Nyquist ``(pi, pi)`` energy across ALL candidate sliding angular windows
-      exceeding ``peak_thresh`` (eliminating ``argmax`` tie bias and guaranteeing strict H/V mirror
-      invariance). If any window jointly satisfies ``patch_coh > peak_thresh`` AND ``nyq > nyq_thresh``,
-      returns the maximum ``(patch_coh, nyq)`` among violating windows; otherwise returns the maximum
-      ``(patch_coh, nyq)`` across all tied peak-coherence windows.
+      strictly exceeding ``peak_thresh`` (exact rational integer bound) and uses exact arbitrary-precision
+      integer cross-multiplication near ``nyq_thresh``, eliminating ``argmax`` tie bias and IEEE-754
+      1-ULP boundary flips while guaranteeing strict H/V mirror and shift invariance.
+    - If any window jointly satisfies ``patch_coh > peak_thresh`` AND ``nyq > nyq_thresh`` (exact),
+      returns the maximum ``(patch_coh, nyq)`` among violating windows with ``exceeds_exact=True``;
+      otherwise returns the maximum ``(patch_coh, nyq)`` across tied peak windows with ``exceeds_exact=False``.
     """
     arr = rgb_u8.astype(np.float32)
     h, w = arr.shape[:2]
     if h < 6 or w < 6:
-        return 0.0, 0.0, 0.0
+        return 0.0, 0.0, 0.0, False
 
     A = arr[:-1, :-1, :]
     B = arr[:-1, 1:, :]
@@ -3824,26 +3875,34 @@ def _checkerboard_dither_metrics(
     win = cs[wh:, ww:] - cs[:-wh, ww:] - cs[wh:, :-ww] + cs[:-wh, :-ww]
     max_cnt = int(win.max())
     if max_cnt <= 0:
-        return global_coh, 0.0, 0.0
+        return global_coh, 0.0, 0.0, False
 
-    area = float(wh * ww)
+    area_i = int(wh * ww)
+    area = float(area_i)
     ph, pw = wh + 2, ww + 2
-    cand_ys, cand_xs = np.nonzero(win > (peak_thresh * area))
+    peak_f = float(peak_thresh)
+    if math.isfinite(peak_f):
+        peak_frac = Fraction(str(peak_f))
+        min_win_cnt = (peak_frac.numerator * area_i) // peak_frac.denominator + 1
+        cand_ys, cand_xs = np.nonzero(win >= min_win_cnt)
+    else:
+        cand_ys, cand_xs = np.nonzero(win > (peak_f * area))
     if cand_ys.size > 0:
-        nyqs = _eval_nyq_exact_on_coords(rgb_u8, cand_ys, cand_xs, ph, pw)
-        viol = nyqs > nyq_thresh
+        nyqs, viol = _eval_nyq_exact_on_coords(
+            rgb_u8, cand_ys, cand_xs, ph, pw, nyq_thresh=nyq_thresh
+        )
         if np.any(viol):
             v_peaks = win[cand_ys[viol], cand_xs[viol]].astype(np.float64) / area
             v_nyqs = nyqs[viol]
             max_vp = float(v_peaks.max())
             best_nyq = float(v_nyqs[v_peaks == max_vp].max())
-            return global_coh, max_vp, best_nyq
+            return global_coh, max_vp, best_nyq, True
         top_mask = win[cand_ys, cand_xs] == max_cnt
-        return global_coh, float(max_cnt) / area, float(nyqs[top_mask].max())
+        return global_coh, float(max_cnt) / area, float(nyqs[top_mask].max()), False
 
     top_ys, top_xs = np.nonzero(win == max_cnt)
-    nyqs = _eval_nyq_exact_on_coords(rgb_u8, top_ys, top_xs, ph, pw)
-    return global_coh, float(max_cnt) / area, float(nyqs.max())
+    nyqs, _ = _eval_nyq_exact_on_coords(rgb_u8, top_ys, top_xs, ph, pw, nyq_thresh=nyq_thresh)
+    return global_coh, float(max_cnt) / area, float(nyqs.max()), False
 
 
 def evaluate_grt9_framing_wall_blur(
@@ -3899,7 +3958,7 @@ def evaluate_grt9_framing_wall_blur(
         lap14 = beauty_batch.sharp(rgb)
         flat_e = _eroded_flat_fraction(luma)
         mean_luma = float(luma.mean())
-        checker_frac, checker_patch_peak, checker_nyq_ratio = _checkerboard_dither_metrics(
+        checker_frac, checker_patch_peak, checker_nyq_ratio, checker_dither_exceeds = _checkerboard_dither_metrics(
             rgb,
             diff_thresh=checker_diff_thresh,
             patch_div=checker_patch_div,
@@ -3990,6 +4049,7 @@ def evaluate_grt9_framing_wall_blur(
             "checker_frac": float(checker_frac),
             "checker_patch_peak": float(checker_patch_peak),
             "checker_nyq_ratio": float(checker_nyq_ratio),
+            "checker_dither_exceeds": bool(checker_dither_exceeds),
         })
 
     def _fmt_row(r):
@@ -4037,10 +4097,7 @@ def evaluate_grt9_framing_wall_blur(
     tail_row = rows[-1]
 
     def _is_checker_dither(r):
-        return (
-            r["checker_patch_peak"] > checker_patch_peak_thresh
-            and r["checker_nyq_ratio"] > checker_nyq_thresh
-        )
+        return bool(r["checker_dither_exceeds"])
 
     # Prioritize genuine violating checkerboard frames over high-peak/low-Nyquist non-violating frames
     worst_checker_row = max(
