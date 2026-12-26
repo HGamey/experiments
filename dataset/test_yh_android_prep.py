@@ -572,6 +572,7 @@ class TestExportCompactRepackDepthAdmissionR3(unittest.TestCase):
         rm = export_compact.readme({"tonemapped", "depth"}, depth_converted_from="standard_z_gles")
         self.assertIn("float32 减法舍入", rm)
         self.assertNotIn("无损翻转", rm)
+        self.assertNotIn("精确可逆", rm)
         proc = subprocess.run(
             [sys.executable, str(HERE / "export_compact.py"), "--help"],
             capture_output=True, text=True,
@@ -580,6 +581,20 @@ class TestExportCompactRepackDepthAdmissionR3(unittest.TestCase):
         help_text = " ".join(proc.stdout.split())
         self.assertIn("float32 减法舍入", help_text)
         self.assertNotIn("无损翻转", help_text)
+        self.assertNotIn("精确可逆", help_text)
+        # D24 standard-Z raw flip meaning also honestly notes float32 rounding (no "无损翻转"/"精确可逆")
+        d24_item = {
+            "file": "2x1/depth.raw",
+            "size": [2, 1],
+            "format": "D24_UNORM_S8_UINT(129) depth aspect",
+            "row_order": "top_first",
+            "depth_convention": "standard_z_gles",
+        }
+        d24_raw = np.array([0x400001, 0x400002], dtype="<u4").tobytes()
+        _, _, (_, d24_meaning) = export_compact.depth(d24_item, d24_raw, unify_reverse_z=True)
+        self.assertIn("float32 减法舍入", d24_meaning)
+        self.assertNotIn("无损翻转", d24_meaning)
+        self.assertNotIn("精确可逆", d24_meaning)
 
     def test_capture_clis_work_in_stdlib_only_isolated_mode(self):
         for script in ("yh_replay.py", "yh_fa_probe.py"):

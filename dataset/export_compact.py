@@ -169,7 +169,7 @@ depth.exr 用 OpenCV 读出来是 (H, W) float32；lit_hdr.exr 读出来是 floa
 
 DEPTH_ROW = "| depth.exr | 深度，通道 Y，float32，0–1，reverse-Z：越近越大，0 是远平面（天空）；若 raw 高 8 位 stencil 不全为 0（如 Maleoon 920 D24S8），另附通道 S（0–255 整数 stencil 原值，frame.json 的 format 会写明） |"
 DEPTH_ROW_STANDARD_Z = "| depth.exr | 深度，通道 Y，float32，0–1，standard-Z（OpenGL ES）：越远越大，0 是近平面，1 是远平面（天空）；若 raw 高 8 位 stencil 不全为 0，另附通道 S（0–255 整数 stencil 原值，frame.json 的 format 会写明） |"
-DEPTH_ROW_UNIFIED_REVERSE_Z = "| depth.exr | 深度，通道 Y，float32，0–1，reverse-Z（越近越大，0 是远平面/天空，1 是近平面；已由 `{src}` 按 float32 翻转 `d_rev = 1.0 - d` 统一——D24 源精确可逆，D32 浮点源含 float32 减法舍入，每帧 `camera_proj`/`camera_vp`/`camera_zbuffer_params` 已同步变换）；仅 D24S8 源且 raw 高 8 位 stencil 不全为 0 时另附通道 S（0–255 整数 stencil 原值，frame.json 的 format 会写明） |"
+DEPTH_ROW_UNIFIED_REVERSE_Z = "| depth.exr | 深度，通道 Y，float32，0–1，reverse-Z（越近越大，0 是远平面/天空，1 是近平面；已由 `{src}` 在 float32 域执行 `d_rev = 1.0 - d` 翻转统一，含 float32 减法舍入、非逐位可逆，每帧 `camera_proj`/`camera_vp`/`camera_zbuffer_params` 已同步变换）；仅 D24S8 源且 raw 高 8 位 stencil 不全为 0 时另附通道 S（0–255 整数 stencil 原值，frame.json 的 format 会写明） |"
 CAM_DELTA_STEREO_SECTION = """
 ## 零时间差双视角立体配对（`cam_delta`）
 
@@ -541,7 +541,7 @@ def depth(item, data, channel="depth", unify_reverse_z=False):
         src_conv = standard_z_source_label(None, item)
         y = convert_depth_standard_to_reverse_z(y)
         base = (
-            f"深度, D24 的低 24 位除以 2^24−1 并由 {src_conv} 无损翻转 (d_rev = 1.0 - d) 统一至 reverse-Z (0–1): "
+            f"深度, D24 的低 24 位除以 2^24−1 并由 {src_conv} 在 float32 域翻转 (d_rev = 1.0 - d，含 float32 减法舍入、非逐位可逆) 统一至 reverse-Z (0–1): "
             "越近越大, 0 是远平面 (天空), 1 是近平面 (camera_proj 已同步按 row2' = row3 - row2 变换)"
         )
     elif is_std:
@@ -985,8 +985,8 @@ def repack_compact_frame(
        - alpha 恒为 0/255 -> 逐像素无损转为 8-bit RGB PNG (A=0 标注 alpha_omitted_constant=0)；
        - alpha 非常值 -> 逐像素无损拆分为纯 8-bit RGB PNG + 独立 8-bit 灰度 <ch>_alpha.png sidecar，
          严格校验 dstack([rgb_back, a_back]) == orig_rgba 逐位一致。
-    2. 可选 unify_depth_reverse_z=True：将 OpenGL ES Standard-Z depth.exr / right_depth.exr 按 float32 翻转
-       (d_rev = 1.0 - d，D24 精确可逆并保留 S stencil，D32 含 float32 减法舍入)，并同步变换 camera_proj / camera_vp / camera_zbuffer_params / cam_delta。
+    2. 可选 unify_depth_reverse_z=True：将 OpenGL ES Standard-Z depth.exr / right_depth.exr 在 float32 域执行翻转
+       (d_rev = 1.0 - d，含 float32 减法舍入、非逐位可逆；D24S8 保留 S stencil)，并同步变换 camera_proj / camera_vp / camera_zbuffer_params / cam_delta。
     3. 其余未改动文件（lit_hdr/mv/ui_layer/UE5 normal.exr/Reverse-Z depth 等）校验字节数与 sha256 后优先硬链接复用
        （零额外占盘，跨盘自动回退拷贝），原目录只读不改。"""
     _validate_png_compress_level(png_compress_level)
@@ -1137,7 +1137,7 @@ def repack_compact_frame(
                         new_item["meaning"] = base
                     else:
                         base = (
-                            f"深度, D24 的低 24 位除以 2^24−1 并由 {src_conv} 无损翻转 (d_rev = 1.0 - d) 统一至 reverse-Z (0–1): "
+                            f"深度, D24 的低 24 位除以 2^24−1 并由 {src_conv} 在 float32 域翻转 (d_rev = 1.0 - d，含 float32 减法舍入、非逐位可逆) 统一至 reverse-Z (0–1): "
                             "越近越大, 0 是远平面 (天空), 1 是近平面 (camera_proj 已同步按 row2' = row3 - row2 变换)"
                         )
                         if "S" in out_ch:
@@ -1369,7 +1369,7 @@ def main(argv=None):
         "--unify-depth-reverse-z",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="将 OpenGL ES Standard-Z (0=near, 1=far) depth.exr 按 float32 翻转 (d_rev = 1.0 - d；D24 源精确可逆，D32 浮点源含 float32 减法舍入) 统一至 Reverse-Z (0=far, 1=near)，并同步变换 camera_proj / camera_vp / camera_zbuffer_params（原始 raw 导出默认开启，--repack-compact 默认关闭，可用 --no-unify-depth-reverse-z 显式关闭）",
+        help="将 OpenGL ES Standard-Z (0=near, 1=far) depth.exr 在 float32 域执行翻转 (d_rev = 1.0 - d，含 float32 减法舍入、非逐位可逆) 统一至 Reverse-Z (0=far, 1=near)，并同步变换 camera_proj / camera_vp / camera_zbuffer_params（原始 raw 导出默认开启，--repack-compact 默认关闭，可用 --no-unify-depth-reverse-z 显式关闭）",
     )
     ap.add_argument(
         "--exclude-frames",
