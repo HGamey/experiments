@@ -595,8 +595,49 @@ def validate_spatial_index_entry(entry, entry_idx=0):
         return False, f"entry[{entry_idx}] ({did}) has invalid up_axis={ua!r}"
 
     has_poses = isinstance(cam_pos, list) and len(cam_pos) > 0
-    has_vis = isinstance(entry.get("visual_descriptors"), list) and len(entry["visual_descriptors"]) > 0
-    has_sem = isinstance(entry.get("semantic_embeddings"), list) and len(entry["semantic_embeddings"]) > 0
+    vis = entry.get("visual_descriptors")
+    has_vis = False
+    if vis is not None:
+        if not isinstance(vis, list):
+            return False, f"entry[{entry_idx}] ({did}) has non-list visual_descriptors"
+        if len(vis) > 0:
+            first_len = None
+            for ri, row in enumerate(vis):
+                if not isinstance(row, list) or len(row) < 3 or not all(_is_finite_number(v) for v in row):
+                    return False, f"entry[{entry_idx}] ({did}) has invalid visual_descriptors[{ri}]"
+                if first_len is None:
+                    first_len = len(row)
+                elif len(row) != first_len:
+                    return False, f"entry[{entry_idx}] ({did}) has ragged visual_descriptors width"
+            dshape = entry.get("descriptor_shape")
+            if (
+                isinstance(dshape, list)
+                and len(dshape) == 3
+                and all(isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in dshape)
+            ):
+                exp_dim = dshape[0] * dshape[1] * dshape[2]
+            else:
+                exp_dim = 9 * 16 * 3
+            if first_len != exp_dim:
+                return False, f"entry[{entry_idx}] ({did}) visual_descriptors width {first_len} != {exp_dim}"
+            has_vis = True
+
+    sem = entry.get("semantic_embeddings")
+    has_sem = False
+    if sem is not None:
+        if not isinstance(sem, list):
+            return False, f"entry[{entry_idx}] ({did}) has non-list semantic_embeddings"
+        if len(sem) > 0:
+            first_len = None
+            for ri, row in enumerate(sem):
+                if not isinstance(row, list) or len(row) == 0 or not all(_is_finite_number(v) for v in row):
+                    return False, f"entry[{entry_idx}] ({did}) has invalid semantic_embeddings[{ri}]"
+                if first_len is None:
+                    first_len = len(row)
+                elif len(row) != first_len:
+                    return False, f"entry[{entry_idx}] ({did}) has ragged semantic_embeddings width"
+            has_sem = True
+
     fc = entry.get("frame_count")
     has_valid_poseless = (
         has_cam_key
@@ -690,6 +731,8 @@ def compare_spatial_proximity(
             "median_dist_3d_m": None,
             "centroid_dist_3d_m": None,
             "min_vertical_delta_m": None,
+            "qualifying_dist_3d_m": None,
+            "qualifying_vertical_delta_m": None,
             "best_segment_dist_3d_m": None,
             "best_segment_vertical_delta_m": None,
             "best_segment_name": None,
@@ -758,7 +801,8 @@ def compare_spatial_proximity(
 
     reasons = []
     warnings = []
-    report_vert = min_vert
+    qual_d3 = None
+    qual_vert = None
     report_seg_d3, report_seg_vert, report_seg_name, report_seg_frames = (
         best_seg_d3, best_seg_vert, best_seg_name, best_seg_frames
     )
@@ -773,6 +817,8 @@ def compare_spatial_proximity(
         ]
         if bool(joint_float_pair.any()) and float_segs:
             f_min_d3 = float(d3[joint_float_pair].min())
+            f_min_vert = float(d_up[joint_float_pair & (d3 <= (f_min_d3 + 1e-9))].min())
+            qual_d3, qual_vert = f_min_d3, f_min_vert
             report_seg_d3, report_seg_vert, report_seg_name, report_seg_frames = float_segs[0]
             if (
                 sob_p90 is not None
@@ -815,7 +861,7 @@ def compare_spatial_proximity(
         if bool(joint_hard_pair.any()) and hard_segs:
             h_min_d3 = float(d3[joint_hard_pair].min())
             h_min_vert = float(d_up[joint_hard_pair & (d3 <= (h_min_d3 + 1e-9))].min())
-            report_vert = h_min_vert
+            qual_d3, qual_vert = h_min_d3, h_min_vert
             report_seg_d3, report_seg_vert, report_seg_name, report_seg_frames = hard_segs[0]
             if is_local or both_indoor:
                 if has_indoor_corrob:
@@ -836,7 +882,7 @@ def compare_spatial_proximity(
         elif bool(joint_zone_pair.any()) and zone_segs:
             z_min_d3 = float(d3[joint_zone_pair].min())
             z_min_vert = float(d_up[joint_zone_pair & (d3 <= (z_min_d3 + 1e-9))].min())
-            report_vert = z_min_vert
+            qual_d3, qual_vert = z_min_d3, z_min_vert
             report_seg_d3, report_seg_vert, report_seg_name, report_seg_frames = zone_segs[0]
             corrob_hits = []
             if hsv_p90 is not None and hsv_p90 >= global_zone_hsv_p90:
@@ -858,7 +904,7 @@ def compare_spatial_proximity(
         elif bool(joint_warn_pair.any()):
             w_min_d3 = float(d3[joint_warn_pair].min())
             w_min_vert = float(d_up[joint_warn_pair & (d3 <= (w_min_d3 + 1e-9))].min())
-            report_vert = w_min_vert
+            qual_d3, qual_vert = w_min_d3, w_min_vert
             warnings.append(
                 f"global_world_nearby_zone: min3D={w_min_d3:.2f}m, cent3D={cent_d3:.2f}m, minVert={w_min_vert:.2f}m"
             )
@@ -875,7 +921,9 @@ def compare_spatial_proximity(
         "min_dist_3d_m": round(min_d3, 4),
         "median_dist_3d_m": round(med_d3, 4),
         "centroid_dist_3d_m": round(cent_d3, 4),
-        "min_vertical_delta_m": round(report_vert, 4),
+        "min_vertical_delta_m": round(min_vert, 4),
+        "qualifying_dist_3d_m": round(qual_d3, 4) if qual_d3 is not None else None,
+        "qualifying_vertical_delta_m": round(qual_vert, 4) if qual_vert is not None else None,
         "best_segment_dist_3d_m": round(report_seg_d3, 4),
         "best_segment_vertical_delta_m": round(report_seg_vert, 4),
         "best_segment_name": report_seg_name,

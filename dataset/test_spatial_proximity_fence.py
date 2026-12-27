@@ -639,13 +639,23 @@ class TestSpatialProximityFence(unittest.TestCase):
             self.assertEqual(g6_req_xgame["catalog_compared_datasets"], 0)
             self.assertIn("no_comparable_catalog_entries", {v["kind"] for v in g6_req_xgame["violations"]})
 
-            # 4. Malformed / stub index entries MUST fail-closed (exit code 2) in both CLI & audit_nxn!
+            # 4. Malformed / stub / invalid legacy descriptor index entries MUST fail-closed (exit code 2)!
             for bad_name, bad_payload in (
                 ("bad_nulls.json", {"datasets": [None, {}]}),
                 ("bad_stub.json", {"schema": spf.SPATIAL_INDEX_SCHEMA, "datasets": [None, {}, {"dataset_id": "x"}]}),
+                ("bad_vis_null.json", {"datasets": [{"dataset_id": "x", "visual_descriptors": [None]}]}),
+                ("bad_vis_width.json", {"datasets": [{"dataset_id": "x", "visual_descriptors": [[1.0, 2.0, 3.0]]}]}),
+                ("bad_sem_empty.json", {"datasets": [{"dataset_id": "y", "semantic_embeddings": [[]]}]}),
+                ("bad_both_legacy.json", {"datasets": [{"dataset_id": "x", "visual_descriptors": [None]}, {"dataset_id": "y", "semantic_embeddings": [[]]}]}),
             ):
                 bad_p = td_p / bad_name
                 bad_p.write_text(json.dumps(bad_payload), encoding="utf-8")
+                with self.assertRaises(spf.SpatialFenceError):
+                    spf.load_index_entries(bad_p)
+                with self.assertRaises(spf.SpatialFenceError):
+                    spf.evaluate_spatial_fence(spf.load_spatial_signatures_from_paths([ds_self])[0], bad_payload["datasets"])
+                with self.assertRaises(spf.SpatialFenceError):
+                    spf.audit_spatial_nxn(bad_payload["datasets"])
                 p_bad_cand = subprocess.run(
                     [sys.executable, str(HERE / "spatial_proximity_fence.py"), str(ds_self), "--catalog-index", str(bad_p)],
                     capture_output=True, text=True, check=False,
@@ -656,6 +666,29 @@ class TestSpatialProximityFence(unittest.TestCase):
                     capture_output=True, text=True, check=False,
                 )
                 self.assertEqual(p_bad_nxn.returncode, 2, p_bad_nxn.stdout + p_bad_nxn.stderr)
+
+            # Valid legacy visual/semantic entries & valid pose-less entry MUST still be accepted cleanly!
+            valid_legacy = [
+                {"dataset_id": "legacy_vis", "visual_descriptors": [[0.0] * (9 * 16 * 3)]},
+                {"dataset_id": "legacy_sem", "semantic_embeddings": [[0.5, 0.5, 0.5]]},
+                {"dataset_id": "valid_poseless", "camera_positions": [], "frame_count": 12, "artifact_digest": "0" * 64},
+            ]
+            rep_leg = spf.audit_spatial_nxn(valid_legacy)
+            self.assertEqual(rep_leg["verdict"], "PASS", rep_leg)
+
+            # Separate nearest-pair vs qualifying-pair metrics when a closer layered segment coexists with a horizontal hit
+            sig_orig = {"dataset_id": "yh-orig", "game_id": "yh", "up_axis": 1, "camera_positions": [[0.0, 0.0, 0.0]] * 3}
+            sig_two = {
+                "dataset_id": "yh-two", "game_id": "yh", "up_axis": 1,
+                "camera_positions": [[0.0, 12.0, 0.0]] * 3 + [[16.0, 0.0, 0.0]] * 3,
+                "camera_segments": ["seg-upper"] * 3 + ["seg-horiz"] * 3,
+            }
+            r_two = spf.compare_spatial_proximity(sig_orig, sig_two, eff_visual_overlap=1.0)
+            self.assertEqual(r_two["status"], "FAIL", r_two)
+            self.assertEqual(r_two["min_dist_3d_m"], 12.0)
+            self.assertEqual(r_two["min_vertical_delta_m"], 12.0)
+            self.assertEqual(r_two["qualifying_dist_3d_m"], 16.0)
+            self.assertEqual(r_two["qualifying_vertical_delta_m"], 0.0)
 
             # 5. Unrounded meter-scale 5.00004m MUST NOT truncate to 5.0m in G-RT6!
             ds_yh_500004 = _build_posed_dataset(
