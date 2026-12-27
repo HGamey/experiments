@@ -463,7 +463,7 @@ class TestSpatialProximityFence(unittest.TestCase):
             rep_self = spf.evaluate_spatial_fence(s_a, [s_a])
             self.assertEqual(rep_self["self_excluded"], 1)
             self.assertEqual(rep_self["verdict"], "PASS")
-            s_a_nodig = dict(s_a, artifact_digest=None)
+            s_a_nodig = dict(s_a, artifact_digest=None, spatial_digest=None)
             rep_spoof = spf.evaluate_spatial_fence(s_a, [s_a_nodig])
             self.assertEqual(rep_spoof["self_excluded"], 0)
             self.assertEqual(rep_spoof["verdict"], "FAIL")
@@ -513,6 +513,229 @@ class TestSpatialProximityFence(unittest.TestCase):
                 dataset_role="training",
             )
             self.assertEqual(g6_default["status"], "INCOMPLETE", g6_default)
+
+    def test_r2_joint_vertical_binding_cross_tool_digest_strict_catalog_and_edge_cases(self):
+        """Regression tests for R2 review fixes:
+        (1) Distant same-height point cannot defeat >= 12m vertical layering (both A<>B & B<>A);
+        (2) Cross-tool spatial_digest self-exclusion (G-RT6 build_catalog_index -> spatial_proximity_fence);
+        (3) Strict --require-catalog-index cannot be bypassed by --reference-datasets or cross-game catalog;
+        (4) Malformed/stub index entries ([null, {}], {"dataset_id": "x"}) fail-closed with exit code 2;
+        (5) Unrounded meter-scale 5.00004m stays WARN standalone & PASS in G-RT6 (no 4-decimal truncation);
+        (6) .tar / .tar.gz suffix stripping preserves yh-room indoor exemption;
+        (7) Validated camera_view -R^T t fallback, sheared view rejection, mixed up_axis, bool override & k=1 sampling.
+        """
+        # 1a. Joint 3D + height pair/segment binding: distant [100, 0, 0] must NOT defeat 12m vertical layering!
+        sig_a = {"dataset_id": "yh-lower", "game_id": "yh", "up_axis": 1, "camera_positions": [[0.0, 0.0, 0.0]] * 3}
+        sig_b = {"dataset_id": "yh-upper", "game_id": "yh", "up_axis": 1, "camera_positions": [[0.0, 12.0, 0.0]] * 3}
+        self.assertEqual(spf.compare_spatial_proximity(sig_a, sig_b, eff_visual_overlap=1.0)["status"], "PASS")
+        sig_b_far = dict(sig_b, camera_positions=[[0.0, 12.0, 0.0]] * 3 + [[100.0, 0.0, 0.0]])
+        r_ab = spf.compare_spatial_proximity(sig_a, sig_b_far, eff_visual_overlap=1.0)
+        r_ba = spf.compare_spatial_proximity(sig_b_far, sig_a, eff_visual_overlap=1.0)
+        self.assertEqual(r_ab["status"], "PASS", r_ab)
+        self.assertEqual(r_ba["status"], "PASS", r_ba)
+        self.assertEqual(r_ab["min_vertical_delta_m"], 12.0)
+        self.assertEqual(r_ab["best_segment_vertical_delta_m"], 12.0)
+
+        # 1b. Multi-segment upper (z=15m) + distant (x=300m, z=0m) vs lower (z=0m) -> MUST PASS!
+        sig_multi_a = {
+            "dataset_id": "roco-multi", "game_id": "roco", "meters_per_unit": 1.0, "up_axis": 2,
+            "camera_positions": [[0.0, 0.0, 15.0], [1.0, 0.0, 15.0], [2.0, 0.0, 15.0], [300.0, 0.0, 0.0], [301.0, 0.0, 0.0], [302.0, 0.0, 0.0]],
+            "camera_segments": ["seg-upper"] * 3 + ["seg-far"] * 3,
+        }
+        sig_multi_b = {
+            "dataset_id": "roco-lower", "game_id": "roco", "meters_per_unit": 1.0, "up_axis": 2,
+            "camera_positions": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+            "camera_segments": ["seg-lower"] * 3,
+        }
+        self.assertEqual(spf.compare_spatial_proximity(sig_multi_a, sig_multi_b, eff_visual_overlap=1.0)["status"], "PASS")
+        self.assertEqual(spf.compare_spatial_proximity(sig_multi_b, sig_multi_a, eff_visual_overlap=1.0)["status"], "PASS")
+
+        # 7a. Mixed up_axis (Y-up vs Z-up) must NOT subtract raw coordinates!
+        sig_yup = {"dataset_id": "yh-y", "game_id": "yh", "up_axis": 1, "camera_positions": [[0.0, 50.0, 0.0]] * 3}
+        sig_zup = {"dataset_id": "yh-z", "game_id": "yh", "up_axis": 2, "camera_positions": [[0.0, 50.0, 0.0]] * 3}
+        r_mix = spf.compare_spatial_proximity(sig_yup, sig_zup)
+        self.assertTrue(r_mix["incompatible_up_axis"])
+        self.assertEqual(r_mix["status"], "WARN")
+        self.assertIsNone(r_mix["min_dist_3d_m"])
+
+        # 7b. Bool override rejected + single-sample _sample_indices(2, 1) no ZeroDivisionError
+        with self.assertRaises(spf.SpatialFenceError):
+            spf.infer_meters_per_unit("yh", [], override=True)
+        self.assertEqual(spf._sample_indices(2, 1), [1])
+        self.assertEqual(spf._sample_indices(5, 0), [])
+
+        # 7c. Sheared view matrix cannot flip 15 valid Y-up votes to Z-up, and valid rigid V recovers -R^T t
+        sheared_v = np.eye(4, dtype=np.float64)
+        sheared_v[1, 2] = 100.0
+        self.assertIsNone(spf.parse_valid_rigid_view_matrix(sheared_v.reshape(-1).tolist()))
+        valid_frames = [{"meta": {"camera_view": _make_view_matrix(up_axis=1)}} for _ in range(15)]
+        valid_frames.append({"meta": {"camera_view": sheared_v.reshape(-1).tolist()}})
+        self.assertEqual(spf.infer_up_axis("yh", valid_frames), 1)
+
+        v_shift = np.eye(4, dtype=np.float64)
+        v_shift[0, 3] = -2.0
+        self.assertEqual(spf.extract_camera_pos({"camera_view": v_shift.reshape(-1).tolist()}), [2.0, 0.0, 0.0])
+        self.assertIsNone(spf.extract_camera_pos({"camera_view": sheared_v.reshape(-1).tolist()}))
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            # 2. Cross-tool spatial_digest self-exclusion: G-RT6 build_catalog_index -> spatial_proximity_fence CLI
+            ds_self = _build_posed_dataset(
+                td_p / "roco-self-check-compact",
+                game_id="com.tencent.nrc",
+                poses=[[2000.0 + i * 20.0, 1500.0, 300.0] for i in range(6)],
+                scene_kinds="lagoon_blue_a",
+                up_axis=2,
+                match_mode="ue4_u4fv_triple",
+            )
+            grt6_cat = td_p / "grt6_catalog.json"
+            aa.build_catalog_index([ds_self], out_path=grt6_cat)
+            p_self = subprocess.run(
+                [sys.executable, str(HERE / "spatial_proximity_fence.py"), str(ds_self), "--catalog-index", str(grt6_cat), "--json"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_self.returncode, 0, p_self.stdout + p_self.stderr)
+            self_doc = json.loads(p_self.stdout)
+            self.assertEqual(self_doc["verdict"], "PASS", self_doc)
+            self.assertEqual(self_doc["self_excluded"], 1, self_doc)
+            self.assertEqual(self_doc["compared_datasets"], 0, self_doc)
+
+            # 3. Strict --require-catalog-index with --reference-datasets & cross-game catalog
+            ds_yh_a = _build_posed_dataset(
+                td_p / "yh-meter-a-compact",
+                game_id="yh",
+                poses=[[0.0, 0.0, 0.0]] * 3,
+                scene_kinds="lagoon_blue_a",
+                up_axis=1,
+            )
+            ds_yh_far = _build_posed_dataset(
+                td_p / "yh-meter-far-compact",
+                game_id="yh",
+                poses=[[100.0, 0.0, 0.0]] * 3,
+                scene_kinds="warm_harbor",
+                up_axis=1,
+            )
+            # 3a. Missing catalog_index_path + direct reference -> MUST FAIL under require_catalog_index=True!
+            g6_req_noref = aa.evaluate_grt6_cross_dataset_dedup(
+                da.discover_frames([ds_yh_a], []),
+                dataset_id=ds_yh_a.name,
+                dataset_role="training",
+                reference_datasets=[ds_yh_far],
+                require_catalog_index=True,
+            )
+            self.assertEqual(g6_req_noref["status"], "FAIL", g6_req_noref)
+            self.assertEqual(g6_req_noref["violations"][0]["kind"], "missing_catalog_index")
+
+            # 3b. Cross-game-only catalog + clean same-game direct reference -> MUST STILL FAIL under require_catalog_index=True!
+            g6_req_xgame = aa.evaluate_grt6_cross_dataset_dedup(
+                da.discover_frames([ds_yh_a], []),
+                dataset_id=ds_yh_a.name,
+                dataset_role="training",
+                catalog_index_path=grt6_cat,  # contains only roco!
+                reference_datasets=[ds_yh_far],
+                require_catalog_index=True,
+            )
+            self.assertEqual(g6_req_xgame["status"], "FAIL", g6_req_xgame)
+            self.assertEqual(g6_req_xgame["catalog_compared_datasets"], 0)
+            self.assertIn("no_comparable_catalog_entries", {v["kind"] for v in g6_req_xgame["violations"]})
+
+            # 4. Malformed / stub index entries MUST fail-closed (exit code 2) in both CLI & audit_nxn!
+            for bad_name, bad_payload in (
+                ("bad_nulls.json", {"datasets": [None, {}]}),
+                ("bad_stub.json", {"schema": spf.SPATIAL_INDEX_SCHEMA, "datasets": [None, {}, {"dataset_id": "x"}]}),
+            ):
+                bad_p = td_p / bad_name
+                bad_p.write_text(json.dumps(bad_payload), encoding="utf-8")
+                p_bad_cand = subprocess.run(
+                    [sys.executable, str(HERE / "spatial_proximity_fence.py"), str(ds_self), "--catalog-index", str(bad_p)],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(p_bad_cand.returncode, 2, p_bad_cand.stdout + p_bad_cand.stderr)
+                p_bad_nxn = subprocess.run(
+                    [sys.executable, str(HERE / "spatial_proximity_fence.py"), "--audit-nxn", str(bad_p)],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(p_bad_nxn.returncode, 2, p_bad_nxn.stdout + p_bad_nxn.stderr)
+
+            # 5. Unrounded meter-scale 5.00004m MUST NOT truncate to 5.0m in G-RT6!
+            ds_yh_500004 = _build_posed_dataset(
+                td_p / "yh-meter-edge-compact",
+                game_id="yh",
+                poses=[[5.00004, 0.0, 0.0]] * 3,
+                scene_kinds="warm_harbor",
+                up_axis=1,
+            )
+            g6_edge = aa.evaluate_grt6_cross_dataset_dedup(
+                da.discover_frames([ds_yh_a], []),
+                dataset_id=ds_yh_a.name,
+                dataset_role="training",
+                reference_datasets=[ds_yh_500004],
+            )
+            self.assertEqual(g6_edge["status"], "PASS", f"5.00004m must NOT false-fail G-RT6: {g6_edge}")
+
+            # 6. Packing yh-room as .tar and .tar.gz MUST preserve indoor origin exemption!
+            ds_lib = _build_posed_dataset(
+                td_p / "yh-library",
+                game_id="yh",
+                poses=[[0.0, 1.5, 0.0]] * 3,
+                scene_kinds="indoor_room_a",
+                up_axis=1,
+            )
+            ds_room = _build_posed_dataset(
+                td_p / "yh-room",
+                game_id="yh",
+                poses=[[0.0, 1.5, 0.0]] * 3,
+                scene_kinds="indoor_room_b",
+                up_axis=1,
+            )
+            room_tar = td_p / "yh-room.tar"
+            room_tgz = td_p / "yh-room.tar.gz"
+            with tarfile.open(room_tar, "w") as tf:
+                for fp in sorted(ds_room.rglob("*")):
+                    if fp.is_file():
+                        tf.add(fp, arcname=str(fp.relative_to(ds_room)))
+            with tarfile.open(room_tgz, "w:gz") as tf:
+                for fp in sorted(ds_room.rglob("*")):
+                    if fp.is_file():
+                        tf.add(fp, arcname=str(fp.relative_to(ds_room)))
+            for arch in (room_tar, room_tgz):
+                s_lib_t = spf.load_spatial_signatures_from_paths([ds_lib])[0]
+                s_arch_t = spf.load_spatial_signatures_from_paths([arch])[0]
+                self.assertTrue(s_arch_t["is_indoor"], f"{arch.name} should infer is_indoor=True")
+                self.assertEqual(spf.compare_spatial_proximity(s_lib_t, s_arch_t)["status"], "WARN")
+                g6_arch = aa.evaluate_grt6_cross_dataset_dedup(
+                    da.discover_frames([ds_lib], []),
+                    dataset_id=ds_lib.name,
+                    dataset_role="training",
+                    reference_datasets=[arch],
+                )
+                self.assertEqual(g6_arch["status"], "PASS", f"{arch.name} broke indoor exemption in G-RT6: {g6_arch}")
+
+            # 7d. End-to-end camera_view fallback when camera_pos is omitted
+            ds_view_only = td_p / "yh-view-only-compact"
+            _build_posed_dataset(
+                ds_view_only,
+                game_id="yh",
+                poses=[[0.0, 0.0, 0.0]] * 3,
+                scene_kinds="warm_harbor",
+                up_axis=1,
+            )
+            for fj_p in ds_view_only.rglob("frame.json"):
+                doc = json.loads(fj_p.read_text(encoding="utf-8"))
+                doc.pop("camera_pos", None)
+                doc["camera_view"] = v_shift.reshape(-1).tolist()
+                fj_p.write_text(json.dumps(doc), encoding="utf-8")
+            s_vo = spf.load_spatial_signatures_from_paths([ds_view_only])[0]
+            self.assertEqual(s_vo["camera_positions"][0], [2.0, 0.0, 0.0])
+            # 2.0m from ds_yh_a ([0,0,0]) -> FAIL in both standalone and G-RT6!
+            self.assertEqual(spf.compare_spatial_proximity(spf.load_spatial_signatures_from_paths([ds_yh_a])[0], s_vo)["status"], "FAIL")
+            g6_vo = aa.evaluate_grt6_cross_dataset_dedup(
+                da.discover_frames([ds_view_only], []),
+                dataset_id=ds_view_only.name,
+                dataset_role="training",
+                reference_datasets=[ds_yh_a],
+            )
+            self.assertEqual(g6_vo["status"], "FAIL", g6_vo)
 
 
 if __name__ == "__main__":

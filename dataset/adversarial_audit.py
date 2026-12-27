@@ -2031,16 +2031,17 @@ def extract_dataset_signature(frames, dataset_id, *, max_visual_samples=12):
     cam_positions = []
     cam_segments = []
     for f in ordered:
-        cp = f["meta"].get("camera_pos")
-        if isinstance(cp, (list, tuple)) and len(cp) == 3 and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in cp):
-            cam_positions.append([round(float(v), 4) for v in cp])
+        cp = spf.extract_camera_pos(f["meta"])
+        if cp is not None:
+            cam_positions.append(cp)
             cam_segments.append(str(f["meta"].get("segment") or ""))
 
-    game_id = _infer_game_id(dataset_id, ordered)
+    clean_id = spf.strip_archive_suffix(dataset_id) or str(dataset_id)
+    game_id = _infer_game_id(clean_id, ordered)
     coord_mode = _infer_coord_mode(game_id, ordered)
     meters_per_unit = spf.infer_meters_per_unit(game_id, ordered)
     up_axis = spf.infer_up_axis(game_id, ordered, meters_per_unit=meters_per_unit)
-    is_indoor = spf.infer_is_indoor(dataset_id, ordered)
+    is_indoor = spf.infer_is_indoor(clean_id, ordered)
     hsv_descriptors, sobel_z_descriptors, grad_descriptors = spf.extract_spatial_visual_bundle(
         ordered, max_visual_samples=spf.DEFAULT_MAX_VISUAL_SAMPLES
     )
@@ -2059,16 +2060,18 @@ def extract_dataset_signature(frames, dataset_id, *, max_visual_samples=12):
             "frame_names": [f["name"] for f in ordered],
             "tier_digests": tier_digests,
             "visual_descriptors": descriptors,
-            "camera_positions": cam_positions[:32],
+            "camera_positions": [[round(float(v), 4) for v in p] for p in cam_positions[:32]],
         },
         separators=(",", ":"),
         sort_keys=True,
     ).encode("utf-8")
     artifact_digest = hashlib.sha256(digest_payload).hexdigest()
+    spatial_digest = spf.compute_spatial_digest(ordered, cam_positions)
 
     return {
         "dataset_id": dataset_id,
         "artifact_digest": artifact_digest,
+        "spatial_digest": spatial_digest,
         "game_id": game_id,
         "coord_mode": coord_mode,
         "meters_per_unit": meters_per_unit,
@@ -2190,7 +2193,7 @@ def _compare_signature_pair(
     cam_ov = None
     cam_min_dist = None
     alt_ov = None
-    if cam_a is not None and cam_b is not None and len(cam_a) > 0 and len(cam_b) > 0:
+    if cam_a is not None and cam_b is not None and len(cam_a) > 0 and len(cam_b) > 0 and up_a == up_b:
         ydists = np.abs(cam_a[:, up_a : up_a + 1] - cam_b[None, :, up_b])
         alt_ov = max(float((ydists.min(axis=1) <= altitude_radius).mean()), float((ydists.min(axis=0) <= altitude_radius).mean()))
         if not is_floating:
@@ -2201,7 +2204,10 @@ def _compare_signature_pair(
             cam_min_dist = round(float(cdists.min()), 4)
 
     eff_vis_ov = max(vis_ov, shift_vis_ov)
-    spatial_res = spf.compare_spatial_proximity(sig_a, sig_b, eff_visual_overlap=eff_vis_ov)
+    # Gate shift-centered 16x9 overlap by robust histogram (prevents two unrelated low-frequency scenes
+    # from aliasing to ~0 after channel mean subtraction and falsely corroborating indoor/zone proximity)
+    spatial_vis_ov = max(vis_ov, shift_vis_ov if (rob_ov is None or rob_ov >= 0.40) else 0.0)
+    spatial_res = spf.compare_spatial_proximity(sig_a, sig_b, eff_visual_overlap=spatial_vis_ov)
     reasons = []
     if vis_ov >= max_visual_overlap:
         reasons.append(f"visual_overlap={vis_ov:.2f} >= {max_visual_overlap}")
@@ -2320,14 +2326,15 @@ def evaluate_grt6_cross_dataset_dedup(
 ):
     """Compare candidate dataset against an existing delivery catalog index and/or opt-in --reference-datasets."""
     ref_list = list(reference_datasets or [])
+    # Enforce mandatory --catalog-index BEFORE handling opt-in direct --reference-datasets
+    if require_catalog_index and not catalog_index_path:
+        return {
+            "gate": "G-RT6",
+            "status": "FAIL",
+            "violation_count": 1,
+            "violations": [{"kind": "missing_catalog_index", "detail": "强制要求 --catalog-index 但未提供"}],
+        }
     if not catalog_index_path and not ref_list:
-        if require_catalog_index:
-            return {
-                "gate": "G-RT6",
-                "status": "FAIL",
-                "violation_count": 1,
-                "violations": [{"kind": "missing_catalog_index", "detail": "强制要求 --catalog-index 但未提供"}],
-            }
         if dataset_role == "training":
             return {
                 "gate": "G-RT6",
@@ -2344,7 +2351,7 @@ def evaluate_grt6_cross_dataset_dedup(
             "violations": [],
         }
 
-    others = []
+    tagged_others = []
     if catalog_index_path:
         cat_p = Path(catalog_index_path)
         if not cat_p.is_file():
@@ -2367,7 +2374,8 @@ def evaluate_grt6_cross_dataset_dedup(
                 "violation_count": 1,
                 "violations": [{"kind": "empty_or_invalid_catalog_index", "detail": "catalog index 为空或缺少非空 datasets 列表，拒绝空索引绕过"}],
             }
-        others.extend(cat_entries)
+        for entry in cat_entries:
+            tagged_others.append((True, entry))
 
     if ref_list:
         for raw_ref in ref_list:
@@ -2377,7 +2385,8 @@ def evaluate_grt6_cross_dataset_dedup(
             tmp_ref = []
             try:
                 rframes = da.discover_frames([rp], tmp_ref)
-                others.append(extract_dataset_signature(rframes, dataset_id=rp.resolve().name))
+                ref_id = spf.strip_archive_suffix(rp.resolve().name) or rp.resolve().name
+                tagged_others.append((False, extract_dataset_signature(rframes, dataset_id=ref_id)))
             finally:
                 for td in tmp_ref:
                     shutil.rmtree(td, ignore_errors=True)
@@ -2390,10 +2399,12 @@ def evaluate_grt6_cross_dataset_dedup(
     spatial_warnings = []
     violations = []
     compared = 0
+    catalog_compared = 0
     valid_entries = 0
+    valid_catalog_entries = 0
     self_excluded = 0
 
-    for entry_idx, other in enumerate(others):
+    for entry_idx, (from_catalog, other) in enumerate(tagged_others):
         ok_entry, err_reason = _validate_catalog_entry(other, expected_vis_dim=cand_vis_dim)
         if not ok_entry:
             violations.append({
@@ -2404,10 +2415,11 @@ def evaluate_grt6_cross_dataset_dedup(
             })
             continue
         valid_entries += 1
+        if from_catalog:
+            valid_catalog_entries += 1
         oid = str(other["dataset_id"]).strip()
-        # Exclude self ONLY when BOTH dataset_id AND real artifact_digest match (never self-exclude without digest!)
-        o_digest = other.get("artifact_digest")
-        if oid == dataset_id and isinstance(o_digest, str) and len(o_digest.strip()) >= 16 and o_digest == cand_digest:
+        # Exclude self ONLY when BOTH dataset_id AND real digest (artifact_digest or spatial_digest) match
+        if spf.is_same_dataset_self(cand, other):
             self_excluded += 1
             continue
 
@@ -2425,6 +2437,8 @@ def evaluate_grt6_cross_dataset_dedup(
         if res is None:
             continue
         compared += 1
+        if from_catalog:
+            catalog_compared += 1
         rec = {"other_dataset_id": oid, **{k: v for k, v in res.items() if k != "reasons"}}
         sp_info = res.get("spatial_proximity")
         if (
@@ -2453,19 +2467,20 @@ def evaluate_grt6_cross_dataset_dedup(
     reason = None
     if violations:
         status = "FAIL"
+    elif require_catalog_index and catalog_compared == 0:
+        violations.append({
+            "kind": "no_comparable_catalog_entries",
+            "self_excluded": self_excluded,
+            "valid_catalog_entries": valid_catalog_entries,
+            "catalog_compared": catalog_compared,
+            "detail": (
+                f"强制跨集查重模式下有效同游戏 catalog 对比数为 0 "
+                f"(valid_catalog_entries={valid_catalog_entries}, self_excluded={self_excluded})，拒绝零对比放行"
+            ),
+        })
+        status = "FAIL"
     elif compared == 0:
-        if require_catalog_index:
-            violations.append({
-                "kind": "no_comparable_catalog_entries",
-                "self_excluded": self_excluded,
-                "valid_catalog_entries": valid_entries,
-                "detail": (
-                    f"强制跨集查重模式下有效同游戏对比数为 0 "
-                    f"(valid_entries={valid_entries}, self_excluded={self_excluded})，拒绝零对比放行"
-                ),
-            })
-            status = "FAIL"
-        elif dataset_role == "training":
+        if dataset_role == "training":
             status = "INCOMPLETE"
             reason = "no_comparable_catalog_entries"
 
@@ -2476,9 +2491,11 @@ def evaluate_grt6_cross_dataset_dedup(
         "coord_mode": cand["coord_mode"],
         "game_id": cand["game_id"],
         "artifact_digest": cand_digest,
+        "spatial_digest": cand["spatial_digest"],
         "valid_catalog_entries": valid_entries,
         "self_excluded": self_excluded,
         "compared_datasets": compared,
+        "catalog_compared_datasets": catalog_compared,
         "top_overlaps": matches[:10],
         "spatial_warnings": spatial_warnings[:10],
         "violation_count": len(violations),
