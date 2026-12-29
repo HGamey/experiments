@@ -1913,3 +1913,505 @@ class BurstClimbTests(unittest.TestCase):
         self.assertEqual(ev1[0][1], ["adb", "-s", "SERIAL", "shell", "input tap 2427 82"])
         self.assertEqual(ev1[1][1], ["adb", "-s", "SERIAL", "shell", "input tap 1344 547"])
         self.assertEqual(len(rec1["pre_taps"]), 2)
+
+
+import subprocess as _subprocess
+import sys as _sys
+import threading as _threading
+from unittest import mock as _mock
+
+
+class HumanPlayManualEntryTests(unittest.TestCase):
+    def test_zero_input_dev_guard_blocks_all_input_variants_and_allows_benign(self):
+        calls = []
+
+        class InnerDev:
+            def adb(self, args, **_kw):
+                calls.append(("adb", args))
+                return "ok"
+
+            def shell(self, cmd, **_kw):
+                calls.append(("shell", cmd))
+                return "ok"
+
+            def su(self, cmd, **_kw):
+                calls.append(("su", cmd))
+                return "ok"
+
+            def prop(self, name):
+                calls.append(("prop", name))
+                return ""
+
+        guard = gi_replay._ZeroInputDevGuard(InnerDev())
+        for bad in (
+            "input tap 500 500",
+            "   input tap 1 2",
+            "input swipe 100 100 200 200 400",
+            "input keyevent KEYCODE_WAKEUP; am kill-all",
+            "input text abc",
+            "/system/bin/input tap 1 2",
+            "cmd input keyevent 26",
+            "uinput /tmp/u.json",
+            "printf '\\x01' > /dev/input/event0",
+            "sendevent /dev/input/event0 3 57 0",
+            "monkey -p com.miHoYo.Yuanshen -c android.intent.category.LAUNCHER 1",
+            "echo ok\ninput tap 1 2",
+            "echo ok\n\ncmd input keyevent 26",
+        ):
+            with self.assertRaises(gi_replay.gi_enter.DeviceInputBlockedError):
+                guard.shell(bad)
+            with self.assertRaises(gi_replay.gi_enter.DeviceInputBlockedError):
+                guard.su(bad)
+            with self.assertRaises(gi_replay.gi_enter.DeviceInputBlockedError):
+                guard.adb(f"shell {bad}")
+            with self.assertRaises(gi_replay.gi_enter.DeviceInputBlockedError):
+                guard.adb(["shell", bad])
+        for forbidden_attr in ("tap", "swipe", "keyevent", "sendevent"):
+            with self.assertRaises(gi_replay.gi_enter.DeviceInputBlockedError):
+                getattr(guard, forbidden_attr)
+        self.assertEqual(calls, [])
+
+        self.assertEqual(guard.shell("am kill-all"), "ok")
+        self.assertEqual(guard.shell("cmd power sleep"), "ok")
+        self.assertEqual(guard.shell("dumpsys input | grep 'Input Dispatcher'"), "ok")
+        self.assertEqual(guard.shell("command -v input"), "ok")
+        self.assertEqual(guard.shell("grep of=/dev/input/event0 /tmp/log"), "ok")
+        self.assertEqual(guard.shell("echo '$(input tap 1 2)'"), "ok")
+        self.assertEqual(guard.su("echo 1 > /sys/kernel/fan/fan_enable"), "ok")
+        self.assertEqual(guard.adb("shell dumpsys battery"), "ok")
+        self.assertEqual(len(calls), 8)
+
+    def test_zero_input_guard_preserves_real_ab_dev_ok_and_check_semantics(self):
+        """Regression test for Codex P1: wrapping a real ab.Dev must preserve ok=(0,1) and check=False
+        through _dev_shell/_dev_su (empty knobs grep exit=1, missing segment ls exit=2), while still
+        blocking dev.adb('shell input tap ...') before reaching the subprocess transport."""
+        transport_cmds = []
+
+        def fake_ab_run(cmd, **_kw):
+            transport_cmds.append(cmd)
+            if "getprop | grep" in cmd:
+                return _subprocess.CompletedProcess(cmd, 1, "", "")
+            if "ls /data/local/tmp/missing_seg" in cmd:
+                return _subprocess.CompletedProcess(cmd, 2, "", "No such file or directory")
+            if "dumpsys battery" in cmd:
+                return _subprocess.CompletedProcess(cmd, 0, "  temperature: 320\n", "")
+            return _subprocess.CompletedProcess(cmd, 0, "", "")
+
+        real_dev = gi_replay.ab.Dev("TESTSER", direct_root=True)
+        guarded = gi_replay._ZeroInputDevGuard(real_dev)
+        self.assertTrue(gi_replay._is_ab_dev(guarded))
+
+        with _mock.patch("gfrc_ab.subprocess.run", side_effect=fake_ab_run):
+            # Must NOT raise on exit=1 when ok=(0, 1)
+            knobs = gi_replay._dev_shell(guarded, "getprop | grep '^\\[debug.knobs' | grep -v ': \\[\\]'", ok=(0, 1))
+            self.assertEqual(knobs, "")
+            # Must NOT raise on exit=2 when check=False (polling missing segment dir)
+            ls_out = gi_replay._dev_su(guarded, "ls /data/local/tmp/missing_seg 2>/dev/null", check=False)
+            self.assertEqual(ls_out, "")
+            # Must still block dev.adb(...) before touching subprocess transport
+            before_count = len(transport_cmds)
+            with self.assertRaises(gi_replay.gi_enter.DeviceInputBlockedError):
+                guarded.adb("shell input tap 100 200")
+            with self.assertRaises(gi_replay.gi_enter.DeviceInputBlockedError):
+                guarded.adb("shell cmd input keyevent 26")
+            self.assertEqual(len(transport_cmds), before_count)
+        # Independently assert raw transport never saw input/sendevent/monkey
+        for raw_cmd in transport_cmds:
+            self.assertNotIn("input tap", raw_cmd)
+            self.assertNotIn("keyevent", raw_cmd)
+            self.assertNotIn("sendevent", raw_cmd)
+
+    def test_human_play_manual_entry_end_to_end_zero_input_commands(self):
+        """Full --human-play lifecycle (with real gi_enter.enter_world waiting >20s past first_tap_after,
+        silent capture, and cleanup/restore under Awake & Asleep initial states) must emit ZERO
+        input/tap/swipe/keyevent/sendevent/monkey calls."""
+        import gi_enter as ge
+
+        def make_shot(in_world_flag):
+            w, h = 400, 181
+            px = bytearray(bytes((20, 50, 85, 255)) * w * h)
+            if in_world_flag:
+                for y in range(int(0.90 * h), int(0.94 * h)):
+                    for x in range(int(0.40 * w), int(0.50 * w)):
+                        px[(y * w + x) * 4:(y * w + x) * 4 + 3] = bytes((150, 215, 34))
+            return w, h, bytes(px)
+
+        for explicit_manual, initial_wake in ((True, "Awake"), (False, "Asleep")):
+            recorded_cmds = []
+            now = [0.0]
+
+            class FakeRun:
+                device_base = "/data/data/com.miHoYo.Yuanshen/files/i3d_hp_test"
+                resumed_count = 0
+                has_deferred_unwritten_segments = False
+                should_preserve_device_base = False
+                has_new_attempt_frames = False
+
+                def write_report(self, _rec):
+                    pass
+
+                def reconcile_deferred_unwritten_segments(self, *_a, **_kw):
+                    pass
+
+                def remove_empty_device_base(self, *_a, **_kw):
+                    return True
+
+            class FakeDev:
+                def __init__(self):
+                    self.game_running = False
+
+                def prop(self, _name):
+                    return ""
+
+                def shell(self, cmd, **_kw):
+                    recorded_cmds.append(("dev.shell", cmd))
+                    if "wm size" in cmd:
+                        return "Physical size: 1216x2688"
+                    if "dumpsys power" in cmd:
+                        return f"mWakefulness={initial_wake}"
+                    if "am force-stop" in cmd:
+                        self.game_running = False
+                        return ""
+                    if "pidof" in cmd:
+                        return "4242" if self.game_running else ""
+                    if "getprop" in cmd:
+                        return ""
+                    return ""
+
+                def su(self, cmd, **_kw):
+                    recorded_cmds.append(("dev.su", cmd))
+                    if "test ! -e" in cmd:
+                        return "absent"
+                    if "ls -d /data/app" in cmd:
+                        return "/data/app/x/com.miHoYo.Yuanshen-1/lib/arm64"
+                    if "rmdir" in cmd:
+                        return gi_replay._RM_OK_TOKEN
+                    return ""
+
+            dev_inst = FakeDev()
+
+            class FakeProc:
+                def __init__(self, *_a, **_kw):
+                    # phonefarm gray-layer session launches the target game process
+                    dev_inst.game_running = True
+
+                def poll(self):
+                    return None
+
+                def wait(self, timeout=None):
+                    return 0
+
+            class FakeCancelled:
+                def is_set(self):
+                    return False
+
+                def wait(self, sec=0):
+                    now[0] += sec
+                    return False
+
+            def fake_subproc_run(cmd, **_kw):
+                recorded_cmds.append(("subproc", cmd))
+                cstr = " ".join(str(x) for x in cmd)
+                if "pidof" in cstr:
+                    return types.SimpleNamespace(returncode=0, stdout="4242\n", stderr="")
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            # Simulate 3 Picker focus checks + 14 title-screen shots (28s > 20s first_tap_after)
+            # before human manually enters world (2 green-HP shots).
+            focus_seq = (
+                ["mCurrentFocus=Window{PickerActivity}"] * 3
+                + [f"mCurrentFocus=Window{{{gi_replay.GENSHIN_PKG}/MainActivity}}"] * 25
+            )
+            f_idx = [0]
+
+            def fake_focus(_serial):
+                i = min(f_idx[0], len(focus_seq) - 1)
+                f_idx[0] += 1
+                return focus_seq[i]
+
+            shot_calls = [0]
+
+            def fake_raw_shot(_serial):
+                shot_calls[0] += 1
+                return make_shot(shot_calls[0] > 14)
+
+            def fake_sleep(sec):
+                now[0] += sec
+
+            def fake_run_human_play(_a, dev, _out, _base, _step, rec, _cancelled, run=None):
+                # Exercise dev through the zero-input guard during silent capture
+                dev.shell("pidof com.miHoYo.Yuanshen")
+                rec["human_play"]["captured"] = 1
+                rec["human_play"]["end_reason"] = "duration"
+                return 0
+
+            with tempfile.TemporaryDirectory() as td:
+                a = types.SimpleNamespace(
+                    serial="TESTSER", pkg=gi_replay.GENSHIN_PKG, so="/tmp/fake.so",
+                    human_play=True, manual_entry=explicit_manual,
+                    play_seconds=30, interval=10.0, max_battery_c=40.0,
+                    allow_motion_blur=True, fan=False,
+                    batch=1, burst=0, sessions=0, enter_timeout=120, settle=0,
+                    zoom_in=0, pre_nav=0, probe=False, beauty=True,
+                    heights="540", burst_read="tone", burst_check=0, move="none", n=1,
+                    qc=False, pre_tap=[],
+                )
+                rec = {"steps": []}
+                with _mock.patch.object(gi_replay.subprocess, "Popen", side_effect=FakeProc), \
+                     _mock.patch.object(ge.subprocess, "run", side_effect=fake_subproc_run), \
+                     _mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                     _mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
+                     _mock.patch.object(ge, "focus", side_effect=fake_focus), \
+                     _mock.patch.object(ge, "raw_shot", side_effect=fake_raw_shot), \
+                     _mock.patch.object(ge, "save_png", side_effect=lambda _s, p: p), \
+                     _mock.patch.object(ge.time, "time", side_effect=lambda: now[0]), \
+                     _mock.patch.object(ge.time, "sleep", side_effect=fake_sleep), \
+                     _mock.patch.object(gi_replay, "run_human_play", side_effect=fake_run_human_play), \
+                     _mock.patch.object(gi_replay, "Answered", side_effect=lambda d: d), \
+                     _mock.patch.object(gi_replay, "lock_fds", return_value=()), \
+                     _mock.patch.object(gi_replay.time, "sleep"):
+                    rc = gi_replay._main_with_run(
+                        a, FakeRun(), dev_inst, td, rec, FakeCancelled(),
+                        lambda base: {"debug.knobs.framedump_dir": base},
+                        lambda ok, post_commit=None: None,
+                    )
+
+                self.assertEqual(rc, 0)
+                self.assertGreaterEqual(rec["enter"]["seconds"], 20.0)
+                self.assertTrue(rec["manual_entry"])
+                self.assertEqual(rec["zero_input_scope"], "full_lifecycle")
+                self.assertTrue(rec["enter"]["ok"])
+                self.assertEqual(rec["enter"]["taps"], 0)
+                self.assertTrue(rec["enter"]["manual_entry"])
+                self.assertTrue(rec["human_play"]["zero_ai_input"])
+                self.assertTrue(rec["restore"]["ok"])
+                for origin, cmd in recorded_cmds:
+                    self.assertFalse(
+                        ge.contains_device_input(cmd),
+                        f"forbidden device input in {origin} (explicit_manual={explicit_manual}, wake={initial_wake}): {cmd!r}",
+                    )
+                    # Independent raw check (not relying solely on contains_device_input)
+                    flat = " ".join(str(x) for x in cmd) if isinstance(cmd, (list, tuple)) else str(cmd)
+                    for kw in ("input tap", "input swipe", "keyevent", "sendevent", "monkey", "uinput"):
+                        self.assertNotIn(kw, flat.lower(), f"raw command leaked {kw!r}: {flat!r}")
+                if initial_wake == "Asleep":
+                    self.assertTrue(any(o == "dev.shell" and c == "cmd power sleep" for o, c in recorded_cmds))
+
+    def test_cli_human_play_validation_and_beauty_default_reachable(self):
+        """Regression test for P0 indentation fix: --human-play must reject invalid interval/duration/temp/burst
+        and default beauty=True (with framedump_replay_beauty=1) for both implicit & explicit --manual-entry."""
+        with tempfile.TemporaryDirectory() as td:
+            so_path = os.path.join(td, "fake.so")
+            with open(so_path, "wb") as f:
+                f.write(b"FAKE")
+            for bad_flags in (
+                ["--pre-tap", "0.5,0.5"],
+                ["--zoom-in", "1"],
+                ["--roam"],
+                ["--revive"],
+                ["--burst", "10"],
+                ["--interval", "-5"],
+                ["--interval", "0"],
+                ["--play-seconds", "0"],
+                ["--max-battery-c", "nan"],
+                ["--play-seconds", "3500", "--enter-timeout", "200"],
+            ):
+                argv = ["gi_replay.py", "TESTSER", "--so", so_path, "--human-play", *bad_flags]
+                with _mock.patch.object(_sys, "argv", argv), self.assertRaises(SystemExit) as cm:
+                    gi_replay.main()
+                self.assertEqual(cm.exception.code, 2, f"expected argparse error for {bad_flags}")
+
+            with _mock.patch.object(_sys, "argv", ["gi_replay.py", "TESTSER", "--so", so_path, "--sessions", "2", "--manual-entry"]), \
+                    self.assertRaises(SystemExit) as cm:
+                gi_replay.main()
+            self.assertEqual(cm.exception.code, 2)
+
+            # Both implicit and explicit --manual-entry under --human-play must set beauty=True & beauty props
+            for extra in ([], ["--manual-entry"]):
+                captured = {}
+
+                class _Sentinel(Exception):
+                    pass
+
+                def fake_open(**kwargs):
+                    captured.update(kwargs)
+                    raise _Sentinel()
+
+                argv = [
+                    "gi_replay.py", "TESTSER", "--so", so_path, "--human-play", *extra,
+                    "--play-seconds", "60", "--interval", "10", "--enter-timeout", "30",
+                    "--out", td,
+                ]
+                with _mock.patch.object(_sys, "argv", argv), \
+                     _mock.patch.object(gi_replay.CaptureRun, "open", side_effect=fake_open), \
+                     self.assertRaises(_Sentinel):
+                    gi_replay.main()
+                meta = captured["metadata"]
+                self.assertTrue(meta["beauty"], f"expected beauty=True for extra={extra}")
+                props = meta["effective_props"]
+                self.assertEqual(props.get("debug.knobs.framedump_replay_beauty"), "1")
+                self.assertEqual(props.get("debug.knobs.framedump_beauty_stage"), "full")
+
+    def test_standalone_manual_entry_fails_closed_before_pre_tap_when_entry_times_out(self):
+        """Regression test for Codex P1: standalone --manual-entry --pre-tap must fail closed if
+        enter_world returns ok=False, never falling through to tap on the title screen."""
+        subproc_cmds = []
+
+        class FakeRun:
+            device_base = "/data/data/com.miHoYo.Yuanshen/files/i3d_me_timeout"
+            resumed_count = 0
+            has_deferred_unwritten_segments = False
+            should_preserve_device_base = False
+            has_new_attempt_frames = False
+
+            def write_report(self, _rec):
+                pass
+
+            def reconcile_deferred_unwritten_segments(self, *_a, **_kw):
+                pass
+
+            def remove_empty_device_base(self, *_a, **_kw):
+                return True
+
+        class FakeProc:
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                return 0
+
+        class FakeDev:
+            def prop(self, _name):
+                return ""
+
+            def shell(self, cmd, **_kw):
+                if "wm size" in cmd:
+                    return "Physical size: 1216x2688"
+                if "dumpsys power" in cmd:
+                    return "mWakefulness=Awake"
+                return ""
+
+            def su(self, cmd, **_kw):
+                if "test ! -e" in cmd:
+                    return "absent"
+                if "ls -d /data/app" in cmd:
+                    return "/data/app/x/com.miHoYo.Yuanshen-1/lib/arm64"
+                if "rmdir" in cmd:
+                    return gi_replay._RM_OK_TOKEN
+                return ""
+
+        with tempfile.TemporaryDirectory() as td:
+            a = types.SimpleNamespace(
+                serial="TESTSER", pkg=gi_replay.GENSHIN_PKG, so="/tmp/fake.so",
+                human_play=False, manual_entry=True, allow_motion_blur=True, fan=False,
+                batch=1, burst=12, sessions=0, enter_timeout=10, settle=0,
+                zoom_in=0, pre_nav=0, probe=False, beauty=True,
+                heights="540", burst_read="tone", burst_check=0, move="none", n=1,
+                qc=False, pre_tap=["0.5,0.5:0"],
+            )
+            rec = {"steps": []}
+            with _mock.patch.object(gi_replay.subprocess, "Popen", return_value=FakeProc()), \
+                 _mock.patch.object(gi_replay.subprocess, "run", side_effect=lambda cmd, **_kw: subproc_cmds.append(cmd)), \
+                 _mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                 _mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
+                 _mock.patch.object(gi_replay.gi_enter, "enter_world", return_value=(False, 10.0, 0)), \
+                 _mock.patch.object(gi_replay.gi_enter, "focus", return_value=f"mCurrentFocus=Window{{{gi_replay.GENSHIN_PKG}/MainActivity}}"), \
+                 _mock.patch.object(gi_replay, "Answered", side_effect=lambda d: d), \
+                 _mock.patch.object(gi_replay, "lock_fds", return_value=()), \
+                 _mock.patch.object(gi_replay.time, "sleep"):
+                rc = gi_replay._main_with_run(
+                    a, FakeRun(), FakeDev(), td, rec, _threading.Event(),
+                    lambda base: {"debug.knobs.framedump_dir": base},
+                    lambda ok, post_commit=None: None,
+                )
+
+        self.assertEqual(rc, 1)
+        self.assertEqual(rec["zero_input_scope"], "entry_only")
+        self.assertEqual(subproc_cmds, [], f"must not execute --pre-tap after failed manual entry: {subproc_cmds!r}")
+        self.assertNotIn("pre_taps", rec)
+
+    def test_default_automated_mode_preserves_wakeup_and_enter_world_compat(self):
+        """Regression guard: without --human-play or --manual-entry, existing wakeup & enter_world behavior stays intact."""
+        dev_cmds = []
+        enter_kwargs_seen = []
+
+        class FakeRun:
+            device_base = "/data/data/com.miHoYo.Yuanshen/files/i3d_auto_test"
+            resumed_count = 0
+            has_deferred_unwritten_segments = False
+            should_preserve_device_base = False
+
+            def write_report(self, _rec):
+                pass
+
+            def reconcile_deferred_unwritten_segments(self, *_a, **_kw):
+                pass
+
+            def remove_empty_device_base(self, *_a, **_kw):
+                return True
+
+        class FakeProc:
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                return 0
+
+        class FakeDev:
+            def prop(self, _name):
+                return ""
+
+            def shell(self, cmd, **_kw):
+                dev_cmds.append(cmd)
+                if "wm size" in cmd:
+                    return "Physical size: 1216x2688"
+                if "dumpsys power" in cmd:
+                    return "mWakefulness=Awake"
+                return ""
+
+            def su(self, cmd, **_kw):
+                if "test ! -e" in cmd:
+                    return "absent"
+                if "ls -d /data/app" in cmd:
+                    return "/data/app/x/com.miHoYo.Yuanshen-1/lib/arm64"
+                if "rmdir" in cmd:
+                    return gi_replay._RM_OK_TOKEN
+                return ""
+
+        def fake_enter(*_args, **kwargs):
+            enter_kwargs_seen.append(kwargs)
+            return True, 1.0, 1
+
+        with tempfile.TemporaryDirectory() as td:
+            a = types.SimpleNamespace(
+                serial="TESTSER", pkg=gi_replay.GENSHIN_PKG, so="/tmp/fake.so",
+                human_play=False, manual_entry=False, allow_motion_blur=True, fan=False,
+                batch=1, burst=12, sessions=0, enter_timeout=10, settle=0,
+                zoom_in=0, pre_nav=0, probe=False, beauty=True,
+                heights="540", burst_read="tone", burst_check=0, move="none", n=1,
+                qc=False, pre_tap=[],
+            )
+            rec = {"steps": []}
+            with _mock.patch.object(gi_replay.subprocess, "Popen", return_value=FakeProc()), \
+                 _mock.patch.object(gi_replay.ab, "pf_json", return_value=(0, {"phase": "ready"})), \
+                 _mock.patch.object(gi_replay.ab, "session_action", return_value=(0, {})), \
+                 _mock.patch.object(gi_replay.gi_enter, "enter_world", side_effect=fake_enter), \
+                 _mock.patch.object(gi_replay.gi_enter, "save_png"), \
+                 _mock.patch.object(gi_replay.gi_enter, "focus", return_value="QuickstepLauncher"), \
+                 _mock.patch.object(gi_replay, "run_burst", return_value=0), \
+                 _mock.patch.object(gi_replay, "burst_finish", return_value=0), \
+                 _mock.patch.object(gi_replay, "burst_pull"), \
+                 _mock.patch.object(gi_replay, "Answered", side_effect=lambda d: d), \
+                 _mock.patch.object(gi_replay, "lock_fds", return_value=()), \
+                 _mock.patch.object(gi_replay.time, "sleep"):
+                rc = gi_replay._main_with_run(
+                    a, FakeRun(), FakeDev(), td, rec, _threading.Event(),
+                    lambda base: {"debug.knobs.framedump_dir": base},
+                    lambda ok, post_commit=None: None,
+                )
+
+        self.assertEqual(rc, 0)
+        self.assertFalse(rec["manual_entry"])
+        self.assertIn("input keyevent KEYCODE_WAKEUP; am kill-all", dev_cmds)
+        self.assertEqual(len(enter_kwargs_seen), 1)
+        self.assertNotIn("allow_input", enter_kwargs_seen[0])
