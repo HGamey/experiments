@@ -28,6 +28,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import tarfile
@@ -1428,7 +1429,8 @@ def main(argv=None):
             print(f"按 --exclude-frames 剔除 {len(excluded_names)} 帧{extra}: {excluded_names[:8]}")
         if not jobs:
             raise ExportError("按 --exclude-frames 剔除后无剩余可导出帧")
-    # Pre-check --require-missing-channel-reasons BEFORE creating/writing any output files!
+    # Pre-check --require-missing-channel-reasons over the FINAL union of already-exported resumed frames
+    # plus incoming jobs BEFORE creating/writing any output files!
     if a.require_missing_channel_reasons:
         pre_reasons = {}
         if loaded_annotations is not None and loaded_annotations["dataset"].get("missing_channels"):
@@ -1440,8 +1442,25 @@ def main(argv=None):
                 raise ExportError(str(exc)) from None
         if loaded_mc_reasons is not None:
             pre_reasons.update({k: v for k, v in loaded_mc_reasons.items() if v})
-        pre_frames = [{"name": j[0], "rel_path": j[0], "meta": j[1], "job": j[1].get("job"), "frame": j[1].get("frame")} for j in jobs]
-        pre_cov = qa.evaluate_channel_coverage(pre_frames, missing_channel_reasons=pre_reasons)
+        union_preview = {}
+        if a.out.is_dir():
+            for ex_fj in sorted(
+                p for p in a.out.rglob("frame.json")
+                if not any(part.startswith(".") for part in p.relative_to(a.out).parts)
+            ):
+                ex_rel = ex_fj.parent.relative_to(a.out).as_posix()
+                ex_meta = json.loads(ex_fj.read_text(encoding="utf-8"))
+                union_preview[ex_rel] = {
+                    "name": ex_rel, "rel_path": ex_rel, "meta": ex_meta,
+                    "job": ex_meta.get("job"), "frame": ex_meta.get("frame"),
+                }
+        for j in jobs:
+            j_rel = Path(j[0]).as_posix()
+            union_preview[j_rel] = {
+                "name": j_rel, "rel_path": j_rel, "meta": j[1],
+                "job": j[1].get("job"), "frame": j[1].get("frame"),
+            }
+        pre_cov = qa.evaluate_channel_coverage(list(union_preview.values()), missing_channel_reasons=pre_reasons)
         if pre_cov["unexplained_missing_channels"]:
             raise ExportError(
                 "缺少标准 8 通道且未写明技术原因: " + ", ".join(pre_cov["unexplained_missing_channels"])
@@ -1492,16 +1511,33 @@ def main(argv=None):
     finally:
         write_readme(a.out)   # 中途出错时已经转好的帧也有说明
     if loaded_annotations is not None or loaded_mc_reasons is not None or a.require_missing_channel_reasons:
-        # Enumerate ALL exported and resumed frame.json files recursively (supports nested <version>/<frame>/frame.json tar layout!)
-        out_frame_paths = sorted(
-            p for p in a.out.rglob("frame.json")
-            if not any(part.startswith(".") for part in p.relative_to(a.out).parts)
-        )
-        frame_items = []
-        for fj_path in out_frame_paths:
+        # Enumerate ALL exported and resumed frame.json files recursively in natural numeric sequence order
+        # (supports nested <version>/<frame>/frame.json tar layout and orders 9, 10, 11 naturally!).
+        raw_out_records = []
+        for fj_path in a.out.rglob("frame.json"):
+            rel_parts = fj_path.relative_to(a.out).parts
+            if any(part.startswith(".") for part in rel_parts):
+                continue
             rel_name = fj_path.parent.relative_to(a.out).as_posix()
             fmeta = json.loads(fj_path.read_text(encoding="utf-8"))
-            frame_items.append((rel_name, fmeta))
+            fno = fmeta.get("frame")
+            has_int_fno = isinstance(fno, int) and not isinstance(fno, bool)
+            nat_key = tuple(
+                (0, int(tok)) if tok.isdigit() else (1, tok)
+                for tok in re.split(r"(\d+)", rel_name)
+                if tok
+            )
+            sort_key = (
+                str(fmeta.get("segment") or ""),
+                str(fmeta.get("job") or ""),
+                0 if has_int_fno else 1,
+                int(fno) if has_int_fno else 0,
+                nat_key,
+            )
+            raw_out_records.append((sort_key, fj_path, rel_name, fmeta))
+        raw_out_records.sort(key=lambda item: item[0])
+        out_frame_paths = [item[1] for item in raw_out_records]
+        frame_items = [(item[2], item[3]) for item in raw_out_records]
         try:
             updated_metas, rebuilt_ann, ann_stats = qa.reconcile_frame_annotations(
                 frame_items,

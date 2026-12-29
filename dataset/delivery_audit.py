@@ -197,9 +197,11 @@ def _discover_from_tar(tar_path, tmp_dirs):
                             offsets[rel] = (m.offset_data, m.size)
                 fname = PurePosixPath(prefix).name if prefix not in ("", ".") else tar_path.stem
                 rel_dir = prefix if prefix not in ("", ".") else fname
+                tar_prefix = "" if prefix in ("", ".") else prefix
                 frames.append({
                     "name": fname,
                     "rel_path": rel_dir,
+                    "tar_prefix": tar_prefix,
                     "frame": meta.get("frame"),
                     "job": meta.get("job"),
                     "segment": meta.get("segment"),

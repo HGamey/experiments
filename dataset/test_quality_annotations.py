@@ -1174,6 +1174,284 @@ class TestQualityAnnotations(unittest.TestCase):
             )
             self.assertEqual(p_leg.returncode, 0, p_leg.stdout + p_leg.stderr)
 
+    def test_r3_tar_unlisted_png_nested_basename_and_reconcile_edge_cases(self):
+        """Verify all R3 fixes:
+        1) Uncompressed tar G-RT1 unlisted PNGs keyed by full member parent path (dir == tar == tar.gz),
+        2) Nested tar export without job ID matches globally unique flat basename (and blocks collisions),
+        3) Standalone CLI partial missing_channel_reasons resolves only frames missing explained channels,
+        4) Repacking an already-annotated manifest with --missing-channel-reasons refreshes embedded summary_zh,
+        5) Strict resume in export_compact preflights union of existing + incoming frames before writing,
+        6) Natural numeric sequence order (9, 10, 11) in rebuilt export sidecar,
+        7) Zero-new-arg repack on legacy missing_channels=[] and audit on ambient non-baseline manifest key stay exit 0."""
+        import tarfile
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+
+            # 1. P1-1: ds/job0/0000..0001 and ds/job1/0000..0001 with unlisted RGBA normal.png ONLY in job0/0001
+            #    (and then moved ONLY to job1/0001): dir, uncompressed .tar, and .tar.gz MUST agree 100%!
+            for bad_job in ("job0", "job1"):
+                root_u = td_p / f"unlisted_{bad_job}"
+                for jname, jid in (("job0", "aaaa00001111"), ("job1", "bbbb00002222")):
+                    for idx in range(2):
+                        fdir = root_u / "ds" / jname / f"{idx:04d}"
+                        rgb = np.full((32, 48, 3), 100 + idx * 20, dtype=np.uint8)
+                        nb, sha = _save_png_bytes(fdir / "48x32" / "tonemapped.png", rgb, mode="RGB")
+                        (fdir / "frame.json").write_text(json.dumps({
+                            "frame": idx, "job": jid, "segment": "s0",
+                            "tiers": {"48x32": {"tonemapped": {"file": "48x32/tonemapped.png", "size": [48, 32], "bytes": nb, "sha256": sha}}},
+                        }), encoding="utf-8")
+                        if jname == bad_job and idx == 1:
+                            bad_rgba = np.full((32, 48, 4), 255, dtype=np.uint8)
+                            bad_rgba[:10, :10, 3] = 0
+                            _save_png_bytes(fdir / "48x32" / "normal.png", bad_rgba, mode="RGBA")
+                tar_u = td_p / f"unlisted_{bad_job}.tar"
+                tgz_u = td_p / f"unlisted_{bad_job}.tar.gz"
+                for apath, mode in ((tar_u, "w"), (tgz_u, "w:gz")):
+                    with tarfile.open(apath, mode) as tf:
+                        tf.add(root_u / "ds", arcname="ds")
+                want_uid = f"{'aaaa00001111' if bad_job == 'job0' else 'bbbb00002222'}:1"
+                for container in (root_u, tar_u, tgz_u):
+                    tmp_dirs = []
+                    frames_u = da.discover_frames([container], tmp_dirs)
+                    try:
+                        for fr, uid in zip(frames_u, qa.assign_unique_frame_uids(frames_u)):
+                            fr["_uid"] = uid
+                        g1 = aa.evaluate_grt1_png_alpha(frames_u)
+                        self.assertEqual(g1["status"], "FAIL", f"{bad_job} {container}")
+                        self.assertEqual(sorted(g1.get("frame_issues", {}).keys()), [want_uid], f"{bad_job} {container}")
+                    finally:
+                        import shutil
+                        for d in tmp_dirs:
+                            shutil.rmtree(d, ignore_errors=True)
+
+            # 2. P1-2: Nested tar ds-test/123456ab-40 WITHOUT job ID matches flat annotation name='123456ab-40'
+            seven_reasons = {
+                ch: f"单通道测试集未采集 {ch}"
+                for ch in ("lit_hdr", "depth", "motion_vectors", "albedo", "normal", "material", "ui_layer")
+            }
+            seven_p = td_p / "seven_r3.json"
+            seven_p.write_text(json.dumps(seven_reasons, ensure_ascii=False), encoding="utf-8")
+            raw_nojob = td_p / "raw_nojob"
+            fdir_nj = raw_nojob / "ds-test" / "123456ab-40"
+            (fdir_nj / "48x32").mkdir(parents=True)
+            rb = np.full((32, 48, 4), 180, dtype=np.uint8).tobytes()
+            (fdir_nj / "48x32" / "tonemapped.raw").write_bytes(rb)
+            (fdir_nj / "frame.json").write_text(json.dumps({
+                "name": "123456ab-40", "frame": 40, "segment": "s0",
+                "tiers": {"48x32": {"tonemapped": {
+                    "file": "48x32/tonemapped.raw", "format": "R8G8B8A8_UNORM(37)",
+                    "size": [48, 32], "row_order": "top_first", "bytes": len(rb), "sha256": hashlib.sha256(rb).hexdigest(),
+                }}},
+            }), encoding="utf-8")
+            tar_nj = td_p / "nojob_nested.tar"
+            with tarfile.open(tar_nj, "w") as tf:
+                tf.add(raw_nojob / "ds-test", arcname="ds-test")
+            flat_ann = td_p / "flat_ann.json"
+            qa.write_quality_annotations(flat_ann, {
+                "schema": qa.QUALITY_ANNOTATIONS_SCHEMA,
+                "policy": qa.POLICY_ANNOTATE_NO_DROP,
+                "dataset_id": "nojob",
+                "generated_at": "2026-12-29T00:00:00Z",
+                "dataset": {
+                    "passed": False, "verdict": "FAIL", "failed_gates": ["G-RT9"],
+                    "incomplete_gates": [], "pending_vlm_gates": [],
+                    "tags": ["checkerboard_dither"], "dataset_level_tags": [],
+                    "total_frames": 1, "passed_frames": 0, "flagged_frames": 1,
+                    "summary_zh": "不通过",
+                },
+                "frames": [
+                    {"index": 0, "name": "123456ab-40", "job": None, "frame": 40, "segment": "s0",
+                     "pass": False, "flags": ["checkerboard_dither"], "failed_gates": ["G-RT9"], "reason_zh": "G-RT9：棋盘格"},
+                ],
+            })
+            out_nj = td_p / "out_nj"
+            p_nj = subprocess.run(
+                [sys.executable, str(HERE / "export_compact.py"), str(tar_nj), "--out", str(out_nj),
+                 "--quality-annotations", str(flat_ann), "--missing-channel-reasons", str(seven_p), "--workers", "1"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_nj.returncode, 0, p_nj.stdout + p_nj.stderr)
+            nj_meta = json.loads((out_nj / "ds-test" / "123456ab-40" / "frame.json").read_text(encoding="utf-8"))
+            self.assertFalse(nj_meta["quality_pass"])
+            self.assertEqual(nj_meta["quality_flags"], ["checkerboard_dither"])
+            nj_sc = qa.load_quality_annotations(out_nj / "quality_annotations.json")
+            self.assertEqual(nj_sc["dataset"]["flagged_frames"], 1)
+
+            # Query-side basename collision (j1/0007 + j2/0007 without job) MUST NOT attach a single flat annotation '0007'!
+            coll_ann = {
+                "schema": qa.QUALITY_ANNOTATIONS_SCHEMA, "policy": qa.POLICY_ANNOTATE_NO_DROP,
+                "dataset_id": "c", "generated_at": "2026-12-29T00:00:00Z",
+                "dataset": {"passed": False, "verdict": "FAIL", "failed_gates": ["G-RT9"], "incomplete_gates": [], "pending_vlm_gates": [], "tags": ["wall_clip"], "dataset_level_tags": [], "total_frames": 1, "passed_frames": 0, "flagged_frames": 1, "summary_zh": "不通过"},
+                "frames": [{"index": 0, "name": "0007", "job": None, "frame": 7, "segment": "s", "pass": False, "flags": ["wall_clip"], "failed_gates": ["G-RT9"], "reason_zh": "G-RT9：穿岩"}],
+            }
+            with self.assertRaises(qa.QualityAnnotationError):
+                qa.reconcile_frame_annotations(
+                    [("j1/0007", {"frame": 7, "tiers": {}}), ("j2/0007", {"frame": 7, "tiers": {}})],
+                    coll_ann, strict_match=True,
+                )
+
+            # 3. P2-1: Standalone CLI partial missing_channel_reasons resolves ONLY frame 1 (ui_layer), leaving ONLY frame 2 (normal)!
+            def _t_drop(drop):
+                return {"16x8": {ch: {"file": f"16x8/{ch}.png"} for ch in qa.STANDARD_BASELINE_CHANNELS if ch != drop}}
+            part3_frames = [
+                {"name": "f1", "meta": {"job": "j", "frame": 1, "segment": "s", "tiers": _t_drop("ui_layer")}},
+                {"name": "f2", "meta": {"job": "j", "frame": 2, "segment": "s", "tiers": _t_drop("normal")}},
+                {"name": "f3", "meta": {"job": "j", "frame": 3, "segment": "s", "tiers": _t_drop(None)}},
+            ]
+            ann_p3 = qa.build_quality_annotations({}, part3_frames, dataset_id="p3", verdict="PASS")
+            self.assertEqual(ann_p3["dataset"]["flagged_frames"], 2)
+            p3_in = td_p / "p3_in.json"
+            p3_out = td_p / "p3_out.json"
+            qa.write_quality_annotations(p3_in, ann_p3)
+            r_p3 = subprocess.run(
+                [sys.executable, str(HERE / "quality_annotations.py"), "--annotations", str(p3_in),
+                 "--missing-channel-reasons", json.dumps({"ui_layer": "本批次未开 ui_layer"}, ensure_ascii=False),
+                 "--out", str(p3_out)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(r_p3.returncode, 0, r_p3.stdout + r_p3.stderr)
+            p3_res = qa.load_quality_annotations(p3_out)
+            self.assertEqual(p3_res["dataset"]["flagged_frames"], 1)
+            self.assertTrue(p3_res["frames"][0]["pass"])
+            self.assertFalse(p3_res["frames"][1]["pass"])
+            self.assertTrue(p3_res["frames"][2]["pass"])
+            self.assertIn("局部缺失 1 帧", p3_res["dataset"]["summary_zh"])
+
+            # 4. P2-2 + P2-5(a): Repack already-annotated manifest with --missing-channel-reasons refreshes summary_zh,
+            #    AND legacy manifest with "missing_channels": [] exits 0 with zero new options!
+            src_rp = td_p / "src_rp"
+            rgb_rp = np.full((32, 48, 3), 90, dtype=np.uint8)
+            rgba_rp = np.concatenate([rgb_rp, np.zeros((32, 48, 1), dtype=np.uint8)], axis=-1)
+            rnb, rsha = _save_png_bytes(src_rp / "abcd1234-1" / "48x32" / "tonemapped.png", rgba_rp, mode="RGBA")
+            base_m = {
+                "schema": "hgamey/dataset-manifest@1", "dataset": "rp", "version": "v1",
+                "channels": {"tonemapped": "PNG 8 位 RGBA"},
+                "frames": [{
+                    "job": "abcd12345678", "frame": 1, "scene": "s", "segment": "b0",
+                    "tiers": {"48x32": {"tonemapped": {
+                        "path": "archive:frames/abcd1234-1/48x32/tonemapped.png", "bytes": rnb, "sha256": rsha,
+                        "format": "PNG 8 位 RGBA", "size": [48, 32], "row_order": "top_first",
+                    }}},
+                }],
+                "size_bytes": rnb,
+            }
+            # 4a. Already-annotated manifest with 7 unexplained channels -> repacked with 7 reasons + strict mode!
+            ann_m = json.loads(json.dumps(base_m))
+            ann_m["missing_channels"] = {ch: "" for ch in seven_reasons}
+            ann_m["quality_annotations"] = {
+                "schema": qa.QUALITY_ANNOTATIONS_SCHEMA, "policy": qa.POLICY_ANNOTATE_NO_DROP,
+                "passed": False, "verdict": "PASS", "failed_gates": [], "incomplete_gates": [], "pending_vlm_gates": [],
+                "tags": ["missing_channel_unexplained"], "dataset_level_tags": ["missing_channel_unexplained"],
+                "missing_channels": {ch: "" for ch in seven_reasons},
+                "unexplained_missing_channels": list(seven_reasons.keys()),
+                "total_frames": 1, "passed_frames": 1, "flagged_frames": 0,
+                "summary_zh": "需补充缺失通道原因（旧）",
+            }
+            ann_m_p = td_p / "ann_m.json"
+            ann_m_p.write_text(json.dumps(ann_m, ensure_ascii=False), encoding="utf-8")
+            rp_out_m = td_p / "rp_out_m.json"
+            rc.repack_manifest(
+                old_manifest_path=ann_m_p, src_stage=src_rp, out_dir=td_p / "rp_out1",
+                archive_prefix="repack/t1/frames", out_manifest_path=rp_out_m,
+                out_readme_path=td_p / "r1.md", out_report_path=td_p / "rep1.json",
+                split_rgba_channels=True, missing_channel_reasons=seven_p, require_missing_channel_reasons=True,
+            )
+            rp_doc = json.loads(rp_out_m.read_text(encoding="utf-8"))
+            self.assertTrue(rp_doc["quality_annotations"]["passed"])
+            self.assertEqual(rp_doc["quality_annotations"]["unexplained_missing_channels"], [])
+            self.assertIn("全部门禁通过", rp_doc["quality_annotations"]["summary_zh"])
+
+            # 4b. Legacy manifest with "missing_channels": [] and zero new switches -> succeeds cleanly!
+            leg_m = json.loads(json.dumps(base_m))
+            leg_m["missing_channels"] = []
+            leg_m_p = td_p / "leg_m.json"
+            leg_m_p.write_text(json.dumps(leg_m, ensure_ascii=False), encoding="utf-8")
+            rc.repack_manifest(
+                old_manifest_path=leg_m_p, src_stage=src_rp, out_dir=td_p / "rp_out_leg",
+                archive_prefix="repack/leg/frames", out_manifest_path=td_p / "rp_leg_out.json",
+                out_readme_path=td_p / "rl.md", out_report_path=td_p / "repl.json",
+                split_rgba_channels=True,
+            )
+
+            # 5. P2-3 + P2-4: Strict resume preflight over union of existing + incoming frames AND natural numeric order (9, 10, 11)!
+            six_reasons = {ch: f"未采集 {ch}" for ch in ("lit_hdr", "depth", "motion_vectors", "normal", "material", "ui_layer")}
+            six_p = td_p / "six_r3.json"
+            six_p.write_text(json.dumps(six_reasons, ensure_ascii=False), encoding="utf-8")
+
+            def _make_raw_frame(base_dir, fno, with_albedo=False):
+                fd = base_dir / f"123456ab-{fno}"
+                (fd / "48x32").mkdir(parents=True)
+                raw_b = np.full((32, 48, 4), 120 + fno, dtype=np.uint8).tobytes()
+                (fd / "48x32" / "tonemapped.raw").write_bytes(raw_b)
+                tiers = {"48x32": {"tonemapped": {
+                    "file": "48x32/tonemapped.raw", "format": "R8G8B8A8_UNORM(37)",
+                    "size": [48, 32], "row_order": "top_first", "bytes": len(raw_b), "sha256": hashlib.sha256(raw_b).hexdigest(),
+                }}}
+                if with_albedo:
+                    (fd / "48x32" / "albedo.raw").write_bytes(raw_b)
+                    tiers["48x32"]["albedo"] = {
+                        "file": "48x32/albedo.raw", "format": "R8G8B8A8_UNORM(37)",
+                        "size": [48, 32], "row_order": "top_first", "bytes": len(raw_b), "sha256": hashlib.sha256(raw_b).hexdigest(),
+                    }
+                (fd / "frame.json").write_text(json.dumps({"name": f"123456ab-{fno}", "job": "123456ab0000", "frame": fno, "segment": "s0", "tiers": tiers}), encoding="utf-8")
+                return fd
+
+            f10_raw = _make_raw_frame(td_p / "res_in1", 10, with_albedo=False)
+            f11_raw = _make_raw_frame(td_p / "res_in2", 11, with_albedo=True)
+            res_out = td_p / "res_out"
+            # First run: frame 10 with all 7 missing channels explained -> succeeds
+            r1 = subprocess.run(
+                [sys.executable, str(HERE / "export_compact.py"), str(f10_raw), "--out", str(res_out),
+                 "--missing-channel-reasons", str(seven_p), "--require-missing-channel-reasons", "--workers", "1"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            # Second run (strict resume): frame 11 has albedo, only 6 reasons supplied (no albedo reason) ->
+            # MUST fail in preflight BEFORE writing frame 11 to disk!
+            r2 = subprocess.run(
+                [sys.executable, str(HERE / "export_compact.py"), str(f11_raw), "--out", str(res_out),
+                 "--missing-channel-reasons", str(six_p), "--require-missing-channel-reasons", "--workers", "1"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(r2.returncode, 0)
+            self.assertFalse((res_out / "123456ab-11").exists())
+            self.assertEqual(len(qa.load_quality_annotations(res_out / "quality_annotations.json")["frames"]), 1)
+
+            # Natural numeric sequence order: 9, 10, 11 (NOT 10, 11, 9!)
+            ord_in = td_p / "ord_in"
+            for fno in (9, 10, 11):
+                _make_raw_frame(ord_in, fno, with_albedo=False)
+            ord_out = td_p / "ord_out"
+            r_ord = subprocess.run(
+                [sys.executable, str(HERE / "export_compact.py"), str(ord_in), "--out", str(ord_out),
+                 "--missing-channel-reasons", str(seven_p), "--workers", "1"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(r_ord.returncode, 0, r_ord.stdout + r_ord.stderr)
+            ord_ann = qa.load_quality_annotations(ord_out / "quality_annotations.json")
+            self.assertEqual([f["frame"] for f in ord_ann["frames"]], [9, 10, 11])
+
+            # 6. P2-5(b): Ambient manifest.json with non-baseline key stays exit 0 on default audit,
+            #    while --require-missing-channel-reasons fails closed!
+            ds_nb = td_p / "yh-ambient-nonbase-compact"
+            _build_clean_redteam_dataset(ds_nb, n_frames=12, hi_size=(320, 180), seed_offset=3)
+            (ds_nb / "manifest.json").write_text(json.dumps({"missing_channels": {"legacy_custom": "old"}}), encoding="utf-8")
+            ds_nb_ref = td_p / "yh-ambient-ref-compact"
+            _build_clean_redteam_dataset(ds_nb_ref, n_frames=12, hi_size=(320, 180), seed_offset=203, cam_origin=(500.0, 1.5, 500.0))
+            cat_nb = td_p / "cat_nb.json"
+            aa.build_catalog_index([ds_nb_ref], out_path=cat_nb)
+            p_nb_def = subprocess.run(
+                [sys.executable, str(HERE / "adversarial_audit.py"), str(ds_nb), "--catalog-index", str(cat_nb)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_nb_def.returncode, 0, p_nb_def.stdout + p_nb_def.stderr)
+            p_nb_strict = subprocess.run(
+                [sys.executable, str(HERE / "adversarial_audit.py"), str(ds_nb), "--catalog-index", str(cat_nb), "--require-missing-channel-reasons"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(p_nb_strict.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

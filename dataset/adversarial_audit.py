@@ -302,7 +302,8 @@ def _tar_unlisted_pngs_by_frame(frames):
             by_tar[tp] = members
         except Exception:
             by_tar[tp] = []
-    # Build per-frame lookup using frame.json directory prefixes inside each tar
+    # Build per-frame lookup keyed by full normalized member parent prefix inside each tar
+    # (prevents basename collisions such as ds/job0/0007 vs ds/job1/0007 in uncompressed tars).
     result = {}
     for tp, members in by_tar.items():
         fj_prefixes = {}
@@ -310,21 +311,24 @@ def _tar_unlisted_pngs_by_frame(frames):
             pp = PurePosixPath(m.name)
             if pp.name == "frame.json":
                 prefix = pp.parent.as_posix()
-                fname = pp.parent.name if prefix not in ("", ".") else Path(tp).stem
-                fj_prefixes[fname] = "" if prefix in ("", ".") else f"{prefix}/"
-        for fname, lead in fj_prefixes.items():
-            pngs = []
-            for m in members:
-                mp = PurePosixPath(m.name).as_posix()
-                if not mp.lower().endswith(".png"):
-                    continue
-                if lead:
-                    if mp.startswith(lead):
-                        rel = mp[len(lead) :]
-                        pngs.append((rel, m.offset_data, m.size))
-                else:
-                    pngs.append((mp, m.offset_data, m.size))
-            result[(tp, fname)] = pngs
+                norm_prefix = "" if prefix in ("", ".") else prefix
+                fj_prefixes[norm_prefix] = "" if norm_prefix == "" else f"{norm_prefix}/"
+        # Match each PNG to its deepest owning frame.json prefix (longest-prefix match)
+        ordered_prefixes = sorted(fj_prefixes.items(), key=lambda kv: len(kv[1]), reverse=True)
+        buckets = {norm_prefix: [] for norm_prefix in fj_prefixes}
+        for m in members:
+            mp = PurePosixPath(m.name).as_posix()
+            if not mp.lower().endswith(".png"):
+                continue
+            for norm_prefix, lead in ordered_prefixes:
+                if not lead:
+                    buckets[norm_prefix].append((mp, m.offset_data, m.size))
+                    break
+                if mp.startswith(lead):
+                    buckets[norm_prefix].append((mp[len(lead) :], m.offset_data, m.size))
+                    break
+        for norm_prefix, pngs in buckets.items():
+            result[(tp, norm_prefix)] = pngs
     return result
 
 
@@ -465,7 +469,8 @@ def evaluate_grt1_png_alpha(
                     rel_list.append((tier_guess, png_p.stem, rel, None, None))
                     seen_rel.add(rel)
         elif source[0] == "tar":
-            for rel, off, sz in tar_png_map.get((source[1], raw_name), ()):
+            tar_key = f["tar_prefix"] if "tar_prefix" in f else raw_name
+            for rel, off, sz in tar_png_map.get((source[1], tar_key), ()):
                 if rel not in seen_rel:
                     parts = PurePosixPath(rel).parts
                     tier_guess = parts[0] if len(parts) > 1 else ""
@@ -4717,11 +4722,22 @@ def _extract_mc_from_discovered_doc(doc, label, *, is_qa_sidecar=False, strict_m
         mc = doc["dataset"].get("missing_channels")
     if mc is None:
         return {}
-    # Legacy compatibility: ambient legacy manifest.json (not quality_annotations.json) may hold
-    # non-dict missing_channels such as []. Only fail-closed on non-dict when strict mode is active
-    # or inside a quality_annotations.json sidecar.
-    if not isinstance(mc, dict) and not is_qa_sidecar and not strict_manifest_mc:
-        return {}
+    # Explicit validation (strict_manifest_mc=True or quality_annotations.json sidecar) enforces the full
+    # STANDARD_BASELINE_CHANNELS whitelist fail-closed. Ambient legacy manifest.json discovery without new
+    # options stays backward-compatible on legacy shapes (e.g. [] or non-baseline custom keys).
+    if not is_qa_sidecar and not strict_manifest_mc:
+        if not isinstance(mc, dict):
+            return {}
+        out = {}
+        for k, v in mc.items():
+            if isinstance(k, str) and k in qa.STANDARD_BASELINE_CHANNEL_SET and isinstance(v, str):
+                try:
+                    cleaned = qa._validate_reason_text(k, v, allow_empty=True)
+                except qa.QualityAnnotationError:
+                    continue
+                if cleaned:
+                    out[k] = cleaned
+        return out
     try:
         validated = qa.validate_missing_channel_reasons(mc, allow_empty=True)
     except qa.QualityAnnotationError as exc:

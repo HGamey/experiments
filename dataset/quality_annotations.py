@@ -750,6 +750,10 @@ def build_quality_annotations(
     # 4. Standard 8-channel baseline accountability: unexplained missing channels MUST be tagged
     unexplained_ch = channel_cov["unexplained_missing_channels"]
     partial_missing_idx = channel_cov["partial_missing_indices"]
+    frame_partial_missing = {}
+    for ch, idxs_ch in partial_missing_idx.items():
+        for fi in idxs_ch:
+            frame_partial_missing.setdefault(fi, []).append(ch)
     if unexplained_ch:
         all_tags.add("missing_channel_unexplained")
         dataset_level_gate_tags.add(("CHANNEL_BASELINE", "missing_channel_unexplained"))
@@ -763,7 +767,7 @@ def build_quality_annotations(
     tag_frame_counts = {}
     frames_out = []
     flagged_frames = 0
-    for rec in frame_records:
+    for fi, rec in enumerate(frame_records):
         pairs = rec.pop("_gate_tags")
         flags = sorted({t for _, t in pairs})
         fgates = sorted({g for g, _ in pairs})
@@ -776,6 +780,8 @@ def build_quality_annotations(
         rec["flags"] = flags
         rec["failed_gates"] = fgates
         rec["reason_zh"] = _compose_frame_reason_zh(pairs)
+        if fi in frame_partial_missing:
+            rec["missing_channels"] = sorted(frame_partial_missing[fi])
         frames_out.append(rec)
 
     total_frames = len(frames_out)
@@ -888,6 +894,10 @@ def validate_quality_annotations(doc):
             raise QualityAnnotationError(f"quality_annotations.frames[{idx}].failed_gates 必须为非空字符串列表")
         if not isinstance(fr.get("reason_zh"), str):
             raise QualityAnnotationError(f"quality_annotations.frames[{idx}].reason_zh 必须为字符串")
+        if "missing_channels" in fr:
+            fmc = fr["missing_channels"]
+            if not isinstance(fmc, list) or not all(isinstance(c, str) and c in STANDARD_BASELINE_CHANNEL_SET for c in fmc):
+                raise QualityAnnotationError(f"quality_annotations.frames[{idx}].missing_channels 必须为基准通道名列表")
     return doc
 
 
@@ -920,12 +930,15 @@ _AMBIGUOUS_SENTINEL = object()
 
 
 def _build_annotation_lookup(annotations):
-    """Build deterministic tiered lookup tables (exact job:frame -> exact name -> unambiguous short alias).
+    """Build deterministic tiered lookup tables:
+    1) exact job:frame, 2) exact full name, 3) unambiguous basename / short 8-char alias.
 
-    Eliminates hash-seed nondeterminism and short 8-char job-prefix cross-contamination.
+    Eliminates hash-seed nondeterminism, handles nested <version>/<frame> vs plain <frame>
+    matching when basenames are globally unique, and rejects ambiguous collisions.
     """
     by_jf = {}
     by_name = {}
+    by_basename = {}
     by_short = {}
     for fr in annotations["frames"]:
         jf = _norm_job_frame_key(fr.get("job"), fr.get("frame"))
@@ -934,14 +947,12 @@ def _build_annotation_lookup(annotations):
         nm = str(fr.get("name") or "").strip()
         if nm:
             by_name[nm] = _AMBIGUOUS_SENTINEL if nm in by_name else fr
-            # Also index basename if annotation name is a nested relative path (e.g. 'ds/f0001')
             base_nm = nm.rsplit("/", 1)[-1]
-            if base_nm != nm:
-                by_short[base_nm] = _AMBIGUOUS_SENTINEL if base_nm in by_short else fr
+            by_basename[base_nm] = _AMBIGUOUS_SENTINEL if base_nm in by_basename else fr
         sa = _short_job_frame_alias(fr.get("job"), fr.get("frame"))
         if sa is not None:
             by_short[sa] = _AMBIGUOUS_SENTINEL if sa in by_short else fr
-    return {"by_jf": by_jf, "by_name": by_name, "by_short": by_short}
+    return {"by_jf": by_jf, "by_name": by_name, "by_basename": by_basename, "by_short": by_short}
 
 
 def _frame_identity_conflicts(ann, *, job=None, frame=None):
@@ -974,6 +985,7 @@ def lookup_frame_annotation(annotations, *, name=None, job=None, frame=None, _lo
     lookup = _lookup if _lookup is not None else _build_annotation_lookup(annotations)
     by_jf = lookup["by_jf"]
     by_name = lookup["by_name"]
+    by_basename = lookup["by_basename"]
     by_short = lookup["by_short"]
 
     # Tier 1: exact full job:frame
@@ -1003,12 +1015,26 @@ def lookup_frame_annotation(annotations, *, name=None, job=None, frame=None, _lo
             return None
         return cand
 
-    # Tier 3: unambiguous short alias (only when not conflicting with query job/frame)
-    for alias in (
-        _short_job_frame_alias(job, frame),
-        nm.rsplit("/", 1)[-1] if (nm and "/" in nm) else None,
-        nm,
-    ):
+    # Tier 3a: globally unique basename match across both nested and flat names
+    if nm is not None:
+        base_nm = nm.rsplit("/", 1)[-1]
+        if base_nm in by_basename:
+            cand = by_basename[base_nm]
+            if cand is _AMBIGUOUS_SENTINEL:
+                if strict:
+                    raise QualityAnnotationError(f"帧基名 {base_nm!r} 存在多条目歧义，拒绝模糊归属")
+                return None
+            if _frame_identity_conflicts(cand, job=job, frame=frame):
+                if strict:
+                    raise QualityAnnotationError(
+                        f"帧基名 {base_nm!r} (job={job!r}, frame={frame!r}) 与标注条目 "
+                        f"(job={cand.get('job')!r}, frame={cand.get('frame')!r}) 存在 job/frame 冲突"
+                    )
+                return None
+            return cand
+
+    # Tier 3b: unambiguous short 8-char job alias (only when not conflicting with query job/frame)
+    for alias in (_short_job_frame_alias(job, frame), nm):
         if alias is None or alias not in by_short:
             continue
         cand = by_short[alias]
@@ -1212,6 +1238,16 @@ def reconcile_frame_annotations(
     partial_bad_indices = {
         fi for ch in unexplained_ch for fi in channel_cov["partial_missing_indices"].get(ch, [])
     }
+    frame_partial_missing = {}
+    for ch, idxs_ch in channel_cov["partial_missing_indices"].items():
+        for fi in idxs_ch:
+            frame_partial_missing.setdefault(fi, []).append(ch)
+    # Check for query-side basename collisions so two nested frames sharing a basename (e.g. j1/0007 and j2/0007)
+    # cannot both claim a single flat annotation without matching full job:frame!
+    query_basename_counts = {}
+    for fname, _ in frame_items:
+        bn = str(fname).strip().rsplit("/", 1)[-1]
+        query_basename_counts[bn] = query_basename_counts.get(bn, 0) + 1
 
     updated_metas = []
     frames_out = []
@@ -1226,12 +1262,20 @@ def reconcile_frame_annotations(
         # Always strip stale derived CHANNEL_BASELINE markers first; re-apply below iff still unexplained!
         _strip_resolved_channel_baseline_fields(out_meta, is_frame_ann=False)
         if validated is not None:
+            bn = str(fname).strip().rsplit("/", 1)[-1]
+            # If multiple query frames share a basename, block fallback to Tier 3a basename lookup
+            eff_lookup = lookup
+            if query_basename_counts.get(bn, 0) > 1 and lookup["by_basename"].get(bn) is not None:
+                eff_lookup = {
+                    **lookup,
+                    "by_basename": {**lookup["by_basename"], bn: _AMBIGUOUS_SENTINEL},
+                }
             ann = lookup_frame_annotation(
                 validated,
                 name=fname,
                 job=out_meta.get("job"),
                 frame=out_meta.get("frame"),
-                _lookup=lookup,
+                _lookup=eff_lookup,
                 strict=strict_match,
             )
             if ann is None:
@@ -1273,7 +1317,7 @@ def reconcile_frame_annotations(
         job_v = out_meta.get("job")
         fnum_v = out_meta.get("frame")
         seg_v = out_meta.get("segment")
-        frames_out.append({
+        fr_rec_out = {
             "index": idx,
             "name": uids[idx],
             "job": str(job_v) if job_v is not None else None,
@@ -1283,7 +1327,10 @@ def reconcile_frame_annotations(
             "flags": f_flags,
             "failed_gates": f_gates,
             "reason_zh": f_reason,
-        })
+        }
+        if idx in frame_partial_missing:
+            fr_rec_out["missing_channels"] = sorted(frame_partial_missing[idx])
+        frames_out.append(fr_rec_out)
 
     base_ds = validated["dataset"] if validated is not None else {}
     failed_gates = [g for g in (base_ds.get("failed_gates") or []) if g != "CHANNEL_BASELINE"]
@@ -1584,14 +1631,31 @@ def main(argv=None):
             unexplained = [ch for ch, r in cur_mc.items() if not r]
             ann["dataset"]["missing_channels"] = cur_mc
             ann["dataset"]["unexplained_missing_channels"] = unexplained
-            # Reconcile frame-level CHANNEL_BASELINE flags when all missing channels are now explained
+            # Reconcile frame-level CHANNEL_BASELINE flags accurately using per-frame missing_channels provenance
+            unexplained_set = set(unexplained)
             frame_flag_counts = {}
             all_frame_flags = set()
             all_frame_gates = set()
             flagged_cnt = 0
             new_frames = []
             for fr in ann["frames"]:
-                fr_out = _strip_resolved_channel_baseline_fields(fr, is_frame_ann=True) if not unexplained else dict(fr)
+                has_cb_flag = "missing_channel_unexplained" in (fr.get("flags") or [])
+                if not unexplained_set:
+                    fr_out = _strip_resolved_channel_baseline_fields(fr, is_frame_ann=True)
+                elif has_cb_flag:
+                    fmc = fr.get("missing_channels")
+                    if isinstance(fmc, list):
+                        if set(fmc) & unexplained_set:
+                            fr_out = dict(fr)
+                        else:
+                            fr_out = _strip_resolved_channel_baseline_fields(fr, is_frame_ann=True)
+                    else:
+                        raise QualityAnnotationError(
+                            f"帧 {fr.get('name')!r} 缺少逐帧 missing_channels 来源记录，无法在仅补齐部分缺失通道原因时精确归属；"
+                            "请使用 --merge-manifest 或同时补齐全部缺失通道原因"
+                        )
+                else:
+                    fr_out = dict(fr)
                 if not fr_out["pass"]:
                     flagged_cnt += 1
                     for fl in fr_out["flags"]:

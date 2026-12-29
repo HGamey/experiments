@@ -734,31 +734,73 @@ def repack_manifest(
                 "unexplained_missing_channels": annotation_stats["unexplained_missing_channels"],
             }
         else:
-            has_mc_opt = (
-                loaded_mc_reasons is not None
-                or require_missing_channel_reasons
-                or ("missing_channels" in new_doc and new_doc["missing_channels"] is not None)
+            existing_mc = new_doc.get("missing_channels")
+            existing_qa = new_doc.get("quality_annotations")
+            has_explicit_mc_opt = (loaded_mc_reasons is not None) or bool(require_missing_channel_reasons)
+            has_embedded_qa = (
+                isinstance(existing_qa, dict)
+                and existing_qa.get("schema") == qa.QUALITY_ANNOTATIONS_SCHEMA
             )
+            has_mc_opt = has_explicit_mc_opt or isinstance(existing_mc, dict) or has_embedded_qa
             merged_mc = {}
-            if "missing_channels" in new_doc and new_doc["missing_channels"] is not None:
+            if existing_mc is not None:
+                if isinstance(existing_mc, dict) or has_explicit_mc_opt or has_embedded_qa:
+                    try:
+                        merged_mc.update(
+                            {k: v for k, v in qa.validate_missing_channel_reasons(existing_mc, allow_empty=True).items() if v}
+                        )
+                    except qa.QualityAnnotationError as exc:
+                        raise RepackError(str(exc)) from None
+            if loaded_mc_reasons is not None:
+                merged_mc.update({k: v for k, v in loaded_mc_reasons.items() if v})
+            if has_embedded_qa and (has_explicit_mc_opt or excluded_names):
+                # Reconcile embedded manifest quality_annotations & frame flags cleanly (refreshing summary_zh!)
+                synth_ann = {
+                    "schema": qa.QUALITY_ANNOTATIONS_SCHEMA,
+                    "policy": existing_qa.get("policy") or qa.POLICY_ANNOTATE_NO_DROP,
+                    "dataset_id": str(new_doc.get("dataset") or "dataset"),
+                    "generated_at": existing_qa.get("generated_at") or "",
+                    "dataset": {
+                        "passed": bool(existing_qa.get("passed", True)),
+                        "verdict": str(existing_qa.get("verdict") or "PASS"),
+                        "failed_gates": list(existing_qa.get("failed_gates") or []),
+                        "incomplete_gates": list(existing_qa.get("incomplete_gates") or []),
+                        "pending_vlm_gates": list(existing_qa.get("pending_vlm_gates") or []),
+                        "tags": list(existing_qa.get("tags") or []),
+                        "dataset_level_tags": list(existing_qa.get("dataset_level_tags") or []),
+                        "missing_channels": existing_qa.get("missing_channels") if isinstance(existing_qa.get("missing_channels"), dict) else {},
+                        "total_frames": len(new_frames),
+                        "passed_frames": int(existing_qa.get("passed_frames") or 0),
+                        "flagged_frames": int(existing_qa.get("flagged_frames") or 0),
+                        "summary_zh": str(existing_qa.get("summary_zh") or ""),
+                    },
+                    "frames": [],
+                }
                 try:
-                    merged_mc.update(
-                        {k: v for k, v in qa.validate_missing_channel_reasons(new_doc["missing_channels"], allow_empty=True).items() if v}
+                    new_doc, annotation_stats = qa.apply_annotations_to_manifest(
+                        new_doc,
+                        synth_ann,
+                        missing_channel_reasons=loaded_mc_reasons,
+                        require_missing_channel_reasons=require_missing_channel_reasons,
+                        inplace=True,
                     )
                 except qa.QualityAnnotationError as exc:
                     raise RepackError(str(exc)) from None
-            if loaded_mc_reasons is not None:
-                merged_mc.update({k: v for k, v in loaded_mc_reasons.items() if v})
-            channel_cov = qa.evaluate_channel_coverage(new_frames, missing_channel_reasons=merged_mc)
-            if require_missing_channel_reasons and channel_cov["unexplained_missing_channels"]:
-                raise RepackError(
-                    "缺少标准 8 通道且未写明技术原因: "
-                    + ", ".join(channel_cov["unexplained_missing_channels"])
-                )
-            # Zero-new-arg backward compatibility: only write top-level missing_channels when opted-in
-            # or when the source manifest already declared missing_channels.
-            if has_mc_opt:
-                new_doc["missing_channels"] = channel_cov["missing_channels"]
+                channel_cov = {
+                    "missing_channels": annotation_stats["missing_channels"],
+                    "unexplained_missing_channels": annotation_stats["unexplained_missing_channels"],
+                }
+            else:
+                channel_cov = qa.evaluate_channel_coverage(new_frames, missing_channel_reasons=merged_mc)
+                if require_missing_channel_reasons and channel_cov["unexplained_missing_channels"]:
+                    raise RepackError(
+                        "缺少标准 8 通道且未写明技术原因: "
+                        + ", ".join(channel_cov["unexplained_missing_channels"])
+                    )
+                # Zero-new-arg backward compatibility: only write top-level missing_channels when opted-in
+                # or when the source manifest already declared a dict missing_channels (preserves legacy []).
+                if has_mc_opt:
+                    new_doc["missing_channels"] = channel_cov["missing_channels"]
 
         all_reused_verified = (reused_unverified_files == 0)
         report = {
