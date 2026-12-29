@@ -1955,6 +1955,8 @@ class HumanPlayManualEntryTests(unittest.TestCase):
             "printf '\\x01' > /dev/input/event0",
             "sendevent /dev/input/event0 3 57 0",
             "monkey -p com.miHoYo.Yuanshen -c android.intent.category.LAUNCHER 1",
+            "echo ok\ninput tap 1 2",
+            "echo ok\n\ncmd input keyevent 26",
         ):
             with self.assertRaises(gi_replay.gi_enter.DeviceInputBlockedError):
                 guard.shell(bad)
@@ -1962,6 +1964,8 @@ class HumanPlayManualEntryTests(unittest.TestCase):
                 guard.su(bad)
             with self.assertRaises(gi_replay.gi_enter.DeviceInputBlockedError):
                 guard.adb(f"shell {bad}")
+            with self.assertRaises(gi_replay.gi_enter.DeviceInputBlockedError):
+                guard.adb(["shell", bad])
         for forbidden_attr in ("tap", "swipe", "keyevent", "sendevent"):
             with self.assertRaises(gi_replay.gi_enter.DeviceInputBlockedError):
                 getattr(guard, forbidden_attr)
@@ -1970,9 +1974,12 @@ class HumanPlayManualEntryTests(unittest.TestCase):
         self.assertEqual(guard.shell("am kill-all"), "ok")
         self.assertEqual(guard.shell("cmd power sleep"), "ok")
         self.assertEqual(guard.shell("dumpsys input | grep 'Input Dispatcher'"), "ok")
+        self.assertEqual(guard.shell("command -v input"), "ok")
+        self.assertEqual(guard.shell("grep of=/dev/input/event0 /tmp/log"), "ok")
+        self.assertEqual(guard.shell("echo '$(input tap 1 2)'"), "ok")
         self.assertEqual(guard.su("echo 1 > /sys/kernel/fan/fan_enable"), "ok")
         self.assertEqual(guard.adb("shell dumpsys battery"), "ok")
-        self.assertEqual(len(calls), 5)
+        self.assertEqual(len(calls), 8)
 
     def test_zero_input_guard_preserves_real_ab_dev_ok_and_check_semantics(self):
         """Regression test for Codex P1: wrapping a real ab.Dev must preserve ok=(0,1) and check=False

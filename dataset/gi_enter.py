@@ -19,9 +19,9 @@ class DeviceInputBlockedError(RuntimeError):
 
 _FORBIDDEN_EXECUTABLES = frozenset({"input", "sendevent", "monkey", "uinput"})
 _WRITE_TARGET_CMDS = frozenset({"tee", "cp", "mv", "install"})
-_TRANSPARENT_WRAPPERS = frozenset({"exec", "nohup", "command", "builtin", "time", "setsid"})
+_TRANSPARENT_WRAPPERS = frozenset({"exec", "nohup", "builtin", "time", "setsid"})
 _SHELL_INTERPRETERS = frozenset({"sh", "bash", "ash", "dash", "mksh"})
-_STATEMENT_SEPS = frozenset({";", "&&", "||", "|", "|&", "&", "\n", "(", ")"})
+_STATEMENT_SEP_CHARS = frozenset(";&|()\n")
 _REDIR_OPS = frozenset({">", ">>", ">|", "<>", "1>", "1>>", "&>", "&>>"})
 _INPUT_DEV_PREFIXES = ("/dev/input/", "/dev/uinput")
 _FALLBACK_FORBIDDEN_RE = re.compile(
@@ -41,29 +41,73 @@ def _is_input_dev_path(tok):
 
 
 def _extract_cmd_substitutions(text):
-    """Extract inner snippets of $(...) and `...` for recursive inspection."""
+    """Extract inner snippets of unquoted/double-quoted $(...) and `...` (POSIX single quotes do not expand)."""
     subs = []
-    # Backtick substitutions
-    for m in re.finditer(r"`([^`]+)`", text):
-        subs.append(m.group(1))
-    # $(...) substitutions (balanced single/nested parens)
     i = 0
     n = len(text)
-    while i < n - 1:
-        if text[i] == "$" and text[i + 1] == "(":
+    in_single = False
+    in_double = False
+    while i < n:
+        ch = text[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'" and not in_double:
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = not in_double
+            i += 1
+            continue
+        if ch == "`":
+            j = i + 1
+            while j < n:
+                if text[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if text[j] == "`":
+                    break
+                j += 1
+            if j < n:
+                subs.append(text[i + 1:j])
+                i = j + 1
+            else:
+                subs.append(text[i + 1:])
+                i = n
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "(":
             depth = 1
             j = i + 2
+            sub_single = False
+            sub_double = False
             while j < n and depth > 0:
-                if text[j] == "(":
-                    depth += 1
-                elif text[j] == ")":
-                    depth -= 1
+                c = text[j]
+                if sub_single:
+                    if c == "'":
+                        sub_single = False
+                elif c == "\\" and j + 1 < n:
+                    j += 1
+                elif c == "'" and not sub_double:
+                    sub_single = True
+                elif c == '"':
+                    sub_double = not sub_double
+                elif not sub_double:
+                    if c == "(":
+                        depth += 1
+                    elif c == ")":
+                        depth -= 1
                 j += 1
             if depth == 0:
                 subs.append(text[i + 2:j - 1])
             i = j
-        else:
-            i += 1
+            continue
+        i += 1
     return subs
 
 
@@ -71,13 +115,11 @@ def _check_statement_tokens(tokens, depth=0):
     """Inspect a single shell simple-command token list for forbidden device input execution."""
     if not tokens or depth > 6:
         return False
-    # Check redirections (>, >>, <>) and dd of=/dev/input/* or /dev/uinput anywhere in statement
+    # Check redirections (>, >>, <>) targeting /dev/input/* or /dev/uinput anywhere in statement
     for idx, tok in enumerate(tokens):
         if tok in _REDIR_OPS and idx + 1 < len(tokens) and _is_input_dev_path(tokens[idx + 1]):
             return True
         if tok.startswith((">", ">>", "<>")) and _is_input_dev_path(tok.lstrip("<>")):
-            return True
-        if tok.lower().startswith("of=") and _is_input_dev_path(tok[3:]):
             return True
 
     # Strip redirection pairs so command position parsing stays accurate
@@ -106,6 +148,10 @@ def _check_statement_tokens(tokens, depth=0):
     if exe in _FORBIDDEN_EXECUTABLES:
         return True
 
+    # dd of=/dev/input/* or /dev/uinput (only dd writes via of=..., not grep/echo literals)
+    if exe == "dd":
+        return any(a.lower().startswith("of=") and _is_input_dev_path(a[3:]) for a in rest)
+
     # cmd input ... (allow cmd power sleep, cmd activity ..., etc.)
     if exe == "cmd":
         j = 0
@@ -113,11 +159,23 @@ def _check_statement_tokens(tokens, depth=0):
             j += 1
         return j < len(rest) and rest[j].lower() == "input"
 
+    # POSIX `command`: -v/-V is a read-only path lookup (does not execute); otherwise unwrap
+    if exe == "command":
+        j = 0
+        while j < len(rest) and rest[j].startswith("-") and rest[j] != "--":
+            flags = rest[j][1:]
+            if "v" in flags or "V" in flags:
+                return False
+            j += 1
+        if j < len(rest) and rest[j] == "--":
+            j += 1
+        return _check_statement_tokens(rest[j:], depth + 1)
+
     # Direct write tools targeting /dev/input/* or /dev/uinput
     if exe in _WRITE_TARGET_CMDS:
         return any(_is_input_dev_path(a) for a in rest if not a.startswith("-"))
 
-    # Unwrap transparent wrappers: exec, nohup, command, builtin, time, setsid
+    # Unwrap transparent wrappers: exec, nohup, builtin, time, setsid
     if exe in _TRANSPARENT_WRAPPERS:
         j = 0
         while j < len(rest) and rest[j].startswith("-"):
@@ -227,6 +285,7 @@ def _contains_device_input_str(text, depth=0):
             return True
     try:
         lex = shlex.shlex(text, posix=True, punctuation_chars=";&|()<>\n")
+        lex.whitespace = " \t\r"
         lex.whitespace_split = True
         lex.commenters = ""
         raw_tokens = list(lex)
@@ -234,10 +293,10 @@ def _contains_device_input_str(text, depth=0):
         # Malformed quotes: fail-closed with regex fallback
         return bool(_FALLBACK_FORBIDDEN_RE.search(text))
 
-    # Split into simple statements on control operators (;, &&, ||, |, &, \n, (, ))
+    # Split into simple statements on control operators (;, &&, ||, |, &, \n, (, ), or combined runs like \n\n)
     stmt = []
     for tok in raw_tokens:
-        if tok in _STATEMENT_SEPS:
+        if tok and all(ch in _STATEMENT_SEP_CHARS for ch in tok):
             if stmt and _check_statement_tokens(stmt, depth):
                 return True
             stmt = []

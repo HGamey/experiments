@@ -75,6 +75,13 @@ class ZeroInputDetectorTests(unittest.TestCase):
             ["adb", "-s", "SER", "shell", "input keyevent KEYCODE_HOME"],
             "adb -s SER shell input tap 1 2",
             "echo $(input tap 1 2)",
+            "echo \"$(input tap 1 2)\"",
+            "echo `input tap 1 2`",
+            "echo ok\ninput tap 1 2",
+            "echo ok\n\n  cmd input keyevent 26",
+            "command input tap 1 2",
+            "command -p sendevent /dev/input/event0 0 0 0",
+            "busybox dd if=/tmp/ev of=/dev/uinput",
         ):
             self.assertTrue(contains_device_input(cmd), f"expected forbidden: {cmd!r}")
 
@@ -93,6 +100,13 @@ class ZeroInputDetectorTests(unittest.TestCase):
             "getprop debug.vulkan.layers",
             "setprop debug.knobs.framedump_dir /data/data/pkg/files/input_dir",
             "echo 'input tap 1 2'",
+            "echo 'line1\ninput tap 1 2'",
+            "echo '$(input tap 1 2)'",
+            "echo '`input tap 1 2`'",
+            "command -v input",
+            "command -V sendevent",
+            "grep of=/dev/input/event0 /tmp/log",
+            "grep 'of=/dev/uinput' /tmp/log",
             ["adb", "-s", "SER", "exec-out", "screencap"],
         ):
             self.assertFalse(contains_device_input(cmd), f"false positive on benign cmd: {cmd!r}")
