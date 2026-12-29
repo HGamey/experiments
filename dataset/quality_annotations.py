@@ -23,6 +23,19 @@ from pathlib import Path
 QUALITY_ANNOTATIONS_SCHEMA = "hgamey/quality-annotations@1"
 POLICY_ANNOTATE_NO_DROP = "annotate_no_drop"
 
+# Cross-platform / cross-game standard 8-channel baseline (aligned with full Android GI capture;
+# lossless *_alpha sidecars and extra channels such as dynamic_mask are allowed in addition).
+STANDARD_BASELINE_CHANNELS = (
+    "tonemapped",
+    "lit_hdr",
+    "depth",
+    "motion_vectors",
+    "albedo",
+    "normal",
+    "material",
+    "ui_layer",
+)
+
 
 class QualityAnnotationError(Exception):
     """Raised when a quality_annotations file or payload is missing or malformed."""
@@ -55,6 +68,7 @@ TAG_LABELS_ZH = {
     "timing_anomaly": "帧号或引擎时间戳倒退/停滞/异常跳变",
     "manual_excluded": "人工标记问题帧",
     "translucent_occluder": "前景半透明遮挡物",
+    "missing_channel_unexplained": "缺少基准 8 通道且未写明技术原因",
 }
 
 # Violation kind -> canonical tag
@@ -227,6 +241,152 @@ def label_zh_for_tag(tag):
     return TAG_LABELS_ZH.get(str(tag), str(tag))
 
 
+def validate_missing_channel_reasons(raw):
+    """Fail-closed validation for a ``missing_channels`` mapping (``{channel_name: reason_zh}``)."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise QualityAnnotationError("missing_channels 必须为 JSON 对象 ({channel: reason})")
+    out = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not k.strip():
+            raise QualityAnnotationError(f"missing_channels 含非法通道名: {k!r}")
+        if not isinstance(v, str):
+            raise QualityAnnotationError(f"missing_channels[{k!r}] 原因必须为字符串，收到 {type(v).__name__}")
+        out[k.strip()] = v.strip()
+    return out
+
+
+def load_missing_channel_reasons(source):
+    """Load ``missing_channels`` from a dict, inline JSON object string, or JSON file path.
+
+    Also supports unwrapping a ``dataset-manifest.json`` or ``hgamey/quality-annotations@1`` JSON
+    document that carries a ``missing_channels`` object.
+    """
+    if source is None:
+        return {}
+    raw = source
+    if isinstance(source, (str, Path)):
+        text = str(source).strip()
+        if not text:
+            raise QualityAnnotationError("missing_channel_reasons 路径或 JSON 为空")
+        if text.startswith("{"):
+            try:
+                raw = json.loads(text)
+            except Exception as exc:
+                raise QualityAnnotationError(f"missing_channel_reasons 内联 JSON 解析失败: {exc}") from exc
+        else:
+            p = Path(text)
+            if not p.is_file():
+                raise QualityAnnotationError(f"missing_channel_reasons 文件不存在: {p}")
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8"))
+            except Exception as exc:
+                raise QualityAnnotationError(f"missing_channel_reasons JSON 解析失败 ({p}): {exc}") from exc
+    if not isinstance(raw, dict):
+        raise QualityAnnotationError("missing_channel_reasons 必须为 JSON 对象")
+    if isinstance(raw.get("missing_channels"), dict) and any(
+        k in raw for k in ("schema", "dataset", "frames", "channels", "tiers")
+    ):
+        raw = raw["missing_channels"]
+    elif isinstance(raw.get("dataset"), dict) and isinstance(raw["dataset"].get("missing_channels"), dict):
+        raw = raw["dataset"]["missing_channels"]
+    elif isinstance(raw.get("quality_annotations"), dict) and isinstance(
+        raw["quality_annotations"].get("missing_channels"), dict
+    ):
+        raw = raw["quality_annotations"]["missing_channels"]
+    return validate_missing_channel_reasons(raw)
+
+
+def _is_alpha_sidecar_name(channel_name, item=None):
+    if isinstance(item, dict) and item.get("raw_channel"):
+        return True
+    return str(channel_name).endswith("_alpha")
+
+
+def evaluate_channel_coverage(
+    ordered_frames,
+    *,
+    missing_channel_reasons=None,
+    declared_channels=None,
+    baseline_channels=STANDARD_BASELINE_CHANNELS,
+):
+    """Evaluate 8-channel baseline coverage across ``ordered_frames`` and reconcile ``missing_channels`` reasons.
+
+    A baseline channel is present on a frame if it appears in at least one tier of that frame.
+    Any baseline channel missing from all frames OR from a subset of frames MUST appear in
+    ``missing_channels``; if its explanation is absent or empty, it is listed in
+    ``unexplained_missing_channels`` so downstream consumers never encounter silent omissions.
+    """
+    reasons = validate_missing_channel_reasons(missing_channel_reasons)
+    baseline = tuple(baseline_channels)
+    total_frames = len(ordered_frames)
+
+    all_observed = set()
+    alpha_sidecars = set()
+    baseline_frame_counts = {ch: 0 for ch in baseline}
+    partial_missing_frames = {ch: [] for ch in baseline}
+
+    for idx, f in enumerate(ordered_frames):
+        meta = f.get("meta") if isinstance(f.get("meta"), dict) else f
+        tiers = meta.get("tiers") if isinstance(meta, dict) and isinstance(meta.get("tiers"), dict) else {}
+        fname = str(f.get("name") or _frame_name_from_manifest_entry(meta if isinstance(meta, dict) else {}, idx))
+        frame_channels = set()
+        for members in tiers.values():
+            if not isinstance(members, dict):
+                continue
+            for ch_name, item in members.items():
+                ch_s = str(ch_name).strip()
+                if not ch_s:
+                    continue
+                if _is_alpha_sidecar_name(ch_s, item):
+                    alpha_sidecars.add(ch_s)
+                else:
+                    frame_channels.add(ch_s)
+                    all_observed.add(ch_s)
+        for ch in baseline:
+            if ch in frame_channels:
+                baseline_frame_counts[ch] += 1
+            else:
+                partial_missing_frames[ch].append(fname)
+
+    if total_frames == 0 and declared_channels is not None:
+        decl_set = {str(c).strip() for c in declared_channels if str(c).strip()}
+        all_observed |= {c for c in decl_set if not c.endswith("_alpha")}
+        alpha_sidecars |= {c for c in decl_set if c.endswith("_alpha")}
+        present_baseline = [ch for ch in baseline if ch in all_observed]
+        missing_baseline = [ch for ch in baseline if ch not in all_observed]
+        partial_out = {}
+    else:
+        present_baseline = [ch for ch in baseline if total_frames > 0 and baseline_frame_counts[ch] == total_frames]
+        missing_baseline = [ch for ch in baseline if total_frames == 0 or baseline_frame_counts[ch] < total_frames]
+        partial_out = {
+            ch: partial_missing_frames[ch]
+            for ch in baseline
+            if 0 < baseline_frame_counts[ch] < total_frames
+        }
+
+    missing_channels = {}
+    unexplained = []
+    for ch in missing_baseline:
+        reason = reasons.get(ch, "").strip()
+        missing_channels[ch] = reason
+        if not reason:
+            unexplained.append(ch)
+
+    extra_channels = sorted(c for c in all_observed if c not in baseline)
+    return {
+        "baseline_channels": list(baseline),
+        "present_channels": sorted(all_observed),
+        "present_baseline_channels": present_baseline,
+        "extra_channels": extra_channels,
+        "alpha_sidecars": sorted(alpha_sidecars),
+        "missing_channels": missing_channels,
+        "unexplained_missing_channels": unexplained,
+        "partial_missing_frames": partial_out,
+    }
+
+
 def _canonical_frame_keys(name=None, job=None, frame=None):
     keys = set()
     if isinstance(name, str) and name.strip():
@@ -296,8 +456,15 @@ def _compose_dataset_summary_zh(
     dataset_level_gate_tags,
     incomplete_gates,
     pending_vlm_gates,
+    missing_channels=None,
+    unexplained_missing_channels=None,
 ):
+    mc = missing_channels or {}
+    unexplained = list(unexplained_missing_channels or [])
     if passed:
+        if mc:
+            explained_list = "、".join(mc.keys())
+            return f"全部门禁通过（共 {total_frames} 帧，0 帧带缺陷标签；缺失基准通道已说明：{explained_list}）"
         return f"全部门禁通过（共 {total_frames} 帧，0 帧带缺陷标签）"
     reasons = []
     seen = set()
@@ -305,13 +472,19 @@ def _compose_dataset_summary_zh(
     for (gid, tag), cnt in sorted(tag_frame_counts.items(), key=lambda kv: (-kv[1], kv[0])):
         key = (gid, tag)
         seen.add(key)
-        reasons.append(f"{gid} {label_zh_for_tag(tag)}（{cnt} 帧）")
+        if tag == "missing_channel_unexplained" and unexplained:
+            reasons.append(f"{gid} 缺少基准 8 通道且未写明技术原因（{'、'.join(unexplained)}；局部缺失 {cnt} 帧）")
+        else:
+            reasons.append(f"{gid} {label_zh_for_tag(tag)}（{cnt} 帧）")
     # Dataset-level issues not already summarized via frame counts
     for gid, tag in sorted(dataset_level_gate_tags):
         if (gid, tag) in seen:
             continue
         seen.add((gid, tag))
-        reasons.append(f"{gid} {label_zh_for_tag(tag)}")
+        if tag == "missing_channel_unexplained" and unexplained:
+            reasons.append(f"{gid} 缺少基准 8 通道且未写明技术原因（{'、'.join(unexplained)}）")
+        else:
+            reasons.append(f"{gid} {label_zh_for_tag(tag)}")
     if not reasons:
         if pending_vlm_gates:
             reasons.append(f"视觉审图待完成（{', '.join(pending_vlm_gates)}）")
@@ -319,11 +492,12 @@ def _compose_dataset_summary_zh(
             reasons.append(f"门禁证据不完整（{', '.join(incomplete_gates)}）")
         else:
             reasons.append(f"审计结论 {verdict}")
-    prefix = (
-        f"不通过（共 {total_frames} 帧，{flagged_frames} 帧带缺陷标签；保留完整连续帧未剔除）："
-        if verdict == "FAIL"
-        else f"{verdict}（共 {total_frames} 帧，{flagged_frames} 帧带缺陷标签；保留完整连续帧未剔除）："
-    )
+    if verdict == "PASS" and unexplained:
+        prefix = f"需补充缺失通道原因（共 {total_frames} 帧，{flagged_frames} 帧带缺陷标签；保留完整连续帧未剔除）："
+    elif verdict == "FAIL":
+        prefix = f"不通过（共 {total_frames} 帧，{flagged_frames} 帧带缺陷标签；保留完整连续帧未剔除）："
+    else:
+        prefix = f"{verdict}（共 {total_frames} 帧，{flagged_frames} 帧带缺陷标签；保留完整连续帧未剔除）："
     return prefix + "、".join(reasons)
 
 
@@ -336,14 +510,21 @@ def build_quality_annotations(
     failed_gates=None,
     incomplete_gates=None,
     pending_vlm_gates=None,
+    missing_channel_reasons=None,
 ):
     """Build structured ``hgamey/quality-annotations@1`` payload from gate results and ordered frames.
 
-    Preserves every frame in ``ordered_frames`` in continuous order without dropping a single frame.
+    Preserves every frame in ``ordered_frames`` in continuous order without dropping a single frame,
+    and audits 8-channel baseline coverage (recording ``missing_channels`` and flagging any
+    unexplained absence with ``missing_channel_unexplained``).
     """
     short_failed = sorted({short_gate_id(g) for g in (failed_gates or []) if g})
     short_incomplete = sorted({short_gate_id(g) for g in (incomplete_gates or []) if g})
     short_pending = sorted({short_gate_id(g) for g in (pending_vlm_gates or []) if g})
+    channel_cov = evaluate_channel_coverage(
+        ordered_frames,
+        missing_channel_reasons=missing_channel_reasons,
+    )
 
     # Build lookup from canonical frame identifier -> index in ordered_frames
     key_to_indices = {}
@@ -425,6 +606,19 @@ def build_quality_annotations(
                 all_tags.add(tag)
                 dataset_level_gate_tags.add((gid, tag))
 
+    # 4. Standard 8-channel baseline accountability: unexplained missing channels MUST be tagged
+    unexplained_ch = channel_cov["unexplained_missing_channels"]
+    partial_missing = channel_cov["partial_missing_frames"]
+    if unexplained_ch:
+        all_tags.add("missing_channel_unexplained")
+        dataset_level_gate_tags.add(("CHANNEL_BASELINE", "missing_channel_unexplained"))
+        for ch in unexplained_ch:
+            for fn in partial_missing.get(ch, []):
+                for fi in key_to_indices.get(fn, []):
+                    pair = ("CHANNEL_BASELINE", "missing_channel_unexplained")
+                    if pair not in frame_records[fi]["_gate_tags"]:
+                        frame_records[fi]["_gate_tags"].append(pair)
+
     # Finalize per-frame entries and tally frame counts per (gate, tag)
     tag_frame_counts = {}
     frames_out = []
@@ -446,7 +640,8 @@ def build_quality_annotations(
 
     total_frames = len(frames_out)
     passed_frames = total_frames - flagged_frames
-    ds_passed = (str(verdict).upper() == "PASS") and not short_failed and not short_incomplete and not short_pending
+    gates_passed = (str(verdict).upper() == "PASS") and not short_failed and not short_incomplete and not short_pending
+    ds_passed = gates_passed and not unexplained_ch
     summary_zh = _compose_dataset_summary_zh(
         passed=ds_passed,
         verdict=str(verdict).upper(),
@@ -456,6 +651,8 @@ def build_quality_annotations(
         dataset_level_gate_tags=dataset_level_gate_tags,
         incomplete_gates=short_incomplete,
         pending_vlm_gates=short_pending,
+        missing_channels=channel_cov["missing_channels"],
+        unexplained_missing_channels=unexplained_ch,
     )
 
     return {
@@ -471,6 +668,10 @@ def build_quality_annotations(
             "pending_vlm_gates": short_pending,
             "tags": sorted(all_tags),
             "dataset_level_tags": sorted({t for _, t in dataset_level_gate_tags}),
+            "baseline_channels": channel_cov["baseline_channels"],
+            "present_channels": channel_cov["present_channels"],
+            "missing_channels": channel_cov["missing_channels"],
+            "unexplained_missing_channels": unexplained_ch,
             "total_frames": total_frames,
             "passed_frames": passed_frames,
             "flagged_frames": flagged_frames,
@@ -498,11 +699,21 @@ def validate_quality_annotations(doc):
         raise QualityAnnotationError("quality_annotations.dataset.passed 必须为布尔值")
     if not isinstance(ds.get("tags"), list) or not all(isinstance(t, str) and t.strip() for t in ds["tags"]):
         raise QualityAnnotationError("quality_annotations.dataset.tags 必须为非空字符串列表")
-    for list_key in ("failed_gates", "incomplete_gates", "pending_vlm_gates", "dataset_level_tags"):
+    for list_key in (
+        "failed_gates",
+        "incomplete_gates",
+        "pending_vlm_gates",
+        "dataset_level_tags",
+        "baseline_channels",
+        "present_channels",
+        "unexplained_missing_channels",
+    ):
         if list_key in ds:
             val = ds[list_key]
             if not isinstance(val, list) or not all(isinstance(x, str) and x.strip() for x in val):
                 raise QualityAnnotationError(f"quality_annotations.dataset.{list_key} 必须为非空字符串列表")
+    if "missing_channels" in ds:
+        validate_missing_channel_reasons(ds["missing_channels"])
     for int_key in ("total_frames", "passed_frames", "flagged_frames"):
         if int_key in ds:
             val = ds[int_key]
@@ -623,16 +834,53 @@ def apply_annotations_to_frame_meta(meta, frame_name, annotations, *, _lookup=No
     return out, (ann is not None)
 
 
-def apply_annotations_to_manifest(manifest_doc, annotations, *, strict_match=False, inplace=False):
+def apply_annotations_to_manifest(
+    manifest_doc,
+    annotations,
+    *,
+    missing_channel_reasons=None,
+    require_missing_channel_reasons=False,
+    strict_match=False,
+    inplace=False,
+):
     """Non-destructively merge dataset-level + per-frame quality annotations into a dataset-manifest.json dict.
 
-    Never drops or reorders frames; returns ``(updated_doc, stats)``.
+    Never drops or reorders frames; also evaluates 8-channel baseline coverage, writes top-level
+    ``missing_channels`` (never silently omitting missing baseline channels), and flags any
+    unexplained missing baseline channels with ``missing_channel_unexplained``.
+    Returns ``(updated_doc, stats)``.
     """
     validated = validate_quality_annotations(annotations)
     doc = manifest_doc if inplace else copy.deepcopy(manifest_doc)
     frames = doc.get("frames")
     if not isinstance(frames, list):
         raise QualityAnnotationError("manifest 缺少 frames 列表")
+
+    # Merge missing_channels reasons in priority order: manifest < annotations < explicit override
+    merged_reasons = {}
+    if "missing_channels" in doc and doc["missing_channels"] is not None:
+        merged_reasons.update(
+            {k: v for k, v in validate_missing_channel_reasons(doc["missing_channels"]).items() if v}
+        )
+    if "missing_channels" in validated["dataset"] and validated["dataset"]["missing_channels"] is not None:
+        merged_reasons.update(
+            {k: v for k, v in validate_missing_channel_reasons(validated["dataset"]["missing_channels"]).items() if v}
+        )
+    if missing_channel_reasons is not None:
+        merged_reasons.update(
+            {k: v for k, v in load_missing_channel_reasons(missing_channel_reasons).items() if v}
+        )
+
+    channel_cov = evaluate_channel_coverage(
+        frames,
+        missing_channel_reasons=merged_reasons,
+        declared_channels=list((doc.get("channels") or {}).keys()) if isinstance(doc.get("channels"), dict) else None,
+    )
+    unexplained_ch = channel_cov["unexplained_missing_channels"]
+    if require_missing_channel_reasons and unexplained_ch:
+        raise QualityAnnotationError(
+            f"缺少标准 8 通道且未写明技术原因: {', '.join(unexplained_ch)}（请通过 missing_channels 补齐中文原因）"
+        )
 
     lookup = _build_annotation_lookup(validated)
     matched = 0
@@ -660,6 +908,23 @@ def apply_annotations_to_manifest(manifest_doc, annotations, *, strict_match=Fal
         if not merged_pass:
             flagged += 1
 
+    # Also tag frames that have partial-frame unexplained baseline channel dropouts
+    if unexplained_ch and channel_cov["partial_missing_frames"]:
+        partial_bad_names = {
+            fn for ch in unexplained_ch for fn in channel_cov["partial_missing_frames"].get(ch, [])
+        }
+        for idx, entry in enumerate(frames):
+            if not isinstance(entry, dict):
+                continue
+            fname = _frame_name_from_manifest_entry(entry, idx)
+            if fname in partial_bad_names:
+                _merge_frame_quality_fields(entry, {
+                    "pass": False,
+                    "flags": ["missing_channel_unexplained"],
+                    "failed_gates": ["CHANNEL_BASELINE"],
+                    "reason_zh": f"CHANNEL_BASELINE：{label_zh_for_tag('missing_channel_unexplained')}",
+                })
+
     # Also count any pre-flagged unmatched frames when combining with --keep-excluded-as-tags
     extra_flagged_tags = set()
     total_flagged = 0
@@ -671,28 +936,72 @@ def apply_annotations_to_manifest(manifest_doc, annotations, *, strict_match=Fal
                     extra_flagged_tags.add(fl.strip())
 
     ds_meta = dict(validated["dataset"])
-    combined_tags = sorted(set(ds_meta.get("tags") or []) | extra_flagged_tags)
-    combined_passed = bool(ds_meta.get("passed")) and (total_flagged == 0)
+    base_tags = set(ds_meta.get("tags") or [])
+    ds_level_tags = set(ds_meta.get("dataset_level_tags") or [])
+    if unexplained_ch:
+        base_tags.add("missing_channel_unexplained")
+        ds_level_tags.add("missing_channel_unexplained")
+    else:
+        # All missing channels are now explained -> clear stale unexplained tag if it came only from earlier audit
+        base_tags.discard("missing_channel_unexplained")
+        ds_level_tags.discard("missing_channel_unexplained")
+
+    combined_tags = sorted(base_tags | extra_flagged_tags)
+    had_gate_failures = bool(
+        ds_meta.get("failed_gates") or ds_meta.get("incomplete_gates") or ds_meta.get("pending_vlm_gates")
+    ) or str(ds_meta.get("verdict") or "PASS").upper() != "PASS"
+    combined_passed = (not had_gate_failures) and (total_flagged == 0) and (not unexplained_ch) and (not combined_tags)
     ds_meta["tags"] = combined_tags
+    ds_meta["dataset_level_tags"] = sorted(ds_level_tags)
+    ds_meta["baseline_channels"] = channel_cov["baseline_channels"]
+    ds_meta["present_channels"] = channel_cov["present_channels"]
+    ds_meta["missing_channels"] = channel_cov["missing_channels"]
+    ds_meta["unexplained_missing_channels"] = unexplained_ch
     ds_meta["passed"] = combined_passed
-    if not combined_passed and ds_meta.get("verdict") == "PASS":
+    if not combined_passed and ds_meta.get("verdict") == "PASS" and total_flagged > 0:
         ds_meta["verdict"] = "FAIL"
     ds_meta["total_frames"] = len(frames)
     ds_meta["flagged_frames"] = total_flagged
     ds_meta["passed_frames"] = len(frames) - total_flagged
-    extra_only_tags = extra_flagged_tags - set(validated["dataset"].get("tags") or ())
-    if not combined_passed and validated["dataset"]["passed"] and extra_flagged_tags:
-        ds_meta["summary_zh"] = (
-            f"不通过（共 {len(frames)} 帧，{total_flagged} 帧带缺陷标签；保留完整连续帧未剔除）："
-            + "、".join(label_zh_for_tag(t) for t in sorted(extra_flagged_tags))
-        )
-    elif not combined_passed and extra_only_tags:
-        ds_meta["summary_zh"] = (
-            str(ds_meta.get("summary_zh") or "")
-            + f"；另含清单标记：{'、'.join(label_zh_for_tag(t) for t in sorted(extra_only_tags))}"
-            + f"（合计 {total_flagged}/{len(frames)} 帧带缺陷标签）"
-        )
 
+    # Keep summary_zh consistent when manifest flags or missing_channel explanations change dataset state
+    if combined_passed:
+        if channel_cov["missing_channels"]:
+            ds_meta["summary_zh"] = (
+                f"全部门禁通过（共 {len(frames)} 帧，0 帧带缺陷标签；"
+                f"缺失基准通道已说明：{'、'.join(channel_cov['missing_channels'].keys())}）"
+            )
+        else:
+            ds_meta["summary_zh"] = f"全部门禁通过（共 {len(frames)} 帧，0 帧带缺陷标签）"
+    else:
+        orig_tags = set(validated["dataset"].get("tags") or ())
+        extra_only_tags = (extra_flagged_tags | ({"missing_channel_unexplained"} if unexplained_ch else set())) - orig_tags
+        if validated["dataset"]["passed"]:
+            parts = []
+            for t in sorted(extra_flagged_tags):
+                parts.append(label_zh_for_tag(t))
+            if unexplained_ch:
+                parts.append(f"缺少基准 8 通道且未写明技术原因（{'、'.join(unexplained_ch)}）")
+            prefix = (
+                f"需补充缺失通道原因（共 {len(frames)} 帧，{total_flagged} 帧带缺陷标签；保留完整连续帧未剔除）："
+                if (total_flagged == 0 and not had_gate_failures)
+                else f"不通过（共 {len(frames)} 帧，{total_flagged} 帧带缺陷标签；保留完整连续帧未剔除）："
+            )
+            ds_meta["summary_zh"] = prefix + "、".join(parts)
+        elif extra_only_tags:
+            parts = []
+            for t in sorted(extra_only_tags):
+                if t == "missing_channel_unexplained" and unexplained_ch:
+                    parts.append(f"缺少基准 8 通道且未写明技术原因（{'、'.join(unexplained_ch)}）")
+                else:
+                    parts.append(label_zh_for_tag(t))
+            ds_meta["summary_zh"] = (
+                str(ds_meta.get("summary_zh") or "")
+                + f"；另含清单标记：{'、'.join(parts)}"
+                + f"（合计 {total_flagged}/{len(frames)} 帧带缺陷标签）"
+            )
+
+    doc["missing_channels"] = channel_cov["missing_channels"]
     doc["quality_annotations"] = {
         "schema": QUALITY_ANNOTATIONS_SCHEMA,
         "policy": validated.get("policy") or POLICY_ANNOTATE_NO_DROP,
@@ -707,6 +1016,8 @@ def apply_annotations_to_manifest(manifest_doc, annotations, *, strict_match=Fal
         "flagged_frames": total_flagged,
         "unmatched_frames": len(unmatched_names),
         "unmatched_sample": unmatched_names[:10],
+        "missing_channels": channel_cov["missing_channels"],
+        "unexplained_missing_channels": unexplained_ch,
     }
     return doc, stats
 
@@ -717,6 +1028,8 @@ def main(argv=None):
     )
     ap.add_argument("--annotations", type=Path, required=True, help="Path to quality_annotations JSON or adversarial_audit JSON report.")
     ap.add_argument("--merge-manifest", type=Path, default=None, help="Existing dataset-manifest.json to merge annotations into (no frames dropped).")
+    ap.add_argument("--missing-channel-reasons", default=None, help="JSON file path or inline JSON dict mapping missing standard 8-baseline channels to concise Chinese technical reasons.")
+    ap.add_argument("--require-missing-channel-reasons", action="store_true", help="Fail (exit 2) if any missing standard baseline channel lacks a non-empty explanation.")
     ap.add_argument("--out", type=Path, default=None, help="Output JSON path (merged manifest when --merge-manifest is set, else extracted annotations).")
     ap.add_argument("--strict-match", action="store_true", help="Fail if any manifest frame has no matching frame annotation.")
     a = ap.parse_args(argv)
@@ -727,7 +1040,13 @@ def main(argv=None):
             if not a.merge_manifest.is_file():
                 raise QualityAnnotationError(f"manifest 文件不存在: {a.merge_manifest}")
             manifest_doc = json.loads(a.merge_manifest.read_text(encoding="utf-8"))
-            merged, stats = apply_annotations_to_manifest(manifest_doc, ann, strict_match=a.strict_match)
+            merged, stats = apply_annotations_to_manifest(
+                manifest_doc,
+                ann,
+                missing_channel_reasons=a.missing_channel_reasons,
+                require_missing_channel_reasons=a.require_missing_channel_reasons,
+                strict_match=a.strict_match,
+            )
             out_p = a.out or a.merge_manifest
             out_p.parent.mkdir(parents=True, exist_ok=True)
             tmp = out_p.with_name(f".{out_p.name}.tmp.{os.getpid()}")
@@ -736,9 +1055,45 @@ def main(argv=None):
             print(
                 f"[quality_annotations] merged into {out_p}: frames={stats['total_frames']} "
                 f"matched={stats['matched_frames']} flagged={stats['flagged_frames']} "
-                f"passed={ann['dataset']['passed']}"
+                f"missing_channels={len(stats['missing_channels'])} "
+                f"unexplained={len(stats['unexplained_missing_channels'])} "
+                f"passed={merged['quality_annotations']['passed']}"
             )
             return 0
+        if a.missing_channel_reasons is not None:
+            override_mc = load_missing_channel_reasons(a.missing_channel_reasons)
+            cur_mc = validate_missing_channel_reasons(ann["dataset"].get("missing_channels"))
+            for ch in list(cur_mc):
+                if ch in override_mc and override_mc[ch]:
+                    cur_mc[ch] = override_mc[ch]
+            unexplained = [ch for ch, r in cur_mc.items() if not r]
+            ann["dataset"]["missing_channels"] = cur_mc
+            ann["dataset"]["unexplained_missing_channels"] = unexplained
+            tags = set(ann["dataset"].get("tags") or [])
+            ds_tags = set(ann["dataset"].get("dataset_level_tags") or [])
+            if unexplained:
+                tags.add("missing_channel_unexplained")
+                ds_tags.add("missing_channel_unexplained")
+            else:
+                tags.discard("missing_channel_unexplained")
+                ds_tags.discard("missing_channel_unexplained")
+            ann["dataset"]["tags"] = sorted(tags)
+            ann["dataset"]["dataset_level_tags"] = sorted(ds_tags)
+            ann["dataset"]["passed"] = (
+                str(ann["dataset"].get("verdict") or "PASS").upper() == "PASS"
+                and not ann["dataset"].get("failed_gates")
+                and not ann["dataset"].get("incomplete_gates")
+                and not ann["dataset"].get("pending_vlm_gates")
+                and not unexplained
+                and int(ann["dataset"].get("flagged_frames") or 0) == 0
+                and not tags
+            )
+        if a.require_missing_channel_reasons:
+            unexp = ann["dataset"].get("unexplained_missing_channels") or [
+                ch for ch, r in validate_missing_channel_reasons(ann["dataset"].get("missing_channels")).items() if not r
+            ]
+            if unexp:
+                raise QualityAnnotationError(f"缺少标准 8 通道且未写明技术原因: {', '.join(unexp)}")
         if a.out is not None:
             write_quality_annotations(a.out, ann)
             print(f"[quality_annotations] wrote {a.out}: passed={ann['dataset']['passed']} flagged={ann['dataset']['flagged_frames']}/{ann['dataset']['total_frames']}")

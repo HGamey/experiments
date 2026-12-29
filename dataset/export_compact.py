@@ -1384,6 +1384,16 @@ def main(argv=None):
         default=None,
         help="可选：非破坏性质量标注 JSON（hgamey/quality-annotations@1 或 adversarial_audit --json 报告）；保留全部连续帧并将逐帧质量标签写入 frame.json 及输出目录 quality_annotations.json",
     )
+    ap.add_argument(
+        "--missing-channel-reasons",
+        default=None,
+        help="可选：基准 8 通道缺失原因 JSON 文件路径或内联 JSON 对象（{\"<channel>\": \"<简明中文技术原因>\"}）",
+    )
+    ap.add_argument(
+        "--require-missing-channel-reasons",
+        action="store_true",
+        help="严格要求任意缺失的基准 8 通道均提供非空技术原因，否则报错退出",
+    )
     a = ap.parse_args(argv)
     unify_revz = (not a.repack_compact) if a.unify_depth_reverse_z is None else bool(a.unify_depth_reverse_z)
     _validate_png_compress_level(a.png_compress_level)
@@ -1391,6 +1401,12 @@ def main(argv=None):
     if a.quality_annotations is not None:
         try:
             loaded_annotations = qa.load_quality_annotations(a.quality_annotations)
+        except qa.QualityAnnotationError as exc:
+            raise ExportError(str(exc)) from None
+    loaded_mc_reasons = None
+    if a.missing_channel_reasons is not None:
+        try:
+            loaded_mc_reasons = qa.load_missing_channel_reasons(a.missing_channel_reasons)
         except qa.QualityAnnotationError as exc:
             raise ExportError(str(exc)) from None
     if not a.repack_compact or unify_revz:
@@ -1457,27 +1473,84 @@ def main(argv=None):
                 total[1] += o
     finally:
         write_readme(a.out)   # 中途出错时已经转好的帧也有说明
-    if loaded_annotations is not None:
-        ann_lookup = qa._build_annotation_lookup(loaded_annotations)
-        matched_cnt = 0
-        flagged_cnt = 0
-        for fj_path in sorted(a.out.glob("*/frame.json")):
-            meta = json.loads(fj_path.read_text(encoding="utf-8"))
-            updated_meta, did_match = qa.apply_annotations_to_frame_meta(
-                meta, fj_path.parent.name, loaded_annotations, _lookup=ann_lookup
+    if loaded_annotations is not None or loaded_mc_reasons is not None or a.require_missing_channel_reasons:
+        out_frame_paths = sorted(a.out.glob("*/frame.json"))
+        out_frames_for_cov = []
+        for fj_path in out_frame_paths:
+            fmeta = json.loads(fj_path.read_text(encoding="utf-8"))
+            out_frames_for_cov.append({"name": fj_path.parent.name, "meta": fmeta})
+        merged_mc = {}
+        if loaded_annotations is not None and loaded_annotations["dataset"].get("missing_channels"):
+            merged_mc.update(
+                {k: v for k, v in qa.validate_missing_channel_reasons(loaded_annotations["dataset"]["missing_channels"]).items() if v}
             )
-            if did_match:
-                matched_cnt += 1
-                if not updated_meta.get("quality_pass", True):
-                    flagged_cnt += 1
-                tmp_fj = fj_path.with_name(f".{fj_path.name}.tmp.{os.getpid()}")
-                tmp_fj.write_text(json.dumps(updated_meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                os.replace(tmp_fj, fj_path)
-        qa.write_quality_annotations(a.out / "quality_annotations.json", loaded_annotations)
-        print(
-            f"已写入非破坏性质量标注: {a.out / 'quality_annotations.json'} "
-            f"(matched={matched_cnt}, flagged={flagged_cnt}, passed={loaded_annotations['dataset']['passed']})"
-        )
+        if loaded_mc_reasons is not None:
+            merged_mc.update({k: v for k, v in loaded_mc_reasons.items() if v})
+        cov = qa.evaluate_channel_coverage(out_frames_for_cov, missing_channel_reasons=merged_mc)
+        if a.require_missing_channel_reasons and cov["unexplained_missing_channels"]:
+            raise ExportError(
+                "缺少标准 8 通道且未写明技术原因: " + ", ".join(cov["unexplained_missing_channels"])
+            )
+        if loaded_annotations is not None:
+            ann_to_write = json.loads(json.dumps(loaded_annotations))
+            ds_ann = ann_to_write["dataset"]
+            ds_ann["baseline_channels"] = cov["baseline_channels"]
+            ds_ann["present_channels"] = cov["present_channels"]
+            ds_ann["missing_channels"] = cov["missing_channels"]
+            ds_ann["unexplained_missing_channels"] = cov["unexplained_missing_channels"]
+            tags_set = set(ds_ann.get("tags") or [])
+            ds_tags_set = set(ds_ann.get("dataset_level_tags") or [])
+            if cov["unexplained_missing_channels"]:
+                tags_set.add("missing_channel_unexplained")
+                ds_tags_set.add("missing_channel_unexplained")
+            else:
+                tags_set.discard("missing_channel_unexplained")
+                ds_tags_set.discard("missing_channel_unexplained")
+            ds_ann["tags"] = sorted(tags_set)
+            ds_ann["dataset_level_tags"] = sorted(ds_tags_set)
+            ds_ann["passed"] = (
+                str(ds_ann.get("verdict") or "PASS").upper() == "PASS"
+                and not ds_ann.get("failed_gates")
+                and not ds_ann.get("incomplete_gates")
+                and not ds_ann.get("pending_vlm_gates")
+                and not cov["unexplained_missing_channels"]
+                and int(ds_ann.get("flagged_frames") or 0) == 0
+                and not tags_set
+            )
+            ann_lookup = qa._build_annotation_lookup(ann_to_write)
+            matched_cnt = 0
+            flagged_cnt = 0
+            for fj_path in out_frame_paths:
+                meta = json.loads(fj_path.read_text(encoding="utf-8"))
+                updated_meta, did_match = qa.apply_annotations_to_frame_meta(
+                    meta, fj_path.parent.name, ann_to_write, _lookup=ann_lookup
+                )
+                if did_match:
+                    matched_cnt += 1
+                    if not updated_meta.get("quality_pass", True):
+                        flagged_cnt += 1
+                    tmp_fj = fj_path.with_name(f".{fj_path.name}.tmp.{os.getpid()}")
+                    tmp_fj.write_text(json.dumps(updated_meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                    os.replace(tmp_fj, fj_path)
+            qa.write_quality_annotations(a.out / "quality_annotations.json", ann_to_write)
+            print(
+                f"已写入非破坏性质量标注: {a.out / 'quality_annotations.json'} "
+                f"(matched={matched_cnt}, flagged={flagged_cnt}, missing_channels={len(cov['missing_channels'])}, "
+                f"unexplained={len(cov['unexplained_missing_channels'])}, passed={ds_ann['passed']})"
+            )
+        elif loaded_mc_reasons is not None:
+            ann_to_write = qa.build_quality_annotations(
+                {},
+                out_frames_for_cov,
+                dataset_id=a.out.resolve().name,
+                verdict="PASS",
+                missing_channel_reasons=merged_mc,
+            )
+            qa.write_quality_annotations(a.out / "quality_annotations.json", ann_to_write)
+            print(
+                f"已写入通道覆盖与缺失说明: {a.out / 'quality_annotations.json'} "
+                f"(missing_channels={len(cov['missing_channels'])}, unexplained={len(cov['unexplained_missing_channels'])})"
+            )
     if totals:
         print(f"完成 {len(todo)} 帧, {time.monotonic() - start:.1f} 秒。各通道 raw -> 输出:")
         for channel, (r, o) in totals.items():

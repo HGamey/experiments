@@ -420,6 +420,8 @@ def center_publish(args):
         sparse_3d_menu=getattr(args, "sparse_3d_menu", False),
         quality_annotations=getattr(args, "quality_annotations", None),
         keep_excluded_as_tags=getattr(args, "keep_excluded_as_tags", False),
+        missing_channel_reasons=getattr(args, "missing_channel_reasons", None),
+        require_missing_channel_reasons=getattr(args, "require_missing_channel_reasons", False),
     )
     make_manifest(m_args)
     p_args = argparse.Namespace(
@@ -493,6 +495,16 @@ def main():
         "--keep-excluded-as-tags",
         action="store_true",
         help="不删帧不挖洞：将 --exclude / --dedupe / QC 未通过帧保留在连续序列中，并写入 quality_pass=false 与 quality_flags/quality_reason_zh 标签",
+    )
+    m.add_argument(
+        "--missing-channel-reasons",
+        default=None,
+        help="可选：基准 8 通道缺失原因 JSON 文件路径或内联 JSON 对象（{\"<channel>\": \"<简明中文技术原因>\"}），写入 manifest.missing_channels",
+    )
+    m.add_argument(
+        "--require-missing-channel-reasons",
+        action="store_true",
+        help="严格要求任意缺失的基准 8 通道均提供非空技术原因，否则拒绝生成清单",
     )
     m.set_defaults(run=make_manifest)
     p = sub.add_parser(
@@ -582,6 +594,16 @@ def main():
         "--keep-excluded-as-tags",
         action="store_true",
         help="不删帧不挖洞：将 --exclude / --dedupe 命中帧保留在连续序列中并打质量标签",
+    )
+    cp.add_argument(
+        "--missing-channel-reasons",
+        default=None,
+        help="可选：基准 8 通道缺失原因 JSON 文件路径或内联 JSON 对象，写入 manifest.missing_channels",
+    )
+    cp.add_argument(
+        "--require-missing-channel-reasons",
+        action="store_true",
+        help="严格要求任意缺失的基准 8 通道均提供非空技术原因，否则拒绝发布",
     )
     cp.add_argument("--whole-format", choices=["png", "jpeg"], default="jpeg", help="缩略整图格式，默认 JPEG")
     cp_orig = cp.add_mutually_exclusive_group()

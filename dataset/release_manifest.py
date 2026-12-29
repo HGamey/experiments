@@ -1164,6 +1164,13 @@ def make_manifest(args):
     keep_excluded_as_tags = bool(getattr(args, "keep_excluded_as_tags", False))
     quality_ann_path = getattr(args, "quality_annotations", None)
     loaded_quality_ann = qa.load_quality_annotations(quality_ann_path) if quality_ann_path is not None else None
+    missing_channel_reasons = {}
+    if "missing_channels" in template and template["missing_channels"] is not None:
+        missing_channel_reasons.update(qa.validate_missing_channel_reasons(template["missing_channels"]))
+    cli_mc_reasons = getattr(args, "missing_channel_reasons", None)
+    if cli_mc_reasons is not None:
+        missing_channel_reasons.update(qa.load_missing_channel_reasons(cli_mc_reasons))
+    require_mc_reasons = bool(getattr(args, "require_missing_channel_reasons", False))
     for job, root in roots.items():
         group, decisions, render, clock, package = capture(
             root, template["labels"]["game_id"], args.scene,
@@ -1399,31 +1406,69 @@ def make_manifest(args):
             "kept_frames": len(frames),
         }
     if loaded_quality_ann is not None:
-        doc, _ = qa.apply_annotations_to_manifest(doc, loaded_quality_ann, inplace=True)
-    elif keep_excluded_as_tags:
-        flagged = [f for f in frames if not f.get("quality_pass", True)]
-        all_flags = sorted({fl for f in flagged for fl in (f.get("quality_flags") or [])})
-        doc["quality_annotations"] = {
-            "schema": qa.QUALITY_ANNOTATIONS_SCHEMA,
-            "policy": qa.POLICY_ANNOTATE_NO_DROP,
-            "passed": len(flagged) == 0,
-            "verdict": "PASS" if len(flagged) == 0 else "FAIL",
-            "failed_gates": [],
-            "incomplete_gates": [],
-            "pending_vlm_gates": [],
-            "tags": all_flags,
-            "dataset_level_tags": [],
-            "total_frames": len(frames),
-            "passed_frames": len(frames) - len(flagged),
-            "flagged_frames": len(flagged),
-            "matched_frames": len(frames),
-            "manifest_total_frames": len(frames),
-            "summary_zh": (
-                f"全部帧通过（共 {len(frames)} 帧，0 帧带缺陷标签）"
-                if not flagged
-                else f"保留完整连续帧未剔除（共 {len(frames)} 帧，{len(flagged)} 帧带质量标签）："
-                + "、".join(qa.label_zh_for_tag(t) for t in all_flags)
-            ),
-        }
+        doc, _ = qa.apply_annotations_to_manifest(
+            doc,
+            loaded_quality_ann,
+            missing_channel_reasons=missing_channel_reasons or None,
+            require_missing_channel_reasons=require_mc_reasons,
+            inplace=True,
+        )
+    else:
+        channel_cov = qa.evaluate_channel_coverage(
+            frames,
+            missing_channel_reasons=missing_channel_reasons,
+            declared_channels=list(doc["channels"].keys()),
+        )
+        unexplained_ch = channel_cov["unexplained_missing_channels"]
+        if require_mc_reasons and unexplained_ch:
+            raise ValueError(
+                f"缺少标准 8 通道且未写明技术原因: {', '.join(unexplained_ch)}（请通过 template.missing_channels 或 --missing-channel-reasons 补齐原因）"
+            )
+        if channel_cov["missing_channels"] or missing_channel_reasons:
+            doc["missing_channels"] = channel_cov["missing_channels"]
+        if keep_excluded_as_tags or unexplained_ch or missing_channel_reasons:
+            flagged = [f for f in frames if not f.get("quality_pass", True)]
+            all_flags = sorted({fl for f in flagged for fl in (f.get("quality_flags") or [])} | ({"missing_channel_unexplained"} if unexplained_ch else set()))
+            ds_level_tags = ["missing_channel_unexplained"] if unexplained_ch else []
+            ds_passed = (len(flagged) == 0) and (not unexplained_ch)
+            if ds_passed:
+                if channel_cov["missing_channels"]:
+                    summary_zh = (
+                        f"全部帧通过（共 {len(frames)} 帧，0 帧带缺陷标签；"
+                        f"缺失基准通道已说明：{'、'.join(channel_cov['missing_channels'].keys())}）"
+                    )
+                else:
+                    summary_zh = f"全部帧通过（共 {len(frames)} 帧，0 帧带缺陷标签）"
+            else:
+                parts = []
+                for t in sorted({fl for f in flagged for fl in (f.get("quality_flags") or [])}):
+                    parts.append(qa.label_zh_for_tag(t))
+                if unexplained_ch:
+                    parts.append(f"缺少基准 8 通道且未写明技术原因（{'、'.join(unexplained_ch)}）")
+                summary_zh = (
+                    f"保留完整连续帧未剔除（共 {len(frames)} 帧，{len(flagged)} 帧带质量标签）："
+                    + "、".join(parts)
+                )
+            doc["quality_annotations"] = {
+                "schema": qa.QUALITY_ANNOTATIONS_SCHEMA,
+                "policy": qa.POLICY_ANNOTATE_NO_DROP,
+                "passed": ds_passed,
+                "verdict": "PASS" if len(flagged) == 0 else "FAIL",
+                "failed_gates": [],
+                "incomplete_gates": [],
+                "pending_vlm_gates": [],
+                "tags": all_flags,
+                "dataset_level_tags": ds_level_tags,
+                "baseline_channels": channel_cov["baseline_channels"],
+                "present_channels": channel_cov["present_channels"],
+                "missing_channels": channel_cov["missing_channels"],
+                "unexplained_missing_channels": unexplained_ch,
+                "total_frames": len(frames),
+                "passed_frames": len(frames) - len(flagged),
+                "flagged_frames": len(flagged),
+                "matched_frames": len(frames),
+                "manifest_total_frames": len(frames),
+                "summary_zh": summary_zh,
+            }
     save(args.out, doc)
     print(f"{args.out}: {len(frames)} frames, {doc['size_bytes']} raw bytes")

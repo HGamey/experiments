@@ -4697,6 +4697,56 @@ def evaluate_grt10_segment_time_integrity(
 
 # ── Main Orchestrator ──
 
+def _discover_input_missing_channel_reasons(inputs):
+    """Read declared ``missing_channels`` from top-level manifest/annotations JSON inside input dirs or tars."""
+    merged = {}
+    cand_names = ("dataset-manifest.json", "manifest.json", "quality_annotations.json")
+    for raw_inp in inputs:
+        p = Path(raw_inp)
+        if p.is_dir():
+            for cname in cand_names:
+                cp = p / cname
+                if cp.is_file():
+                    try:
+                        doc = json.loads(cp.read_text(encoding="utf-8"))
+                    except Exception as exc:
+                        raise AdversarialAuditError(f"{cp}: JSON 解析失败: {exc}") from None
+                    if isinstance(doc, dict):
+                        mc = doc.get("missing_channels")
+                        if mc is None and isinstance(doc.get("dataset"), dict):
+                            mc = doc["dataset"].get("missing_channels")
+                        if mc is not None:
+                            for k, v in qa.validate_missing_channel_reasons(mc).items():
+                                if v:
+                                    merged[k] = v
+        elif p.is_file() and (p.name.endswith(".tar") or p.name.endswith(".tar.gz") or p.name.endswith(".tgz")):
+            try:
+                with tarfile.open(p, "r:*") as tf:
+                    for m in tf.getmembers():
+                        if not m.isfile():
+                            continue
+                        norm = PurePosixPath(m.name.lstrip("./")).as_posix()
+                        parts = [seg for seg in norm.split("/") if seg and seg != "."]
+                        if parts and parts[-1] in cand_names and len(parts) <= 2:
+                            fobj = tf.extractfile(m)
+                            if fobj is None:
+                                continue
+                            doc = json.loads(fobj.read().decode("utf-8"))
+                            if isinstance(doc, dict):
+                                mc = doc.get("missing_channels")
+                                if mc is None and isinstance(doc.get("dataset"), dict):
+                                    mc = doc["dataset"].get("missing_channels")
+                                if mc is not None:
+                                    for k, v in qa.validate_missing_channel_reasons(mc).items():
+                                        if v:
+                                            merged[k] = v
+            except qa.QualityAnnotationError:
+                raise
+            except Exception:
+                pass
+    return merged
+
+
 def run_adversarial_audit(
     inputs,
     *,
@@ -4717,6 +4767,8 @@ def run_adversarial_audit(
     qwen_strict_conditional=True,
     collage_dir=None,
     write_annotations_path=None,
+    missing_channel_reasons=None,
+    require_missing_channel_reasons=False,
     cfg_overrides=None,
 ):
     t0 = time.monotonic()
@@ -4875,6 +4927,14 @@ def run_adversarial_audit(
         verdict = "PASS"
     elapsed = max(time.monotonic() - t0, 1e-6)
     ordered_frames = _order_frames(frames)
+    discovered_mc = _discover_input_missing_channel_reasons(inputs)
+    if missing_channel_reasons is not None:
+        override_mc = qa.load_missing_channel_reasons(missing_channel_reasons)
+        for k, v in override_mc.items():
+            if v:
+                discovered_mc[k] = v
+            elif k not in discovered_mc:
+                discovered_mc[k] = ""
     quality_ann = qa.build_quality_annotations(
         gates,
         ordered_frames,
@@ -4883,7 +4943,16 @@ def run_adversarial_audit(
         failed_gates=failed_gates,
         incomplete_gates=incomplete_gates,
         pending_vlm_gates=pending_vlm_gates,
+        missing_channel_reasons=discovered_mc,
     )
+    unexplained_mc = list(quality_ann["dataset"]["unexplained_missing_channels"])
+    if require_missing_channel_reasons and unexplained_mc:
+        if "CHANNEL_BASELINE" not in failed_gates:
+            failed_gates = [*failed_gates, "CHANNEL_BASELINE"]
+        verdict = "FAIL"
+        quality_ann["dataset"]["verdict"] = "FAIL"
+        if "CHANNEL_BASELINE" not in quality_ann["dataset"]["failed_gates"]:
+            quality_ann["dataset"]["failed_gates"] = sorted([*quality_ann["dataset"]["failed_gates"], "CHANNEL_BASELINE"])
     if write_annotations_path is not None:
         qa.write_quality_annotations(write_annotations_path, quality_ann)
 
@@ -4898,6 +4967,8 @@ def run_adversarial_audit(
         "failed_gates": failed_gates,
         "incomplete_gates": incomplete_gates,
         "pending_vlm_gates": pending_vlm_gates,
+        "missing_channels": quality_ann["dataset"]["missing_channels"],
+        "unexplained_missing_channels": unexplained_mc,
         "gates": gates,
         "quality_annotations": quality_ann,
     }
@@ -4932,6 +5003,8 @@ def main(argv=None):
     ap.add_argument("--allow-qwen-conditional", dest="qwen_strict_conditional", action="store_false", help="允许无硬缺陷布尔项的 CONDITIONAL 通过 G-RT7")
     ap.add_argument("--collage-dir", type=Path, default=None, help="保留 3 联对抗拼图的输出目录（默认临时目录用完即删）")
     ap.add_argument("--write-annotations", type=Path, default=None, help="导出非破坏性逐帧与数据集级质量标注 JSON（hgamey/quality-annotations@1），不删帧不挖洞")
+    ap.add_argument("--missing-channel-reasons", default=None, help="可选：基准 8 通道缺失原因 JSON 文件路径或内联 JSON 对象（{\"<channel>\": \"<简明中文技术原因>\"}）")
+    ap.add_argument("--require-missing-channel-reasons", action="store_true", help="严格要求任意缺失的基准 8 通道均提供非空技术原因，否则判 FAIL")
     ap.add_argument("--annotate-only", action="store_true", help="将不通过降级为结构化标签（保留整组与完整连续帧，输出质量标注并以退出码 0 返回；不传时保持既有门禁退出码）")
     ap.add_argument("--json", dest="json_out", type=Path, default=None, help="输出完整结构化 JSON 报告路径")
     a = ap.parse_args(argv)
@@ -4974,6 +5047,8 @@ def main(argv=None):
         qwen_strict_conditional=a.qwen_strict_conditional,
         collage_dir=a.collage_dir,
         write_annotations_path=a.write_annotations,
+        missing_channel_reasons=a.missing_channel_reasons,
+        require_missing_channel_reasons=a.require_missing_channel_reasons,
     )
 
     if a.json_out is not None:
@@ -5011,5 +5086,5 @@ def main(argv=None):
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (AdversarialAuditError, da.AuditError, ValueError, OSError) as exc:
+    except (AdversarialAuditError, qa.QualityAnnotationError, da.AuditError, ValueError, OSError) as exc:
         sys.exit(f"adversarial_audit: {exc}")

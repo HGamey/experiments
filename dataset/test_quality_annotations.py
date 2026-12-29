@@ -44,13 +44,25 @@ class TestQualityAnnotations(unittest.TestCase):
             cat_idx = td_p / "catalog.json"
             aa.build_catalog_index([ds_ref], out_path=cat_idx)
 
-            rep_ok = aa.run_adversarial_audit([ds_clean], catalog_index_path=cat_idx)
+            mc_reasons = {
+                "lit_hdr": "UE4 Mobile Forward 前向管线无独立 HDR 光照缓冲",
+                "motion_vectors": "UE4 Mobile Forward 前向管线未开启速度缓冲",
+                "normal": "UE4 Mobile Forward 前向管线无 G-Buffer 法线通道",
+                "material": "UE4 Mobile Forward 前向管线无 G-Buffer 材质通道",
+                "ui_layer": "本批次未开启独立 ui_layer 开关",
+            }
+            mc_path = td_p / "missing_channels.json"
+            mc_path.write_text(json.dumps(mc_reasons, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            rep_ok = aa.run_adversarial_audit([ds_clean], catalog_index_path=cat_idx, missing_channel_reasons=mc_path)
             self.assertEqual(rep_ok["verdict"], "PASS", rep_ok["failed_gates"])
             ann_ok = rep_ok["quality_annotations"]
             self.assertEqual(ann_ok["schema"], qa.QUALITY_ANNOTATIONS_SCHEMA)
             self.assertEqual(ann_ok["policy"], qa.POLICY_ANNOTATE_NO_DROP)
             self.assertTrue(ann_ok["dataset"]["passed"])
             self.assertEqual(ann_ok["dataset"]["tags"], [])
+            self.assertEqual(ann_ok["dataset"]["missing_channels"], mc_reasons)
+            self.assertEqual(ann_ok["dataset"]["unexplained_missing_channels"], [])
             self.assertEqual(ann_ok["dataset"]["total_frames"], 12)
             self.assertEqual(ann_ok["dataset"]["passed_frames"], 12)
             self.assertEqual(ann_ok["dataset"]["flagged_frames"], 0)
@@ -78,6 +90,7 @@ class TestQualityAnnotations(unittest.TestCase):
                 [
                     sys.executable, str(HERE / "adversarial_audit.py"), str(ds_mid),
                     "--catalog-index", str(cat_idx),
+                    "--missing-channel-reasons", str(mc_path),
                     "--write-annotations", str(ann_out),
                 ],
                 capture_output=True, text=True, check=False,
@@ -91,6 +104,7 @@ class TestQualityAnnotations(unittest.TestCase):
                 [
                     sys.executable, str(HERE / "adversarial_audit.py"), str(ds_mid),
                     "--catalog-index", str(cat_idx),
+                    "--missing-channel-reasons", str(mc_path),
                     "--write-annotations", str(ann_out2),
                     "--annotate-only",
                 ],
@@ -525,14 +539,179 @@ class TestQualityAnnotations(unittest.TestCase):
             self.assertFalse(by_f[3]["quality_pass"])
             self.assertEqual(by_f[3]["quality_flags"], ["translucent_occluder"])
             self.assertTrue(by_f[4]["quality_pass"])
-            # Dataset summary reflects all 2 flagged frames and all 3 tags!
+            # Dataset summary reflects all 2 flagged frames and all tags!
             qmeta = doc_keep["quality_annotations"]
             self.assertFalse(qmeta["passed"])
             self.assertEqual(qmeta["total_frames"], 4)
             self.assertEqual(qmeta["flagged_frames"], 2)
             self.assertEqual(qmeta["passed_frames"], 2)
-            self.assertEqual(qmeta["tags"], ["checkerboard_dither", "manual_excluded", "translucent_occluder"])
+            self.assertEqual(
+                qmeta["tags"],
+                ["checkerboard_dither", "manual_excluded", "missing_channel_unexplained", "translucent_occluder"],
+            )
             self.assertIn("半透明遮挡", qmeta["summary_zh"])
+            self.assertIn("missing_channels", doc_keep)
+            self.assertIn("lit_hdr", doc_keep["missing_channels"])
+
+    def test_standard_8_channel_baseline_and_missing_channels_accountability(self):
+        """Verify the cross-platform 8-channel baseline (tonemapped/lit_hdr/depth/motion_vectors/
+        albedo/normal/material/ui_layer) and mandatory missing_channels explanations across
+        adversarial_audit, repack_compact, release_manifest, and quality_annotations."""
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import release_manifest as rm
+
+        # 1. Full 8-channel baseline (+ extra dynamic_mask + albedo_alpha sidecar) -> 0 missing channels, passed=True
+        full_frames = [
+            {
+                "name": f"abcd1234-{1000 + i}",
+                "meta": {
+                    "job": "abcd12345678",
+                    "frame": 1000 + i,
+                    "segment": "seg0",
+                    "tiers": {
+                        "1280x720": {
+                            "tonemapped": {"file": "1280x720/tonemapped.png"},
+                            "lit_hdr": {"file": "1280x720/lit_hdr.exr"},
+                            "depth": {"file": "1280x720/depth.exr"},
+                            "motion_vectors": {"file": "1280x720/motion_vectors.exr"},
+                            "albedo": {"file": "1280x720/albedo.png"},
+                            "albedo_alpha": {"file": "1280x720/albedo_alpha.png", "raw_channel": "albedo"},
+                            "normal": {"file": "1280x720/normal.png"},
+                            "material": {"file": "1280x720/material.png"},
+                            "ui_layer": {"file": "1280x720/ui_layer.png"},
+                            "dynamic_mask": {"file": "1280x720/dynamic_mask.png"},
+                        }
+                    },
+                },
+            }
+            for i in range(4)
+        ]
+        ann_full = qa.build_quality_annotations({}, full_frames, dataset_id="full-8ch", verdict="PASS")
+        self.assertTrue(ann_full["dataset"]["passed"])
+        self.assertEqual(ann_full["dataset"]["baseline_channels"], list(qa.STANDARD_BASELINE_CHANNELS))
+        self.assertEqual(ann_full["dataset"]["missing_channels"], {})
+        self.assertEqual(ann_full["dataset"]["unexplained_missing_channels"], [])
+        self.assertEqual(ann_full["dataset"]["tags"], [])
+        self.assertIn("dynamic_mask", ann_full["dataset"]["present_channels"])
+
+        # 2. Partial-frame dropout (ui_layer missing ONLY on middle frame idx=2 with no reason)
+        partial_frames = json.loads(json.dumps(full_frames))
+        del partial_frames[2]["meta"]["tiers"]["1280x720"]["ui_layer"]
+        ann_partial = qa.build_quality_annotations({}, partial_frames, dataset_id="partial-ui", verdict="PASS")
+        self.assertFalse(ann_partial["dataset"]["passed"])
+        self.assertEqual(ann_partial["dataset"]["missing_channels"], {"ui_layer": ""})
+        self.assertEqual(ann_partial["dataset"]["unexplained_missing_channels"], ["ui_layer"])
+        self.assertIn("missing_channel_unexplained", ann_partial["dataset"]["tags"])
+        self.assertEqual(ann_partial["dataset"]["flagged_frames"], 1)
+        self.assertFalse(ann_partial["frames"][2]["pass"])
+        self.assertEqual(ann_partial["frames"][2]["flags"], ["missing_channel_unexplained"])
+        self.assertTrue(ann_partial["frames"][0]["pass"])
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            ds = td_p / "roco-missing-ch-compact"
+            _build_clean_redteam_dataset(ds, n_frames=12, hi_size=(320, 180), seed_offset=10)
+            ds_ref = td_p / "roco-missing-ref-compact"
+            _build_clean_redteam_dataset(ds_ref, n_frames=12, hi_size=(320, 180), seed_offset=200, cam_origin=(60000.0, 1.5, 60000.0))
+
+            # 3. Unexplained missing channels on adversarial_audit:
+            #    default verdict remains PASS (backward compatible), quality_annotations tags missing_channel_unexplained!
+            rep_unexp = aa.run_adversarial_audit([ds], reference_datasets=[ds_ref])
+            self.assertEqual(rep_unexp["verdict"], "PASS")
+            self.assertEqual(
+                rep_unexp["unexplained_missing_channels"],
+                ["lit_hdr", "motion_vectors", "normal", "material", "ui_layer"],
+            )
+            self.assertFalse(rep_unexp["quality_annotations"]["dataset"]["passed"])
+            self.assertIn("missing_channel_unexplained", rep_unexp["quality_annotations"]["dataset"]["tags"])
+            self.assertIn("需补充缺失通道原因", rep_unexp["quality_annotations"]["dataset"]["summary_zh"])
+
+            # Strict --require-missing-channel-reasons fails closed (exit 1) when reasons are missing
+            p_strict_fail = subprocess.run(
+                [
+                    sys.executable, str(HERE / "adversarial_audit.py"), str(ds),
+                    "--reference-datasets", str(ds_ref),
+                    "--require-missing-channel-reasons",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_strict_fail.returncode, 1, p_strict_fail.stdout + p_strict_fail.stderr)
+
+            # Auto-discovery from dataset-manifest.json inside dataset dir clears unexplained tag and passes strict mode!
+            reasons_map = {
+                "lit_hdr": "UE4 Mobile Forward 前向管线无独立 HDR 光照缓冲",
+                "motion_vectors": "UE4 Mobile Forward 前向管线无速度缓冲",
+                "normal": "UE4 Mobile Forward 前向管线无 G-Buffer 法线",
+                "material": "UE4 Mobile Forward 前向管线无 G-Buffer 材质",
+                "ui_layer": "本批次未开启独立 ui_layer 开关",
+            }
+            (ds / "dataset-manifest.json").write_text(
+                json.dumps({"schema": "hgamey/dataset-manifest@1", "missing_channels": reasons_map}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            p_strict_ok = subprocess.run(
+                [
+                    sys.executable, str(HERE / "adversarial_audit.py"), str(ds),
+                    "--reference-datasets", str(ds_ref),
+                    "--require-missing-channel-reasons",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_strict_ok.returncode, 0, p_strict_ok.stdout + p_strict_ok.stderr)
+            rep_exp = aa.run_adversarial_audit([ds], reference_datasets=[ds_ref], require_missing_channel_reasons=True)
+            self.assertTrue(rep_exp["quality_annotations"]["dataset"]["passed"])
+            self.assertEqual(rep_exp["missing_channels"], reasons_map)
+            self.assertEqual(rep_exp["unexplained_missing_channels"], [])
+
+            # 4. release_manifest with template.missing_channels writes top-level missing_channels and passes strict mode;
+            #    without reasons, require_missing_channel_reasons=True raises ValueError fail-closed!
+            jid = "112233445566"
+            jdir = td_p / jid
+            jdir.mkdir()
+            all_but_ui = {
+                ch: {"size": [16, 8], "format": "R8G8B8A8_UNORM(37)", "bytes": 512, "sha256": "a" * 64, "path": f"job:{jid}:{ch}"}
+                for ch in ("tonemapped", "lit_hdr", "depth", "motion_vectors", "albedo", "normal", "material")
+            }
+            fake_7ch = [{"job": jid, "frame": 1, "scene": "s", "tiers": {"16x8": all_but_ui}}]
+            tpl_no_mc = td_p / "tpl_no_mc.json"
+            tpl_no_mc.write_text(json.dumps({
+                "dataset": {"name": "hm-7ch", "version": "20261229"},
+                "labels": {"game_id": "com.hottagames.yh.laohu", "device": "HM43"},
+            }), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                with patch.object(rm, "capture", return_value=(fake_7ch, [], None, None, "com.hottagames.yh.laohu")):
+                    rm.make_manifest(SimpleNamespace(
+                        job=[str(jdir)], run_ids=None, template=tpl_no_mc, scene=None,
+                        include_rejected=False, workers=1, keep_composited_ui=False,
+                        sparse_3d_menu=False, exclude=None, dedupe=0.0,
+                        out=td_p / "out_fail" / "dataset-manifest.json",
+                        render_description=None, require_missing_channel_reasons=True,
+                    ))
+
+            tpl_mc = td_p / "tpl_mc.json"
+            tpl_mc.write_text(json.dumps({
+                "dataset": {"name": "hm-7ch", "version": "20261229"},
+                "labels": {"game_id": "com.hottagames.yh.laohu", "device": "HM43"},
+                "missing_channels": {"ui_layer": "纯血鸿蒙 GLES 本批次未开 ui_layer 开关"},
+            }, ensure_ascii=False), encoding="utf-8")
+            out_mc = td_p / "out_ok" / "dataset-manifest.json"
+            with patch.object(rm, "capture", return_value=(fake_7ch, [], None, None, "com.hottagames.yh.laohu")):
+                rm.make_manifest(SimpleNamespace(
+                    job=[str(jdir)], run_ids=None, template=tpl_mc, scene=None,
+                    include_rejected=False, workers=1, keep_composited_ui=False,
+                    sparse_3d_menu=False, exclude=None, dedupe=0.0, out=out_mc,
+                    render_description=None, require_missing_channel_reasons=True,
+                ))
+            doc_mc = json.loads(out_mc.read_text(encoding="utf-8"))
+            self.assertEqual(doc_mc["missing_channels"], {"ui_layer": "纯血鸿蒙 GLES 本批次未开 ui_layer 开关"})
+            self.assertTrue(doc_mc["quality_annotations"]["passed"])
+            self.assertEqual(doc_mc["quality_annotations"]["unexplained_missing_channels"], [])
+
+            # 5. Malformed missing_channels rejected fail-closed
+            for bad_mc in ([], {"": "x"}, {"lit_hdr": 123}, {"lit_hdr": None}):
+                with self.assertRaises(qa.QualityAnnotationError):
+                    qa.validate_missing_channel_reasons(bad_mc)
 
 
 if __name__ == "__main__":

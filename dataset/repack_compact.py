@@ -406,6 +406,8 @@ def repack_manifest(
     png_compress_level=export_compact.PNG_LEVEL,
     exclude_frames=None,
     quality_annotations=None,
+    missing_channel_reasons=None,
+    require_missing_channel_reasons=False,
     require_reused_verified=False,
 ):
     old_manifest_path = Path(old_manifest_path)
@@ -434,6 +436,12 @@ def repack_manifest(
     if quality_annotations is not None:
         try:
             loaded_annotations = qa.load_quality_annotations(quality_annotations)
+        except qa.QualityAnnotationError as exc:
+            raise RepackError(str(exc)) from None
+    loaded_mc_reasons = None
+    if missing_channel_reasons is not None:
+        try:
+            loaded_mc_reasons = qa.load_missing_channel_reasons(missing_channel_reasons)
         except qa.QualityAnnotationError as exc:
             raise RepackError(str(exc)) from None
 
@@ -713,10 +721,37 @@ def repack_manifest(
         if loaded_annotations is not None:
             try:
                 new_doc, annotation_stats = qa.apply_annotations_to_manifest(
-                    new_doc, loaded_annotations, inplace=True
+                    new_doc,
+                    loaded_annotations,
+                    missing_channel_reasons=loaded_mc_reasons,
+                    require_missing_channel_reasons=require_missing_channel_reasons,
+                    inplace=True,
                 )
             except qa.QualityAnnotationError as exc:
                 raise RepackError(str(exc)) from None
+            channel_cov = {
+                "missing_channels": annotation_stats["missing_channels"],
+                "unexplained_missing_channels": annotation_stats["unexplained_missing_channels"],
+            }
+        else:
+            merged_mc = {}
+            if "missing_channels" in new_doc and new_doc["missing_channels"] is not None:
+                try:
+                    merged_mc.update(
+                        {k: v for k, v in qa.validate_missing_channel_reasons(new_doc["missing_channels"]).items() if v}
+                    )
+                except qa.QualityAnnotationError as exc:
+                    raise RepackError(str(exc)) from None
+            if loaded_mc_reasons is not None:
+                merged_mc.update({k: v for k, v in loaded_mc_reasons.items() if v})
+            channel_cov = qa.evaluate_channel_coverage(new_frames, missing_channel_reasons=merged_mc)
+            if require_missing_channel_reasons and channel_cov["unexplained_missing_channels"]:
+                raise RepackError(
+                    "缺少标准 8 通道且未写明技术原因: "
+                    + ", ".join(channel_cov["unexplained_missing_channels"])
+                )
+            if channel_cov["missing_channels"] or loaded_mc_reasons is not None or "missing_channels" in new_doc:
+                new_doc["missing_channels"] = channel_cov["missing_channels"]
 
         all_reused_verified = (reused_unverified_files == 0)
         report = {
@@ -736,6 +771,8 @@ def repack_manifest(
             "excluded_pair_cascaded": cascaded_names,
             "annotated_frames": annotation_stats["matched_frames"] if annotation_stats else 0,
             "flagged_frames": annotation_stats["flagged_frames"] if annotation_stats else 0,
+            "missing_channels": channel_cov["missing_channels"],
+            "unexplained_missing_channels": channel_cov["unexplained_missing_channels"],
             "old_bytes": old_total_bytes,
             "new_bytes": new_total_bytes,
             "tonemapped_old_bytes": tm_old_bytes,
@@ -823,6 +860,16 @@ def main(argv=None):
         help="可选：将 hgamey/quality-annotations@1（或 adversarial_audit --json 报告）非破坏性合并写入新 dataset-manifest.json（保留完整连续帧，不中间挖洞）",
     )
     ap.add_argument(
+        "--missing-channel-reasons",
+        default=None,
+        help="可选：基准 8 通道缺失原因 JSON 文件路径或内联 JSON 对象（{\"<channel>\": \"<简明中文技术原因>\"}），写入新 manifest.missing_channels",
+    )
+    ap.add_argument(
+        "--require-missing-channel-reasons",
+        action="store_true",
+        help="严格要求任意缺失的基准 8 通道均提供非空技术原因，否则 fail-closed 拒绝发布",
+    )
+    ap.add_argument(
         "--require-reused-verified",
         action="store_true",
         help="严格要求全部未重写的复用文件也存在于 --src-stage 且通过 bytes/sha256 核验（缺失即 fail-closed 报错）",
@@ -843,6 +890,8 @@ def main(argv=None):
         png_compress_level=a.png_compress_level,
         exclude_frames=a.exclude_frames,
         quality_annotations=a.quality_annotations,
+        missing_channel_reasons=a.missing_channel_reasons,
+        require_missing_channel_reasons=a.require_missing_channel_reasons,
         require_reused_verified=a.require_reused_verified,
     )
     print(
