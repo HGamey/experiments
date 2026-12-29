@@ -1452,6 +1452,152 @@ class TestQualityAnnotations(unittest.TestCase):
             )
             self.assertNotEqual(p_nb_strict.returncode, 0)
 
+    def test_r4_manifest_one_to_one_uniqueness_and_repack_legacy_dict_passthrough(self):
+        """Verify R4 fixes:
+        1) apply_annotations_to_manifest / CLI --merge-manifest --strict-match / repack_compact --quality-annotations
+           enforce target-side one-to-one uniqueness (blocking basename collisions j1/0007 vs j2/0007 AND
+           derived 8-char job-prefix collisions), while still matching single unique targets cleanly;
+        2) repack_compact with zero new switches preserves legacy missing_channels dicts verbatim
+           (dynamic_mask, {}, or single key) without exit 1 or expanding to 7 blank keys."""
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+
+            # 1a. CLI --merge-manifest --strict-match with j1/0007 + j2/0007 and single jobless '0007' annotation -> exit 2, unchanged!
+            ann_0007 = td_p / "a0007.json"
+            qa.write_quality_annotations(ann_0007, {
+                "schema": qa.QUALITY_ANNOTATIONS_SCHEMA, "policy": qa.POLICY_ANNOTATE_NO_DROP,
+                "dataset_id": "dup-m", "generated_at": "2026-12-29T00:00:00Z",
+                "dataset": {
+                    "passed": False, "verdict": "FAIL", "failed_gates": ["G-RT9"],
+                    "incomplete_gates": [], "pending_vlm_gates": [],
+                    "tags": ["wall_clip"], "dataset_level_tags": [],
+                    "total_frames": 1, "passed_frames": 0, "flagged_frames": 1, "summary_zh": "不通过",
+                },
+                "frames": [
+                    {"index": 0, "name": "0007", "job": None, "frame": 7, "segment": "s",
+                     "pass": False, "flags": ["wall_clip"], "failed_gates": ["G-RT9"], "reason_zh": "G-RT9：穿岩"},
+                ],
+            })
+            m_dup = td_p / "m_dup.json"
+            m_dup_orig = json.dumps({
+                "schema": "hgamey/dataset-manifest@1",
+                "frames": [
+                    {"name": "j1/0007", "job": "aaaa11110001", "frame": 7, "tiers": {}},
+                    {"name": "j2/0007", "job": "bbbb22220002", "frame": 7, "tiers": {}},
+                ],
+            }, indent=2)
+            m_dup.write_text(m_dup_orig, encoding="utf-8")
+
+            p_strict = subprocess.run(
+                [sys.executable, str(HERE / "quality_annotations.py"), "--annotations", str(ann_0007),
+                 "--merge-manifest", str(m_dup), "--strict-match"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_strict.returncode, 2, p_strict.stdout + p_strict.stderr)
+            self.assertEqual(m_dup.read_text(encoding="utf-8"), m_dup_orig)
+
+            # Permissive merge leaves BOTH colliding rows unmatched (zero duplicate wall_clip tags!)
+            merged_perm, stats_perm = qa.apply_annotations_to_manifest(json.loads(m_dup_orig), qa.load_quality_annotations(ann_0007))
+            self.assertEqual(stats_perm["matched_frames"], 0)
+            self.assertNotIn("quality_flags", merged_perm["frames"][0])
+            self.assertNotIn("quality_flags", merged_perm["frames"][1])
+
+            # Single target j1/0007 matches cleanly!
+            merged_one, stats_one = qa.apply_annotations_to_manifest(
+                {"schema": "hgamey/dataset-manifest@1", "frames": [{"name": "j1/0007", "job": "aaaa11110001", "frame": 7, "tiers": {}}]},
+                qa.load_quality_annotations(ann_0007),
+                strict_match=True,
+            )
+            self.assertEqual(stats_one["matched_frames"], 1)
+            self.assertEqual(merged_one["frames"][0]["quality_flags"], ["wall_clip"])
+
+            # 1b. Derived 8-char job-prefix collision (no explicit name, shared prefix 12345678, jobless short annotation '12345678-7')
+            ann_short = {
+                "schema": qa.QUALITY_ANNOTATIONS_SCHEMA, "policy": qa.POLICY_ANNOTATE_NO_DROP,
+                "dataset_id": "short-col", "generated_at": "2026-12-29T00:00:00Z",
+                "dataset": {
+                    "passed": False, "verdict": "FAIL", "failed_gates": ["G-RT9"],
+                    "incomplete_gates": [], "pending_vlm_gates": [],
+                    "tags": ["wall_clip"], "dataset_level_tags": [],
+                    "total_frames": 1, "passed_frames": 0, "flagged_frames": 1, "summary_zh": "不通过",
+                },
+                "frames": [
+                    {"index": 0, "name": "12345678-7", "job": None, "frame": 7, "segment": "s",
+                     "pass": False, "flags": ["wall_clip"], "failed_gates": ["G-RT9"], "reason_zh": "G-RT9：穿岩"},
+                ],
+            }
+            m_derived = {
+                "schema": "hgamey/dataset-manifest@1",
+                "frames": [
+                    {"job": "12345678aaaa", "frame": 7, "tiers": {}},
+                    {"job": "12345678bbbb", "frame": 7, "tiers": {}},
+                ],
+            }
+            with self.assertRaises(qa.QualityAnnotationError):
+                qa.apply_annotations_to_manifest(m_derived, ann_short, strict_match=True)
+            merged_d, stats_d = qa.apply_annotations_to_manifest(m_derived, ann_short, strict_match=False)
+            self.assertEqual(stats_d["matched_frames"], 0)
+            self.assertNotIn("quality_flags", merged_d["frames"][0])
+            self.assertNotIn("quality_flags", merged_d["frames"][1])
+
+            # 1c. repack_compact --quality-annotations with j1/0007 + j2/0007 does NOT duplicate wall_clip across both jobs!
+            src_rp = td_p / "src_rp_r4"
+            rgb = np.full((32, 48, 3), 100, dtype=np.uint8)
+            rgba = np.concatenate([rgb, np.zeros((32, 48, 1), dtype=np.uint8)], axis=-1)
+            nb1, sha1 = _save_png_bytes(src_rp / "aaaa1111-7" / "48x32" / "tonemapped.png", rgba, mode="RGBA")
+            nb2, sha2 = _save_png_bytes(src_rp / "bbbb2222-7" / "48x32" / "tonemapped.png", rgba, mode="RGBA")
+            m_rp_dup = td_p / "m_rp_dup.json"
+            m_rp_dup.write_text(json.dumps({
+                "schema": "hgamey/dataset-manifest@1", "dataset": "rp-dup", "version": "v1",
+                "channels": {"tonemapped": "PNG 8 位 RGBA"},
+                "frames": [
+                    {"name": "j1/0007", "job": "aaaa11110001", "frame": 7, "scene": "s", "segment": "b0",
+                     "tiers": {"48x32": {"tonemapped": {"path": "archive:frames/aaaa1111-7/48x32/tonemapped.png", "bytes": nb1, "sha256": sha1, "format": "PNG 8 位 RGBA", "size": [48, 32], "row_order": "top_first"}}}},
+                    {"name": "j2/0007", "job": "bbbb22220002", "frame": 7, "scene": "s", "segment": "b0",
+                     "tiers": {"48x32": {"tonemapped": {"path": "archive:frames/bbbb2222-7/48x32/tonemapped.png", "bytes": nb2, "sha256": sha2, "format": "PNG 8 位 RGBA", "size": [48, 32], "row_order": "top_first"}}}},
+                ],
+                "size_bytes": nb1 + nb2,
+            }), encoding="utf-8")
+            # Stage using frame_name convention (repack_compact uses frame_name = job[:8]-frame)
+            rp_out_m = td_p / "rp_dup_out.json"
+            rep_dup = rc.repack_manifest(
+                old_manifest_path=m_rp_dup, src_stage=src_rp, out_dir=td_p / "rp_dup_dir",
+                archive_prefix="repack/dup/frames", out_manifest_path=rp_out_m,
+                out_readme_path=td_p / "rdup.md", out_report_path=td_p / "repdup.json",
+                split_rgba_channels=True, quality_annotations=ann_0007,
+            )
+            self.assertEqual(rep_dup["annotated_frames"], 0)
+            rp_dup_doc = json.loads(rp_out_m.read_text(encoding="utf-8"))
+            self.assertNotIn("quality_flags", rp_dup_doc["frames"][0])
+            self.assertNotIn("quality_flags", rp_dup_doc["frames"][1])
+
+            # 2. repack_compact with ZERO new switches preserves legacy missing_channels dicts verbatim!
+            for tag, legacy_mc in (
+                ("dynamic_mask", {"dynamic_mask": "旧版渲染器不输出动态遮罩"}),
+                ("empty_dict", {}),
+                ("single_ui", {"ui_layer": "本批次未开 ui_layer"}),
+            ):
+                leg_m = td_p / f"leg_{tag}.json"
+                leg_m.write_text(json.dumps({
+                    "schema": "hgamey/dataset-manifest@1", "dataset": f"leg-{tag}", "version": "v1",
+                    "channels": {"tonemapped": "PNG 8 位 RGBA"},
+                    "missing_channels": legacy_mc,
+                    "frames": [
+                        {"job": "aaaa11110001", "frame": 7, "scene": "s", "segment": "b0",
+                         "tiers": {"48x32": {"tonemapped": {"path": "archive:frames/aaaa1111-7/48x32/tonemapped.png", "bytes": nb1, "sha256": sha1, "format": "PNG 8 位 RGBA", "size": [48, 32], "row_order": "top_first"}}}},
+                    ],
+                    "size_bytes": nb1,
+                }, ensure_ascii=False), encoding="utf-8")
+                out_leg_m = td_p / f"out_leg_{tag}.json"
+                rc.repack_manifest(
+                    old_manifest_path=leg_m, src_stage=src_rp, out_dir=td_p / f"out_dir_{tag}",
+                    archive_prefix=f"repack/{tag}/frames", out_manifest_path=out_leg_m,
+                    out_readme_path=td_p / f"r_{tag}.md", out_report_path=td_p / f"rep_{tag}.json",
+                    split_rgba_channels=True,
+                )
+                out_doc = json.loads(out_leg_m.read_text(encoding="utf-8"))
+                self.assertEqual(out_doc["missing_channels"], legacy_mc, tag)
+
 
 if __name__ == "__main__":
     unittest.main()

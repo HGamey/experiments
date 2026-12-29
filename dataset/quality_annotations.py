@@ -1192,6 +1192,78 @@ def _rebuild_summary_after_reconcile(
     return prefix + "、".join(parts)
 
 
+def _resolve_one_to_one_annotations(target_specs, validated_annotations, *, strict_match=False):
+    """Resolve annotations for all target rows ``[(name, job, frame), ...]`` enforcing one-to-one uniqueness.
+
+    Checks target-side collisions across full ``job:frame``, exact/derived ``name``, ``basename``,
+    and 8-char short job aliases before mutating any row.
+    - Exact unique ``job:frame`` matches are always preserved.
+    - Ambiguous fallbacks and one-to-many annotation assignments raise ``QualityAnnotationError``
+      when ``strict_match=True``, and leave colliding target rows unmatched (``None``) when
+      ``strict_match=False``.
+    """
+    base_lookup = _build_annotation_lookup(validated_annotations)
+    jf_counts = {}
+    name_counts = {}
+    base_counts = {}
+    short_counts = {}
+    for nm, job, frame in target_specs:
+        jf = _norm_job_frame_key(job, frame)
+        if jf is not None:
+            jf_counts[jf] = jf_counts.get(jf, 0) + 1
+        nm_s = nm.strip() if isinstance(nm, str) and nm.strip() else None
+        if nm_s is not None:
+            name_counts[nm_s] = name_counts.get(nm_s, 0) + 1
+            bn = nm_s.rsplit("/", 1)[-1]
+            base_counts[bn] = base_counts.get(bn, 0) + 1
+        sa = _short_job_frame_alias(job, frame)
+        if sa is not None:
+            short_counts[sa] = short_counts.get(sa, 0) + 1
+
+    def _mask_target_collisions(table, counts):
+        out = dict(table)
+        for key, cnt in counts.items():
+            if cnt > 1 and key in out:
+                out[key] = _AMBIGUOUS_SENTINEL
+        return out
+
+    target_lookup = {
+        "by_jf": _mask_target_collisions(base_lookup["by_jf"], jf_counts),
+        "by_name": _mask_target_collisions(base_lookup["by_name"], name_counts),
+        "by_basename": _mask_target_collisions(base_lookup["by_basename"], base_counts),
+        "by_short": _mask_target_collisions(base_lookup["by_short"], short_counts),
+    }
+
+    resolved = []
+    ann_owners = {}
+    for idx, (nm, job, frame) in enumerate(target_specs):
+        ann = lookup_frame_annotation(
+            validated_annotations,
+            name=nm,
+            job=job,
+            frame=frame,
+            _lookup=target_lookup,
+            strict=strict_match,
+        )
+        if ann is None and strict_match:
+            raise QualityAnnotationError(f"目标帧 {nm!r} 在 quality_annotations 中无唯一对应标注")
+        resolved.append(ann)
+        if ann is not None:
+            ann_owners.setdefault(id(ann), []).append(idx)
+
+    # Final one-to-one guard: a single annotation entry may never be assigned to multiple target rows.
+    for owners in ann_owners.values():
+        if len(owners) > 1:
+            ann_name = resolved[owners[0]].get("name")
+            if strict_match:
+                raise QualityAnnotationError(
+                    f"标注条目 {ann_name!r} 命中 {len(owners)} 个目标帧，拒绝一对多串标"
+                )
+            for owner_idx in owners:
+                resolved[owner_idx] = None
+    return resolved
+
+
 def reconcile_frame_annotations(
     frame_items,
     annotations=None,
@@ -1234,7 +1306,15 @@ def reconcile_frame_annotations(
             f"缺少标准 8 通道且未写明技术原因: {', '.join(unexplained_ch)}（请通过 missing_channels 补齐中文原因）"
         )
 
-    lookup = _build_annotation_lookup(validated) if validated is not None else None
+    resolved_anns = (
+        _resolve_one_to_one_annotations(
+            [(fname, meta.get("job"), meta.get("frame")) for fname, meta in frame_items],
+            validated,
+            strict_match=strict_match,
+        )
+        if validated is not None
+        else [None] * len(frame_items)
+    )
     partial_bad_indices = {
         fi for ch in unexplained_ch for fi in channel_cov["partial_missing_indices"].get(ch, [])
     }
@@ -1242,12 +1322,6 @@ def reconcile_frame_annotations(
     for ch, idxs_ch in channel_cov["partial_missing_indices"].items():
         for fi in idxs_ch:
             frame_partial_missing.setdefault(fi, []).append(ch)
-    # Check for query-side basename collisions so two nested frames sharing a basename (e.g. j1/0007 and j2/0007)
-    # cannot both claim a single flat annotation without matching full job:frame!
-    query_basename_counts = {}
-    for fname, _ in frame_items:
-        bn = str(fname).strip().rsplit("/", 1)[-1]
-        query_basename_counts[bn] = query_basename_counts.get(bn, 0) + 1
 
     updated_metas = []
     frames_out = []
@@ -1261,30 +1335,11 @@ def reconcile_frame_annotations(
         out_meta = copy.deepcopy(meta)
         # Always strip stale derived CHANNEL_BASELINE markers first; re-apply below iff still unexplained!
         _strip_resolved_channel_baseline_fields(out_meta, is_frame_ann=False)
-        if validated is not None:
-            bn = str(fname).strip().rsplit("/", 1)[-1]
-            # If multiple query frames share a basename, block fallback to Tier 3a basename lookup
-            eff_lookup = lookup
-            if query_basename_counts.get(bn, 0) > 1 and lookup["by_basename"].get(bn) is not None:
-                eff_lookup = {
-                    **lookup,
-                    "by_basename": {**lookup["by_basename"], bn: _AMBIGUOUS_SENTINEL},
-                }
-            ann = lookup_frame_annotation(
-                validated,
-                name=fname,
-                job=out_meta.get("job"),
-                frame=out_meta.get("frame"),
-                _lookup=eff_lookup,
-                strict=strict_match,
-            )
-            if ann is None:
-                if strict_match:
-                    raise QualityAnnotationError(f"帧 {fname} 在 quality_annotations 中无对应标注")
-            else:
-                matched += 1
-                ann_clean = _strip_resolved_channel_baseline_fields(ann, is_frame_ann=True)
-                _merge_frame_quality_fields(out_meta, ann_clean)
+        ann = resolved_anns[idx]
+        if ann is not None:
+            matched += 1
+            ann_clean = _strip_resolved_channel_baseline_fields(ann, is_frame_ann=True)
+            _merge_frame_quality_fields(out_meta, ann_clean)
         if idx in partial_bad_indices:
             _merge_frame_quality_fields(out_meta, {
                 "pass": False,
@@ -1451,7 +1506,14 @@ def apply_annotations_to_manifest(
             f"缺少标准 8 通道且未写明技术原因: {', '.join(unexplained_ch)}（请通过 missing_channels 补齐中文原因）"
         )
 
-    lookup = _build_annotation_lookup(validated)
+    dict_indices = [idx for idx, entry in enumerate(frames) if isinstance(entry, dict)]
+    target_specs = [
+        (_frame_name_from_manifest_entry(frames[idx], idx), frames[idx].get("job"), frames[idx].get("frame"))
+        for idx in dict_indices
+    ]
+    resolved_list = _resolve_one_to_one_annotations(target_specs, validated, strict_match=strict_match)
+    resolved_by_idx = dict(zip(dict_indices, resolved_list))
+
     partial_bad_indices = {
         fi for ch in unexplained_ch for fi in channel_cov["partial_missing_indices"].get(ch, [])
     }
@@ -1465,18 +1527,9 @@ def apply_annotations_to_manifest(
         # Strip stale derived CHANNEL_BASELINE markers first; re-apply below iff still unexplained!
         _strip_resolved_channel_baseline_fields(entry, is_frame_ann=False)
         fname = _frame_name_from_manifest_entry(entry, idx)
-        ann = lookup_frame_annotation(
-            validated,
-            name=fname,
-            job=entry.get("job"),
-            frame=entry.get("frame"),
-            _lookup=lookup,
-            strict=strict_match,
-        )
+        ann = resolved_by_idx.get(idx)
         if ann is None:
             unmatched_names.append(fname)
-            if strict_match:
-                raise QualityAnnotationError(f"manifest 帧 {fname} 在 quality_annotations 中无对应标注")
         else:
             matched += 1
             ann_clean = _strip_resolved_channel_baseline_fields(ann, is_frame_ann=True)

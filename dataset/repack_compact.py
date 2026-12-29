@@ -741,16 +741,27 @@ def repack_manifest(
                 isinstance(existing_qa, dict)
                 and existing_qa.get("schema") == qa.QUALITY_ANNOTATIONS_SCHEMA
             )
-            has_mc_opt = has_explicit_mc_opt or isinstance(existing_mc, dict) or has_embedded_qa
+            has_mc_opt = has_explicit_mc_opt or has_embedded_qa
             merged_mc = {}
             if existing_mc is not None:
-                if isinstance(existing_mc, dict) or has_explicit_mc_opt or has_embedded_qa:
+                if has_mc_opt:
                     try:
                         merged_mc.update(
                             {k: v for k, v in qa.validate_missing_channel_reasons(existing_mc, allow_empty=True).items() if v}
                         )
                     except qa.QualityAnnotationError as exc:
                         raise RepackError(str(exc)) from None
+                elif isinstance(existing_mc, dict):
+                    # Legacy zero-new-arg passthrough: preserve existing_mc verbatim on new_doc and only
+                    # glean valid baseline entries for informational report fields without failing on legacy keys.
+                    for k, v in existing_mc.items():
+                        if isinstance(k, str) and k in qa.STANDARD_BASELINE_CHANNEL_SET and isinstance(v, str):
+                            try:
+                                cleaned = qa._validate_reason_text(k, v, allow_empty=True)
+                            except qa.QualityAnnotationError:
+                                continue
+                            if cleaned:
+                                merged_mc[k] = cleaned
             if loaded_mc_reasons is not None:
                 merged_mc.update({k: v for k, v in loaded_mc_reasons.items() if v})
             if has_embedded_qa and (has_explicit_mc_opt or excluded_names):
@@ -797,8 +808,8 @@ def repack_manifest(
                         "缺少标准 8 通道且未写明技术原因: "
                         + ", ".join(channel_cov["unexplained_missing_channels"])
                     )
-                # Zero-new-arg backward compatibility: only write top-level missing_channels when opted-in
-                # or when the source manifest already declared a dict missing_channels (preserves legacy []).
+                # Zero-new-arg backward compatibility: only write/expand top-level missing_channels when
+                # an annotation/missing-channel option is explicitly requested or embedded QA schema exists.
                 if has_mc_opt:
                     new_doc["missing_channels"] = channel_cov["missing_channels"]
 
