@@ -5,7 +5,7 @@
     pf-node --experiment <提交> --research <研究ID> --resource device:<serial> --detach \\
       experiment dataset/gi_replay.py <serial> --so <层> [--probe] [--sig 0ed8a53d] [--heights 540,720,1080,1440]
 
-真人游玩: --human-play --play-seconds 1800 --interval 12 --max-battery-c 40。进世界后请等日志提示再操作；到时或取消会关闭游戏。
+真人游玩: --human-play --manual-entry --play-seconds 1800 --interval 12 --max-battery-c 40。全程零自动触控/按键输入，进世界后请等日志提示再操作；到时或取消会关闭游戏。
 
 一组: 冷启动原神 → 进世界 → (可选走动) → 开一段 framedump, 命中目标 pass(sig 匹配) 时:
   --probe 只读探针: 录目标 pass 的命令流并汇总 (看 viewport/scissor 是否动态、draw 数、是否 secondary CB), 不建图不注入。
@@ -74,6 +74,31 @@ CLIMB_Y = (0.14, 0.86)   # --burst-climb 竖直俯仰拖镜区间 (避开顶部/
 CLIMB_PAN_MAX = round(CAM_X[1] - CAM_X[0], 4)   # 0.32: 右侧空白拖镜区完整宽度
 CLIMB_PITCH_MAX = 0.45
 CLIMB_SWEEP_MIN_S = 0.8
+
+
+class _ZeroInputDevGuard:
+    """Fail-closed wrapper around Dev that rejects any shell/su touch, keyevent, or sendevent injection."""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    @staticmethod
+    def _assert_no_input(cmd):
+        if gi_enter.contains_device_input(cmd):
+            raise gi_enter.DeviceInputBlockedError(
+                f"zero-input mode (--human-play/--manual-entry) forbids device input command: {cmd!r}"
+            )
+
+    def shell(self, cmd, *args, **kwargs):
+        self._assert_no_input(cmd)
+        return self._inner.shell(cmd, *args, **kwargs)
+
+    def su(self, cmd, *args, **kwargs):
+        self._assert_no_input(cmd)
+        return self._inner.su(cmd, *args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
 
 
 def _parse_pre_taps(specs):
@@ -589,8 +614,17 @@ def run_sessions(a, dev, out, base, step, rec, *, run=None):
         dev.shell(f"am force-stop {a.pkg}")
         dev.shell("setprop debug.knobs.framedump_go ''")
         time.sleep(1)
-        ok, secs, taps = gi_enter.enter_world(serial, a.pkg, cold=True, timeout=a.enter_timeout, log=step,
-                                              fail_png=os.path.join(out, f"enter_fail_{prior_offset + i}.png"))
+        enter_kw = {
+            "cold": True,
+            "timeout": a.enter_timeout,
+            "log": step,
+            "fail_png": os.path.join(out, f"enter_fail_{prior_offset + i}.png"),
+        }
+        if getattr(a, "manual_entry", False):
+            enter_kw["allow_input"] = False
+        ok, secs, taps = gi_enter.enter_world(serial, a.pkg, **enter_kw)
+        if getattr(a, "manual_entry", False) and taps != 0:
+            raise gi_enter.DeviceInputBlockedError(f"manual-entry expected 0 taps, got {taps}")
         if not ok:
             okl, hp, ap = lenient_in_world(serial)
             if not okl:
@@ -2862,7 +2896,9 @@ def main():
     ap.add_argument("--supersedes", default="")
     ap.add_argument("--expect-tiers", type=int, default=4)
     ap.add_argument("--mindiff", type=float, default=1.5, help="批量 QC: 相邻保留帧最小档平均绝对差下限 (低于=同机位静止, 剔除)")
-    ap.add_argument("--human-play", action="store_true", help="进世界后把手机交给玩家，按时采集；结束或取消会关闭游戏")
+    ap.add_argument("--human-play", action="store_true", help="进世界后把手机交给玩家，按时采集；结束或取消会关闭游戏（自动启用 --manual-entry 零操控入场）")
+    ap.add_argument("--manual-entry", action="store_true",
+                    help="零操控人工入场：进世界期间严禁任何 input tap/swipe/keyevent 等模拟输入，仅被动等待真人手动进世界（--human-play 自动启用）")
     ap.add_argument("--play-seconds", type=int, default=1800, help="从交接开始计时的真人游玩秒数（默认 1800）")
     ap.add_argument("--interval", type=float, default=12, help="真人游玩采集间隔秒数（默认 12）")
     ap.add_argument("--max-battery-c", type=float, default=40, help="超过此电池温度暂停采集（默认 40 °C）")
@@ -2910,8 +2946,13 @@ def main():
     if a.att_rule is None:
         a.att_rule = "" if a.human_play else "noui=ac24d328:0"
     if a.human_play:
-        if a.sessions or a.batch != 1 or a.pre_nav or a.probe or a.beauty_stage != "full" or a.move not in ("static", "none"):
-            ap.error("--human-play 使用单次进世界和完整成品色采集，与导航、多会话和探针互斥")
+        a.manual_entry = True
+        if (a.sessions or a.batch != 1 or a.pre_nav or a.probe or a.beauty_stage != "full"
+                or a.move not in ("static", "none") or a.pre_tap or a.zoom_in > 0
+                or a.roam or a.roam_far or a.revive):
+            ap.error("--human-play 为零操控完整成品色采集，与导航、自动点击/缩放、漫游、多会话和探针互斥")
+    if a.manual_entry and a.sessions:
+        ap.error("--manual-entry 与 --sessions 多会话冷重启互斥")
         if not math.isfinite(a.interval) or a.interval <= 0 or a.play_seconds <= 0 or not math.isfinite(a.max_battery_c):
             ap.error("游玩时长与间隔必须为正，温度必须是有限数值")
         if a.play_seconds + a.enter_timeout + 120 > 3600:
@@ -3033,6 +3074,7 @@ def main():
     dev = ab.Dev(a.serial)
     rec = {"run_id": run.run_id, "pkg": a.pkg, "sig": a.sig, "heights": a.heights, "atts": a.atts, "probe": a.probe, "ui": a.ui,
            "ui_layer": a.ui_layer, "keep_composited_ui": bool(a.keep_composited_ui),
+           "manual_entry": bool(a.manual_entry or a.human_play),
            "allow_motion_blur": bool(a.allow_motion_blur), "scene": a.scene,
            "experiment_commit": os.environ.get("PF_EXPERIMENT_COMMIT"),
            "so_sha256": so_sha256, "steps": []}
@@ -3069,11 +3111,15 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
         print(msg, flush=True)
         run.write_report(rec)
 
+    manual_entry = bool(getattr(a, "manual_entry", False) or a.human_play)
+    rec["manual_entry"] = manual_entry
     if a.human_play:
+        dev = _ZeroInputDevGuard(dev)
         rec["human_play"] = {"duration_s": a.play_seconds, "interval_s": a.interval,
-                             "max_battery_c": a.max_battery_c, "closes_game_on_exit": True}
-        step(f"真人游玩 {a.play_seconds} 秒，每 {a.interval:g} 秒采一次，电池超过 {a.max_battery_c:g} °C 暂停。"
-             "结束或取消时会关闭游戏并恢复设备。请等到日志显示「现在可以操作」再开始玩。")
+                             "max_battery_c": a.max_battery_c, "closes_game_on_exit": True,
+                             "manual_entry": True, "zero_ai_input": True}
+        step(f"真人游玩（零操控 --manual-entry）{a.play_seconds} 秒，每 {a.interval:g} 秒采一次，电池超过 {a.max_battery_c:g} °C 暂停。"
+             "全程不发送任何触控/按键输入，请在游戏启动后手动进入世界；待日志提示「现在可以操作」后开始定时静默采集。")
 
     m = re.search(r"versionName=(\S+)", _dev_shell(dev, f"dumpsys package {a.pkg} | grep versionName", ok=(0, 1)))
     rec["game_version"] = m.group(1) if m else None
@@ -3118,7 +3164,7 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
         if _dev_su(dev, f"test ! -e {shlex.quote(base)} && echo absent", ok=(0, 1)).strip() != "absent":
             raise RuntimeError(f"设备端采集目录已存在，拒绝复用: {base}")
         created_base = True
-        dev.shell("input keyevent KEYCODE_WAKEUP; am kill-all")
+        dev.shell("am kill-all" if manual_entry else "input keyevent KEYCODE_WAKEUP; am kill-all")
         dev.shell(f"am force-stop {a.pkg}")
         rec["props"] = props
         rec["heights"] = a.heights
@@ -3150,11 +3196,21 @@ def _main_with_run(a, run, dev, out, rec, cancelled, _build_props, _finish_run):
             raise _BatchDone(result)
         if a.batch > 1 or a.human_play:
             rec["session_pid"] = _dev_shell(dev, f"pidof {a.pkg}", ok=(0, 1)).strip()
-        ok, secs, taps = gi_enter.enter_world(a.serial, a.pkg, cold=False, timeout=a.enter_timeout, log=step,
-                                              relaunch=0 if a.batch > 1 or a.human_play else 2, cancelled=cancelled,
-                                              fail_png=os.path.join(out, "enter_fail.png"),
-                                              door_png=os.path.join(out, "door.png"))
-        rec["enter"] = {"ok": ok, "seconds": secs, "taps": taps}
+        enter_kw = {
+            "cold": False,
+            "timeout": a.enter_timeout,
+            "log": step,
+            "relaunch": 0 if a.batch > 1 or a.human_play else 2,
+            "cancelled": cancelled,
+            "fail_png": os.path.join(out, "enter_fail.png"),
+            "door_png": os.path.join(out, "door.png"),
+        }
+        if manual_entry:
+            enter_kw["allow_input"] = False
+        ok, secs, taps = gi_enter.enter_world(a.serial, a.pkg, **enter_kw)
+        if manual_entry and taps != 0:
+            raise gi_enter.DeviceInputBlockedError(f"manual-entry 零输入模式检测到异常自动点击 (taps={taps})")
+        rec["enter"] = {"ok": ok, "seconds": secs, "taps": taps, "manual_entry": manual_entry}
         a.entered_at = time.monotonic()   # 进世界的时刻: --burst-at 从这里算
         if cancelled.is_set():
             raise _BatchDone(130)

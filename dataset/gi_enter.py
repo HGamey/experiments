@@ -6,9 +6,34 @@
 截图用 screencap 的原始 RGBA (不解码 PNG), 一张 13 MB, 取几个像素。
 """
 import os
+import re
 import struct
 import subprocess
 import time
+
+
+class DeviceInputBlockedError(RuntimeError):
+    """Raised fail-closed when zero-input / --manual-entry mode encounters a device input command."""
+
+
+_FORBIDDEN_INPUT_RE = re.compile(
+    r"""(?:^|[;&|(\n'"`]\s*|\bsu\s+(?:-\w+\s+)*|\bshell\s+)(?:(?:(?:/system)?/bin/)?(?:input|sendevent|monkey)\b)""",
+    re.IGNORECASE,
+)
+
+
+def contains_device_input(cmd):
+    """Return True if a shell command string or adb argv attempts to inject touch/key/sendevent input."""
+    if isinstance(cmd, (list, tuple)):
+        parts = [str(x) for x in cmd]
+        if "shell" in parts:
+            idx = parts.index("shell")
+            payload = " ".join(parts[idx + 1:])
+        else:
+            payload = " ".join(parts)
+    else:
+        payload = str(cmd or "")
+    return bool(_FORBIDDEN_INPUT_RE.search(payload))
 
 HP_POINTS = [(0.43, 0.918), (0.44, 0.918), (0.45, 0.918), (0.46, 0.918)]
 MINIMAP_C = (0.125, 0.144)    # 小地图圆心 = 角色箭头的位置 (横屏比例坐标, 红魔 2688x1216 实测), gi_nav.MINIMAP 也用它;
@@ -107,10 +132,13 @@ def sdk_login(shot):
 
 
 def enter_world(serial, pkg, cold=True, timeout=900, tap_every=6.0, first_tap_after=20.0, log=print, fail_png=None, relaunch=2, cancelled=None,
-                door_png=None):
+                door_png=None, allow_input=True):
     """冷启动 (cold) 或接着当前画面进世界。返回 (ok, 秒数, 点了几下)。连续两次看到血条才算进了。
-    door_png: 第一次点屏幕前存一张截图 (门口/检查更新页, 左下角是客户端资源版本串)。"""
+    door_png: 第一次点屏幕前存一张截图 (门口/检查更新页, 左下角是客户端资源版本串)。
+    allow_input=False (--manual-entry): 严格零触控/零按键/零强抢前台模式，仅被动等待真人手动进世界。"""
     def sh(c, check=True, ok=(0,)):
+        if not allow_input and contains_device_input(c):
+            raise DeviceInputBlockedError(f"manual-entry 零输入模式禁止执行触控/按键命令: {c!r}")
         r = subprocess.run(["adb", "-s", serial, "shell", c], capture_output=True, text=True, timeout=60,
                            pass_fds=_lock_fds())
         if check and r.returncode not in ok:
@@ -118,14 +146,23 @@ def enter_world(serial, pkg, cold=True, timeout=900, tap_every=6.0, first_tap_af
         return r.stdout
     launch = lambda: sh(f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1")
     t0 = time.time()
-    sh("input keyevent KEYCODE_WAKEUP")
-    if cold:
-        sh(f"am force-stop {pkg}")
-        time.sleep(1)
-        launch()
-    elif not sh(f"pidof {pkg}", ok=(0, 1)).strip():
-        launch()
+    if allow_input:
+        sh("input keyevent KEYCODE_WAKEUP")
+        if cold:
+            sh(f"am force-stop {pkg}")
+            time.sleep(1)
+            launch()
+        elif not sh(f"pidof {pkg}", ok=(0, 1)).strip():
+            launch()
+    else:
+        log("人工入场模式 (--manual-entry): 零自动触控/按键输入，请在真机手动进入游戏世界")
+        if cold:
+            sh(f"am force-stop {pkg}")
+            time.sleep(1)
     seen, taps, last_tap, launches, away = 0, 0, 0.0, 0, 0
+    door_saved = False
+    manual_wait_logged = False
+    away_logged = False
     while time.time() - t0 < timeout:
         if cancelled is None:
             time.sleep(2)
@@ -134,19 +171,24 @@ def enter_world(serial, pkg, cold=True, timeout=900, tap_every=6.0, first_tap_af
         f = focus(serial)
         if pkg not in f:
             away += 1
-            if away % 3 == 0:   # 连续 6 秒不在前台: 进程还在就拉回前台, 没了就重启
+            if away % 3 == 0:   # 连续 6 秒不在前台: 自动模式拉回前台/重启，人工模式仅被动核查进程存活
                 alive = bool(sh(f"pidof {pkg}", ok=(0, 1)).strip())
                 if not alive:
-                    if launches >= relaunch:
+                    if not allow_input or launches >= relaunch:
                         log(f"游戏进程没了, 已重启 {launches} 次, 放弃 (前台: {f[-120:]})")
                         break
                     launches += 1
-                log(f"前台不是游戏 ({f[-100:]}), {'拉回前台' if alive else '重新启动'}")
-                sh("input keyevent KEYCODE_BACK") if "Picker" in f or "photopicker" in f.lower() else None
-                launch()
+                if allow_input:
+                    log(f"前台不是游戏 ({f[-100:]}), {'拉回前台' if alive else '重新启动'}")
+                    sh("input keyevent KEYCODE_BACK") if "Picker" in f or "photopicker" in f.lower() else None
+                    launch()
+                elif not away_logged:
+                    log(f"人工入场模式等待中：当前前台为 ({f[-100:]})，不抢占焦点，请手动切回游戏并进入世界")
+                    away_logged = True
             seen = 0
             continue
         away = 0
+        away_logged = False
         shot = raw_shot(serial)
         if in_world(shot):
             seen += 1
@@ -155,6 +197,14 @@ def enter_world(serial, pkg, cold=True, timeout=900, tap_every=6.0, first_tap_af
                 return True, round(time.time() - t0, 1), taps
             continue
         seen = 0
+        if not allow_input:
+            if door_png and not door_saved and shot:
+                save_png(serial, door_png)
+                door_saved = True
+            if not manual_wait_logged and time.time() - t0 >= first_tap_after:
+                log("人工入场模式等待中：零自动点击，请在真机手动点击进入游戏世界")
+                manual_wait_logged = True
+            continue
         if time.time() - t0 >= first_tap_after and time.time() - last_tap >= tap_every and shot:
             w, h, _ = shot
             if door_png and not taps:
