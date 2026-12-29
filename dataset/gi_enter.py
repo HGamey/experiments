@@ -7,6 +7,7 @@
 """
 import os
 import re
+import shlex
 import struct
 import subprocess
 import time
@@ -16,24 +17,253 @@ class DeviceInputBlockedError(RuntimeError):
     """Raised fail-closed when zero-input / --manual-entry mode encounters a device input command."""
 
 
-_FORBIDDEN_INPUT_RE = re.compile(
-    r"""(?:^|[;&|(\n'"`]\s*|\bsu\s+(?:-\w+\s+)*|\bshell\s+)(?:(?:(?:/system)?/bin/)?(?:input|sendevent|monkey)\b)""",
+_FORBIDDEN_EXECUTABLES = frozenset({"input", "sendevent", "monkey", "uinput"})
+_WRITE_TARGET_CMDS = frozenset({"tee", "cp", "mv", "install"})
+_TRANSPARENT_WRAPPERS = frozenset({"exec", "nohup", "command", "builtin", "time", "setsid"})
+_SHELL_INTERPRETERS = frozenset({"sh", "bash", "ash", "dash", "mksh"})
+_STATEMENT_SEPS = frozenset({";", "&&", "||", "|", "|&", "&", "\n", "(", ")"})
+_REDIR_OPS = frozenset({">", ">>", ">|", "<>", "1>", "1>>", "&>", "&>>"})
+_INPUT_DEV_PREFIXES = ("/dev/input/", "/dev/uinput")
+_FALLBACK_FORBIDDEN_RE = re.compile(
+    r"(?:^|[;&|(\n]\s*)(?:(?:(?:/(?:system|vendor))?/bin/)?(?:input|sendevent|monkey|uinput)\b|(?:(?:/system)?/bin/)?cmd\s+input\b)"
+    r"|(?:/dev/input/|/dev/uinput\b)",
     re.IGNORECASE,
 )
 
 
+def _basename(tok):
+    return tok.rsplit("/", 1)[-1].lower() if tok else ""
+
+
+def _is_input_dev_path(tok):
+    t = str(tok or "").strip()
+    return t == "/dev/uinput" or t.startswith("/dev/input/") or t == "/dev/input"
+
+
+def _extract_cmd_substitutions(text):
+    """Extract inner snippets of $(...) and `...` for recursive inspection."""
+    subs = []
+    # Backtick substitutions
+    for m in re.finditer(r"`([^`]+)`", text):
+        subs.append(m.group(1))
+    # $(...) substitutions (balanced single/nested parens)
+    i = 0
+    n = len(text)
+    while i < n - 1:
+        if text[i] == "$" and text[i + 1] == "(":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if text[j] == "(":
+                    depth += 1
+                elif text[j] == ")":
+                    depth -= 1
+                j += 1
+            if depth == 0:
+                subs.append(text[i + 2:j - 1])
+            i = j
+        else:
+            i += 1
+    return subs
+
+
+def _check_statement_tokens(tokens, depth=0):
+    """Inspect a single shell simple-command token list for forbidden device input execution."""
+    if not tokens or depth > 6:
+        return False
+    # Check redirections (>, >>, <>) and dd of=/dev/input/* or /dev/uinput anywhere in statement
+    for idx, tok in enumerate(tokens):
+        if tok in _REDIR_OPS and idx + 1 < len(tokens) and _is_input_dev_path(tokens[idx + 1]):
+            return True
+        if tok.startswith((">", ">>", "<>")) and _is_input_dev_path(tok.lstrip("<>")):
+            return True
+        if tok.lower().startswith("of=") and _is_input_dev_path(tok[3:]):
+            return True
+
+    # Strip redirection pairs so command position parsing stays accurate
+    args = []
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t in _REDIR_OPS or t in ("<", "<<", "<<<", "2>", "2>>"):
+            i += 2
+            continue
+        if t.startswith((">", "<", "1>", "2>", "&>")):
+            i += 1
+            continue
+        args.append(t)
+        i += 1
+
+    # Skip leading KEY=VALUE environment assignments
+    while args and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", args[0]):
+        args = args[1:]
+    if not args:
+        return False
+
+    exe = _basename(args[0])
+    rest = args[1:]
+
+    if exe in _FORBIDDEN_EXECUTABLES:
+        return True
+
+    # cmd input ... (allow cmd power sleep, cmd activity ..., etc.)
+    if exe == "cmd":
+        j = 0
+        while j < len(rest) and rest[j].startswith("-"):
+            j += 1
+        return j < len(rest) and rest[j].lower() == "input"
+
+    # Direct write tools targeting /dev/input/* or /dev/uinput
+    if exe in _WRITE_TARGET_CMDS:
+        return any(_is_input_dev_path(a) for a in rest if not a.startswith("-"))
+
+    # Unwrap transparent wrappers: exec, nohup, command, builtin, time, setsid
+    if exe in _TRANSPARENT_WRAPPERS:
+        j = 0
+        while j < len(rest) and rest[j].startswith("-"):
+            j += 1
+        return _check_statement_tokens(rest[j:], depth + 1)
+
+    # Unwrap env [-i] [-u VAR] [KEY=VAL ...] cmd ...
+    if exe == "env":
+        j = 0
+        while j < len(rest):
+            if rest[j] in ("-u", "--unset", "-C", "--chdir") and j + 1 < len(rest):
+                j += 2
+            elif rest[j].startswith("-") or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", rest[j]):
+                j += 1
+            else:
+                break
+        return _check_statement_tokens(rest[j:], depth + 1)
+
+    # Unwrap timeout [flags] DURATION cmd ...
+    if exe == "timeout":
+        j = 0
+        while j < len(rest) and rest[j].startswith("-"):
+            if rest[j] in ("-k", "-s", "--kill-after", "--signal") and j + 1 < len(rest):
+                j += 2
+            else:
+                j += 1
+        if j < len(rest):
+            j += 1  # skip DURATION
+        return _check_statement_tokens(rest[j:], depth + 1)
+
+    # Unwrap nice / ionice
+    if exe in ("nice", "ionice"):
+        j = 0
+        while j < len(rest) and rest[j].startswith("-"):
+            if rest[j] in ("-n", "-c", "-p") and j + 1 < len(rest):
+                j += 2
+            else:
+                j += 1
+        return _check_statement_tokens(rest[j:], depth + 1)
+
+    # Unwrap busybox / toybox applet
+    if exe in ("busybox", "toybox"):
+        return _check_statement_tokens(rest, depth + 1)
+
+    # Unwrap eval <script...>
+    if exe == "eval":
+        return _contains_device_input_str(" ".join(rest), depth + 1)
+
+    # Unwrap su [user] [-c <cmd>] or su -c cmd arg...
+    if exe == "su":
+        j = 0
+        while j < len(rest):
+            if rest[j] == "-c" and j + 1 < len(rest):
+                tail = rest[j + 1:]
+                script = tail[0] if len(tail) == 1 else " ".join(tail)
+                if len(script) >= 2 and script[0] == script[-1] and script[0] in ("'", '"'):
+                    script = script[1:-1]
+                return _contains_device_input_str(script, depth + 1)
+            if rest[j].startswith("-") or rest[j] in ("0", "root"):
+                j += 1
+                continue
+            break
+        return _check_statement_tokens(rest[j:], depth + 1)
+
+    # Unwrap sh/bash -c <script>
+    if exe in _SHELL_INTERPRETERS:
+        j = 0
+        while j < len(rest):
+            if rest[j] in ("-c", "-lc", "-ec") and j + 1 < len(rest):
+                return _contains_device_input_str(rest[j + 1], depth + 1)
+            if rest[j].startswith("-"):
+                j += 1
+                continue
+            break
+        return False
+
+    # Unwrap adb [-s SER] shell ... OR bare "shell ..." (e.g., dev.adb("shell input tap 1 2"))
+    if exe == "adb":
+        j = 0
+        while j < len(rest):
+            if rest[j] in ("-s", "-t", "-H", "-P") and j + 1 < len(rest):
+                j += 2
+            elif rest[j].startswith("-"):
+                j += 1
+            else:
+                break
+        if j < len(rest) and rest[j].lower() == "shell":
+            tail = rest[j + 1:]
+            if len(tail) == 1:
+                return _contains_device_input_str(tail[0], depth + 1)
+            return _check_statement_tokens(tail, depth + 1) or _contains_device_input_str(" ".join(tail), depth + 1)
+        return False
+
+    if exe == "shell":
+        if len(rest) == 1:
+            return _contains_device_input_str(rest[0], depth + 1)
+        return _check_statement_tokens(rest, depth + 1) or _contains_device_input_str(" ".join(rest), depth + 1)
+
+    return False
+
+
+def _contains_device_input_str(text, depth=0):
+    if not text or depth > 6:
+        return False
+    for sub in _extract_cmd_substitutions(text):
+        if _contains_device_input_str(sub, depth + 1):
+            return True
+    try:
+        lex = shlex.shlex(text, posix=True, punctuation_chars=";&|()<>\n")
+        lex.whitespace_split = True
+        lex.commenters = ""
+        raw_tokens = list(lex)
+    except ValueError:
+        # Malformed quotes: fail-closed with regex fallback
+        return bool(_FALLBACK_FORBIDDEN_RE.search(text))
+
+    # Split into simple statements on control operators (;, &&, ||, |, &, \n, (, ))
+    stmt = []
+    for tok in raw_tokens:
+        if tok in _STATEMENT_SEPS:
+            if stmt and _check_statement_tokens(stmt, depth):
+                return True
+            stmt = []
+        else:
+            stmt.append(tok)
+    if stmt and _check_statement_tokens(stmt, depth):
+        return True
+    return False
+
+
 def contains_device_input(cmd):
-    """Return True if a shell command string or adb argv attempts to inject touch/key/sendevent input."""
+    """Return True if a shell command string or adb argv attempts to inject touch/key/uinput/sendevent/monkey input."""
     if isinstance(cmd, (list, tuple)):
-        parts = [str(x) for x in cmd]
+        parts = [str(x) for x in cmd if x is not None]
+        if not parts:
+            return False
+        if _check_statement_tokens(parts):
+            return True
         if "shell" in parts:
             idx = parts.index("shell")
-            payload = " ".join(parts[idx + 1:])
-        else:
-            payload = " ".join(parts)
-    else:
-        payload = str(cmd or "")
-    return bool(_FORBIDDEN_INPUT_RE.search(payload))
+            tail = parts[idx + 1:]
+            if len(tail) == 1:
+                return _contains_device_input_str(tail[0])
+            return _check_statement_tokens(tail) or _contains_device_input_str(" ".join(tail))
+        return False
+    return _contains_device_input_str(str(cmd or ""))
 
 HP_POINTS = [(0.43, 0.918), (0.44, 0.918), (0.45, 0.918), (0.46, 0.918)]
 MINIMAP_C = (0.125, 0.144)    # 小地图圆心 = 角色箭头的位置 (横屏比例坐标, 红魔 2688x1216 实测), gi_nav.MINIMAP 也用它;
@@ -163,6 +393,7 @@ def enter_world(serial, pkg, cold=True, timeout=900, tap_every=6.0, first_tap_af
     door_saved = False
     manual_wait_logged = False
     away_logged = False
+    ever_seen_alive = not (not allow_input and cold)
     while time.time() - t0 < timeout:
         if cancelled is None:
             time.sleep(2)
@@ -173,8 +404,19 @@ def enter_world(serial, pkg, cold=True, timeout=900, tap_every=6.0, first_tap_af
             away += 1
             if away % 3 == 0:   # 连续 6 秒不在前台: 自动模式拉回前台/重启，人工模式仅被动核查进程存活
                 alive = bool(sh(f"pidof {pkg}", ok=(0, 1)).strip())
+                if alive:
+                    ever_seen_alive = True
                 if not alive:
-                    if not allow_input or launches >= relaunch:
+                    if not allow_input:
+                        if ever_seen_alive:
+                            log(f"游戏进程没了, 已重启 {launches} 次, 放弃 (前台: {f[-120:]})")
+                            break
+                        if not away_logged:
+                            log("人工入场模式等待中：游戏尚未启动，请在真机手动打开游戏并进入世界")
+                            away_logged = True
+                        seen = 0
+                        continue
+                    if launches >= relaunch:
                         log(f"游戏进程没了, 已重启 {launches} 次, 放弃 (前台: {f[-120:]})")
                         break
                     launches += 1
@@ -187,6 +429,7 @@ def enter_world(serial, pkg, cold=True, timeout=900, tap_every=6.0, first_tap_af
                     away_logged = True
             seen = 0
             continue
+        ever_seen_alive = True
         away = 0
         away_logged = False
         shot = raw_shot(serial)

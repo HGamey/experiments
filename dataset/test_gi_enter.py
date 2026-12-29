@@ -42,18 +42,39 @@ class ZeroInputDetectorTests(unittest.TestCase):
     def test_detects_forbidden_input_commands(self):
         for cmd in (
             "input tap 500 500",
-            "input swipe 100 100 200 200 500",
+            "   input tap 1 2",
+            "\tinput swipe 100 100 200 200 500",
             "input keyevent KEYCODE_WAKEUP",
             "input text hello",
             "am kill-all; input keyevent KEYCODE_BACK",
             "/system/bin/input tap 1 2",
-            "sendevent /dev/input/event1 3 57 0",
+            "/vendor/bin/sendevent /dev/input/event1 3 57 0",
+            "cmd input keyevent 26",
+            "/system/bin/cmd input tap 1 2",
+            ["adb", "-s", "SER", "shell", "cmd", "input", "tap", "1", "2"],
+            ["adb", "-s", "SER", "shell", "cmd input tap 1 2"],
+            "uinput /tmp/foo.json",
+            "/system/bin/uinput /tmp/foo.json",
+            "printf '\\x01' > /dev/input/event0",
+            "dd if=/tmp/ev of=/dev/input/event2",
+            "cat /tmp/ev > /dev/uinput",
+            "tee /dev/input/event1",
+            "env FOO=1 input tap 1 2",
+            "exec input tap 1 2",
+            "busybox sendevent /dev/input/event0 0 0 0",
+            "timeout 5 input tap 1 2",
+            "nohup monkey -p com.miHoYo.Yuanshen 1",
+            "eval input tap 1 2",
+            "eval 'input tap 1 2'",
             "su -c 'input tap 10 20'",
             "su -c input keyevent 4",
+            "shell 'input tap 1 2'",
+            "shell su -c \"'input tap 1 2'\"",
             "monkey -p com.miHoYo.Yuanshen -c android.intent.category.LAUNCHER 1",
             ["adb", "-s", "SER", "shell", "input", "tap", "100", "200"],
             ["adb", "-s", "SER", "shell", "input keyevent KEYCODE_HOME"],
             "adb -s SER shell input tap 1 2",
+            "echo $(input tap 1 2)",
         ):
             self.assertTrue(contains_device_input(cmd), f"expected forbidden: {cmd!r}")
 
@@ -64,9 +85,14 @@ class ZeroInputDetectorTests(unittest.TestCase):
             "pidof com.miHoYo.Yuanshen",
             "dumpsys window | grep -m1 mCurrentFocus",
             "dumpsys input",
+            "dumpsys input | grep 'Input Dispatcher'",
+            "dumpsys input_method",
+            "settings get secure default_input_method",
+            "getevent -lp",
             "cmd power sleep",
             "getprop debug.vulkan.layers",
             "setprop debug.knobs.framedump_dir /data/data/pkg/files/input_dir",
+            "echo 'input tap 1 2'",
             ["adb", "-s", "SER", "exec-out", "screencap"],
         ):
             self.assertFalse(contains_device_input(cmd), f"false positive on benign cmd: {cmd!r}")
@@ -162,6 +188,48 @@ class ManualEntryEnterWorldTests(unittest.TestCase):
         self.assertEqual(taps, 0)
         for cmd in adb_cmds:
             self.assertFalse(contains_device_input(cmd), f"forbidden input command sent: {cmd!r}")
+
+    def test_manual_entry_cold_waits_patiently_for_human_launch_past_7s(self):
+        """With cold=True and allow_input=False, enter_world must NOT give up at ~6-7s while waiting
+        for the human to manually launch the app; it waits patiently until launch + world entry."""
+        adb_cmds = []
+        now = [0.0]
+        logs = []
+
+        def fake_subproc_run(cmd, **_kw):
+            adb_cmds.append(cmd)
+            cstr = " ".join(str(x) for x in cmd)
+            if "pidof" in cstr:
+                # App stays not-yet-launched for the first 16s (> 6-7s), then human launches it
+                if now[0] >= 16.0:
+                    return types.SimpleNamespace(returncode=0, stdout="5678\n", stderr="")
+                return types.SimpleNamespace(returncode=1, stdout="", stderr="")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        def fake_focus(_serial):
+            if now[0] < 16.0:
+                return "mCurrentFocus=Window{Launcher}"
+            return "mCurrentFocus=Window{com.miHoYo.Yuanshen/MainActivity}"
+
+        def fake_raw_shot(_serial):
+            return self._world_shot() if now[0] >= 20.0 else self._title_shot()
+
+        with mock.patch.object(gi_enter.subprocess, "run", side_effect=fake_subproc_run), \
+             mock.patch.object(gi_enter, "focus", side_effect=fake_focus), \
+             mock.patch.object(gi_enter, "raw_shot", side_effect=fake_raw_shot), \
+             mock.patch.object(gi_enter.time, "time", side_effect=lambda: now[0]), \
+             mock.patch.object(gi_enter.time, "sleep", side_effect=lambda s: now.__setitem__(0, now[0] + s)):
+            ok, secs, taps = enter_world(
+                "TESTSER", "com.miHoYo.Yuanshen",
+                cold=True, timeout=90, relaunch=0, log=logs.append, allow_input=False,
+            )
+
+        self.assertTrue(ok)
+        self.assertEqual(taps, 0)
+        self.assertGreaterEqual(secs, 16.0)
+        for cmd in adb_cmds:
+            self.assertFalse(contains_device_input(cmd), f"forbidden input command sent: {cmd!r}")
+        self.assertTrue(any("游戏尚未启动" in m for m in logs))
 
     def test_default_allow_input_true_still_taps_backward_compatible(self):
         """Regression guard: omitting allow_input keeps existing auto-tap behavior unchanged."""
