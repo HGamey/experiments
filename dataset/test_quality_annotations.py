@@ -1598,6 +1598,82 @@ class TestQualityAnnotations(unittest.TestCase):
                 out_doc = json.loads(out_leg_m.read_text(encoding="utf-8"))
                 self.assertEqual(out_doc["missing_channels"], legacy_mc, tag)
 
+    def test_r5_priority_tiered_exact_match_beats_short_alias_both_orders(self):
+        """Verify R5 fix: a weak short-alias row (Target B: name='aaaa1111-7', job=None) NEVER cancels
+        a unique exact job:frame match (Target A: name='0007', job='aaaa11110001', frame=7) in either
+        order (A+B or B+A) across manifest merge, export reconciliation, and repack_compact;
+        strict mode still rejects the unmatched row B (exit 2) before writing."""
+        seven_reasons = {
+            ch: f"单通道测试集未采集 {ch}"
+            for ch in ("lit_hdr", "depth", "motion_vectors", "albedo", "normal", "material", "ui_layer")
+        }
+        ann_doc = {
+            "schema": qa.QUALITY_ANNOTATIONS_SCHEMA,
+            "policy": qa.POLICY_ANNOTATE_NO_DROP,
+            "dataset_id": "priority-tier",
+            "generated_at": "2026-12-29T00:00:00Z",
+            "dataset": {
+                "passed": False, "verdict": "FAIL", "failed_gates": ["G-RT9"],
+                "incomplete_gates": [], "pending_vlm_gates": [],
+                "tags": ["wall_clip"], "dataset_level_tags": [],
+                "missing_channels": seven_reasons,
+                "unexplained_missing_channels": [],
+                "total_frames": 1, "passed_frames": 0, "flagged_frames": 1,
+                "summary_zh": "不通过（共 1 帧，1 帧带缺陷标签；保留完整连续帧未剔除）：G-RT9 穿岩/贴墙（1 帧）",
+            },
+            "frames": [
+                {
+                    "index": 0, "name": "0007", "job": "aaaa11110001", "frame": 7, "segment": "s0",
+                    "pass": False, "flags": ["wall_clip"], "failed_gates": ["G-RT9"], "reason_zh": "G-RT9：穿岩/贴墙",
+                },
+            ],
+        }
+        tm_tier = {"48x32": {"tonemapped": {"file": "48x32/tonemapped.png"}}}
+        row_a = {"name": "0007", "job": "aaaa11110001", "frame": 7, "segment": "s0", "tiers": tm_tier}
+        row_b = {"name": "aaaa1111-7", "frame": 7, "segment": "s0", "tiers": tm_tier}
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            ann_p = td_p / "ann_r5.json"
+            qa.write_quality_annotations(ann_p, ann_doc)
+
+            for order_name, pair in (("A_then_B", [row_a, row_b]), ("B_then_A", [row_b, row_a])):
+                # 1. Permissive manifest merge: A keeps wall_clip, B stays unmatched!
+                m_doc = {"schema": "hgamey/dataset-manifest@1", "frames": json.loads(json.dumps(pair))}
+                merged, stats = qa.apply_annotations_to_manifest(m_doc, ann_doc, strict_match=False)
+                self.assertEqual(stats["matched_frames"], 1, order_name)
+                self.assertEqual(stats["flagged_frames"], 1, order_name)
+                by_nm = {f["name"]: f for f in merged["frames"]}
+                self.assertFalse(by_nm["0007"]["quality_pass"], order_name)
+                self.assertEqual(by_nm["0007"]["quality_flags"], ["wall_clip"], order_name)
+                self.assertNotIn("quality_flags", by_nm["aaaa1111-7"], order_name)
+
+                # 2. Strict CLI --merge-manifest --strict-match: exits 2 before modifying manifest!
+                m_p = td_p / f"m_{order_name}.json"
+                orig_txt = json.dumps(m_doc, indent=2)
+                m_p.write_text(orig_txt, encoding="utf-8")
+                p_st = subprocess.run(
+                    [sys.executable, str(HERE / "quality_annotations.py"), "--annotations", str(ann_p),
+                     "--merge-manifest", str(m_p), "--strict-match"],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(p_st.returncode, 2, order_name + ": " + p_st.stdout + p_st.stderr)
+                self.assertEqual(m_p.read_text(encoding="utf-8"), orig_txt, order_name)
+
+                # 3. Export reconciliation (permissive): A keeps wall_clip, B stays pass=True; sidecar matches 100%!
+                f_items = [(r["name"], json.loads(json.dumps(r))) for r in pair]
+                u_metas, rebuilt, r_stats = qa.reconcile_frame_annotations(
+                    f_items, ann_doc, dataset_id="r5", missing_channel_reasons=seven_reasons, strict_match=False,
+                )
+                self.assertEqual(r_stats["matched_frames"], 1, order_name)
+                self.assertEqual(r_stats["flagged_frames"], 1, order_name)
+                self.assertEqual(rebuilt["dataset"]["flagged_frames"], 1, order_name)
+                meta_by_nm = {m["name"]: m for m in u_metas}
+                self.assertFalse(meta_by_nm["0007"]["quality_pass"], order_name)
+                self.assertEqual(meta_by_nm["0007"]["quality_flags"], ["wall_clip"], order_name)
+                self.assertTrue(meta_by_nm["aaaa1111-7"]["quality_pass"], order_name)
+                self.assertEqual(meta_by_nm["aaaa1111-7"]["quality_flags"], [], order_name)
+
 
 if __name__ == "__main__":
     unittest.main()

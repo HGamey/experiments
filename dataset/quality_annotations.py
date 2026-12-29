@@ -1193,32 +1193,39 @@ def _rebuild_summary_after_reconcile(
 
 
 def _resolve_one_to_one_annotations(target_specs, validated_annotations, *, strict_match=False):
-    """Resolve annotations for all target rows ``[(name, job, frame), ...]`` enforcing one-to-one uniqueness.
+    """Resolve annotations for all target rows ``[(name, job, frame), ...]`` via strict priority-tiered
+    one-to-one claiming (completely order-independent across target row permutations).
 
-    Checks target-side collisions across full ``job:frame``, exact/derived ``name``, ``basename``,
-    and 8-char short job aliases before mutating any row.
-    - Exact unique ``job:frame`` matches are always preserved.
-    - Ambiguous fallbacks and one-to-many annotation assignments raise ``QualityAnnotationError``
-      when ``strict_match=True``, and leave colliding target rows unmatched (``None``) when
-      ``strict_match=False``.
+    Priority tiers:
+      1. Exact unique ``job:frame``
+      2. Exact unique ``name``
+      3. Globally unique ``basename``
+      4. Unambiguous 8-char short job alias
+
+    Once a higher tier claims an annotation, lower-tier fallback aliases cannot steal or cancel it
+    (so a weak short alias on another row never cancels a unique exact ``job:frame`` match).
+    Equal-priority ambiguities within the same tier are rejected (raising ``QualityAnnotationError``
+    when ``strict_match=True``, or leaving tied rows unmatched in permissive mode).
     """
     base_lookup = _build_annotation_lookup(validated_annotations)
     jf_counts = {}
     name_counts = {}
     base_counts = {}
     short_counts = {}
+    norm_specs = []
     for nm, job, frame in target_specs:
         jf = _norm_job_frame_key(job, frame)
         if jf is not None:
             jf_counts[jf] = jf_counts.get(jf, 0) + 1
         nm_s = nm.strip() if isinstance(nm, str) and nm.strip() else None
+        bn = nm_s.rsplit("/", 1)[-1] if nm_s is not None else None
         if nm_s is not None:
             name_counts[nm_s] = name_counts.get(nm_s, 0) + 1
-            bn = nm_s.rsplit("/", 1)[-1]
             base_counts[bn] = base_counts.get(bn, 0) + 1
         sa = _short_job_frame_alias(job, frame)
         if sa is not None:
             short_counts[sa] = short_counts.get(sa, 0) + 1
+        norm_specs.append((nm_s, bn, jf, sa, job, frame))
 
     def _mask_target_collisions(table, counts):
         out = dict(table)
@@ -1227,40 +1234,78 @@ def _resolve_one_to_one_annotations(target_specs, validated_annotations, *, stri
                 out[key] = _AMBIGUOUS_SENTINEL
         return out
 
-    target_lookup = {
+    tables = {
         "by_jf": _mask_target_collisions(base_lookup["by_jf"], jf_counts),
         "by_name": _mask_target_collisions(base_lookup["by_name"], name_counts),
         "by_basename": _mask_target_collisions(base_lookup["by_basename"], base_counts),
         "by_short": _mask_target_collisions(base_lookup["by_short"], short_counts),
     }
 
-    resolved = []
-    ann_owners = {}
-    for idx, (nm, job, frame) in enumerate(target_specs):
-        ann = lookup_frame_annotation(
-            validated_annotations,
-            name=nm,
-            job=job,
-            frame=frame,
-            _lookup=target_lookup,
-            strict=strict_match,
-        )
-        if ann is None and strict_match:
-            raise QualityAnnotationError(f"目标帧 {nm!r} 在 quality_annotations 中无唯一对应标注")
-        resolved.append(ann)
-        if ann is not None:
-            ann_owners.setdefault(id(ann), []).append(idx)
+    n = len(norm_specs)
+    resolved = [None] * n
+    blocked = [False] * n
+    claimed_ann_ids = set()
 
-    # Final one-to-one guard: a single annotation entry may never be assigned to multiple target rows.
-    for owners in ann_owners.values():
-        if len(owners) > 1:
-            ann_name = resolved[owners[0]].get("name")
-            if strict_match:
-                raise QualityAnnotationError(
-                    f"标注条目 {ann_name!r} 命中 {len(owners)} 个目标帧，拒绝一对多串标"
-                )
-            for owner_idx in owners:
-                resolved[owner_idx] = None
+    tier_defs = (
+        ("by_jf", "帧", lambda sp: (sp[2],)),
+        ("by_name", "帧名", lambda sp: (sp[0],)),
+        ("by_basename", "帧基名", lambda sp: (sp[1],)),
+        ("by_short", "帧别名", lambda sp: (sp[3], sp[0])),
+    )
+
+    for table_name, label_zh, key_fn in tier_defs:
+        table = tables[table_name]
+        tier_proposals = {}
+        for idx, sp in enumerate(norm_specs):
+            if resolved[idx] is not None or blocked[idx]:
+                continue
+            _, _, _, _, job, frame = sp
+            seen_keys = []
+            for k in key_fn(sp):
+                if k is not None and k not in seen_keys:
+                    seen_keys.append(k)
+            for k in seen_keys:
+                if k not in table:
+                    continue
+                cand = table[k]
+                if cand is _AMBIGUOUS_SENTINEL:
+                    blocked[idx] = True
+                    if strict_match:
+                        raise QualityAnnotationError(f"{label_zh} {k!r} 存在多条目歧义，拒绝模糊归属")
+                    break
+                if _frame_identity_conflicts(cand, job=job, frame=frame):
+                    blocked[idx] = True
+                    if strict_match:
+                        raise QualityAnnotationError(
+                            f"{label_zh} {k!r} (job={job!r}, frame={frame!r}) 与标注条目 "
+                            f"(job={cand.get('job')!r}, frame={cand.get('frame')!r}) 存在 job/frame 冲突"
+                        )
+                    break
+                if id(cand) in claimed_ann_ids:
+                    # Already claimed by a strictly higher-priority tier; do NOT disturb higher-tier owner!
+                    continue
+                tier_proposals.setdefault(id(cand), []).append((idx, cand))
+                break
+
+        for ann_id, claimants in tier_proposals.items():
+            if len(claimants) == 1:
+                winner_idx, cand = claimants[0]
+                resolved[winner_idx] = cand
+                claimed_ann_ids.add(ann_id)
+            else:
+                ann_name = claimants[0][1].get("name")
+                if strict_match:
+                    raise QualityAnnotationError(
+                        f"标注条目 {ann_name!r} 在同优先级命中 {len(claimants)} 个目标帧，拒绝一对多串标"
+                    )
+                for tied_idx, _ in claimants:
+                    blocked[tied_idx] = True
+
+    if strict_match:
+        for idx, ann in enumerate(resolved):
+            if ann is None:
+                nm_disp = norm_specs[idx][0] or norm_specs[idx][2] or f"index={idx}"
+                raise QualityAnnotationError(f"目标帧 {nm_disp!r} 在 quality_annotations 中无唯一对应标注")
     return resolved
 
 
