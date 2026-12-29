@@ -734,11 +734,16 @@ def repack_manifest(
                 "unexplained_missing_channels": annotation_stats["unexplained_missing_channels"],
             }
         else:
+            has_mc_opt = (
+                loaded_mc_reasons is not None
+                or require_missing_channel_reasons
+                or ("missing_channels" in new_doc and new_doc["missing_channels"] is not None)
+            )
             merged_mc = {}
             if "missing_channels" in new_doc and new_doc["missing_channels"] is not None:
                 try:
                     merged_mc.update(
-                        {k: v for k, v in qa.validate_missing_channel_reasons(new_doc["missing_channels"]).items() if v}
+                        {k: v for k, v in qa.validate_missing_channel_reasons(new_doc["missing_channels"], allow_empty=True).items() if v}
                     )
                 except qa.QualityAnnotationError as exc:
                     raise RepackError(str(exc)) from None
@@ -750,7 +755,9 @@ def repack_manifest(
                     "缺少标准 8 通道且未写明技术原因: "
                     + ", ".join(channel_cov["unexplained_missing_channels"])
                 )
-            if channel_cov["missing_channels"] or loaded_mc_reasons is not None or "missing_channels" in new_doc:
+            # Zero-new-arg backward compatibility: only write top-level missing_channels when opted-in
+            # or when the source manifest already declared missing_channels.
+            if has_mc_opt:
                 new_doc["missing_channels"] = channel_cov["missing_channels"]
 
         all_reused_verified = (reused_unverified_files == 0)

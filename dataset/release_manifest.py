@@ -1165,8 +1165,9 @@ def make_manifest(args):
     quality_ann_path = getattr(args, "quality_annotations", None)
     loaded_quality_ann = qa.load_quality_annotations(quality_ann_path) if quality_ann_path is not None else None
     missing_channel_reasons = {}
-    if "missing_channels" in template and template["missing_channels"] is not None:
-        missing_channel_reasons.update(qa.validate_missing_channel_reasons(template["missing_channels"]))
+    has_template_mc = "missing_channels" in template and template["missing_channels"] is not None
+    if has_template_mc:
+        missing_channel_reasons.update(qa.validate_missing_channel_reasons(template["missing_channels"], allow_empty=False))
     cli_mc_reasons = getattr(args, "missing_channel_reasons", None)
     if cli_mc_reasons is not None:
         missing_channel_reasons.update(qa.load_missing_channel_reasons(cli_mc_reasons))
@@ -1251,28 +1252,38 @@ def make_manifest(args):
         frames = [f for f in frames if f.get("qc", {}).get("keep", True) or args.include_rejected]
     else:
         for f in frames:
-            if "quality_pass" not in f:
-                kept_flag = f.get("qc", {}).get("keep", True)
-                f["quality_pass"] = bool(kept_flag)
+            kept_flag = f.get("qc", {}).get("keep", True)
+            f.setdefault("quality_flags", [])
+            f.setdefault("quality_failed_gates", [])
+            f.setdefault("quality_reason_zh", "")
+            if not kept_flag:
                 qc_reasons = [str(r) for r in (f.get("qc", {}).get("reasons") or [])]
-                if kept_flag:
-                    inferred_flags = []
-                else:
-                    inferred_flags = []
-                    for r in qc_reasons:
-                        rl = r.lower()
-                        if "translucent" in rl:
-                            inferred_flags.append("translucent_occluder")
-                        elif "native_history" in rl or "taa" in rl:
-                            inferred_flags.append("taa_or_history_leak")
-                        else:
-                            inferred_flags.append("engine_replay_anomaly")
-                    inferred_flags = sorted(set(inferred_flags or ["engine_replay_anomaly"]))
-                f.setdefault("quality_flags", inferred_flags)
-                f.setdefault("quality_failed_gates", [])
-                f.setdefault("quality_reason_zh", "" if kept_flag else "；".join(qc_reasons))
-            else:
-                f.setdefault("quality_failed_gates", [])
+                # Skip reasons already tagged by --exclude / --dedupe so we preserve compound QC rejections
+                # (e.g. translucent / native_history / unpaired previous_of) without duplicating text.
+                extra_qc_reasons = [
+                    r for r in qc_reasons
+                    if not r.startswith("excluded:") and not r.startswith("near_duplicate ")
+                ]
+                inferred_flags = []
+                for r in extra_qc_reasons:
+                    rl = r.lower()
+                    if "translucent" in rl:
+                        inferred_flags.append("translucent_occluder")
+                    elif "native_history" in rl or "taa" in rl:
+                        inferred_flags.append("taa_or_history_leak")
+                    else:
+                        inferred_flags.append("engine_replay_anomaly")
+                if not inferred_flags and not f["quality_flags"]:
+                    inferred_flags.append("engine_replay_anomaly")
+                f["quality_flags"] = sorted(set(f["quality_flags"]) | set(inferred_flags))
+                f["quality_pass"] = False
+                cur_reason = str(f.get("quality_reason_zh") or "").strip()
+                for r in extra_qc_reasons:
+                    if r and r not in cur_reason:
+                        cur_reason = f"{cur_reason}；{r}" if cur_reason else r
+                f["quality_reason_zh"] = cur_reason
+            elif "quality_pass" not in f:
+                f["quality_pass"] = True
     previous = link_previous(frames)
     for frame in frames:
         for tier, members in frame["tiers"].items():
@@ -1424,37 +1435,55 @@ def make_manifest(args):
             raise ValueError(
                 f"缺少标准 8 通道且未写明技术原因: {', '.join(unexplained_ch)}（请通过 template.missing_channels 或 --missing-channel-reasons 补齐原因）"
             )
-        if channel_cov["missing_channels"] or missing_channel_reasons:
+        has_annotation_opts = bool(
+            keep_excluded_as_tags or has_template_mc or cli_mc_reasons is not None or require_mc_reasons
+        )
+        if has_annotation_opts:
             doc["missing_channels"] = channel_cov["missing_channels"]
-        if keep_excluded_as_tags or unexplained_ch or missing_channel_reasons:
+            # Stamp partial-frame unexplained baseline channel dropouts onto affected frames
+            if keep_excluded_as_tags and unexplained_ch and channel_cov["partial_missing_indices"]:
+                partial_bad_indices = {
+                    fi for ch in unexplained_ch for fi in channel_cov["partial_missing_indices"].get(ch, [])
+                }
+                for idx, f in enumerate(frames):
+                    if idx in partial_bad_indices:
+                        qa._merge_frame_quality_fields(f, {
+                            "pass": False,
+                            "flags": ["missing_channel_unexplained"],
+                            "failed_gates": ["CHANNEL_BASELINE"],
+                            "reason_zh": f"CHANNEL_BASELINE：{qa.label_zh_for_tag('missing_channel_unexplained')}",
+                        })
             flagged = [f for f in frames if not f.get("quality_pass", True)]
-            all_flags = sorted({fl for f in flagged for fl in (f.get("quality_flags") or [])} | ({"missing_channel_unexplained"} if unexplained_ch else set()))
+            all_frame_flag_counts = {}
+            all_frame_gates = set()
+            for f in flagged:
+                for fl in (f.get("quality_flags") or []):
+                    all_frame_flag_counts[fl] = all_frame_flag_counts.get(fl, 0) + 1
+                for fg in (f.get("quality_failed_gates") or []):
+                    all_frame_gates.add(fg)
             ds_level_tags = ["missing_channel_unexplained"] if unexplained_ch else []
+            all_flags = sorted(set(all_frame_flag_counts) | set(ds_level_tags))
             ds_passed = (len(flagged) == 0) and (not unexplained_ch)
-            if ds_passed:
-                if channel_cov["missing_channels"]:
-                    summary_zh = (
-                        f"全部帧通过（共 {len(frames)} 帧，0 帧带缺陷标签；"
-                        f"缺失基准通道已说明：{'、'.join(channel_cov['missing_channels'].keys())}）"
-                    )
-                else:
-                    summary_zh = f"全部帧通过（共 {len(frames)} 帧，0 帧带缺陷标签）"
-            else:
-                parts = []
-                for t in sorted({fl for f in flagged for fl in (f.get("quality_flags") or [])}):
-                    parts.append(qa.label_zh_for_tag(t))
-                if unexplained_ch:
-                    parts.append(f"缺少基准 8 通道且未写明技术原因（{'、'.join(unexplained_ch)}）")
-                summary_zh = (
-                    f"保留完整连续帧未剔除（共 {len(frames)} 帧，{len(flagged)} 帧带质量标签）："
-                    + "、".join(parts)
-                )
+            verdict_str = "PASS" if len(flagged) == 0 else "FAIL"
+            summary_zh = qa._rebuild_summary_after_reconcile(
+                total_frames=len(frames),
+                flagged_frames=len(flagged),
+                verdict=verdict_str,
+                failed_gates=sorted(all_frame_gates),
+                incomplete_gates=[],
+                pending_vlm_gates=[],
+                all_frame_flags=all_frame_flag_counts,
+                dataset_level_tags=set(ds_level_tags),
+                missing_channels=channel_cov["missing_channels"],
+                unexplained_ch=unexplained_ch,
+                passed=ds_passed,
+            )
             doc["quality_annotations"] = {
                 "schema": qa.QUALITY_ANNOTATIONS_SCHEMA,
                 "policy": qa.POLICY_ANNOTATE_NO_DROP,
                 "passed": ds_passed,
-                "verdict": "PASS" if len(flagged) == 0 else "FAIL",
-                "failed_gates": [],
+                "verdict": verdict_str,
+                "failed_gates": sorted(all_frame_gates),
                 "incomplete_gates": [],
                 "pending_vlm_gates": [],
                 "tags": all_flags,

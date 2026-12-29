@@ -1428,6 +1428,24 @@ def main(argv=None):
             print(f"按 --exclude-frames 剔除 {len(excluded_names)} 帧{extra}: {excluded_names[:8]}")
         if not jobs:
             raise ExportError("按 --exclude-frames 剔除后无剩余可导出帧")
+    # Pre-check --require-missing-channel-reasons BEFORE creating/writing any output files!
+    if a.require_missing_channel_reasons:
+        pre_reasons = {}
+        if loaded_annotations is not None and loaded_annotations["dataset"].get("missing_channels"):
+            try:
+                pre_reasons.update(
+                    {k: v for k, v in qa.validate_missing_channel_reasons(loaded_annotations["dataset"]["missing_channels"], allow_empty=True).items() if v}
+                )
+            except qa.QualityAnnotationError as exc:
+                raise ExportError(str(exc)) from None
+        if loaded_mc_reasons is not None:
+            pre_reasons.update({k: v for k, v in loaded_mc_reasons.items() if v})
+        pre_frames = [{"name": j[0], "rel_path": j[0], "meta": j[1], "job": j[1].get("job"), "frame": j[1].get("frame")} for j in jobs]
+        pre_cov = qa.evaluate_channel_coverage(pre_frames, missing_channel_reasons=pre_reasons)
+        if pre_cov["unexplained_missing_channels"]:
+            raise ExportError(
+                "缺少标准 8 通道且未写明技术原因: " + ", ".join(pre_cov["unexplained_missing_channels"])
+            )
     a.out.mkdir(parents=True, exist_ok=True)
     if a.repack_compact:
         for job in jobs:
@@ -1474,83 +1492,37 @@ def main(argv=None):
     finally:
         write_readme(a.out)   # 中途出错时已经转好的帧也有说明
     if loaded_annotations is not None or loaded_mc_reasons is not None or a.require_missing_channel_reasons:
-        out_frame_paths = sorted(a.out.glob("*/frame.json"))
-        out_frames_for_cov = []
+        # Enumerate ALL exported and resumed frame.json files recursively (supports nested <version>/<frame>/frame.json tar layout!)
+        out_frame_paths = sorted(
+            p for p in a.out.rglob("frame.json")
+            if not any(part.startswith(".") for part in p.relative_to(a.out).parts)
+        )
+        frame_items = []
         for fj_path in out_frame_paths:
+            rel_name = fj_path.parent.relative_to(a.out).as_posix()
             fmeta = json.loads(fj_path.read_text(encoding="utf-8"))
-            out_frames_for_cov.append({"name": fj_path.parent.name, "meta": fmeta})
-        merged_mc = {}
-        if loaded_annotations is not None and loaded_annotations["dataset"].get("missing_channels"):
-            merged_mc.update(
-                {k: v for k, v in qa.validate_missing_channel_reasons(loaded_annotations["dataset"]["missing_channels"]).items() if v}
-            )
-        if loaded_mc_reasons is not None:
-            merged_mc.update({k: v for k, v in loaded_mc_reasons.items() if v})
-        cov = qa.evaluate_channel_coverage(out_frames_for_cov, missing_channel_reasons=merged_mc)
-        if a.require_missing_channel_reasons and cov["unexplained_missing_channels"]:
-            raise ExportError(
-                "缺少标准 8 通道且未写明技术原因: " + ", ".join(cov["unexplained_missing_channels"])
-            )
-        if loaded_annotations is not None:
-            ann_to_write = json.loads(json.dumps(loaded_annotations))
-            ds_ann = ann_to_write["dataset"]
-            ds_ann["baseline_channels"] = cov["baseline_channels"]
-            ds_ann["present_channels"] = cov["present_channels"]
-            ds_ann["missing_channels"] = cov["missing_channels"]
-            ds_ann["unexplained_missing_channels"] = cov["unexplained_missing_channels"]
-            tags_set = set(ds_ann.get("tags") or [])
-            ds_tags_set = set(ds_ann.get("dataset_level_tags") or [])
-            if cov["unexplained_missing_channels"]:
-                tags_set.add("missing_channel_unexplained")
-                ds_tags_set.add("missing_channel_unexplained")
-            else:
-                tags_set.discard("missing_channel_unexplained")
-                ds_tags_set.discard("missing_channel_unexplained")
-            ds_ann["tags"] = sorted(tags_set)
-            ds_ann["dataset_level_tags"] = sorted(ds_tags_set)
-            ds_ann["passed"] = (
-                str(ds_ann.get("verdict") or "PASS").upper() == "PASS"
-                and not ds_ann.get("failed_gates")
-                and not ds_ann.get("incomplete_gates")
-                and not ds_ann.get("pending_vlm_gates")
-                and not cov["unexplained_missing_channels"]
-                and int(ds_ann.get("flagged_frames") or 0) == 0
-                and not tags_set
-            )
-            ann_lookup = qa._build_annotation_lookup(ann_to_write)
-            matched_cnt = 0
-            flagged_cnt = 0
-            for fj_path in out_frame_paths:
-                meta = json.loads(fj_path.read_text(encoding="utf-8"))
-                updated_meta, did_match = qa.apply_annotations_to_frame_meta(
-                    meta, fj_path.parent.name, ann_to_write, _lookup=ann_lookup
-                )
-                if did_match:
-                    matched_cnt += 1
-                    if not updated_meta.get("quality_pass", True):
-                        flagged_cnt += 1
-                    tmp_fj = fj_path.with_name(f".{fj_path.name}.tmp.{os.getpid()}")
-                    tmp_fj.write_text(json.dumps(updated_meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                    os.replace(tmp_fj, fj_path)
-            qa.write_quality_annotations(a.out / "quality_annotations.json", ann_to_write)
-            print(
-                f"已写入非破坏性质量标注: {a.out / 'quality_annotations.json'} "
-                f"(matched={matched_cnt}, flagged={flagged_cnt}, missing_channels={len(cov['missing_channels'])}, "
-                f"unexplained={len(cov['unexplained_missing_channels'])}, passed={ds_ann['passed']})"
-            )
-        elif loaded_mc_reasons is not None:
-            ann_to_write = qa.build_quality_annotations(
-                {},
-                out_frames_for_cov,
+            frame_items.append((rel_name, fmeta))
+        try:
+            updated_metas, rebuilt_ann, ann_stats = qa.reconcile_frame_annotations(
+                frame_items,
+                loaded_annotations,
                 dataset_id=a.out.resolve().name,
-                verdict="PASS",
-                missing_channel_reasons=merged_mc,
+                missing_channel_reasons=loaded_mc_reasons,
+                require_missing_channel_reasons=a.require_missing_channel_reasons,
             )
-            qa.write_quality_annotations(a.out / "quality_annotations.json", ann_to_write)
-            print(
-                f"已写入通道覆盖与缺失说明: {a.out / 'quality_annotations.json'} "
-                f"(missing_channels={len(cov['missing_channels'])}, unexplained={len(cov['unexplained_missing_channels'])})"
-            )
+        except qa.QualityAnnotationError as exc:
+            raise ExportError(str(exc)) from None
+        for fj_path, updated_meta in zip(out_frame_paths, updated_metas):
+            tmp_fj = fj_path.with_name(f".{fj_path.name}.tmp.{os.getpid()}")
+            tmp_fj.write_text(json.dumps(updated_meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp_fj, fj_path)
+        qa.write_quality_annotations(a.out / "quality_annotations.json", rebuilt_ann)
+        print(
+            f"已写入非破坏性质量标注: {a.out / 'quality_annotations.json'} "
+            f"(frames={ann_stats['total_frames']}, matched={ann_stats['matched_frames']}, "
+            f"flagged={ann_stats['flagged_frames']}, missing_channels={len(ann_stats['missing_channels'])}, "
+            f"unexplained={len(ann_stats['unexplained_missing_channels'])}, passed={rebuilt_ann['dataset']['passed']})"
+        )
     if totals:
         print(f"完成 {len(todo)} 帧, {time.monotonic() - start:.1f} 秒。各通道 raw -> 输出:")
         for channel, (r, o) in totals.items():

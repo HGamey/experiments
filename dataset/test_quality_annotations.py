@@ -318,6 +318,7 @@ class TestQualityAnnotations(unittest.TestCase):
             # manual_excluded tag on frame 4 to verify union-merge preservation!
             for fj in sorted(compact_in.glob("*/frame.json")):
                 fmeta = json.loads(fj.read_text(encoding="utf-8"))
+                fmeta["job"] = "abcd12345678"
                 for tmembers in fmeta["tiers"].values():
                     for ch_name, ch_item in tmembers.items():
                         fp = fj.parent / ch_item["file"]
@@ -709,9 +710,469 @@ class TestQualityAnnotations(unittest.TestCase):
             self.assertEqual(doc_mc["quality_annotations"]["unexplained_missing_channels"], [])
 
             # 5. Malformed missing_channels rejected fail-closed
-            for bad_mc in ([], {"": "x"}, {"lit_hdr": 123}, {"lit_hdr": None}):
+            for bad_mc in ([], {"": "x"}, {"lit_hdr": 123}, {"lit_hdr": None}, {"UI_LAYER": "大写错误"}, {"noraml": "拼写错误"}, {"not_a_channel": "未知通道"}, {"ui_layer": "   "}, {"ui_layer": "x"}, {"ui_layer": "--"}):
                 with self.assertRaises(qa.QualityAnnotationError):
                     qa.validate_missing_channel_reasons(bad_mc)
+            with self.assertRaises(qa.QualityAnnotationError):
+                qa.load_missing_channel_reasons({"ui_layer": ""})
+
+    def test_r2_deterministic_frame_identity_and_collision_proof(self):
+        """Verify 8-char job prefix collisions and multi-dir/tar duplicate folder basenames ('0007')
+        never cross-contaminate, never depend on hash order, and never fail validation."""
+        import tarfile
+
+        # 1. 8-char prefix collision: (A, 12345678aaaa, 7) defective vs (B, 12345678bbbb, 7) clean
+        ann = {
+            "schema": qa.QUALITY_ANNOTATIONS_SCHEMA,
+            "policy": qa.POLICY_ANNOTATE_NO_DROP,
+            "dataset_id": "prefix-collision",
+            "generated_at": "2026-12-29T00:00:00Z",
+            "dataset": {
+                "passed": False, "verdict": "FAIL", "failed_gates": ["G-RT9"],
+                "incomplete_gates": [], "pending_vlm_gates": [],
+                "tags": ["wall_clip"], "dataset_level_tags": [],
+                "total_frames": 2, "passed_frames": 1, "flagged_frames": 1,
+                "summary_zh": "不通过",
+            },
+            "frames": [
+                {"index": 0, "name": "A", "job": "12345678aaaa", "frame": 7, "segment": "s", "pass": False, "flags": ["wall_clip"], "failed_gates": ["G-RT9"], "reason_zh": "G-RT9：穿岩"},
+                {"index": 1, "name": "B", "job": "12345678bbbb", "frame": 7, "segment": "s", "pass": True, "flags": [], "failed_gates": [], "reason_zh": ""},
+            ],
+        }
+        manifest = {
+            "schema": "hgamey/dataset-manifest@1",
+            "frames": [
+                {"name": "A", "job": "12345678aaaa", "frame": 7, "tiers": {}},
+                {"name": "B", "job": "12345678bbbb", "frame": 7, "tiers": {}},
+            ],
+        }
+        merged, _ = qa.apply_annotations_to_manifest(manifest, ann, strict_match=True)
+        self.assertFalse(merged["frames"][0]["quality_pass"])
+        self.assertEqual(merged["frames"][0]["quality_flags"], ["wall_clip"])
+        self.assertTrue(merged["frames"][1]["quality_pass"])
+        self.assertEqual(merged["frames"][1]["quality_flags"], [])
+
+        # Contradictory job with same frame/name MUST fail closed under strict_match=True
+        manifest_conflict = {
+            "schema": "hgamey/dataset-manifest@1",
+            "frames": [{"name": "A", "job": "12345678cccc", "frame": 7, "tiers": {}}],
+        }
+        with self.assertRaises(qa.QualityAnnotationError):
+            qa.apply_annotations_to_manifest(manifest_conflict, ann, strict_match=True)
+
+        # 2. Multi-dir & tar duplicate folder basenames ('0007') across two different jobs:
+        #    job1/0007 missing ui_layer, job2/0007 has all 8 channels -> zero crash, zero cross-contamination!
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            for jdir, jid, has_ui in (("job1", "aaaa11110001", False), ("job2", "bbbb22220002", True)):
+                fdir = td_p / jdir / "0007"
+                rgb = np.full((32, 48, 3), 120, dtype=np.uint8)
+                nb, sha = _save_png_bytes(fdir / "48x32" / "tonemapped.png", rgb, mode="RGB")
+                tmap = {
+                    ch: {"file": "48x32/tonemapped.png", "size": [48, 32], "bytes": nb, "sha256": sha}
+                    for ch in ("tonemapped", "lit_hdr", "depth", "motion_vectors", "albedo", "normal", "material")
+                }
+                if has_ui:
+                    rgba = np.zeros((32, 48, 4), dtype=np.uint8)
+                    rgba[:4, :4, :] = [200, 200, 200, 128]
+                    unb, usha = _save_png_bytes(fdir / "48x32" / "ui_layer.png", rgba, mode="RGBA")
+                    tmap["ui_layer"] = {"file": "48x32/ui_layer.png", "size": [48, 32], "bytes": unb, "sha256": usha}
+                (fdir / "frame.json").write_text(json.dumps({
+                    "frame": 7, "job": jid, "segment": "seg0", "tiers": {"48x32": tmap},
+                }), encoding="utf-8")
+
+            # Test directory input, uncompressed tar, and tar.gz identically
+            tar_p = td_p / "dup.tar"
+            tgz_p = td_p / "dup.tar.gz"
+            for apath, mode in ((tar_p, "w"), (tgz_p, "w:gz")):
+                with tarfile.open(apath, mode) as tf:
+                    tf.add(td_p / "job1", arcname="job1")
+                    tf.add(td_p / "job2", arcname="job2")
+
+            for inp in ([td_p / "job1", td_p / "job2"], [tar_p], [tgz_p]):
+                tmp_dirs = []
+                discovered = da.discover_frames(inp, tmp_dirs)
+                try:
+                    uids = qa.assign_unique_frame_uids(discovered)
+                    for rec, uid in zip(discovered, uids):
+                        rec["_uid"] = uid
+                    built = qa.build_quality_annotations({}, discovered, dataset_id="dup-0007", verdict="PASS")
+                    qa.validate_quality_annotations(built)
+                    self.assertEqual(len(built["frames"]), 2)
+                    by_job = {f["job"]: f for f in built["frames"]}
+                    self.assertFalse(by_job["aaaa11110001"]["pass"])
+                    self.assertEqual(by_job["aaaa11110001"]["flags"], ["missing_channel_unexplained"])
+                    self.assertTrue(by_job["bbbb22220002"]["pass"])
+                    self.assertEqual(by_job["bbbb22220002"]["flags"], [])
+                finally:
+                    import shutil
+                    for d in tmp_dirs:
+                        shutil.rmtree(d, ignore_errors=True)
+
+    def test_r2_grt3_grt4_grt2_per_frame_attribution_completeness(self):
+        """Verify:
+        1) G-RT3 tags 61/61 native_history frames (not 0/61),
+        2) G-RT4 tags ONLY the 5 blurred frames and does NOT misattribute the clear tail frame,
+        3) G-RT2 early return without OpenEXR tags 61/61 camera convention mismatches (not truncated to 50)."""
+        from PIL import ImageFilter
+        from unittest.mock import patch
+
+        # 1. G-RT3: 61 frames with native_history=["bad"] -> 61/61 tagged
+        frames_61 = [
+            {
+                "name": f"abcd1234-{1000 + i}",
+                "job": "abcd1234",
+                "frame": 1000 + i,
+                "segment": "seg0",
+                "meta": {
+                    "frame": 1000 + i,
+                    "job": "abcd1234",
+                    "qc": {"native_history": ["bad_history_tex"]},
+                    "gl_errors": 0,
+                    "restore": {"ok": True},
+                    "camera_meta": {"reverse_z": False},
+                    "tiers": {},
+                },
+                "source": ("dir", "."),
+            }
+            for i in range(61)
+        ]
+        g3 = aa.evaluate_grt3_engine_anomalies(frames_61)
+        self.assertEqual(g3["status"], "FAIL")
+        self.assertEqual(len(g3["frame_issues"]), 61)
+        ann_g3 = qa.build_quality_annotations({"G-RT3_engine_anomalies": g3}, frames_61, dataset_id="g3-61", verdict="FAIL", failed_gates=["G-RT3_engine_anomalies"])
+        tagged_g3 = [f for f in ann_g3["frames"] if "taa_or_history_leak" in f["flags"]]
+        self.assertEqual(len(tagged_g3), 61)
+
+        # 2. G-RT2 early return with OpenEXR=None: 61 camera_meta mismatches -> 61/61 tagged (zero [:50] truncation)
+        with patch.object(aa, "OpenEXR", None):
+            g2 = aa.evaluate_grt2_depth(frames_61, expected_convention="reverse_z")
+        self.assertEqual(g2["status"], "FAIL")
+        self.assertEqual(len(g2.get("frame_issues") or {}), 61)
+        ann_g2 = qa.build_quality_annotations({"G-RT2_depth_convention": g2}, frames_61, dataset_id="g2-61", verdict="FAIL", failed_gates=["G-RT2_depth_convention"])
+        tagged_g2 = [f for f in ann_g2["frames"] if "depth_convention_mismatch" in f["flags"]]
+        self.assertEqual(len(tagged_g2), 61)
+
+        # 3. G-RT4: blur ONLY first 5 of 12 frames -> clear tail frame (idx=11) MUST NOT get blur tags!
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            ds_g4 = td_p / "yh-grt4-first5-blur-compact"
+
+            def blur_first_5(state, _fdir):
+                if state["idx"] < 5:
+                    im = Image.fromarray(state["tm_hi"], mode="RGB").filter(ImageFilter.GaussianBlur(radius=3.5))
+                    state["tm_hi"] = np.asarray(im, dtype=np.uint8)
+
+            _build_clean_redteam_dataset(ds_g4, n_frames=12, hi_size=(320, 180), seed_offset=11, mutate_fn=blur_first_5)
+            tmp_dirs = []
+            frames_12 = da.discover_frames([ds_g4], tmp_dirs)
+            g4 = aa.evaluate_grt4_local_sharpness(frames_12)
+            self.assertEqual(g4["status"], "FAIL")
+            ann_g4 = qa.build_quality_annotations(
+                {"G-RT4_local_shadow_edge_sharpness": g4},
+                aa._order_frames(frames_12),
+                dataset_id="g4-first5",
+                verdict="FAIL",
+                failed_gates=["G-RT4_local_shadow_edge_sharpness"],
+            )
+            by_name = {f["name"]: f for f in ann_g4["frames"]}
+            # Clear tail frame abcd1234-1011 MUST remain completely clean!
+            self.assertTrue(by_name["abcd1234-1011"]["pass"], by_name["abcd1234-1011"])
+            self.assertEqual(by_name["abcd1234-1011"]["flags"], [])
+            # First 5 frames MUST be flagged!
+            for i in range(5):
+                self.assertFalse(by_name[f"abcd1234-{1000 + i}"]["pass"])
+
+    def test_r2_nested_tar_export_sidecar_consistency_and_tar_corrupt_json(self):
+        """Verify:
+        1) Whole-version tar nested layout <version>/<frame>/frame.json works with export_compact --require-missing-channel-reasons,
+        2) Strict pre-check writes zero files on failure,
+        3) Rebuilt quality_annotations.json matches every exported frame.json including pre-existing manual_excluded,
+        4) Corrupt manifest JSON inside .tar/.tar.gz fails closed identically to directory mode."""
+        import tarfile
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            # 1. Build a nested raw tar layout: ds-test/123456ab-40/frame.json + 48x32/tonemapped.raw
+            raw_root = td_p / "raw_stage"
+            fdir = raw_root / "ds-test" / "123456ab-40"
+            (fdir / "48x32").mkdir(parents=True)
+            rgba = np.full((32, 48, 4), 180, dtype=np.uint8)
+            raw_bytes = rgba.tobytes()
+            (fdir / "48x32" / "tonemapped.raw").write_bytes(raw_bytes)
+            (fdir / "frame.json").write_text(json.dumps({
+                "name": "123456ab-40",
+                "job": "123456ab0000",
+                "frame": 40,
+                "segment": "seg0",
+                "tiers": {
+                    "48x32": {
+                        "tonemapped": {
+                            "file": "48x32/tonemapped.raw",
+                            "format": "R8G8B8A8_UNORM(37)",
+                            "size": [48, 32],
+                            "row_order": "top_first",
+                            "bytes": len(raw_bytes),
+                            "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                        }
+                    }
+                },
+            }), encoding="utf-8")
+            tar_in = td_p / "whole_ver.tar"
+            with tarfile.open(tar_in, "w") as tf:
+                tf.add(raw_root / "ds-test", arcname="ds-test")
+
+            seven_reasons = {
+                ch: f"单通道测试集未采集 {ch}"
+                for ch in ("lit_hdr", "depth", "motion_vectors", "albedo", "normal", "material", "ui_layer")
+            }
+            mc_p = td_p / "seven_mc.json"
+            mc_p.write_text(json.dumps(seven_reasons, ensure_ascii=False), encoding="utf-8")
+
+            # Strict check missing reasons MUST fail BEFORE creating/writing any output files!
+            out_fail = td_p / "out_fail_strict"
+            p_pre_fail = subprocess.run(
+                [sys.executable, str(HERE / "export_compact.py"), str(tar_in), "--out", str(out_fail), "--require-missing-channel-reasons", "--workers", "1"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(p_pre_fail.returncode, 0)
+            self.assertFalse(out_fail.exists())
+
+            # With all 7 reasons supplied, nested tar export succeeds and stamps nested frame.json!
+            out_ok = td_p / "out_nested_ok"
+            p_ok = subprocess.run(
+                [sys.executable, str(HERE / "export_compact.py"), str(tar_in), "--out", str(out_ok),
+                 "--missing-channel-reasons", str(mc_p), "--require-missing-channel-reasons", "--workers", "1"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
+            nested_fj = out_ok / "ds-test" / "123456ab-40" / "frame.json"
+            self.assertTrue(nested_fj.is_file())
+            nested_meta = json.loads(nested_fj.read_text(encoding="utf-8"))
+            self.assertTrue(nested_meta["quality_pass"])
+            sidecar_ok = qa.load_quality_annotations(out_ok / "quality_annotations.json")
+            self.assertTrue(sidecar_ok["dataset"]["passed"])
+            self.assertEqual(sidecar_ok["dataset"]["missing_channels"], seven_reasons)
+            self.assertEqual(len(sidecar_ok["frames"]), 1)
+
+            # 2. Export 3 frames with 1-row clean incoming annotation + pre-existing manual_excluded on middle frame:
+            #    rebuilt sidecar MUST have all 3 frames and reflect manual_excluded consistently!
+            c_in = td_p / "c3_in"
+            _build_clean_redteam_dataset(c_in, n_frames=3, hi_size=(160, 90), seed_offset=5)
+            for fj in sorted(c_in.glob("*/frame.json")):
+                fm = json.loads(fj.read_text(encoding="utf-8"))
+                for tmembers in fm["tiers"].values():
+                    for ch_name, ch_item in tmembers.items():
+                        fp = fj.parent / ch_item["file"]
+                        data = fp.read_bytes()
+                        ch_item.setdefault("bytes", len(data))
+                        ch_item.setdefault("sha256", hashlib.sha256(data).hexdigest())
+                        ch_item.setdefault("row_order", "top_first")
+                        ch_item.setdefault("format", "OpenEXR ZIP, Y float32" if ch_name == "depth" else "PNG 8 位 RGB")
+                        ch_item["raw"] = {"format": "D24_UNORM_S8_UINT" if ch_name == "depth" else "R8G8B8A8_UNORM", "bytes": len(data), "sha256": ch_item["sha256"], "row_order": "top_first"}
+                if fj.parent.name == "abcd1234-1001":
+                    fm["quality_pass"] = False
+                    fm["quality_flags"] = ["manual_excluded"]
+                    fm["quality_reason_zh"] = "人工标记：中间问题帧"
+                fj.write_text(json.dumps(fm, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            one_row_ann = td_p / "one_row_ann.json"
+            qa.write_quality_annotations(one_row_ann, {
+                "schema": qa.QUALITY_ANNOTATIONS_SCHEMA,
+                "policy": qa.POLICY_ANNOTATE_NO_DROP,
+                "dataset_id": "c3",
+                "generated_at": "2026-12-29T00:00:00Z",
+                "dataset": {
+                    "passed": True, "verdict": "PASS", "failed_gates": [],
+                    "incomplete_gates": [], "pending_vlm_gates": [],
+                    "tags": [], "dataset_level_tags": [],
+                    "total_frames": 1, "passed_frames": 1, "flagged_frames": 0,
+                    "summary_zh": "全部门禁通过",
+                },
+                "frames": [
+                    {"index": 0, "name": "abcd1234-1000", "job": "abcd1234", "frame": 1000, "segment": "seg0", "pass": True, "flags": [], "failed_gates": [], "reason_zh": ""},
+                ],
+            })
+            c_out = td_p / "c3_out"
+            five_reasons = {ch: f"测试集未采集 {ch}" for ch in ("lit_hdr", "motion_vectors", "normal", "material", "ui_layer")}
+            five_mc_p = td_p / "five_mc.json"
+            five_mc_p.write_text(json.dumps(five_reasons, ensure_ascii=False), encoding="utf-8")
+            p_c3 = subprocess.run(
+                [sys.executable, str(HERE / "export_compact.py"), str(c_in), "--out", str(c_out),
+                 "--repack-compact", "--quality-annotations", str(one_row_ann),
+                 "--missing-channel-reasons", str(five_mc_p), "--workers", "1"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_c3.returncode, 0, p_c3.stdout + p_c3.stderr)
+            sc3 = qa.load_quality_annotations(c_out / "quality_annotations.json")
+            self.assertEqual(len(sc3["frames"]), 3)
+            self.assertFalse(sc3["dataset"]["passed"])
+            self.assertEqual(sc3["dataset"]["flagged_frames"], 1)
+            self.assertEqual(sc3["dataset"]["tags"], ["manual_excluded"])
+            self.assertFalse(sc3["frames"][1]["pass"])
+            self.assertEqual(sc3["frames"][1]["flags"], ["manual_excluded"])
+
+            # 3. Corrupt dataset-manifest.json inside .tar AND .tar.gz fails closed identically to directory!
+            bad_dir = td_p / "bad_json_ds"
+            bad_dir.mkdir()
+            (bad_dir / "dataset-manifest.json").write_text("{corrupt json", encoding="utf-8")
+            bad_tar = td_p / "bad_json_ds.tar"
+            bad_tgz = td_p / "bad_json_ds.tar.gz"
+            for apath, mode in ((bad_tar, "w"), (bad_tgz, "w:gz")):
+                with tarfile.open(apath, mode) as tf:
+                    tf.add(bad_dir / "dataset-manifest.json", arcname="dataset-manifest.json")
+            for target in (bad_dir, bad_tar, bad_tgz):
+                with self.assertRaises(aa.AdversarialAuditError):
+                    aa._discover_input_missing_channel_reasons([target])
+
+    def test_r2_channel_resolution_repeat_merge_compound_qc_and_legacy_compat(self):
+        """Verify:
+        1) Supplying missing_channel_reasons clears stale frame/dataset missing_channel_unexplained and refreshes summary_zh,
+        2) Repeat merge is idempotent and preserves manual_excluded reason text,
+        3) release_manifest --keep-excluded-as-tags preserves compound QC + --exclude tags and flags partial-frame dropout,
+        4) Zero-new-arg legacy calls preserve exit 0 on legacy manifest.json {'missing_channels': []} and legacy manifest keys."""
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import copy
+        import release_manifest as rm
+
+        # 1. Supplying ui_layer reason clears prior frame-1-only ui_layer dropout in BOTH apply_annotations_to_manifest and CLI!
+        all8_tiers = {
+            "16x8": {ch: {"file": f"16x8/{ch}.png"} for ch in qa.STANDARD_BASELINE_CHANNELS}
+        }
+        no_ui_tiers = {
+            "16x8": {ch: {"file": f"16x8/{ch}.png"} for ch in qa.STANDARD_BASELINE_CHANNELS if ch != "ui_layer"}
+        }
+        frames_p = [
+            {"name": "abcd1234-1000", "meta": {"job": "abcd1234", "frame": 1000, "segment": "s", "tiers": all8_tiers}},
+            {"name": "abcd1234-1001", "meta": {"job": "abcd1234", "frame": 1001, "segment": "s", "tiers": no_ui_tiers}},
+        ]
+        ann_unexp = qa.build_quality_annotations({}, frames_p, dataset_id="ui-drop", verdict="PASS")
+        self.assertFalse(ann_unexp["dataset"]["passed"])
+        self.assertFalse(ann_unexp["frames"][1]["pass"])
+        self.assertEqual(ann_unexp["frames"][1]["flags"], ["missing_channel_unexplained"])
+
+        manifest_p = {
+            "schema": "hgamey/dataset-manifest@1",
+            "frames": [
+                {"job": "abcd1234", "frame": 1000, "tiers": all8_tiers},
+                {"job": "abcd1234", "frame": 1001, "tiers": no_ui_tiers},
+            ],
+        }
+        resolved_m, _ = qa.apply_annotations_to_manifest(
+            manifest_p, ann_unexp, missing_channel_reasons={"ui_layer": "本帧处于纯过场无 UI 绘制"}
+        )
+        self.assertTrue(resolved_m["frames"][1]["quality_pass"])
+        self.assertEqual(resolved_m["frames"][1]["quality_flags"], [])
+        self.assertTrue(resolved_m["quality_annotations"]["passed"])
+        self.assertEqual(resolved_m["quality_annotations"]["tags"], [])
+        self.assertEqual(resolved_m["quality_annotations"]["flagged_frames"], 0)
+        self.assertIn("全部门禁通过", resolved_m["quality_annotations"]["summary_zh"])
+
+        # Same resolution via standalone quality_annotations.py CLI
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            in_ann = td_p / "in_ann.json"
+            out_ann = td_p / "out_ann.json"
+            qa.write_quality_annotations(in_ann, ann_unexp)
+            p_res = subprocess.run(
+                [sys.executable, str(HERE / "quality_annotations.py"), "--annotations", str(in_ann),
+                 "--missing-channel-reasons", json.dumps({"ui_layer": "纯过场无 UI 绘制"}, ensure_ascii=False),
+                 "--out", str(out_ann)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_res.returncode, 0, p_res.stdout + p_res.stderr)
+            res_doc = qa.load_quality_annotations(out_ann)
+            self.assertTrue(res_doc["dataset"]["passed"])
+            self.assertEqual(res_doc["dataset"]["flagged_frames"], 0)
+            self.assertTrue(res_doc["frames"][1]["pass"])
+            self.assertIn("全部门禁通过", res_doc["dataset"]["summary_zh"])
+
+            # 2. Repeat merge idempotency: merging G-RT9 twice over manual_excluded keeps original manual reason!
+            entry = {
+                "quality_pass": False,
+                "quality_flags": ["manual_excluded"],
+                "quality_failed_gates": [],
+                "quality_reason_zh": "人工标记：过场黑屏",
+            }
+            g9_ann = {"pass": False, "flags": ["wall_clip"], "failed_gates": ["G-RT9"], "reason_zh": "G-RT9：穿岩/贴墙"}
+            qa._merge_frame_quality_fields(entry, g9_ann)
+            qa._merge_frame_quality_fields(entry, g9_ann)
+            self.assertEqual(entry["quality_flags"], ["manual_excluded", "wall_clip"])
+            self.assertIn("人工标记：过场黑屏", entry["quality_reason_zh"])
+            self.assertIn("G-RT9：穿岩/贴墙", entry["quality_reason_zh"])
+            self.assertEqual(entry["quality_reason_zh"].count("G-RT9：穿岩/贴墙"), 1)
+
+            # 3. release_manifest --keep-excluded-as-tags: compound QC + --exclude union merge + partial normal dropout!
+            jid = "aabbccddeeff"
+            jdir = td_p / jid
+            jdir.mkdir()
+            tpl = td_p / "tpl.json"
+            tpl.write_text(json.dumps({
+                "dataset": {"name": "compound-qc", "version": "20261229"},
+                "labels": {"game_id": "com.hottagames.yh.laohu", "device": "HM43"},
+            }), encoding="utf-8")
+            excl = td_p / "excl.json"
+            excl.write_text(json.dumps({f"{jid}:1": "人工复核排除"}), encoding="utf-8")
+
+            def _make_tier(drop_ch=None):
+                return {"16x8": {
+                    ch: {"size": [16, 8], "format": "R8G8B8A8_UNORM(37)", "bytes": 512, "sha256": "a" * 64, "path": f"job:{jid}:{ch}"}
+                    for ch in qa.STANDARD_BASELINE_CHANNELS if ch != drop_ch
+                }}
+
+            compound_frames = [
+                {"job": jid, "frame": 1, "scene": "s", "qc": {"keep": False, "reasons": ["translucent_occluder: high lap"]}, "tiers": _make_tier()},
+                {"job": jid, "frame": 2, "scene": "s", "qc": {"keep": True, "reasons": []}, "tiers": _make_tier(drop_ch="normal")},
+                {"job": jid, "frame": 3, "scene": "s", "qc": {"keep": True, "reasons": []}, "tiers": _make_tier()},
+            ]
+            out_cmp = td_p / "out_cmp" / "dataset-manifest.json"
+            with patch.object(rm, "capture", return_value=(copy.deepcopy(compound_frames), [], None, None, "com.hottagames.yh.laohu")):
+                rm.make_manifest(SimpleNamespace(
+                    job=[str(jdir)], run_ids=None, template=tpl, scene=None,
+                    include_rejected=False, workers=1, keep_composited_ui=False,
+                    sparse_3d_menu=False, exclude=excl, dedupe=0.0, out=out_cmp,
+                    render_description=None, keep_excluded_as_tags=True,
+                ))
+            doc_cmp = json.loads(out_cmp.read_text(encoding="utf-8"))
+            self.assertEqual([f["frame"] for f in doc_cmp["frames"]], [1, 2, 3])
+            # Frame 1 has BOTH manual_excluded AND translucent_occluder!
+            self.assertEqual(doc_cmp["frames"][0]["quality_flags"], ["manual_excluded", "translucent_occluder"])
+            self.assertIn("人工复核排除", doc_cmp["frames"][0]["quality_reason_zh"])
+            self.assertIn("translucent_occluder", doc_cmp["frames"][0]["quality_reason_zh"])
+            # Frame 2 (partial normal dropout) is flagged missing_channel_unexplained!
+            self.assertFalse(doc_cmp["frames"][1]["quality_pass"])
+            self.assertEqual(doc_cmp["frames"][1]["quality_flags"], ["missing_channel_unexplained"])
+            # Frame 3 stays clean!
+            self.assertTrue(doc_cmp["frames"][2]["quality_pass"])
+
+            # 4. Zero-new-arg backward compatibility:
+            #    a) release_manifest with zero new flags does NOT inject missing_channels / quality_annotations
+            out_leg = td_p / "out_leg" / "dataset-manifest.json"
+            with patch.object(rm, "capture", return_value=(copy.deepcopy(compound_frames[1:]), [], None, None, "com.hottagames.yh.laohu")):
+                rm.make_manifest(SimpleNamespace(
+                    job=[str(jdir)], run_ids=None, template=tpl, scene=None,
+                    include_rejected=False, workers=1, keep_composited_ui=False,
+                    sparse_3d_menu=False, exclude=None, dedupe=0.0, out=out_leg,
+                    render_description=None,
+                ))
+            doc_leg = json.loads(out_leg.read_text(encoding="utf-8"))
+            self.assertNotIn("missing_channels", doc_leg)
+            self.assertNotIn("quality_annotations", doc_leg)
+
+            #    b) adversarial_audit with legacy manifest.json {"missing_channels": []} still exits 0!
+            ds_leg = td_p / "yh-legacy-mc-compact"
+            _build_clean_redteam_dataset(ds_leg, n_frames=12, hi_size=(320, 180), seed_offset=2)
+            (ds_leg / "manifest.json").write_text(json.dumps({"missing_channels": []}), encoding="utf-8")
+            ds_leg_ref = td_p / "yh-legacy-ref-compact"
+            _build_clean_redteam_dataset(ds_leg_ref, n_frames=12, hi_size=(320, 180), seed_offset=200, cam_origin=(500.0, 1.5, 500.0))
+            cat_leg = td_p / "cat_leg.json"
+            aa.build_catalog_index([ds_leg_ref], out_path=cat_leg)
+            p_leg = subprocess.run(
+                [sys.executable, str(HERE / "adversarial_audit.py"), str(ds_leg), "--catalog-index", str(cat_leg)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_leg.returncode, 0, p_leg.stdout + p_leg.stderr)
 
 
 if __name__ == "__main__":

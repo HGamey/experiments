@@ -155,8 +155,10 @@ def _discover_from_dir(root, by_jf, by_f):
     for folder in folders:
         meta = json.loads((folder / "frame.json").read_text(encoding="utf-8"))
         meta = _merge_manifest_meta(meta, by_jf, by_f)
+        rel_dir = folder.relative_to(root).as_posix() if root.is_dir() and folder != root else folder.resolve().name
         frames.append({
             "name": folder.resolve().name,
+            "rel_path": rel_dir,
             "frame": meta.get("frame"),
             "job": meta.get("job"),
             "segment": meta.get("segment"),
@@ -194,8 +196,10 @@ def _discover_from_tar(tar_path, tmp_dirs):
                         if m is not None:
                             offsets[rel] = (m.offset_data, m.size)
                 fname = PurePosixPath(prefix).name if prefix not in ("", ".") else tar_path.stem
+                rel_dir = prefix if prefix not in ("", ".") else fname
                 frames.append({
                     "name": fname,
+                    "rel_path": rel_dir,
                     "frame": meta.get("frame"),
                     "job": meta.get("job"),
                     "segment": meta.get("segment"),

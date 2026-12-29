@@ -421,7 +421,8 @@ def evaluate_grt1_png_alpha(
     tar_png_map = _tar_unlisted_pngs_by_frame(frames)
 
     for f in frames:
-        name = f["name"]
+        raw_name = f["name"]
+        name = f.get("_uid") or raw_name
         source = f["source"]
         tiers = f["meta"].get("tiers") or {}
         seen_rel = set()
@@ -464,7 +465,7 @@ def evaluate_grt1_png_alpha(
                     rel_list.append((tier_guess, png_p.stem, rel, None, None))
                     seen_rel.add(rel)
         elif source[0] == "tar":
-            for rel, off, sz in tar_png_map.get((source[1], name), ()):
+            for rel, off, sz in tar_png_map.get((source[1], raw_name), ()):
                 if rel not in seen_rel:
                     parts = PurePosixPath(rel).parts
                     tier_guess = parts[0] if len(parts) > 1 else ""
@@ -800,7 +801,7 @@ def evaluate_grt2_depth(
 
     # Pass 1: Full-frame metadata consistency across ALL frames (never misses late-frame convention mixing!)
     for f in ordered:
-        name = f["name"]
+        name = f.get("_uid") or f["name"]
         meta = f["meta"]
         tiers = meta.get("tiers") or {}
         cm_conv, proj_conv = _infer_camera_depth_convention(meta)
@@ -857,7 +858,7 @@ def evaluate_grt2_depth(
 
     # Pass 2: Full-frame pixel-level EXR checks on BOTH depth and right_depth (lowest & highest tier)
     if OpenEXR is None:
-        return {
+        out_early = {
             "gate": "G-RT2",
             "status": "SKIP" if not violations else "FAIL",
             "reason": "openexr_not_installed",
@@ -865,11 +866,15 @@ def evaluate_grt2_depth(
             "violation_count": len(violations),
             "violations": violations[:50],
         }
+        fi_early = _collect_frame_issues(violations)
+        if fi_early:
+            out_early["frame_issues"] = fi_early
+        return out_early
 
     for idx, f in enumerate(ordered):
         if idx not in idxs:
             continue
-        name = f["name"]
+        name = f.get("_uid") or f["name"]
         meta = f["meta"]
         source = f["source"]
         tiers = meta.get("tiers") or {}
@@ -1464,7 +1469,11 @@ def evaluate_grt3_engine_anomalies(frames, *, inputs=None, extra_json_paths=None
         checked_docs += 1
         if _doc_has_engine_provenance(f["meta"]):
             has_provenance = True
-        _scan_engine_doc(f["meta"], f"frame:{f['name']}/frame.json", violations)
+        fkey = f.get("_uid") or f["name"]
+        v_start = len(violations)
+        _scan_engine_doc(f["meta"], f"frame:{fkey}/frame.json", violations)
+        for v in violations[v_start:]:
+            v.setdefault("frame", fkey)
 
     sidecars, dup_tar_members = _discover_sidecar_entries(inputs or [], extra_json_paths)
     for dup in dup_tar_members:
@@ -1594,7 +1603,7 @@ def evaluate_grt4_local_sharpness(
         e_ct_tm = _laplacian_energy_masked(tm_hi_luma, center_mask)
 
         row = {
-            "frame": f["name"],
+            "frame": f.get("_uid") or f["name"],
             "hi_tier": hi_tier,
             "lo_tier": lo_tier,
             "shadow_tm_over_alb": None,
@@ -3372,7 +3381,7 @@ def evaluate_grt8_stereo_disparity(
     min_depth_mae_seen = None
 
     for f in ordered:
-        name = f["name"]
+        name = f.get("_uid") or f["name"]
         meta = f["meta"]
         source = f["source"]
         tiers = meta.get("tiers") or {}
@@ -4127,7 +4136,7 @@ def evaluate_grt9_framing_wall_blur(
         # round only when formatting serialized report fields via `_fmt_row`.
         rows.append({
             "idx": idx,
-            "frame": f["name"],
+            "frame": f.get("_uid") or f["name"],
             "lap14": float(lap14),
             "flatE_frac": float(flat_e),
             "flatE_depth_frac": float(flat_e_depth) if flat_e_depth is not None else None,
@@ -4527,7 +4536,7 @@ def evaluate_grt10_segment_time_integrity(
     if dataset_role != "sample":
         for (seg, job), seg_frames in sorted(groups.items()):
             if len(seg_frames) == 1:
-                orphan_segments.append({"segment": seg, "job": job, "frame": seg_frames[0]["name"]})
+                orphan_segments.append({"segment": seg, "job": job, "frame": seg_frames[0].get("_uid") or seg_frames[0]["name"]})
         if orphan_segments:
             violations.append({
                 "kind": "orphan_single_frame_segment",
@@ -4550,8 +4559,8 @@ def evaluate_grt10_segment_time_integrity(
                     violations.append({
                         "kind": "duplicate_or_unsorted_frame_number",
                         "segment": seg,
-                        "prev": prev["name"],
-                        "curr": cur["name"],
+                        "prev": prev.get("_uid") or prev["name"],
+                        "curr": cur.get("_uid") or cur["name"],
                         "prev_frame": pf,
                         "curr_frame": cf,
                         "detail": f"段 {seg} 内帧号非严格递增 ({pf} -> {cf})",
@@ -4567,9 +4576,9 @@ def evaluate_grt10_segment_time_integrity(
                     violations.append({
                         "kind": "invalid_engine_time_s",
                         "segment": seg,
-                        "frame": fr["name"],
+                        "frame": fr.get("_uid") or fr["name"],
                         "value": repr(ts),
-                        "detail": f"段 {seg} 帧 {fr['name']} 的 engine_time_s={ts!r} 非有效有限数值",
+                        "detail": f"段 {seg} 帧 {fr.get('_uid') or fr['name']} 的 engine_time_s={ts!r} 非有效有限数值",
                     })
                     continue
                 if isinstance(fno, int) and not isinstance(fno, bool):
@@ -4581,7 +4590,7 @@ def evaluate_grt10_segment_time_integrity(
             if step <= 0:
                 continue
             dt = t1 - t0
-            time_pairs.append((seg, job, prev["name"], cur["name"], step, dt))
+            time_pairs.append((seg, job, prev.get("_uid") or prev["name"], cur.get("_uid") or cur["name"], step, dt))
             seg_pairs += 1
             if dt > 1e-6:
                 pos_per_frame_dts.append(dt / float(step))
@@ -4697,8 +4706,34 @@ def evaluate_grt10_segment_time_integrity(
 
 # ── Main Orchestrator ──
 
-def _discover_input_missing_channel_reasons(inputs):
-    """Read declared ``missing_channels`` from top-level manifest/annotations JSON inside input dirs or tars."""
+_MAX_MANIFEST_JSON_BYTES = 64 * 1024 * 1024
+
+
+def _extract_mc_from_discovered_doc(doc, label, *, is_qa_sidecar=False, strict_manifest_mc=False):
+    if not isinstance(doc, dict):
+        return {}
+    mc = doc.get("missing_channels")
+    if mc is None and isinstance(doc.get("dataset"), dict):
+        mc = doc["dataset"].get("missing_channels")
+    if mc is None:
+        return {}
+    # Legacy compatibility: ambient legacy manifest.json (not quality_annotations.json) may hold
+    # non-dict missing_channels such as []. Only fail-closed on non-dict when strict mode is active
+    # or inside a quality_annotations.json sidecar.
+    if not isinstance(mc, dict) and not is_qa_sidecar and not strict_manifest_mc:
+        return {}
+    try:
+        validated = qa.validate_missing_channel_reasons(mc, allow_empty=True)
+    except qa.QualityAnnotationError as exc:
+        raise AdversarialAuditError(f"{label}: {exc}") from None
+    return {k: v for k, v in validated.items() if v}
+
+
+def _discover_input_missing_channel_reasons(inputs, *, strict_manifest_mc=False):
+    """Read declared ``missing_channels`` from top-level manifest/annotations JSON inside input dirs or tars.
+
+    Dir and tar/.tar.gz modes enforce identical fail-closed handling for corrupt JSON and path traversal.
+    """
     merged = {}
     cand_names = ("dataset-manifest.json", "manifest.json", "quality_annotations.json")
     for raw_inp in inputs:
@@ -4707,43 +4742,46 @@ def _discover_input_missing_channel_reasons(inputs):
             for cname in cand_names:
                 cp = p / cname
                 if cp.is_file():
+                    if cp.stat().st_size > _MAX_MANIFEST_JSON_BYTES:
+                        raise AdversarialAuditError(f"{cp}: JSON 文件超过大小上限 {_MAX_MANIFEST_JSON_BYTES} 字节")
                     try:
                         doc = json.loads(cp.read_text(encoding="utf-8"))
                     except Exception as exc:
                         raise AdversarialAuditError(f"{cp}: JSON 解析失败: {exc}") from None
-                    if isinstance(doc, dict):
-                        mc = doc.get("missing_channels")
-                        if mc is None and isinstance(doc.get("dataset"), dict):
-                            mc = doc["dataset"].get("missing_channels")
-                        if mc is not None:
-                            for k, v in qa.validate_missing_channel_reasons(mc).items():
-                                if v:
-                                    merged[k] = v
+                    merged.update(
+                        _extract_mc_from_discovered_doc(
+                            doc, str(cp), is_qa_sidecar=(cname == "quality_annotations.json"), strict_manifest_mc=strict_manifest_mc
+                        )
+                    )
         elif p.is_file() and (p.name.endswith(".tar") or p.name.endswith(".tar.gz") or p.name.endswith(".tgz")):
             try:
-                with tarfile.open(p, "r:*") as tf:
-                    for m in tf.getmembers():
-                        if not m.isfile():
-                            continue
-                        norm = PurePosixPath(m.name.lstrip("./")).as_posix()
-                        parts = [seg for seg in norm.split("/") if seg and seg != "."]
-                        if parts and parts[-1] in cand_names and len(parts) <= 2:
-                            fobj = tf.extractfile(m)
-                            if fobj is None:
-                                continue
+                tf_ctx = tarfile.open(p, "r:*")
+            except (tarfile.TarError, OSError) as exc:
+                raise AdversarialAuditError(f"{p}: 无法读取归档: {exc}") from None
+            with tf_ctx as tf:
+                for m in tf.getmembers():
+                    raw_parts = PurePosixPath(m.name).parts
+                    if m.name.startswith("/") or ".." in raw_parts:
+                        raise AdversarialAuditError(f"{p}: 非法归档成员路径 {m.name!r}")
+                    if not m.isfile():
+                        continue
+                    norm = PurePosixPath(m.name.lstrip("./")).as_posix()
+                    parts = [seg for seg in norm.split("/") if seg and seg != "."]
+                    if parts and parts[-1] in cand_names and len(parts) <= 2:
+                        if m.size > _MAX_MANIFEST_JSON_BYTES:
+                            raise AdversarialAuditError(f"{p}:{norm}: JSON 成员超过大小上限 {_MAX_MANIFEST_JSON_BYTES} 字节")
+                        fobj = tf.extractfile(m)
+                        if fobj is None:
+                            raise AdversarialAuditError(f"{p}:{norm}: 无法读取归档成员")
+                        try:
                             doc = json.loads(fobj.read().decode("utf-8"))
-                            if isinstance(doc, dict):
-                                mc = doc.get("missing_channels")
-                                if mc is None and isinstance(doc.get("dataset"), dict):
-                                    mc = doc["dataset"].get("missing_channels")
-                                if mc is not None:
-                                    for k, v in qa.validate_missing_channel_reasons(mc).items():
-                                        if v:
-                                            merged[k] = v
-            except qa.QualityAnnotationError:
-                raise
-            except Exception:
-                pass
+                        except Exception as exc:
+                            raise AdversarialAuditError(f"{p}:{norm}: JSON 解析失败: {exc}") from None
+                        merged.update(
+                            _extract_mc_from_discovered_doc(
+                                doc, f"{p}:{norm}", is_qa_sidecar=(parts[-1] == "quality_annotations.json"), strict_manifest_mc=strict_manifest_mc
+                            )
+                        )
     return merged
 
 
@@ -4808,6 +4846,10 @@ def run_adversarial_audit(
     tmp_dirs = []
     try:
         frames = da.discover_frames(inputs, tmp_dirs)
+        # Assign deterministic collision-free per-frame UIDs before evaluating any gate
+        # (protects multi-batch dirs / nested subdirs / tar archives sharing folder basenames).
+        for fr_rec, uid in zip(frames, qa.assign_unique_frame_uids(frames)):
+            fr_rec["_uid"] = uid
         # Step 1: Role resolution (without calling VLM yet so we can pass G-RT9 adversarial target indices to G-RT7!)
         g7_role = evaluate_grt7_qwen_and_role(
             frames,
@@ -4927,7 +4969,10 @@ def run_adversarial_audit(
         verdict = "PASS"
     elapsed = max(time.monotonic() - t0, 1e-6)
     ordered_frames = _order_frames(frames)
-    discovered_mc = _discover_input_missing_channel_reasons(inputs)
+    discovered_mc = _discover_input_missing_channel_reasons(
+        inputs,
+        strict_manifest_mc=bool(require_missing_channel_reasons),
+    )
     if missing_channel_reasons is not None:
         override_mc = qa.load_missing_channel_reasons(missing_channel_reasons)
         for k, v in override_mc.items():
@@ -4953,6 +4998,9 @@ def run_adversarial_audit(
         quality_ann["dataset"]["verdict"] = "FAIL"
         if "CHANNEL_BASELINE" not in quality_ann["dataset"]["failed_gates"]:
             quality_ann["dataset"]["failed_gates"] = sorted([*quality_ann["dataset"]["failed_gates"], "CHANNEL_BASELINE"])
+        cur_sum = str(quality_ann["dataset"].get("summary_zh") or "")
+        if cur_sum.startswith("需补充缺失通道原因（"):
+            quality_ann["dataset"]["summary_zh"] = "不通过（" + cur_sum[len("需补充缺失通道原因（"):]
     if write_annotations_path is not None:
         qa.write_quality_annotations(write_annotations_path, quality_ann)
 
