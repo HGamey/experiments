@@ -15,6 +15,7 @@ import beauty_batch as beauty
 import capture_run
 from capture_checks import (BEAUTY_CHANNELS, BURST_READ, CHANNELS, GAME_TONE, RAW, ROLES, beauty_channels,  # noqa: F401
                             committed_frames, frame_channels, read_channels, repeated_frames, times_differ)
+import quality_annotations as qa
 import read_frame
 import translucent_qc
 import ui_matte
@@ -1160,9 +1161,13 @@ def make_manifest(args):
     frames, qc, sizes, formats, renderers, clocks = [], [], {}, {}, {}, []
     roots, selected_runs = parse_job_specs(args.job, getattr(args, "run_ids", None))
     packages = set()
+    keep_excluded_as_tags = bool(getattr(args, "keep_excluded_as_tags", False))
+    quality_ann_path = getattr(args, "quality_annotations", None)
+    loaded_quality_ann = qa.load_quality_annotations(quality_ann_path) if quality_ann_path is not None else None
     for job, root in roots.items():
         group, decisions, render, clock, package = capture(
-            root, template["labels"]["game_id"], args.scene, args.include_rejected, args.workers,
+            root, template["labels"]["game_id"], args.scene,
+            bool(args.include_rejected or keep_excluded_as_tags), args.workers,
             job_id=job, run_id=selected_runs.get(job),
             keep_composited_ui=bool(getattr(args, "keep_composited_ui", False)),
             sparse_3d_menu=bool(getattr(args, "sparse_3d_menu", False)),
@@ -1178,29 +1183,89 @@ def make_manifest(args):
             clocks.append(clock)
     excluded = read(args.exclude) if args.exclude else {}   # {"<作业>:<帧号>": 原因}: 帧本身过了 QC, 但已知有问题、登记时不收
     if excluded:
-        for item, key in [(f["qc"], f"{f['job']}:{int(f['frame'])}") for f in frames if "qc" in f] + [(d, f"{d['job']}:{int(d['frame'])}") for d in qc]:
+        for f in frames:
+            key = f"{f['job']}:{int(f['frame'])}"
             if key in excluded:
-                item["keep"] = False
-                item["reasons"] = [*item.get("reasons", []), f"excluded: {excluded[key]}"]
-        frames = [
-            f for f in frames
-            if (f["qc"].get("keep", True) if "qc" in f else f"{f['job']}:{int(f['frame'])}" not in excluded)
-            or args.include_rejected
-        ]
+                if "qc" in f:
+                    f["qc"]["keep"] = False
+                    f["qc"]["reasons"] = [*f["qc"].get("reasons", []), f"excluded: {excluded[key]}"]
+                if keep_excluded_as_tags:
+                    f["quality_pass"] = False
+                    flags = list(f.get("quality_flags") or [])
+                    if "manual_excluded" not in flags:
+                        flags.append("manual_excluded")
+                    f["quality_flags"] = flags
+                    prev_reason = str(f.get("quality_reason_zh") or "").strip()
+                    note_zh = f"人工标记：{excluded[key]}"
+                    f["quality_reason_zh"] = f"{prev_reason}；{note_zh}" if prev_reason else note_zh
+        for d in qc:
+            key = f"{d['job']}:{int(d['frame'])}"
+            if key in excluded:
+                d["keep"] = False
+                d["reasons"] = [*d.get("reasons", []), f"excluded: {excluded[key]}"]
+        if not keep_excluded_as_tags:
+            frames = [
+                f for f in frames
+                if (f["qc"].get("keep", True) if "qc" in f else f"{f['job']}:{int(f['frame'])}" not in excluded)
+                or args.include_rejected
+            ]
     if args.dedupe:
         dropped = near_duplicates([f for f in frames if f.get("qc", {}).get("keep", True) and "previous_of" not in f],
                                   roots, args.dedupe)
-        for item, key in [(f["qc"], (f["job"], f["frame"])) for f in frames if "qc" in f] + [(d, (d["job"], d["frame"])) for d in qc]:
+        for f in frames:
+            key = (f["job"], f["frame"])
             if key in dropped:
                 job, number, diff = dropped[key]
-                item["keep"] = False
-                item["reasons"] = [*item.get("reasons", []), f"near_duplicate of {job} f{number}: mean diff {diff} < {args.dedupe:g}"]
-        frames = [
-            f for f in frames
-            if (f["qc"].get("keep", True) if "qc" in f else (f["job"], f["frame"]) not in dropped) or args.include_rejected
-        ]
+                if "qc" in f:
+                    f["qc"]["keep"] = False
+                    f["qc"]["reasons"] = [*f["qc"].get("reasons", []), f"near_duplicate of {job} f{number}: mean diff {diff} < {args.dedupe:g}"]
+                if keep_excluded_as_tags:
+                    f["quality_pass"] = False
+                    flags = list(f.get("quality_flags") or [])
+                    if "static_or_duplicate" not in flags:
+                        flags.append("static_or_duplicate")
+                    f["quality_flags"] = flags
+                    prev_reason = str(f.get("quality_reason_zh") or "").strip()
+                    note_zh = f"近重复帧（与 {job[:8]}-{number} 差异 {diff} < {args.dedupe:g}）"
+                    f["quality_reason_zh"] = f"{prev_reason}；{note_zh}" if prev_reason else note_zh
+        for d in qc:
+            key = (d["job"], d["frame"])
+            if key in dropped:
+                job, number, diff = dropped[key]
+                d["keep"] = False
+                d["reasons"] = [*d.get("reasons", []), f"near_duplicate of {job} f{number}: mean diff {diff} < {args.dedupe:g}"]
+        if not keep_excluded_as_tags:
+            frames = [
+                f for f in frames
+                if (f["qc"].get("keep", True) if "qc" in f else (f["job"], f["frame"]) not in dropped) or args.include_rejected
+            ]
     reject_unpaired_previous(frames, qc)
-    frames = [f for f in frames if f.get("qc", {}).get("keep", True) or args.include_rejected]
+    if not keep_excluded_as_tags:
+        frames = [f for f in frames if f.get("qc", {}).get("keep", True) or args.include_rejected]
+    else:
+        for f in frames:
+            if "quality_pass" not in f:
+                kept_flag = f.get("qc", {}).get("keep", True)
+                f["quality_pass"] = bool(kept_flag)
+                qc_reasons = [str(r) for r in (f.get("qc", {}).get("reasons") or [])]
+                if kept_flag:
+                    inferred_flags = []
+                else:
+                    inferred_flags = []
+                    for r in qc_reasons:
+                        rl = r.lower()
+                        if "translucent" in rl:
+                            inferred_flags.append("translucent_occluder")
+                        elif "native_history" in rl or "taa" in rl:
+                            inferred_flags.append("taa_or_history_leak")
+                        else:
+                            inferred_flags.append("engine_replay_anomaly")
+                    inferred_flags = sorted(set(inferred_flags or ["engine_replay_anomaly"]))
+                f.setdefault("quality_flags", inferred_flags)
+                f.setdefault("quality_failed_gates", [])
+                f.setdefault("quality_reason_zh", "" if kept_flag else "；".join(qc_reasons))
+            else:
+                f.setdefault("quality_failed_gates", [])
     previous = link_previous(frames)
     for frame in frames:
         for tier, members in frame["tiers"].items():
@@ -1332,6 +1397,33 @@ def make_manifest(args):
             "tag": translucent_qc.TAG_TRANSLUCENT,
             "excluded_frames": len(translucent_excluded),
             "kept_frames": len(frames),
+        }
+    if loaded_quality_ann is not None:
+        doc, _ = qa.apply_annotations_to_manifest(doc, loaded_quality_ann, inplace=True)
+    elif keep_excluded_as_tags:
+        flagged = [f for f in frames if not f.get("quality_pass", True)]
+        all_flags = sorted({fl for f in flagged for fl in (f.get("quality_flags") or [])})
+        doc["quality_annotations"] = {
+            "schema": qa.QUALITY_ANNOTATIONS_SCHEMA,
+            "policy": qa.POLICY_ANNOTATE_NO_DROP,
+            "passed": len(flagged) == 0,
+            "verdict": "PASS" if len(flagged) == 0 else "FAIL",
+            "failed_gates": [],
+            "incomplete_gates": [],
+            "pending_vlm_gates": [],
+            "tags": all_flags,
+            "dataset_level_tags": [],
+            "total_frames": len(frames),
+            "passed_frames": len(frames) - len(flagged),
+            "flagged_frames": len(flagged),
+            "matched_frames": len(frames),
+            "manifest_total_frames": len(frames),
+            "summary_zh": (
+                f"全部帧通过（共 {len(frames)} 帧，0 帧带缺陷标签）"
+                if not flagged
+                else f"保留完整连续帧未剔除（共 {len(frames)} 帧，{len(flagged)} 帧带质量标签）："
+                + "、".join(qa.label_zh_for_tag(t) for t in all_flags)
+            ),
         }
     save(args.out, doc)
     print(f"{args.out}: {len(frames)} frames, {doc['size_bytes']} raw bytes")

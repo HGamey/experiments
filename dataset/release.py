@@ -418,6 +418,8 @@ def center_publish(args):
         run_ids=getattr(args, "run_ids", None),
         keep_composited_ui=getattr(args, "keep_composited_ui", False),
         sparse_3d_menu=getattr(args, "sparse_3d_menu", False),
+        quality_annotations=getattr(args, "quality_annotations", None),
+        keep_excluded_as_tags=getattr(args, "keep_excluded_as_tags", False),
     )
     make_manifest(m_args)
     p_args = argparse.Namespace(
@@ -480,6 +482,17 @@ def main():
         "--keep-composited-ui",
         action="store_true",
         help="存在 ui_layer 时仍保留合成版 ui 通道（默认只留无 UI tonemapped + 独立透明 ui_layer，省 1 份全分辨率 PNG）",
+    )
+    m.add_argument(
+        "--quality-annotations",
+        type=Path,
+        default=None,
+        help="可选：将 hgamey/quality-annotations@1（或 adversarial_audit --json 报告）非破坏性合并写入清单（保留连续帧并记录逐帧标签）",
+    )
+    m.add_argument(
+        "--keep-excluded-as-tags",
+        action="store_true",
+        help="不删帧不挖洞：将 --exclude / --dedupe / QC 未通过帧保留在连续序列中，并写入 quality_pass=false 与 quality_flags/quality_reason_zh 标签",
     )
     m.set_defaults(run=make_manifest)
     p = sub.add_parser(
@@ -559,6 +572,17 @@ def main():
     cp.add_argument("--workers", type=int, default=4, help="并发进程数")
     cp.add_argument("--exclude", type=Path, help="排除帧 JSON")
     cp.add_argument("--dedupe", type=float, help="亮度归一化去重阈值")
+    cp.add_argument(
+        "--quality-annotations",
+        type=Path,
+        default=None,
+        help="可选：将 hgamey/quality-annotations@1 非破坏性合并写入清单（不删帧不挖洞）",
+    )
+    cp.add_argument(
+        "--keep-excluded-as-tags",
+        action="store_true",
+        help="不删帧不挖洞：将 --exclude / --dedupe 命中帧保留在连续序列中并打质量标签",
+    )
     cp.add_argument("--whole-format", choices=["png", "jpeg"], default="jpeg", help="缩略整图格式，默认 JPEG")
     cp_orig = cp.add_mutually_exclusive_group()
     cp_orig.add_argument(

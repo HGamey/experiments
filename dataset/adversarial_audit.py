@@ -44,6 +44,7 @@ import beauty_batch  # noqa: E402
 import camera_pose_qc  # noqa: E402
 import delivery_audit as da  # noqa: E402
 import gi_replay  # noqa: E402
+import quality_annotations as qa  # noqa: E402
 import spatial_proximity_fence as spf  # noqa: E402
 import tarfile  # noqa: E402
 
@@ -386,6 +387,22 @@ def _decode_png_raw_pil(raw_bytes):
         return im.mode, np.asarray(im)
 
 
+def _collect_frame_issues(violations):
+    """Build untruncated {frame_name: [kind, ...]} map from a gate's full violations list."""
+    issues = {}
+    for v in violations:
+        if not isinstance(v, dict):
+            continue
+        kind = str(v.get("kind") or "").strip()
+        if not kind:
+            continue
+        for fname in qa._extract_frame_names_from_violation(v):
+            bucket = issues.setdefault(fname, [])
+            if kind not in bucket:
+                bucket.append(kind)
+    return issues
+
+
 def evaluate_grt1_png_alpha(
     frames,
     *,
@@ -658,13 +675,17 @@ def evaluate_grt1_png_alpha(
                                     ),
                                 })
 
-    return {
+    out = {
         "gate": "G-RT1",
         "status": "PASS" if (checked > 0 and not violations) else "FAIL",
         "checked_pngs": checked,
         "violation_count": len(violations),
         "violations": violations[:50],
     }
+    fi = _collect_frame_issues(violations)
+    if fi:
+        out["frame_issues"] = fi
+    return out
 
 
 # ── G-RT2: Depth Normalization & Convention Consistency Gate ──
@@ -1019,7 +1040,7 @@ def evaluate_grt2_depth(
             "violations": [],
         }
 
-    return {
+    out = {
         "gate": "G-RT2",
         "status": "PASS" if not violations else "FAIL",
         "checked_files": checked,
@@ -1030,6 +1051,10 @@ def evaluate_grt2_depth(
         "violation_count": len(violations),
         "violations": violations[:50],
     }
+    fi = _collect_frame_issues(violations)
+    if fi:
+        out["frame_issues"] = fi
+    return out
 
 
 # ── G-RT3: Engine Anomaly Zero-Tolerance Gate ──
@@ -1487,6 +1512,9 @@ def evaluate_grt3_engine_anomalies(frames, *, inputs=None, extra_json_paths=None
         "violation_count": len(violations),
         "violations": violations[:50],
     }
+    fi = _collect_frame_issues(violations)
+    if fi:
+        out["frame_issues"] = fi
     if reason:
         out["reason"] = reason
     return out
@@ -1629,12 +1657,20 @@ def evaluate_grt4_local_sharpness(
     med_bd_gain, p10_bd_gain, _ = _stats("border_gain_hi_lo")
     med_ct_gain, _, _ = _stats("center_gain_hi_lo")
 
+    frame_issues_g4 = {}
+
+    def _add_g4_issue(fname, kind):
+        b = frame_issues_g4.setdefault(fname, [])
+        if kind not in b:
+            b.append(kind)
+
     def _check_metric(key, threshold, med_kind, tail_kind, label_zh):
         valid = [(r["frame"], r[key]) for r in rows if r.get(key) is not None]
         if not valid:
             return
         vals = [v for _, v in valid]
         med = round(float(np.median(vals)), 4)
+        bad = [(fn, v) for fn, v in valid if v < threshold]
         if med < threshold:
             violations.append({
                 "kind": med_kind,
@@ -1642,7 +1678,8 @@ def evaluate_grt4_local_sharpness(
                 "threshold": threshold,
                 "detail": f"{label_zh}中位数 {med} < {threshold}",
             })
-        bad = [(fn, v) for fn, v in valid if v < threshold]
+            for fn, _ in bad:
+                _add_g4_issue(fn, med_kind)
         bad_frac = len(bad) / float(len(valid))
         tail_bad = valid[-1][1] < threshold
         if (bad_frac > max_bad_frame_frac and len(bad) >= 2) or (tail_bad and len(valid) >= 4 and bad_frac >= 0.05):
@@ -1661,6 +1698,8 @@ def evaluate_grt4_local_sharpness(
                     f"p10={float(np.percentile(vals, 10)):.4f}, 尾帧={valid[-1][1]}) 低于阈值 {threshold}（拦截后段/局部塌陷）"
                 ),
             })
+            for fn, _ in bad:
+                _add_g4_issue(fn, tail_kind)
 
     _check_metric("shadow_tm_over_alb", min_shadow_tm_alb, "shadow_low_tm_over_albedo", "shadow_tail_blur_tm_over_albedo", "阴影/暗部区 tonemapped/albedo 高频比")
     _check_metric("border_tm_over_alb", min_border_tm_alb, "border_low_tm_over_albedo", "border_tail_blur_tm_over_albedo", "外围 10% 边框 tonemapped/albedo 高频比")
@@ -1677,8 +1716,12 @@ def evaluate_grt4_local_sharpness(
             "threshold": min_shadow_parity,
             "detail": f"阴影区检出 2x 最近邻马赛克奇偶比 {min_sh_par} < {min_shadow_parity}",
         })
+        for r in rows:
+            sp = r.get("shadow_parity")
+            if sp is not None and sp["min_ratio"] < min_shadow_parity:
+                _add_g4_issue(r["frame"], "shadow_blocky_mosaic_parity")
 
-    return {
+    out_g4 = {
         "gate": "G-RT4",
         "status": "PASS" if not violations else "FAIL",
         "checked_frames": len(rows),
@@ -1697,6 +1740,9 @@ def evaluate_grt4_local_sharpness(
         "violation_count": len(violations),
         "violations": violations,
     }
+    if frame_issues_g4:
+        out_g4["frame_issues"] = frame_issues_g4
+    return out_g4
 
 
 # ── G-RT5: Intra-Dataset Deduplication & Information Density Gate ──
@@ -3555,7 +3601,7 @@ def evaluate_grt8_stereo_disparity(
                 "detail": f"{name} 立体帧缺少可校验的 depth / right_depth 对（拒绝无深度双目假通过）",
             })
 
-    return {
+    out = {
         "gate": "G-RT8",
         "status": "PASS" if (tm_pairs_checked > 0 and depth_pairs_checked > 0 and not violations) else "FAIL",
         "checked_frames": len(ordered),
@@ -3566,6 +3612,10 @@ def evaluate_grt8_stereo_disparity(
         "violation_count": len(violations),
         "violations": violations[:50],
     }
+    fi = _collect_frame_issues(violations)
+    if fi:
+        out["frame_issues"] = fi
+    return out
 
 
 # ── G-RT9: Full-Frame Framing / Wall-Clip / Absolute Blur / Tail Collapse / Exposure Gate ──
@@ -4368,7 +4418,34 @@ def evaluate_grt9_framing_wall_blur(
     bt_vals = [r["bot_top"] for r in rows if r["bot_top"] is not None]
     sky_vals = [r["sky_frac"] for r in rows if r["sky_frac"] is not None]
 
-    return {
+    frame_issues_g9 = {}
+
+    def _add_g9_issues(frame_rows, kind):
+        for r_item in frame_rows:
+            fn = r_item["frame"]
+            b = frame_issues_g9.setdefault(fn, [])
+            if kind not in b:
+                b.append(kind)
+
+    triggered_kinds_g9 = {v["kind"] for v in violations}
+    if "wall_clip_or_rock_face" in triggered_kinds_g9:
+        _add_g9_issues(wall_severe_frames, "wall_clip_or_rock_face")
+    if "wall_hug_flat_surface" in triggered_kinds_g9:
+        _add_g9_issues(wall_mod_frames, "wall_hug_flat_surface")
+    if "near_plane_wall_dead_end" in triggered_kinds_g9:
+        _add_g9_issues(near_wall_plane_frames, "near_plane_wall_dead_end")
+    if "absolute_dead_blur_frame" in triggered_kinds_g9:
+        _add_g9_issues(abs_blur_frames, "absolute_dead_blur_frame")
+    if "relative_sharpness_cliff_collapse" in triggered_kinds_g9:
+        _add_g9_issues(rel_blur_frames, "relative_sharpness_cliff_collapse")
+    if "tail_frame_collapse" in triggered_kinds_g9:
+        _add_g9_issues([tail_row], "tail_frame_collapse")
+    if "dead_black_or_blown_white" in triggered_kinds_g9:
+        _add_g9_issues([r for _, r in exposure_bad_frames], "dead_black_or_blown_white")
+    if "checkerboard_dither_fade" in triggered_kinds_g9:
+        _add_g9_issues(checker_dither_frames, "checkerboard_dither_fade")
+
+    out_g9 = {
         "gate": "G-RT9",
         "status": "PASS" if not violations else "FAIL",
         "checked_frames": len(rows),
@@ -4390,6 +4467,9 @@ def evaluate_grt9_framing_wall_blur(
         "violation_count": len(violations),
         "violations": violations[:50],
     }
+    if frame_issues_g9:
+        out_g9["frame_issues"] = frame_issues_g9
+    return out_g9
 
 
 # ── G-RT10: Segment Continuity & Engine Time Integrity Gate ──
@@ -4575,6 +4655,27 @@ def evaluate_grt10_segment_time_integrity(
     else:
         status = "PASS"
 
+    frame_issues_g10 = _collect_frame_issues(violations)
+    triggered_g10 = {v["kind"] for v in violations}
+
+    def _add_g10(fname, kind):
+        b = frame_issues_g10.setdefault(fname, [])
+        if kind not in b:
+            b.append(kind)
+
+    if "orphan_single_frame_segment" in triggered_g10:
+        for o in orphan_segments:
+            _add_g10(o["frame"], "orphan_single_frame_segment")
+    if "engine_time_regression" in triggered_g10:
+        for r_item in regressions:
+            _add_g10(r_item["curr"], "engine_time_regression")
+    if "engine_time_stall" in triggered_g10:
+        for s_item in (non_unit_stalls + stalls):
+            _add_g10(s_item["curr"], "engine_time_stall")
+    if "engine_time_jump" in triggered_g10:
+        for j_item in jumps:
+            _add_g10(j_item["curr"], "engine_time_jump")
+
     out = {
         "gate": "G-RT10",
         "status": status,
@@ -4587,6 +4688,8 @@ def evaluate_grt10_segment_time_integrity(
         "violation_count": len(violations),
         "violations": violations[:50],
     }
+    if frame_issues_g10:
+        out["frame_issues"] = frame_issues_g10
     if reason:
         out["reason"] = reason
     return out
@@ -4613,6 +4716,7 @@ def run_adversarial_audit(
     qwen_key_file=DEFAULT_QWEN_KEY_FILE,
     qwen_strict_conditional=True,
     collage_dir=None,
+    write_annotations_path=None,
     cfg_overrides=None,
 ):
     t0 = time.monotonic()
@@ -4770,6 +4874,18 @@ def run_adversarial_audit(
     else:
         verdict = "PASS"
     elapsed = max(time.monotonic() - t0, 1e-6)
+    ordered_frames = _order_frames(frames)
+    quality_ann = qa.build_quality_annotations(
+        gates,
+        ordered_frames,
+        dataset_id=ds_id,
+        verdict=verdict,
+        failed_gates=failed_gates,
+        incomplete_gates=incomplete_gates,
+        pending_vlm_gates=pending_vlm_gates,
+    )
+    if write_annotations_path is not None:
+        qa.write_quality_annotations(write_annotations_path, quality_ann)
 
     return {
         "schema": SCHEMA,
@@ -4783,6 +4899,7 @@ def run_adversarial_audit(
         "incomplete_gates": incomplete_gates,
         "pending_vlm_gates": pending_vlm_gates,
         "gates": gates,
+        "quality_annotations": quality_ann,
     }
 
 
@@ -4814,6 +4931,8 @@ def main(argv=None):
     ap.add_argument("--qwen-strict-conditional", dest="qwen_strict_conditional", action="store_true", default=True, help="视觉判定 CONDITIONAL 视作 FAIL（默认开启）")
     ap.add_argument("--allow-qwen-conditional", dest="qwen_strict_conditional", action="store_false", help="允许无硬缺陷布尔项的 CONDITIONAL 通过 G-RT7")
     ap.add_argument("--collage-dir", type=Path, default=None, help="保留 3 联对抗拼图的输出目录（默认临时目录用完即删）")
+    ap.add_argument("--write-annotations", type=Path, default=None, help="导出非破坏性逐帧与数据集级质量标注 JSON（hgamey/quality-annotations@1），不删帧不挖洞")
+    ap.add_argument("--annotate-only", action="store_true", help="将不通过降级为结构化标签（保留整组与完整连续帧，输出质量标注并以退出码 0 返回；不传时保持既有门禁退出码）")
     ap.add_argument("--json", dest="json_out", type=Path, default=None, help="输出完整结构化 JSON 报告路径")
     a = ap.parse_args(argv)
 
@@ -4854,6 +4973,7 @@ def main(argv=None):
         qwen_key_file=a.qwen_key_file,
         qwen_strict_conditional=a.qwen_strict_conditional,
         collage_dir=a.collage_dir,
+        write_annotations_path=a.write_annotations,
     )
 
     if a.json_out is not None:
@@ -4868,6 +4988,14 @@ def main(argv=None):
     )
     for k, v in report["gates"].items():
         print(f"  - {k:34s}: {v['status']}")
+    ann_ds = report["quality_annotations"]["dataset"]
+    if not ann_ds["passed"]:
+        print(f"  QUALITY_SUMMARY: {ann_ds['summary_zh']}")
+    if a.annotate_only:
+        if report["pending_vlm_gates"]:
+            print(f"  PENDING_VLM_GATES: {', '.join(report['pending_vlm_gates'])}", file=sys.stderr)
+            return EXIT_PENDING_VLM
+        return EXIT_PASS
     if report["failed_gates"]:
         print(f"  FAILED_GATES: {', '.join(report['failed_gates'])}", file=sys.stderr)
         return EXIT_FAIL

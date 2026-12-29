@@ -38,6 +38,7 @@ from pathlib import Path, PurePosixPath
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import numpy as np  # noqa: E402
 from PIL import Image  # noqa: E402
+import quality_annotations as qa  # noqa: E402
 from read_frame import _items, _listing, _name, _relative, decode, depth_format_kind, parse_depth_format  # noqa: E402
 
 try:
@@ -1377,9 +1378,21 @@ def main(argv=None):
         default=None,
         help="坏帧剔除名单路径（纯文本每行一帧名或 JSON list/dict）；命中的帧及其 previous/previous_of 成对帧将被跳过",
     )
+    ap.add_argument(
+        "--quality-annotations",
+        type=Path,
+        default=None,
+        help="可选：非破坏性质量标注 JSON（hgamey/quality-annotations@1 或 adversarial_audit --json 报告）；保留全部连续帧并将逐帧质量标签写入 frame.json 及输出目录 quality_annotations.json",
+    )
     a = ap.parse_args(argv)
     unify_revz = (not a.repack_compact) if a.unify_depth_reverse_z is None else bool(a.unify_depth_reverse_z)
     _validate_png_compress_level(a.png_compress_level)
+    loaded_annotations = None
+    if a.quality_annotations is not None:
+        try:
+            loaded_annotations = qa.load_quality_annotations(a.quality_annotations)
+        except qa.QualityAnnotationError as exc:
+            raise ExportError(str(exc)) from None
     if not a.repack_compact or unify_revz:
         require_openexr()
     excludes = load_exclude_frames(a.exclude_frames) if a.exclude_frames is not None else set()
@@ -1444,6 +1457,27 @@ def main(argv=None):
                 total[1] += o
     finally:
         write_readme(a.out)   # 中途出错时已经转好的帧也有说明
+    if loaded_annotations is not None:
+        ann_lookup = qa._build_annotation_lookup(loaded_annotations)
+        matched_cnt = 0
+        flagged_cnt = 0
+        for fj_path in sorted(a.out.glob("*/frame.json")):
+            meta = json.loads(fj_path.read_text(encoding="utf-8"))
+            updated_meta, did_match = qa.apply_annotations_to_frame_meta(
+                meta, fj_path.parent.name, loaded_annotations, _lookup=ann_lookup
+            )
+            if did_match:
+                matched_cnt += 1
+                if not updated_meta.get("quality_pass", True):
+                    flagged_cnt += 1
+                tmp_fj = fj_path.with_name(f".{fj_path.name}.tmp.{os.getpid()}")
+                tmp_fj.write_text(json.dumps(updated_meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                os.replace(tmp_fj, fj_path)
+        qa.write_quality_annotations(a.out / "quality_annotations.json", loaded_annotations)
+        print(
+            f"已写入非破坏性质量标注: {a.out / 'quality_annotations.json'} "
+            f"(matched={matched_cnt}, flagged={flagged_cnt}, passed={loaded_annotations['dataset']['passed']})"
+        )
     if totals:
         print(f"完成 {len(todo)} 帧, {time.monotonic() - start:.1f} 秒。各通道 raw -> 输出:")
         for channel, (r, o) in totals.items():

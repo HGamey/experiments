@@ -31,6 +31,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import export_compact  # noqa: E402
+import quality_annotations as qa  # noqa: E402
 from release import frame_name  # noqa: E402
 
 
@@ -404,6 +405,7 @@ def repack_manifest(
     unify_depth_reverse_z=False,
     png_compress_level=export_compact.PNG_LEVEL,
     exclude_frames=None,
+    quality_annotations=None,
     require_reused_verified=False,
 ):
     old_manifest_path = Path(old_manifest_path)
@@ -428,6 +430,13 @@ def repack_manifest(
                 raise RepackError(str(exc)) from None
         else:
             excludes = {str(x).strip() for x in exclude_frames if str(x).strip()}
+    loaded_annotations = None
+    if quality_annotations is not None:
+        try:
+            loaded_annotations = qa.load_quality_annotations(quality_annotations)
+        except qa.QualityAnnotationError as exc:
+            raise RepackError(str(exc)) from None
+
     norm_prefix = _normalize_archive_prefix(archive_prefix)
     if not old_manifest_path.is_file():
         raise RepackError(f"旧 manifest 不存在: {old_manifest_path}")
@@ -700,6 +709,15 @@ def repack_manifest(
             depth_converted_from=depth_from,
         )
 
+        annotation_stats = None
+        if loaded_annotations is not None:
+            try:
+                new_doc, annotation_stats = qa.apply_annotations_to_manifest(
+                    new_doc, loaded_annotations, inplace=True
+                )
+            except qa.QualityAnnotationError as exc:
+                raise RepackError(str(exc)) from None
+
         all_reused_verified = (reused_unverified_files == 0)
         report = {
             "verified_files": rewritten_files + sidecar_files + reused_verified_files,
@@ -716,6 +734,8 @@ def repack_manifest(
             "excluded_frames": len(excluded_names),
             "excluded_frame_names": excluded_names,
             "excluded_pair_cascaded": cascaded_names,
+            "annotated_frames": annotation_stats["matched_frames"] if annotation_stats else 0,
+            "flagged_frames": annotation_stats["flagged_frames"] if annotation_stats else 0,
             "old_bytes": old_total_bytes,
             "new_bytes": new_total_bytes,
             "tonemapped_old_bytes": tm_old_bytes,
@@ -797,6 +817,12 @@ def main(argv=None):
         help="坏帧剔除名单路径（纯文本每行一帧名或 JSON list/dict）；命中的帧及其 previous/previous_of 成对帧将被剔除并同步更新清单统计",
     )
     ap.add_argument(
+        "--quality-annotations",
+        type=Path,
+        default=None,
+        help="可选：将 hgamey/quality-annotations@1（或 adversarial_audit --json 报告）非破坏性合并写入新 dataset-manifest.json（保留完整连续帧，不中间挖洞）",
+    )
+    ap.add_argument(
         "--require-reused-verified",
         action="store_true",
         help="严格要求全部未重写的复用文件也存在于 --src-stage 且通过 bytes/sha256 核验（缺失即 fail-closed 报错）",
@@ -816,6 +842,7 @@ def main(argv=None):
         unify_depth_reverse_z=a.unify_depth_reverse_z,
         png_compress_level=a.png_compress_level,
         exclude_frames=a.exclude_frames,
+        quality_annotations=a.quality_annotations,
         require_reused_verified=a.require_reused_verified,
     )
     print(
