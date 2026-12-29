@@ -28,6 +28,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import tarfile
@@ -38,6 +39,7 @@ from pathlib import Path, PurePosixPath
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import numpy as np  # noqa: E402
 from PIL import Image  # noqa: E402
+import quality_annotations as qa  # noqa: E402
 from read_frame import _items, _listing, _name, _relative, decode, depth_format_kind, parse_depth_format  # noqa: E402
 
 try:
@@ -1377,9 +1379,37 @@ def main(argv=None):
         default=None,
         help="坏帧剔除名单路径（纯文本每行一帧名或 JSON list/dict）；命中的帧及其 previous/previous_of 成对帧将被跳过",
     )
+    ap.add_argument(
+        "--quality-annotations",
+        type=Path,
+        default=None,
+        help="可选：非破坏性质量标注 JSON（hgamey/quality-annotations@1 或 adversarial_audit --json 报告）；保留全部连续帧并将逐帧质量标签写入 frame.json 及输出目录 quality_annotations.json",
+    )
+    ap.add_argument(
+        "--missing-channel-reasons",
+        default=None,
+        help="可选：基准 8 通道缺失原因 JSON 文件路径或内联 JSON 对象（{\"<channel>\": \"<简明中文技术原因>\"}）",
+    )
+    ap.add_argument(
+        "--require-missing-channel-reasons",
+        action="store_true",
+        help="严格要求任意缺失的基准 8 通道均提供非空技术原因，否则报错退出",
+    )
     a = ap.parse_args(argv)
     unify_revz = (not a.repack_compact) if a.unify_depth_reverse_z is None else bool(a.unify_depth_reverse_z)
     _validate_png_compress_level(a.png_compress_level)
+    loaded_annotations = None
+    if a.quality_annotations is not None:
+        try:
+            loaded_annotations = qa.load_quality_annotations(a.quality_annotations)
+        except qa.QualityAnnotationError as exc:
+            raise ExportError(str(exc)) from None
+    loaded_mc_reasons = None
+    if a.missing_channel_reasons is not None:
+        try:
+            loaded_mc_reasons = qa.load_missing_channel_reasons(a.missing_channel_reasons)
+        except qa.QualityAnnotationError as exc:
+            raise ExportError(str(exc)) from None
     if not a.repack_compact or unify_revz:
         require_openexr()
     excludes = load_exclude_frames(a.exclude_frames) if a.exclude_frames is not None else set()
@@ -1399,6 +1429,42 @@ def main(argv=None):
             print(f"按 --exclude-frames 剔除 {len(excluded_names)} 帧{extra}: {excluded_names[:8]}")
         if not jobs:
             raise ExportError("按 --exclude-frames 剔除后无剩余可导出帧")
+    # Pre-check --require-missing-channel-reasons over the FINAL union of already-exported resumed frames
+    # plus incoming jobs BEFORE creating/writing any output files!
+    if a.require_missing_channel_reasons:
+        pre_reasons = {}
+        if loaded_annotations is not None and loaded_annotations["dataset"].get("missing_channels"):
+            try:
+                pre_reasons.update(
+                    {k: v for k, v in qa.validate_missing_channel_reasons(loaded_annotations["dataset"]["missing_channels"], allow_empty=True).items() if v}
+                )
+            except qa.QualityAnnotationError as exc:
+                raise ExportError(str(exc)) from None
+        if loaded_mc_reasons is not None:
+            pre_reasons.update({k: v for k, v in loaded_mc_reasons.items() if v})
+        union_preview = {}
+        if a.out.is_dir():
+            for ex_fj in sorted(
+                p for p in a.out.rglob("frame.json")
+                if not any(part.startswith(".") for part in p.relative_to(a.out).parts)
+            ):
+                ex_rel = ex_fj.parent.relative_to(a.out).as_posix()
+                ex_meta = json.loads(ex_fj.read_text(encoding="utf-8"))
+                union_preview[ex_rel] = {
+                    "name": ex_rel, "rel_path": ex_rel, "meta": ex_meta,
+                    "job": ex_meta.get("job"), "frame": ex_meta.get("frame"),
+                }
+        for j in jobs:
+            j_rel = Path(j[0]).as_posix()
+            union_preview[j_rel] = {
+                "name": j_rel, "rel_path": j_rel, "meta": j[1],
+                "job": j[1].get("job"), "frame": j[1].get("frame"),
+            }
+        pre_cov = qa.evaluate_channel_coverage(list(union_preview.values()), missing_channel_reasons=pre_reasons)
+        if pre_cov["unexplained_missing_channels"]:
+            raise ExportError(
+                "缺少标准 8 通道且未写明技术原因: " + ", ".join(pre_cov["unexplained_missing_channels"])
+            )
     a.out.mkdir(parents=True, exist_ok=True)
     if a.repack_compact:
         for job in jobs:
@@ -1444,6 +1510,55 @@ def main(argv=None):
                 total[1] += o
     finally:
         write_readme(a.out)   # 中途出错时已经转好的帧也有说明
+    if loaded_annotations is not None or loaded_mc_reasons is not None or a.require_missing_channel_reasons:
+        # Enumerate ALL exported and resumed frame.json files recursively in natural numeric sequence order
+        # (supports nested <version>/<frame>/frame.json tar layout and orders 9, 10, 11 naturally!).
+        raw_out_records = []
+        for fj_path in a.out.rglob("frame.json"):
+            rel_parts = fj_path.relative_to(a.out).parts
+            if any(part.startswith(".") for part in rel_parts):
+                continue
+            rel_name = fj_path.parent.relative_to(a.out).as_posix()
+            fmeta = json.loads(fj_path.read_text(encoding="utf-8"))
+            fno = fmeta.get("frame")
+            has_int_fno = isinstance(fno, int) and not isinstance(fno, bool)
+            nat_key = tuple(
+                (0, int(tok)) if tok.isdigit() else (1, tok)
+                for tok in re.split(r"(\d+)", rel_name)
+                if tok
+            )
+            sort_key = (
+                str(fmeta.get("segment") or ""),
+                str(fmeta.get("job") or ""),
+                0 if has_int_fno else 1,
+                int(fno) if has_int_fno else 0,
+                nat_key,
+            )
+            raw_out_records.append((sort_key, fj_path, rel_name, fmeta))
+        raw_out_records.sort(key=lambda item: item[0])
+        out_frame_paths = [item[1] for item in raw_out_records]
+        frame_items = [(item[2], item[3]) for item in raw_out_records]
+        try:
+            updated_metas, rebuilt_ann, ann_stats = qa.reconcile_frame_annotations(
+                frame_items,
+                loaded_annotations,
+                dataset_id=a.out.resolve().name,
+                missing_channel_reasons=loaded_mc_reasons,
+                require_missing_channel_reasons=a.require_missing_channel_reasons,
+            )
+        except qa.QualityAnnotationError as exc:
+            raise ExportError(str(exc)) from None
+        for fj_path, updated_meta in zip(out_frame_paths, updated_metas):
+            tmp_fj = fj_path.with_name(f".{fj_path.name}.tmp.{os.getpid()}")
+            tmp_fj.write_text(json.dumps(updated_meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp_fj, fj_path)
+        qa.write_quality_annotations(a.out / "quality_annotations.json", rebuilt_ann)
+        print(
+            f"已写入非破坏性质量标注: {a.out / 'quality_annotations.json'} "
+            f"(frames={ann_stats['total_frames']}, matched={ann_stats['matched_frames']}, "
+            f"flagged={ann_stats['flagged_frames']}, missing_channels={len(ann_stats['missing_channels'])}, "
+            f"unexplained={len(ann_stats['unexplained_missing_channels'])}, passed={rebuilt_ann['dataset']['passed']})"
+        )
     if totals:
         print(f"完成 {len(todo)} 帧, {time.monotonic() - start:.1f} 秒。各通道 raw -> 输出:")
         for channel, (r, o) in totals.items():
