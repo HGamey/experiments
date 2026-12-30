@@ -58,7 +58,7 @@ GAME_ID_ALIASES = {
     "com.hottagames.yh.laohu": "yh",
 }
 KNOWN_GAME_PREFIXES = ("gi", "yh", "roco", "ww", "zzz", "hsr", "naraka")
-FLOATING_ORIGIN_GAMES = frozenset({"gi"})
+FLOATING_ORIGIN_GAMES = frozenset({"gi", "roco"})
 UE_CM_GAMES = frozenset({"roco"})
 
 ARCHIVE_SUFFIX_RE = re.compile(r"(\.tar\.gz|\.tgz|\.tar)$", re.I)
@@ -91,12 +91,18 @@ DEFAULT_INDOOR_HSV_P90 = 0.85
 DEFAULT_INDOOR_SOBEL_Z_P90 = 0.38
 DEFAULT_INDOOR_GRAD_P90 = 0.25
 
-# Floating-origin engine defaults (meters; requires illumination-invariant structural corroboration)
+# Floating-origin engine defaults (meters; requires visual/structural corroboration)
 DEFAULT_FLOATING_MIN_DIST_M = 0.50
 DEFAULT_FLOATING_SEG_DIST_M = 1.00
 DEFAULT_FLOATING_SEG_VERT_M = 0.80
 DEFAULT_FLOATING_SOBEL_Z_P90 = 0.38
 DEFAULT_FLOATING_GRAD_P90 = 0.25
+DEFAULT_FLOATING_ZONE_MIN_DIST_M = 20.0
+DEFAULT_FLOATING_ZONE_SEG_DIST_M = 20.0
+DEFAULT_FLOATING_ZONE_MAX_VERT_M = 8.0
+DEFAULT_FLOATING_ZONE_HSV_P90 = 0.95
+DEFAULT_FLOATING_ZONE_SOBEL_Z_P90 = 0.40
+DEFAULT_FLOATING_ZONE_GRAD_P90 = 0.25
 
 
 class SpatialFenceError(Exception):
@@ -692,6 +698,12 @@ def compare_spatial_proximity(
     floating_seg_vert_m=DEFAULT_FLOATING_SEG_VERT_M,
     floating_sobel_z_p90=DEFAULT_FLOATING_SOBEL_Z_P90,
     floating_grad_p90=DEFAULT_FLOATING_GRAD_P90,
+    floating_zone_min_dist_m=DEFAULT_FLOATING_ZONE_MIN_DIST_M,
+    floating_zone_seg_dist_m=DEFAULT_FLOATING_ZONE_SEG_DIST_M,
+    floating_zone_max_vert_m=DEFAULT_FLOATING_ZONE_MAX_VERT_M,
+    floating_zone_hsv_p90=DEFAULT_FLOATING_ZONE_HSV_P90,
+    floating_zone_sobel_z_p90=DEFAULT_FLOATING_ZONE_SOBEL_Z_P90,
+    floating_zone_grad_p90=DEFAULT_FLOATING_ZONE_GRAD_P90,
     eff_visual_overlap=None,
 ):
     """Symmetric bidirectional 3D camera spatial proximity comparison between two signatures.
@@ -808,12 +820,21 @@ def compare_spatial_proximity(
     )
 
     if is_floating:
-        # Floating-origin engines: require joint (3D <= r AND vert <= v) frame pair AND segment,
-        # corroborated by illumination-invariant Sobel + gradient structure.
+        # Floating-origin engines (e.g. Unity chunk-rebasing / UE4 World Origin Rebasing):
+        # Tier 1: same-spot recapture (e.g. day/night at the exact same spot) requires joint
+        # (3D <= r AND vert <= v) frame pair AND segment, corroborated by Sobel + gradient structure.
+        # Tier 2: same-zone opposite-shore / adjacent collision within the same elevation band
+        # requires joint triple corroboration (palette HSV + Sobel structure + signed gradient),
+        # preventing World-Origin-Rebased unrelated zones (low HSV) and vertical terraces from false-firing.
         joint_float_pair = (d3 <= floating_min_dist_m) & (d_up <= floating_seg_vert_m)
         float_segs = [
             t for t in seg_candidates
             if t[0] <= floating_seg_dist_m and t[1] <= floating_seg_vert_m
+        ]
+        joint_float_zone_pair = (d3 <= floating_zone_min_dist_m) & (d_up < floating_zone_max_vert_m)
+        float_zone_segs = [
+            t for t in seg_candidates
+            if t[0] <= floating_zone_seg_dist_m and t[1] < floating_zone_max_vert_m
         ]
         if bool(joint_float_pair.any()) and float_segs:
             f_min_d3 = float(d3[joint_float_pair].min())
@@ -835,6 +856,25 @@ def compare_spatial_proximity(
                 warnings.append(
                     f"floating_origin_close_orbit: min3D={f_min_d3:.2f}m, seg3D={report_seg_d3:.2f}m, "
                     f"segVert={report_seg_vert:.2f}m (structural edge match below block threshold)"
+                )
+        if not reasons and bool(joint_float_zone_pair.any()) and float_zone_segs:
+            if (
+                hsv_p90 is not None
+                and sob_p90 is not None
+                and grad_p90 is not None
+                and hsv_p90 >= floating_zone_hsv_p90
+                and sob_p90 >= floating_zone_sobel_z_p90
+                and grad_p90 >= floating_zone_grad_p90
+            ):
+                fz_min_d3 = float(d3[joint_float_zone_pair].min())
+                fz_min_vert = float(d_up[joint_float_zone_pair & (d3 <= (fz_min_d3 + 1e-9))].min())
+                qual_d3, qual_vert = fz_min_d3, fz_min_vert
+                report_seg_d3, report_seg_vert, report_seg_name, report_seg_frames = float_zone_segs[0]
+                reasons.append(
+                    f"floating_origin_zone_collision: min3D={fz_min_d3:.2f}m <= {floating_zone_min_dist_m}m, "
+                    f"seg3D={report_seg_d3:.2f}m <= {floating_zone_seg_dist_m}m, minVert={fz_min_vert:.2f}m < {floating_zone_max_vert_m}m, "
+                    f"hsv_p90={hsv_p90:.3f} >= {floating_zone_hsv_p90}, sobelZ_p90={sob_p90:.3f} >= {floating_zone_sobel_z_p90}, "
+                    f"grad_p90={grad_p90:.3f} >= {floating_zone_grad_p90}"
                 )
     else:
         # Global-world / local-instance coordinates in meters: every tier enforces 3D distance AND

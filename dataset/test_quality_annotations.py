@@ -1496,11 +1496,13 @@ class TestQualityAnnotations(unittest.TestCase):
             self.assertEqual(p_strict.returncode, 2, p_strict.stdout + p_strict.stderr)
             self.assertEqual(m_dup.read_text(encoding="utf-8"), m_dup_orig)
 
-            # Permissive merge leaves BOTH colliding rows unmatched (zero duplicate wall_clip tags!)
+            # Permissive merge leaves BOTH colliding rows unmatched (zero duplicate wall_clip tags, explicit clean quality fields!)
             merged_perm, stats_perm = qa.apply_annotations_to_manifest(json.loads(m_dup_orig), qa.load_quality_annotations(ann_0007))
             self.assertEqual(stats_perm["matched_frames"], 0)
-            self.assertNotIn("quality_flags", merged_perm["frames"][0])
-            self.assertNotIn("quality_flags", merged_perm["frames"][1])
+            self.assertTrue(merged_perm["frames"][0]["quality_pass"])
+            self.assertEqual(merged_perm["frames"][0]["quality_flags"], [])
+            self.assertTrue(merged_perm["frames"][1]["quality_pass"])
+            self.assertEqual(merged_perm["frames"][1]["quality_flags"], [])
 
             # Single target j1/0007 matches cleanly!
             merged_one, stats_one = qa.apply_annotations_to_manifest(
@@ -1537,8 +1539,10 @@ class TestQualityAnnotations(unittest.TestCase):
                 qa.apply_annotations_to_manifest(m_derived, ann_short, strict_match=True)
             merged_d, stats_d = qa.apply_annotations_to_manifest(m_derived, ann_short, strict_match=False)
             self.assertEqual(stats_d["matched_frames"], 0)
-            self.assertNotIn("quality_flags", merged_d["frames"][0])
-            self.assertNotIn("quality_flags", merged_d["frames"][1])
+            self.assertTrue(merged_d["frames"][0]["quality_pass"])
+            self.assertEqual(merged_d["frames"][0]["quality_flags"], [])
+            self.assertTrue(merged_d["frames"][1]["quality_pass"])
+            self.assertEqual(merged_d["frames"][1]["quality_flags"], [])
 
             # 1c. repack_compact --quality-annotations with j1/0007 + j2/0007 does NOT duplicate wall_clip across both jobs!
             src_rp = td_p / "src_rp_r4"
@@ -1568,8 +1572,10 @@ class TestQualityAnnotations(unittest.TestCase):
             )
             self.assertEqual(rep_dup["annotated_frames"], 0)
             rp_dup_doc = json.loads(rp_out_m.read_text(encoding="utf-8"))
-            self.assertNotIn("quality_flags", rp_dup_doc["frames"][0])
-            self.assertNotIn("quality_flags", rp_dup_doc["frames"][1])
+            self.assertTrue(rp_dup_doc["frames"][0]["quality_pass"])
+            self.assertEqual(rp_dup_doc["frames"][0]["quality_flags"], [])
+            self.assertTrue(rp_dup_doc["frames"][1]["quality_pass"])
+            self.assertEqual(rp_dup_doc["frames"][1]["quality_flags"], [])
 
             # 2. repack_compact with ZERO new switches preserves legacy missing_channels dicts verbatim!
             for tag, legacy_mc in (
@@ -1646,7 +1652,8 @@ class TestQualityAnnotations(unittest.TestCase):
                 by_nm = {f["name"]: f for f in merged["frames"]}
                 self.assertFalse(by_nm["0007"]["quality_pass"], order_name)
                 self.assertEqual(by_nm["0007"]["quality_flags"], ["wall_clip"], order_name)
-                self.assertNotIn("quality_flags", by_nm["aaaa1111-7"], order_name)
+                self.assertTrue(by_nm["aaaa1111-7"]["quality_pass"], order_name)
+                self.assertEqual(by_nm["aaaa1111-7"]["quality_flags"], [], order_name)
 
                 # 2. Strict CLI --merge-manifest --strict-match: exits 2 before modifying manifest!
                 m_p = td_p / f"m_{order_name}.json"
@@ -1673,6 +1680,205 @@ class TestQualityAnnotations(unittest.TestCase):
                 self.assertEqual(meta_by_nm["0007"]["quality_flags"], ["wall_clip"], order_name)
                 self.assertTrue(meta_by_nm["aaaa1111-7"]["quality_pass"], order_name)
                 self.assertEqual(meta_by_nm["aaaa1111-7"]["quality_flags"], [], order_name)
+
+    def test_grt5_auto_frame_issues_explicit_quality_fields_and_metadata_disclosure(self):
+        """Regression test for G-RT5 per-frame static_or_duplicate auto-tagging, always-explicit
+        quality_pass/quality_flags on every frames[] entry (even when flagged_frames == 0), and
+        explicit missing_engine_time_frames / missing_camera_pos_frames disclosure."""
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            ds_ref = td_p / "roco-far-ref-grt5-compact"
+            _build_clean_redteam_dataset(
+                ds_ref, n_frames=12, hi_size=(320, 180), seed_offset=700, cam_origin=(50000.0, 1.5, 50000.0)
+            )
+            cat_idx = td_p / "catalog.json"
+            aa.build_catalog_index([ds_ref], out_path=cat_idx)
+
+            mc_reasons = {
+                "lit_hdr": "UE4 Mobile Forward 前向管线无独立 HDR 光照缓冲",
+                "motion_vectors": "UE4 Mobile Forward 前向管线未开启速度缓冲",
+                "normal": "UE4 Mobile Forward 前向管线无 G-Buffer 法线通道",
+                "material": "UE4 Mobile Forward 前向管线无 G-Buffer 材质通道",
+                "ui_layer": "本批次未开启独立 ui_layer 开关",
+            }
+            mc_path = td_p / "mc.json"
+            mc_path.write_text(json.dumps(mc_reasons, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            # 1. Build 20-frame continuous dataset with 6 exact stationary pause frames (idx 1, 5, 6, 7, 13, 14 -> 6/19=31.6% > 20%)
+            #    plus omitted camera_pos on idx 16, 17 and omitted engine_time_s on idx 18!
+            ds_pause = td_p / "roco-mid-pauses-compact"
+            saved_tm_hi = {}
+            saved_tm_lo = {}
+            pause_src = {1: 0, 5: 4, 6: 4, 7: 4, 13: 12, 14: 12}
+
+            def mutate_pauses(state, _fdir):
+                idx = state["idx"]
+                if idx in pause_src:
+                    src_i = pause_src[idx]
+                    state["tm_hi"] = saved_tm_hi[src_i].copy()
+                    state["tm_lo"] = saved_tm_lo[src_i].copy()
+                else:
+                    saved_tm_hi[idx] = state["tm_hi"].copy()
+                    saved_tm_lo[idx] = state["tm_lo"].copy()
+
+            _build_clean_redteam_dataset(ds_pause, n_frames=20, hi_size=(320, 180), seed_offset=10, mutate_fn=mutate_pauses)
+            for omit_cp_idx in (16, 17):
+                fj = ds_pause / f"abcd1234-{1000 + omit_cp_idx}" / "frame.json"
+                doc = json.loads(fj.read_text(encoding="utf-8"))
+                doc.pop("camera_pos", None)
+                fj.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+            fj18 = ds_pause / "abcd1234-1018" / "frame.json"
+            doc18 = json.loads(fj18.read_text(encoding="utf-8"))
+            doc18.pop("engine_time_s", None)
+            fj18.write_text(json.dumps(doc18, indent=2), encoding="utf-8")
+
+            ann_out = td_p / "pause_ann.json"
+            rep_out = td_p / "pause_rep.json"
+            p_run = subprocess.run(
+                [
+                    sys.executable, str(HERE / "adversarial_audit.py"), str(ds_pause),
+                    "--catalog-index", str(cat_idx),
+                    "--missing-channel-reasons", str(mc_path),
+                    "--write-annotations", str(ann_out),
+                    "--annotate-only",
+                    "--json", str(rep_out),
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_run.returncode, 0, p_run.stdout + p_run.stderr)
+            rep = json.loads(rep_out.read_text(encoding="utf-8"))
+            g5 = rep["gates"]["G-RT5_intradataset_dedup_density"]
+            self.assertEqual(g5["status"], "FAIL", g5)
+            expected_pause_uids = [f"abcd1234-{1000 + i}" for i in (1, 5, 6, 7, 13, 14)]
+            self.assertEqual(g5["near_dup_count"], 6)
+            self.assertEqual(g5["near_dup_frames"], expected_pause_uids)
+            self.assertEqual(sorted(g5["frame_issues"].keys()), sorted(expected_pause_uids))
+
+            ann = qa.load_quality_annotations(ann_out)
+            self.assertEqual(len(ann["frames"]), 20)
+            self.assertEqual(ann["dataset"]["missing_camera_pos_frames"], ["abcd1234-1016", "abcd1234-1017"])
+            self.assertEqual(ann["dataset"]["missing_engine_time_frames"], ["abcd1234-1018"])
+            by_name = {f["name"]: f for f in ann["frames"]}
+            for fr in ann["frames"]:
+                # Every frame must explicitly carry BOTH pass/flags and quality_pass/quality_flags!
+                self.assertIn("quality_pass", fr)
+                self.assertIn("quality_flags", fr)
+                self.assertEqual(fr["quality_pass"], fr["pass"])
+                self.assertEqual(fr["quality_flags"], fr["flags"])
+            for uid in expected_pause_uids:
+                self.assertFalse(by_name[uid]["pass"], uid)
+                self.assertFalse(by_name[uid]["quality_pass"], uid)
+                self.assertIn("static_or_duplicate", by_name[uid]["flags"], uid)
+                self.assertIn("static_or_duplicate", by_name[uid]["quality_flags"], uid)
+                self.assertIn("G-RT5", by_name[uid]["failed_gates"], uid)
+            # Moving anchor frames (e.g. idx 0, 4, 12) remain clean!
+            for clean_idx in (0, 2, 4, 8, 12, 15):
+                uid = f"abcd1234-{1000 + clean_idx}"
+                self.assertTrue(by_name[uid]["pass"], uid)
+                self.assertTrue(by_name[uid]["quality_pass"], uid)
+                self.assertEqual(by_name[uid]["quality_flags"], [], uid)
+
+            # 2. 100% clean dataset (flagged_frames == 0): --write-annotations AND release_manifest.py
+            #    (even without --quality-annotations or --keep-excluded-as-tags) MUST still write explicit
+            #    quality_pass=True / quality_flags=[] on every frames[] entry!
+            ds_clean = td_p / "roco-clean-explicit-compact"
+            _build_clean_redteam_dataset(ds_clean, n_frames=12, hi_size=(320, 180), seed_offset=200)
+            ann_clean_p = td_p / "clean_ann.json"
+            p_cl = subprocess.run(
+                [
+                    sys.executable, str(HERE / "adversarial_audit.py"), str(ds_clean),
+                    "--catalog-index", str(cat_idx),
+                    "--missing-channel-reasons", str(mc_path),
+                    "--write-annotations", str(ann_clean_p),
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_cl.returncode, 0, p_cl.stdout + p_cl.stderr)
+            ann_clean = qa.load_quality_annotations(ann_clean_p)
+            self.assertTrue(ann_clean["dataset"]["passed"])
+            self.assertEqual(ann_clean["dataset"]["flagged_frames"], 0)
+            self.assertEqual(ann_clean["dataset"]["missing_engine_time_frames"], [])
+            self.assertEqual(ann_clean["dataset"]["missing_camera_pos_frames"], [])
+            for fr in ann_clean["frames"]:
+                self.assertIs(fr["pass"], True)
+                self.assertIs(fr["quality_pass"], True)
+                self.assertEqual(fr["flags"], [])
+                self.assertEqual(fr["quality_flags"], [])
+
+            # 3. release_manifest.make_manifest path with template missing_channels & flagged_frames == 0 (no --quality-annotations):
+            #    verify every manifest frames[] entry still has explicit quality_pass & quality_flags + metadata disclosure!
+            from types import SimpleNamespace
+            from unittest.mock import patch
+            import release_manifest as rm
+
+            jid = "abcd12345678"
+            job_dir = td_p / jid
+            job_dir.mkdir()
+            seven_mc = {
+                ch: f"本测试未采集 {ch} 通道"
+                for ch in qa.STANDARD_BASELINE_CHANNELS
+                if ch != "tonemapped"
+            }
+            tpl_p = td_p / "tpl.json"
+            tpl_p.write_text(json.dumps({
+                "dataset": {"name": "roco-explicit-fields-test", "version": "20261229"},
+                "labels": {"game_id": "com.tencent.nrc", "device": "TEST"},
+                "missing_channels": seven_mc,
+            }, ensure_ascii=False, indent=2), encoding="utf-8")
+            fake_frames = []
+            for i in range(4):
+                fr_d = {
+                    "job": jid,
+                    "frame": 100 + i,
+                    "scene": "meadow",
+                    "qc": {"keep": True, "reasons": []},
+                    "tiers": {
+                        "48x32": {
+                            "tonemapped": {
+                                "size": [48, 32],
+                                "format": "PNG 8 位 RGB",
+                                "bytes": 512,
+                                "sha256": f"{i + 1:064x}",
+                                "path": f"job:{jid}:f{100 + i}",
+                            }
+                        }
+                    },
+                }
+                if i != 2:
+                    fr_d["engine_time_s"] = 1.0 + i * 0.1
+                if i != 3:
+                    fr_d["camera_pos"] = [float(i), 2.0, 3.0]
+                fake_frames.append(fr_d)
+
+            rel_out = td_p / "rel_out" / "dataset-manifest.json"
+            rel_args = SimpleNamespace(
+                job=[str(job_dir)], run_ids=None, template=tpl_p, scene=None,
+                include_rejected=False, workers=1, keep_composited_ui=False,
+                sparse_3d_menu=False, exclude=None, dedupe=0.0, out=rel_out,
+                render_description=None,
+            )
+            with patch.object(rm, "capture", return_value=(fake_frames, [], None, None, "com.tencent.nrc")):
+                rm.make_manifest(rel_args)
+            rel_doc = json.loads(rel_out.read_text(encoding="utf-8"))
+            self.assertEqual(rel_doc["quality_annotations"]["flagged_frames"], 0)
+            self.assertEqual(len(rel_doc["frames"]), 4)
+            for fr in rel_doc["frames"]:
+                self.assertIn("quality_pass", fr)
+                self.assertIn("quality_flags", fr)
+                self.assertIs(fr["quality_pass"], True)
+                self.assertEqual(fr["quality_flags"], [])
+            self.assertEqual(rel_doc["quality_annotations"]["missing_engine_time_frames"], ["abcd1234-102"])
+            self.assertEqual(rel_doc["quality_annotations"]["missing_camera_pos_frames"], ["abcd1234-103"])
+
+            # 4. Contradictory quality_pass / quality_flags in annotations JSON MUST be rejected fail-closed!
+            bad_ann = json.loads(ann_clean_p.read_text(encoding="utf-8"))
+            bad_ann["frames"][0]["quality_pass"] = False
+            with self.assertRaises(qa.QualityAnnotationError):
+                qa.validate_quality_annotations(bad_ann)
+            bad_ann2 = json.loads(ann_clean_p.read_text(encoding="utf-8"))
+            bad_ann2["frames"][0]["quality_flags"] = ["wall_clip"]
+            with self.assertRaises(qa.QualityAnnotationError):
+                qa.validate_quality_annotations(bad_ann2)
 
 
 if __name__ == "__main__":

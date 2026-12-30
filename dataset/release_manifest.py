@@ -1453,6 +1453,19 @@ def make_manifest(args):
                             "failed_gates": ["CHANNEL_BASELINE"],
                             "reason_zh": f"CHANNEL_BASELINE：{qa.label_zh_for_tag('missing_channel_unexplained')}",
                         })
+            # Always write explicit normalized per-frame quality_pass/quality_flags even when flagged_frames == 0
+            for f in frames:
+                if not isinstance(f, dict):
+                    continue
+                f_flags = sorted({str(x).strip() for x in (f.get("quality_flags") or []) if isinstance(x, str) and x.strip()})
+                f_gates = sorted({str(x).strip() for x in (f.get("quality_failed_gates") or []) if isinstance(x, str) and x.strip()})
+                f_reason = str(f.get("quality_reason_zh") or "").strip()
+                f_pass = (f.get("quality_pass") if isinstance(f.get("quality_pass"), bool) else True) and (len(f_flags) == 0)
+                f["quality_pass"] = f_pass
+                f["quality_flags"] = f_flags
+                f["quality_failed_gates"] = f_gates
+                f["quality_reason_zh"] = f_reason
+            meta_cov = qa.evaluate_metadata_completeness(frames)
             flagged = [f for f in frames if not f.get("quality_pass", True)]
             all_frame_flag_counts = {}
             all_frame_gates = set()
@@ -1492,6 +1505,8 @@ def make_manifest(args):
                 "present_channels": channel_cov["present_channels"],
                 "missing_channels": channel_cov["missing_channels"],
                 "unexplained_missing_channels": unexplained_ch,
+                "missing_engine_time_frames": meta_cov["missing_engine_time_frames"],
+                "missing_camera_pos_frames": meta_cov["missing_camera_pos_frames"],
                 "total_frames": len(frames),
                 "passed_frames": len(frames) - len(flagged),
                 "flagged_frames": len(flagged),

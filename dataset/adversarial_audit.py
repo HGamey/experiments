@@ -116,7 +116,7 @@ DEFAULT_MAX_CAM_OVERLAP = 0.60
 DEFAULT_HARD_CAM_OVERLAP = 0.85
 DEFAULT_ALTITUDE_RADIUS = 8.0
 DEFAULT_SEMANTIC_COS_THRESH = 0.90
-FLOATING_ORIGIN_GAMES = frozenset({"gi"})
+FLOATING_ORIGIN_GAMES = spf.FLOATING_ORIGIN_GAMES
 KNOWN_GAME_PREFIXES = ("gi", "yh", "roco", "ww", "zzz", "hsr", "naraka")
 
 # G-RT7 defaults (strictly env/CLI configured — no internal endpoints, paths, or model names hardcoded)
@@ -1816,11 +1816,13 @@ def evaluate_grt5_intradataset_dedup(
 ):
     """Intra-segment adj_MAE + full-frame cross-time clustering + consecutive frozen run + worst-20% window gate."""
     ordered = _order_frames(frames)
+    uids = qa.assign_unique_frame_uids(ordered)
     items = []
-    for f in ordered:
+    for idx, f in enumerate(ordered):
         th = _load_frame_thumb(f, size=(160, 90))
         if th is not None:
-            items.append((f, th))
+            uid = str(f.get("_uid") or uids[idx]).strip()
+            items.append((f, uid, th))
 
     n = len(items)
     if n < 2:
@@ -1828,46 +1830,76 @@ def evaluate_grt5_intradataset_dedup(
             "gate": "G-RT5",
             "status": "SKIP" if dataset_role == "sample" else "FAIL",
             "frames_checked": n,
+            "near_dup_count": 0,
+            "near_dup_frames": [],
             "violations": [] if dataset_role == "sample" else [{"kind": "too_few_frames", "detail": f"有效帧数仅 {n} 帧"}],
         }
 
-    thumbs = [th for _, th in items]
+    thumbs = [th for _, _, th in items]
+    max_allowed_frozen_run = max(5, int(round(0.08 * n)))
 
     # 1. Strictly intra-segment adj_MAE (never compute across segment/job boundaries)
     adj_maes = []
-    seg_adj_runs = []
-    cur_run = 0
+    adj_pair_uids = []
+    near_dup_frames = []
+    near_dup_seen = set()
+    frozen_run_frames = []
+    frozen_run_seen = set()
+
+    def _flush_frozen_run(run_uids):
+        if len(run_uids) > max_allowed_frozen_run:
+            for u in run_uids:
+                if u not in frozen_run_seen:
+                    frozen_run_seen.add(u)
+                    frozen_run_frames.append(u)
+
+    cur_run_uids = []
     max_frozen_run = 0
     for i in range(1, n):
-        f_prev, th_prev = items[i - 1]
-        f_curr, th_curr = items[i]
+        f_prev, _uid_prev, th_prev = items[i - 1]
+        f_curr, uid_curr, th_curr = items[i]
         same_seg = (
             str(f_curr.get("segment") or "") == str(f_prev.get("segment") or "")
             and str(f_curr.get("job") or "") == str(f_prev.get("job") or "")
         )
         if not same_seg:
-            cur_run = 0
+            _flush_frozen_run(cur_run_uids)
+            cur_run_uids = []
             continue
         m = float(np.abs(th_curr - th_prev).mean())
         adj_maes.append(m)
+        adj_pair_uids.append(uid_curr)
+        if m < near_dup_mae and uid_curr not in near_dup_seen:
+            near_dup_seen.add(uid_curr)
+            near_dup_frames.append(uid_curr)
         if m < frozen_run_mae:
-            cur_run += 1
-            if cur_run > max_frozen_run:
-                max_frozen_run = cur_run
+            cur_run_uids.append(uid_curr)
+            if len(cur_run_uids) > max_frozen_run:
+                max_frozen_run = len(cur_run_uids)
         else:
-            cur_run = 0
-        seg_adj_runs.append(m)
+            _flush_frozen_run(cur_run_uids)
+            cur_run_uids = []
+    _flush_frozen_run(cur_run_uids)
 
     # Fallback if every frame was in its own segment (still caught by G-RT10 for training)
     if not adj_maes:
-        adj_maes = [float(np.abs(thumbs[i] - thumbs[i - 1]).mean()) for i in range(1, n)]
-        cur_run = 0
-        for m in adj_maes:
+        cur_run_uids = []
+        for i in range(1, n):
+            uid_curr = items[i][1]
+            m = float(np.abs(thumbs[i] - thumbs[i - 1]).mean())
+            adj_maes.append(m)
+            adj_pair_uids.append(uid_curr)
+            if m < near_dup_mae and uid_curr not in near_dup_seen:
+                near_dup_seen.add(uid_curr)
+                near_dup_frames.append(uid_curr)
             if m < frozen_run_mae:
-                cur_run += 1
-                max_frozen_run = max(max_frozen_run, cur_run)
+                cur_run_uids.append(uid_curr)
+                if len(cur_run_uids) > max_frozen_run:
+                    max_frozen_run = len(cur_run_uids)
             else:
-                cur_run = 0
+                _flush_frozen_run(cur_run_uids)
+                cur_run_uids = []
+        _flush_frozen_run(cur_run_uids)
 
     adj_med = float(np.median(adj_maes))
     adj_mean = float(np.mean(adj_maes))
@@ -1877,11 +1909,26 @@ def evaluate_grt5_intradataset_dedup(
 
     # Worst 20% contiguous sliding window mean adj_MAE (catches 35-40% frozen tails)
     worst_window_mae = None
+    low_motion_window_frames = []
     if len(adj_maes) >= 5:
         win = max(2, int(round(0.20 * len(adj_maes))))
         csum = np.cumsum(np.concatenate([[0.0], np.asarray(adj_maes, dtype=np.float64)]))
         win_means = (csum[win:] - csum[:-win]) / float(win)
         worst_window_mae = float(win_means.min())
+        if worst_window_mae < min_worst_window_mae:
+            failing_pair_idxs = set()
+            for k_win, wm in enumerate(win_means):
+                if float(wm) < min_worst_window_mae:
+                    failing_pair_idxs.update(range(k_win, k_win + win))
+            low_idxs = [idx_p for idx_p in sorted(failing_pair_idxs) if adj_maes[idx_p] < near_dup_mae]
+            if not low_idxs:
+                low_idxs = sorted(failing_pair_idxs)
+            seen_lw = set()
+            for idx_p in low_idxs:
+                u = adj_pair_uids[idx_p]
+                if u not in seen_lw:
+                    seen_lw.add(u)
+                    low_motion_window_frames.append(u)
 
     # 2. unique_8: greedy independent viewpoint clustering across up to 8 evenly-spaced frames
     u8_idxs = _sample_indices(n, 8)
@@ -1896,6 +1943,7 @@ def evaluate_grt5_intradataset_dedup(
     flat_thumbs = np.stack([t.reshape(-1) for t in thumbs], axis=0)  # (N, D)
     full_centers = []
     exact_hashes = set()
+    cross_time_dup_frames = []
     for i in range(n):
         v = flat_thumbs[i]
         exact_hashes.add(hashlib.blake2b(np.rint(v * 255.0).astype(np.uint8).tobytes(), digest_size=16).hexdigest())
@@ -1906,12 +1954,13 @@ def evaluate_grt5_intradataset_dedup(
             dists = np.abs(centers_arr - v[None, :]).mean(axis=1)
             if float(dists.min()) >= full_cluster_mae:
                 full_centers.append(v)
+            else:
+                cross_time_dup_frames.append(items[i][1])
     full_unique_count = len(full_centers)
     full_unique_ratio = full_unique_count / float(n)
     exact_unique_count = len(exact_hashes)
 
     static_showcase = _has_static_showcase_contract(ordered, inputs=inputs)
-    max_allowed_frozen_run = max(5, int(round(0.08 * n)))
 
     violations = []
     if dataset_role == "sample":
@@ -1934,6 +1983,7 @@ def evaluate_grt5_intradataset_dedup(
         if near_dup_ratio > max_near_dup_ratio:
             violations.append({
                 "kind": "excessive_near_duplicates",
+                "near_dup_count": near_dup_cnt,
                 "near_dup_ratio": round(near_dup_ratio, 4),
                 "threshold": max_near_dup_ratio,
                 "detail": f"段内近重复帧占比 {near_dup_ratio*100:.1f}% > {max_near_dup_ratio*100:.1f}% (MAE<{near_dup_mae})",
@@ -1973,7 +2023,31 @@ def evaluate_grt5_intradataset_dedup(
                 "detail": f"最差 20% 连续窗口平均 adj_MAE={worst_window_mae:.5f} < {min_worst_window_mae}（尾段/局部冻结灌水）",
             })
 
-    return {
+    frame_issues_g5 = {}
+
+    def _add_g5_issue(fname, kind):
+        b = frame_issues_g5.setdefault(fname, [])
+        if kind not in b:
+            b.append(kind)
+
+    triggered_g5 = {v["kind"] for v in violations}
+    if "excessive_near_duplicates" in triggered_g5:
+        for u in near_dup_frames:
+            _add_g5_issue(u, "excessive_near_duplicates")
+    if "frozen_frame_run" in triggered_g5:
+        for u in frozen_run_frames:
+            _add_g5_issue(u, "frozen_frame_run")
+    if "excessive_cross_time_duplicates" in triggered_g5:
+        for u in cross_time_dup_frames:
+            _add_g5_issue(u, "excessive_cross_time_duplicates")
+    if "low_motion_window" in triggered_g5:
+        for u in low_motion_window_frames:
+            _add_g5_issue(u, "low_motion_window")
+    if "sample_100pct_static_trash" in triggered_g5:
+        for u in near_dup_frames:
+            _add_g5_issue(u, "sample_100pct_static_trash")
+
+    out_g5 = {
         "gate": "G-RT5",
         "status": "PASS" if not violations else "FAIL",
         "dataset_role": dataset_role,
@@ -1982,7 +2056,9 @@ def evaluate_grt5_intradataset_dedup(
         "adj_mae_min": round(adj_min, 5),
         "adj_mae_median": round(adj_med, 5),
         "adj_mae_mean": round(adj_mean, 5),
+        "near_dup_count": near_dup_cnt,
         "near_dup_ratio": round(near_dup_ratio, 4),
+        "near_dup_frames": near_dup_frames,
         "unique_8": unique_8,
         "unique_8_sampled": len(u8_idxs),
         "full_unique_count": full_unique_count,
@@ -1993,6 +2069,9 @@ def evaluate_grt5_intradataset_dedup(
         "violation_count": len(violations),
         "violations": violations,
     }
+    if frame_issues_g5:
+        out_g5["frame_issues"] = frame_issues_g5
+    return out_g5
 
 
 # ── G-RT6: Cross-Dataset Deduplication Gate ──
