@@ -675,12 +675,43 @@ def _build_dir_to_tiers_map(tiers):
     return dmap
 
 
+_TIER_WH_RE = re.compile(r"^(\d+)[xX](\d+)$")
+
+
+def _read_png_header_33(source, rel_posix):
+    """Read at most the first 33 bytes (PNG signature + IHDR) of a listed frame member."""
+    try:
+        if source[0] == "dir":
+            p = Path(source[1]) / rel_posix
+            with open(p, "rb") as fh:
+                return fh.read(33)
+        if source[0] == "tar":
+            loc = source[2].get(rel_posix)
+            if loc is None:
+                return b""
+            off, sz = loc
+            with open(source[1], "rb") as tf:
+                tf.seek(off)
+                return tf.read(min(33, sz))
+    except Exception:
+        return b""
+    return b""
+
+
 def _build_tier_sizes_map(frames):
-    """Map declared tier name -> set of declared (width, height) tuples across all frames."""
+    """Map declared tier name -> set of declared/observed (width, height) tuples across all frames.
+
+    Evidence priority per declared tier:
+      1. Explicit manifest ``size: [w, h]`` entries across all frames.
+      2. For any tier still missing explicit sizes, observed IHDR ``(w, h)`` of its listed PNGs.
+      3. For any tier still missing sizes, unambiguous ``<W>x<H>`` tier key names.
+    """
     smap = {}
+    all_tiers = set()
     for f in frames or ():
         tiers = (f.get("meta") or {}).get("tiers") or {}
         for tier, members in tiers.items():
+            all_tiers.add(tier)
             if not isinstance(members, dict):
                 continue
             for item in members.values():
@@ -694,6 +725,38 @@ def _build_tier_sizes_map(frames):
                             smap.setdefault(tier, set()).add((w, h))
                     except Exception:
                         pass
+
+    missing_tiers = {t for t in all_tiers if not smap.get(t)}
+    if missing_tiers:
+        for f in frames or ():
+            source = f.get("source")
+            if not source:
+                continue
+            tiers = (f.get("meta") or {}).get("tiers") or {}
+            for tier in missing_tiers:
+                members = tiers.get(tier)
+                if not isinstance(members, dict):
+                    continue
+                for item in members.values():
+                    if not isinstance(item, dict) or not item.get("file"):
+                        continue
+                    rel = PurePosixPath(str(item["file"])).as_posix()
+                    if not rel.lower().endswith(".png"):
+                        continue
+                    hdr = _read_png_header_33(source, rel)
+                    info = _png_ihdr_info(hdr)
+                    if info is not None and info[0] > 0 and info[1] > 0:
+                        smap.setdefault(tier, set()).add((info[0], info[1]))
+
+    for tier in all_tiers:
+        if smap.get(tier):
+            continue
+        m = _TIER_WH_RE.match(str(tier).strip())
+        if m:
+            w, h = int(m.group(1)), int(m.group(2))
+            if w > 0 and h > 0:
+                smap.setdefault(tier, set()).add((w, h))
+
     return smap
 
 
@@ -815,7 +878,9 @@ def _infer_unlisted_png_tier(
             return size_hits[0], None
         if len(size_hits) > 1:
             return fallback, f"{rel} 实际尺寸 {list(img_size)} 同时匹配多个档位 {size_hits}，无法唯一归属"
-        if any(tier_sizes.get(t) for t in all_tiers):
+        # Only reject as size-mismatched when EVERY declared tier has known size evidence,
+        # preventing false positives when some declared tiers lack size metadata/images.
+        if all_tiers and all(tier_sizes.get(t) for t in all_tiers):
             return fallback, f"{rel} 实际尺寸 {list(img_size)} 与全集任何已声明档位尺寸均不匹配"
 
     return fallback, None
