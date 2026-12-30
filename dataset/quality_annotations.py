@@ -88,6 +88,7 @@ VIOLATION_KIND_TO_TAG = {
     "local_pure_black_hole": "black_hole_or_blank",
     "dynamic_mask_all_zero": "dynamic_mask_dropout",
     "dynamic_mask_severe_dropout": "dynamic_mask_dropout",
+    "dynamic_mask_unreadable_16bit": "dynamic_mask_dropout",
     "ui_layer_not_rgba": "world_text_or_ui",
     "ui_layer_3d_bleed_excessive_opacity": "world_text_or_ui",
     "ui_layer_all_transparent": "world_text_or_ui",

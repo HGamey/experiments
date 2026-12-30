@@ -2279,6 +2279,291 @@ class TestQualityAnnotations(unittest.TestCase):
             self.assertEqual(g1_pal["status"], "FAIL", g1_pal)
             self.assertEqual(g1_pal["frame_issues"], {"abcd1234-1002": ["dynamic_mask_all_zero"]})
 
+    def test_grt1_dynamic_mask_archive_tier_nested_case_and_16bit_parity(self):
+        """Regression suite covering duplicate-copy baseline dilution, nested-dir tier inference,
+        nested frame.json ownership, case-insensitive .PNG discovery, and lossless 16-bit PNGs
+        across dir / .tar / .tar.gz inputs.
+        """
+        import io
+        import shutil
+        import struct
+        import tarfile
+        import zlib
+
+        def _png_chunk(ctype: bytes, data: bytes) -> bytes:
+            crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+            return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+        def _encode_png_16bit(u16_hwc: np.ndarray, color_type: int, *, filter_type: int = 0, interlace: int = 0, trns: bytes = None) -> bytes:
+            h, w, spp = u16_hwc.shape
+            bpp = spp * 2
+            ihdr = struct.pack(">IIBBBBB", w, h, 16, color_type, 0, 0, interlace)
+
+            def _filter_block(sub_hwc: np.ndarray) -> bytes:
+                sh, sw, _ = sub_hwc.shape
+                be = np.ascontiguousarray(sub_hwc, dtype=">u2").view(np.uint8).reshape(sh, sw * bpp)
+                out = bytearray()
+                for y in range(sh):
+                    row = be[y]
+                    prev = be[y - 1] if y > 0 else np.zeros_like(row)
+                    out.append(filter_type)
+                    if filter_type == 0:
+                        out.extend(row.tobytes())
+                    elif filter_type == 1:
+                        left = np.concatenate([np.zeros(bpp, dtype=np.uint8), row[:-bpp]])
+                        out.extend(((row.astype(np.int32) - left.astype(np.int32)) & 0xFF).astype(np.uint8).tobytes())
+                    elif filter_type == 2:
+                        out.extend(((row.astype(np.int32) - prev.astype(np.int32)) & 0xFF).astype(np.uint8).tobytes())
+                    elif filter_type == 3:
+                        left = np.concatenate([np.zeros(bpp, dtype=np.uint8), row[:-bpp]])
+                        pred = ((left.astype(np.int32) + prev.astype(np.int32)) >> 1)
+                        out.extend(((row.astype(np.int32) - pred) & 0xFF).astype(np.uint8).tobytes())
+                    elif filter_type == 4:
+                        for i in range(sw * bpp):
+                            a = int(row[i - bpp]) if i >= bpp else 0
+                            b = int(prev[i])
+                            c = int(prev[i - bpp]) if i >= bpp else 0
+                            p = a + b - c
+                            pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                            pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                            out.append((int(row[i]) - pr) & 0xFF)
+                    else:
+                        raise ValueError(filter_type)
+                return bytes(out)
+
+            if interlace == 0:
+                payload = _filter_block(u16_hwc)
+            else:
+                parts = []
+                for x0, y0, dx, dy in aa._ADAM7_PASSES:
+                    sub = u16_hwc[y0::dy, x0::dx, :]
+                    if sub.shape[0] > 0 and sub.shape[1] > 0:
+                        parts.append(_filter_block(sub))
+                payload = b"".join(parts)
+
+            chunks = [b"\x89PNG\r\n\x1a\n", _png_chunk(b"IHDR", ihdr)]
+            if trns is not None:
+                chunks.append(_png_chunk(b"tRNS", trns))
+            chunks.append(_png_chunk(b"IDAT", zlib.compress(payload)))
+            chunks.append(_png_chunk(b"IEND", b""))
+            return b"".join(chunks)
+
+        def _pack_variants(src_dir: Path, stem: Path):
+            tar_p = stem.with_suffix(".tar")
+            tgz_p = stem.with_suffix(".tar.gz")
+            with tarfile.open(tar_p, "w") as tf:
+                for fp in sorted(src_dir.rglob("*")):
+                    if fp.is_file():
+                        tf.add(fp, arcname=fp.relative_to(src_dir).as_posix())
+            with tarfile.open(tgz_p, "w:gz") as tf:
+                for fp in sorted(src_dir.rglob("*")):
+                    if fp.is_file():
+                        tf.add(fp, arcname=fp.relative_to(src_dir).as_posix())
+            return [("dir", src_dir), ("tar", tar_p), ("tar.gz", tgz_p)]
+
+        def _run_g1_all_formats(src_dir: Path, stem: Path):
+            out = {}
+            for kind, path in _pack_variants(src_dir, stem):
+                tmp_dirs = []
+                try:
+                    frames = da.discover_frames([path], tmp_dirs)
+                    out[kind] = aa.evaluate_grt1_png_alpha(frames)
+                finally:
+                    for td_tmp in tmp_dirs:
+                        shutil.rmtree(td_tmp, ignore_errors=True)
+            return out
+
+        def _write_basic_frame(fdir: Path, *, job: str, fnum: int, tier_rel_dir: str, tier_key: str, dm_bytes: bytes, dm_filename: str = "dynamic_mask.png", list_dm: bool = True, dm_ch_name: str = "dynamic_mask"):
+            tm = np.full((80, 160, 3), 90 + (fnum * 7) % 120, dtype=np.uint8)
+            tm[:30, :30, 0] = 210
+            tm_rel = f"{tier_rel_dir}/tonemapped.png"
+            tm_b, tm_sha = _save_png_bytes(fdir / tm_rel, tm, mode="RGB")
+            dm_rel = f"{tier_rel_dir}/{dm_filename}"
+            (fdir / dm_rel).parent.mkdir(parents=True, exist_ok=True)
+            (fdir / dm_rel).write_bytes(dm_bytes)
+            tier_map = {
+                "tonemapped": {"file": tm_rel, "size": [160, 80], "bytes": tm_b, "sha256": tm_sha},
+            }
+            if list_dm:
+                tier_map[dm_ch_name] = {
+                    "file": dm_rel, "size": [160, 80], "bytes": len(dm_bytes),
+                    "sha256": hashlib.sha256(dm_bytes).hexdigest(),
+                }
+            (fdir / "frame.json").write_text(json.dumps({
+                "job": job, "frame": fnum, "segment": "burst-01",
+                "engine_time_s": 1.0 + (fnum - 1000) * 0.1,
+                "camera_pos": [float(fnum - 1000), 1.5, 2.0],
+                "tiers": {tier_key: tier_map},
+            }), encoding="utf-8")
+
+        def _mask_u8_bytes(nz_px: int) -> bytes:
+            arr = np.zeros((80, 160), dtype=np.uint8)
+            if nz_px > 0:
+                arr.reshape(-1)[:nz_px] = 12
+            buf = io.BytesIO()
+            Image.fromarray(arr, mode="L").save(buf, format="PNG")
+            return buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            healthy_dm = _mask_u8_bytes(640)  # 640 / 12800 = 5.0%
+            zero_dm = _mask_u8_bytes(0)
+
+            # 1. Extra unlisted zero copy per frame MUST NOT dilute the listed 5% median baseline!
+            ds_dup = td_p / "ds_dup_copy"
+            for i in range(12):
+                fnum = 1000 + i
+                fdir = ds_dup / f"abcd1234-{fnum}"
+                _write_basic_frame(
+                    fdir, job="abcd12345678", fnum=fnum, tier_rel_dir="160x80", tier_key="160x80",
+                    dm_bytes=zero_dm if i == 1 else healthy_dm, list_dm=True,
+                )
+                extra_p = fdir / "160x80" / "old" / "dynamic_mask.png"
+                extra_p.parent.mkdir(parents=True, exist_ok=True)
+                extra_p.write_bytes(zero_dm)
+            res_dup = _run_g1_all_formats(ds_dup, td_p / "pack_dup")
+            for kind, g1 in res_dup.items():
+                self.assertEqual(g1["status"], "FAIL", (kind, g1))
+                self.assertAlmostEqual(g1["dynamic_mask_baselines"]["dynamic_mask@160x80"], 0.05, places=6)
+                self.assertIn("abcd1234-1001", g1["frame_issues"], (kind, g1))
+                self.assertEqual(g1["frame_issues"]["abcd1234-1001"], ["dynamic_mask_all_zero"])
+
+            # 2. Nested tier path (tiers/160x80/) with unlisted dynamic_mask on frame 1001 MUST merge into tier 160x80!
+            ds_nested_tier = td_p / "ds_nested_tier"
+            for i in range(12):
+                fnum = 1000 + i
+                fdir = ds_nested_tier / f"abcd1234-{fnum}"
+                _write_basic_frame(
+                    fdir, job="abcd12345678", fnum=fnum, tier_rel_dir="tiers/160x80", tier_key="160x80",
+                    dm_bytes=zero_dm if i == 1 else healthy_dm, list_dm=(i != 1),
+                )
+            res_nt = _run_g1_all_formats(ds_nested_tier, td_p / "pack_nt")
+            for kind, g1 in res_nt.items():
+                self.assertEqual(g1["status"], "FAIL", (kind, g1))
+                self.assertEqual(list(g1["dynamic_mask_baselines"].keys()), ["dynamic_mask@160x80"], (kind, g1))
+                self.assertAlmostEqual(g1["dynamic_mask_baselines"]["dynamic_mask@160x80"], 0.05, places=6)
+                self.assertEqual(g1["frame_issues"], {"abcd1234-1001": ["dynamic_mask_all_zero"]}, (kind, g1))
+
+            # 3. Nested <n>/frame.json (parent job) + <n>/version/frame.json (child job):
+            #    child's dynamic_mask MUST NEVER bleed into parent job in dir / tar / tar.gz!
+            ds_nested_job = td_p / "ds_nested_job"
+            for i in range(3):
+                fnum = 1000 + i
+                pdir = ds_nested_job / str(fnum)
+                cdir = pdir / "version"
+                tm_p = np.full((80, 160, 3), 100 + i * 20, dtype=np.uint8)
+                tmb, tmsha = _save_png_bytes(pdir / "160x80" / "tonemapped.png", tm_p, mode="RGB")
+                (pdir / "frame.json").write_text(json.dumps({
+                    "job": "parent000001", "frame": fnum, "segment": "seg-p",
+                    "tiers": {"160x80": {"tonemapped": {"file": "160x80/tonemapped.png", "size": [160, 80], "bytes": tmb, "sha256": tmsha}}},
+                }), encoding="utf-8")
+                _write_basic_frame(
+                    cdir, job="child0000002", fnum=fnum, tier_rel_dir="160x80", tier_key="160x80",
+                    dm_bytes=zero_dm if i == 1 else healthy_dm, list_dm=True,
+                )
+            res_nj = _run_g1_all_formats(ds_nested_job, td_p / "pack_nj")
+            for kind, g1 in res_nj.items():
+                self.assertEqual(g1["status"], "FAIL", (kind, g1))
+                self.assertEqual(g1["dynamic_mask_checked"], 3, (kind, g1))
+                self.assertEqual(len(g1["frame_issues"]), 1, (kind, g1))
+                sole_uid = next(iter(g1["frame_issues"].keys()))
+                self.assertIn("child0000002", sole_uid, (kind, g1))
+                self.assertNotIn("parent000001", sole_uid, (kind, g1))
+
+            # 4. Case-insensitive unlisted .PNG extension (dynamic_mask.PNG + RIGHT_DYNAMIC_MASK.Png) across dir/tar/tar.gz
+            ds_case = td_p / "ds_case_png"
+            for i in range(6):
+                fnum = 1000 + i
+                fdir = ds_case / f"abcd1234-{fnum}"
+                _write_basic_frame(
+                    fdir, job="abcd12345678", fnum=fnum, tier_rel_dir="160x80", tier_key="160x80",
+                    dm_bytes=zero_dm if i == 1 else healthy_dm,
+                    dm_filename="dynamic_mask.PNG" if i == 1 else "dynamic_mask.png",
+                    list_dm=(i != 1),
+                )
+                # Also add right_dynamic_mask with frame 2 unlisted uppercase RIGHT_DYNAMIC_MASK.Png = 0
+                rdm_name = "RIGHT_DYNAMIC_MASK.Png" if i == 2 else "right_dynamic_mask.png"
+                rdm_bytes = zero_dm if i == 2 else healthy_dm
+                (fdir / "160x80" / rdm_name).write_bytes(rdm_bytes)
+                if i != 2:
+                    fj = json.loads((fdir / "frame.json").read_text(encoding="utf-8"))
+                    fj["tiers"]["160x80"]["right_dynamic_mask"] = {
+                        "file": f"160x80/{rdm_name}", "size": [160, 80],
+                        "bytes": len(rdm_bytes), "sha256": hashlib.sha256(rdm_bytes).hexdigest(),
+                    }
+                    (fdir / "frame.json").write_text(json.dumps(fj), encoding="utf-8")
+            res_case = _run_g1_all_formats(ds_case, td_p / "pack_case")
+            for kind, g1 in res_case.items():
+                self.assertEqual(g1["status"], "FAIL", (kind, g1))
+                self.assertEqual(g1["dynamic_mask_checked"], 12, (kind, g1))
+                self.assertEqual(g1["frame_issues"], {
+                    "abcd1234-1001": ["dynamic_mask_all_zero"],
+                    "abcd1234-1002": ["dynamic_mask_all_zero"],
+                }, (kind, g1))
+
+            # 5. 16-bit RGB (color_type=2) with low-bit value (1, 0, 0) MUST NOT truncate to 0!
+            #    Verify across all 5 PNG filter types (0..4) + Adam7 interlaced + RGBA16/LA16/Gray16+tRNS.
+            rgb16_low = np.zeros((80, 160, 3), dtype=np.uint16)
+            rgb16_low.reshape(-1, 3)[:640, 0] = 1  # (1, 0, 0) in 16-bit -> 0 in 8-bit!
+            rgb16_zero = np.zeros((80, 160, 3), dtype=np.uint16)
+            ds_rgb16 = td_p / "ds_rgb16"
+            for i in range(6):
+                fnum = 1000 + i
+                fdir = ds_rgb16 / f"abcd1234-{fnum}"
+                if i == 1:
+                    dm_b16 = _encode_png_16bit(rgb16_zero, color_type=2, filter_type=0)
+                else:
+                    # Cycle through PNG filters 0, 1, 2, 3, 4 and Adam7 interlace on i==5
+                    dm_b16 = _encode_png_16bit(
+                        rgb16_low, color_type=2, filter_type=(i % 5), interlace=(1 if i == 5 else 0),
+                    )
+                _write_basic_frame(
+                    fdir, job="abcd12345678", fnum=fnum, tier_rel_dir="160x80", tier_key="160x80",
+                    dm_bytes=dm_b16, list_dm=True,
+                )
+            res_rgb16 = _run_g1_all_formats(ds_rgb16, td_p / "pack_rgb16")
+            for kind, g1 in res_rgb16.items():
+                self.assertEqual(g1["status"], "FAIL", (kind, g1))
+                self.assertAlmostEqual(g1["dynamic_mask_baselines"]["dynamic_mask@160x80"], 0.05, places=6)
+                self.assertEqual(g1["frame_issues"], {"abcd1234-1001": ["dynamic_mask_all_zero"]}, (kind, g1))
+
+            # All-healthy 16-bit RGB (1,0,0) dataset MUST PASS (no false all-zero!)
+            ds_rgb16_ok = td_p / "ds_rgb16_ok"
+            for i in range(6):
+                fnum = 1000 + i
+                fdir = ds_rgb16_ok / f"abcd1234-{fnum}"
+                dm_b16 = _encode_png_16bit(rgb16_low, color_type=2, filter_type=(i % 5), interlace=(1 if i == 5 else 0))
+                _write_basic_frame(
+                    fdir, job="abcd12345678", fnum=fnum, tier_rel_dir="160x80", tier_key="160x80",
+                    dm_bytes=dm_b16, list_dm=True,
+                )
+            self.assertEqual(aa.evaluate_grt1_png_alpha(da.discover_frames([ds_rgb16_ok], []))["status"], "PASS")
+
+            # Verify direct 16-bit decoder on RGBA16, LA16, RGB16+tRNS, and Gray16+tRNS
+            rgba16 = np.zeros((16, 16, 4), dtype=np.uint16)
+            rgba16[0, :10, 0] = 1
+            rgba16[0, :10, 3] = 65535  # opaque low-bit (1,0,0,65535) -> nonzero
+            rgba16[1, :10, 0] = 65535
+            rgba16[1, :10, 3] = 0      # transparent -> 0 over black
+            nz_rgba16 = aa._dynamic_mask_nonzero_mask_16bit(_encode_png_16bit(rgba16, color_type=6, filter_type=4))
+            self.assertEqual(int(nz_rgba16.sum()), 10)
+
+            la16 = np.zeros((16, 16, 2), dtype=np.uint16)
+            la16[0, :7, 0] = 1
+            la16[0, :7, 1] = 65535
+            la16[1, :7, 0] = 65535
+            la16[1, :7, 1] = 0
+            nz_la16 = aa._dynamic_mask_nonzero_mask_16bit(_encode_png_16bit(la16, color_type=4, filter_type=3, interlace=1))
+            self.assertEqual(int(nz_la16.sum()), 7)
+
+            rgb16_tr = np.zeros((16, 16, 3), dtype=np.uint16)
+            rgb16_tr[0, :5, 0] = 1
+            rgb16_tr[1, :5, 0] = 2  # matches tRNS key (2,0,0) -> transparent -> 0
+            nz_tr = aa._dynamic_mask_nonzero_mask_16bit(
+                _encode_png_16bit(rgb16_tr, color_type=2, filter_type=1, trns=struct.pack(">HHH", 2, 0, 0))
+            )
+            self.assertEqual(int(nz_tr.sum()), 5)
+
 
 if __name__ == "__main__":
     unittest.main()

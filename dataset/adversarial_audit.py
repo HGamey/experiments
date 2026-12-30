@@ -25,11 +25,13 @@ import os
 import random
 import re
 import shutil
+import struct
 import sys
 import tempfile
 import time
 import urllib.error
 import urllib.request
+import zlib
 from fractions import Fraction
 from pathlib import Path, PurePosixPath
 
@@ -395,6 +397,246 @@ def _decode_png_raw_pil(raw_bytes):
         return im.mode, np.asarray(im)
 
 
+_PNG_SIG = b"\x89PNG\r\n\x1a\n"
+_ADAM7_PASSES = (
+    (0, 0, 8, 8),
+    (4, 0, 8, 8),
+    (0, 4, 4, 8),
+    (2, 0, 4, 4),
+    (0, 2, 2, 4),
+    (1, 0, 2, 2),
+    (0, 1, 1, 2),
+)
+
+
+def _png_ihdr_info(raw_bytes):
+    """Return (width, height, bit_depth, color_type, interlace) if raw_bytes has a valid PNG IHDR, else None."""
+    if len(raw_bytes) < 33 or raw_bytes[:8] != _PNG_SIG:
+        return None
+    clen = int.from_bytes(raw_bytes[8:12], "big")
+    if clen != 13 or raw_bytes[12:16] != b"IHDR":
+        return None
+    w, h, bd, ct, comp, filt, interlace = struct.unpack(">IIBBBBB", raw_bytes[16:29])
+    if comp != 0 or filt != 0:
+        return None
+    return (w, h, bd, ct, interlace)
+
+
+def _png_unfilter_subimage(buf, offset, w, h, bpp):
+    """Unfilter a PNG scanline block of shape (h, w) with ``bpp`` bytes per pixel."""
+    row_bytes = w * bpp
+    stride = 1 + row_bytes
+    end = offset + h * stride
+    if end > len(buf):
+        raise ValueError("truncated PNG IDAT payload")
+    raw = np.frombuffer(buf, dtype=np.uint8, count=h * stride, offset=offset).reshape(h, stride)
+    recon = np.empty((h, row_bytes), dtype=np.uint8)
+    for y in range(h):
+        ftype = int(raw[y, 0])
+        scan = raw[y, 1:]
+        if ftype == 0:
+            recon[y] = scan
+        elif ftype == 1:
+            recon[y] = (
+                (np.cumsum(scan.reshape(w, bpp), axis=0, dtype=np.uint32) & 0xFF)
+                .astype(np.uint8)
+                .reshape(row_bytes)
+            )
+        elif ftype == 2:
+            if y == 0:
+                recon[y] = scan
+            else:
+                recon[y] = ((scan.astype(np.uint16) + recon[y - 1].astype(np.uint16)) & 0xFF).astype(np.uint8)
+        elif ftype == 3:
+            row = bytearray(scan.tobytes())
+            prev = recon[y - 1].tobytes() if y > 0 else bytes(row_bytes)
+            for i in range(row_bytes):
+                left = row[i - bpp] if i >= bpp else 0
+                up = prev[i]
+                row[i] = (row[i] + ((left + up) >> 1)) & 0xFF
+            recon[y] = np.frombuffer(row, dtype=np.uint8)
+        elif ftype == 4:
+            row = bytearray(scan.tobytes())
+            prev = recon[y - 1].tobytes() if y > 0 else bytes(row_bytes)
+            for i in range(row_bytes):
+                a = row[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                p = a + b - c
+                pa = abs(p - a)
+                pb = abs(p - b)
+                pc = abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                row[i] = (row[i] + pr) & 0xFF
+            recon[y] = np.frombuffer(row, dtype=np.uint8)
+        else:
+            raise ValueError(f"unsupported PNG filter type {ftype}")
+    return recon, end
+
+
+def _decode_png_16bit_exact(raw_bytes):
+    """Losslessly decode a 16-bit PNG (color_type 0/2/4/6, interlace 0/1, optional tRNS).
+
+    Returns ``(color_type, u16_hwc, trns_bytes)`` without 8-bit truncation.
+    """
+    info = _png_ihdr_info(raw_bytes)
+    if info is None:
+        raise ValueError("invalid PNG IHDR")
+    w, h, bd, ct, interlace = info
+    if bd != 16:
+        raise ValueError(f"expected bit_depth=16, got {bd}")
+    spp_map = {0: 1, 2: 3, 4: 2, 6: 4}
+    if ct not in spp_map:
+        raise ValueError(f"unsupported 16-bit PNG color_type={ct}")
+    if interlace not in (0, 1):
+        raise ValueError(f"unsupported PNG interlace={interlace}")
+    if w <= 0 or h <= 0:
+        raise ValueError(f"invalid PNG dimensions {w}x{h}")
+
+    idat_parts = []
+    trns = None
+    pos = 8
+    n = len(raw_bytes)
+    seen_iend = False
+    while pos + 12 <= n:
+        clen = int.from_bytes(raw_bytes[pos : pos + 4], "big")
+        ctype = raw_bytes[pos + 4 : pos + 8]
+        data_start = pos + 8
+        data_end = data_start + clen
+        if data_end + 4 > n:
+            raise ValueError(f"truncated PNG chunk {ctype!r}")
+        cdata = raw_bytes[data_start:data_end]
+        if ctype == b"IDAT":
+            idat_parts.append(cdata)
+        elif ctype == b"tRNS":
+            trns = cdata
+        elif ctype == b"IEND":
+            seen_iend = True
+            break
+        pos = data_end + 4
+    if not seen_iend or not idat_parts:
+        raise ValueError("missing PNG IDAT or IEND")
+
+    raw_decomp = zlib.decompress(b"".join(idat_parts))
+    spp = spp_map[ct]
+    bpp = spp * 2
+    if interlace == 0:
+        recon, end = _png_unfilter_subimage(raw_decomp, 0, w, h, bpp)
+        if end != len(raw_decomp):
+            raise ValueError("trailing bytes in PNG IDAT")
+        u16 = np.frombuffer(recon.tobytes(), dtype=">u2").reshape(h, w, spp).astype(np.uint16, copy=False)
+        return ct, u16, trns
+
+    out = np.zeros((h, w, spp), dtype=np.uint16)
+    off = 0
+    for x0, y0, dx, dy in _ADAM7_PASSES:
+        pw = (w - x0 + dx - 1) // dx if w > x0 else 0
+        ph = (h - y0 + dy - 1) // dy if h > y0 else 0
+        if pw == 0 or ph == 0:
+            continue
+        recon, off = _png_unfilter_subimage(raw_decomp, off, pw, ph, bpp)
+        sub = np.frombuffer(recon.tobytes(), dtype=">u2").reshape(ph, pw, spp).astype(np.uint16, copy=False)
+        out[y0::dy, x0::dx, :] = sub
+    if off != len(raw_decomp):
+        raise ValueError("trailing bytes in interlaced PNG IDAT")
+    return ct, out, trns
+
+
+def _dynamic_mask_nonzero_mask_16bit(raw_bytes):
+    """Compute exact non-zero pixel boolean mask for a 16-bit PNG without 8-bit truncation."""
+    ct, u16, trns = _decode_png_16bit_exact(raw_bytes)
+    if ct == 0:
+        nz = u16[..., 0] > 0
+        if trns is not None:
+            if len(trns) != 2:
+                raise ValueError(f"invalid Gray16 tRNS length {len(trns)}")
+            (tg,) = struct.unpack(">H", trns)
+            nz = nz & (u16[..., 0] != tg)
+        return nz
+    if ct == 2:
+        nz = np.any(u16 > 0, axis=-1)
+        if trns is not None:
+            if len(trns) != 6:
+                raise ValueError(f"invalid RGB16 tRNS length {len(trns)}")
+            tr, tg, tb = struct.unpack(">HHH", trns)
+            is_tr = (u16[..., 0] == tr) & (u16[..., 1] == tg) & (u16[..., 2] == tb)
+            nz = nz & ~is_tr
+        return nz
+    if ct == 4:
+        g = u16[..., 0].astype(np.uint32)
+        a = u16[..., 1].astype(np.uint32)
+        return ((g * a + 32767) // 65535) > 0
+    if ct == 6:
+        rgb = u16[..., :3].astype(np.uint32)
+        a = u16[..., 3:4].astype(np.uint32)
+        comp = (rgb * a + 32767) // 65535
+        return np.any(comp > 0, axis=-1)
+    raise ValueError(f"unsupported 16-bit PNG color_type={ct}")
+
+
+def _iter_dir_frame_pngs(fdir):
+    """Return all .png files (case-insensitive) directly owned by frame directory ``fdir``.
+
+    Prunes any nested subdirectory that contains its own ``frame.json`` so child frames are
+    never attributed to an enclosing parent frame (matching uncompressed ``.tar`` ownership).
+    """
+    fdir = Path(fdir)
+    found = []
+    for dirpath, dirnames, filenames in os.walk(fdir):
+        dp = Path(dirpath)
+        dirnames[:] = sorted(d for d in dirnames if not (dp / d / "frame.json").is_file())
+        for fn in sorted(filenames):
+            if fn.lower().endswith(".png"):
+                p = dp / fn
+                if p.is_file():
+                    found.append(p)
+    found.sort(key=lambda p: p.relative_to(fdir).as_posix())
+    return found
+
+
+def _build_dir_to_tiers_map(tiers):
+    """Map normalized parent directory (relative to frame root) -> set of declared tier names."""
+    dmap = {}
+    for tier, members in (tiers or {}).items():
+        if not isinstance(members, dict):
+            continue
+        for item in members.values():
+            if not isinstance(item, dict) or not item.get("file"):
+                continue
+            parent = PurePosixPath(str(item["file"])).parent.as_posix()
+            parent = "" if parent == "." else parent
+            dmap.setdefault(parent, set()).add(tier)
+    return dmap
+
+
+def _infer_unlisted_png_tier(rel, frame_dir_to_tiers, global_dir_to_tiers, frame_tier_keys):
+    """Infer the tier name for an unlisted PNG using sibling listed manifest entries first."""
+    pp = PurePosixPath(rel)
+    ancestors = []
+    cur = pp.parent
+    while True:
+        s = cur.as_posix()
+        s = "" if s == "." else s
+        ancestors.append(s)
+        if not s:
+            break
+        cur = cur.parent
+
+    for dmap in (frame_dir_to_tiers, global_dir_to_tiers):
+        for anc in ancestors:
+            tset = dmap.get(anc)
+            if tset:
+                if len(tset) == 1:
+                    return next(iter(tset))
+                break
+
+    parts = pp.parts[:-1]
+    matched_keys = [p for p in parts if p in frame_tier_keys]
+    if len(set(matched_keys)) == 1:
+        return matched_keys[0]
+    return parts[0] if parts else ""
+
+
 def _collect_frame_issues(violations):
     """Build untruncated {frame_name: [kind, ...]} map from a gate's full violations list."""
     issues = {}
@@ -431,6 +673,10 @@ def evaluate_grt1_png_alpha(
     violations = []
     tar_png_map = _tar_unlisted_pngs_by_frame(frames)
     frame_uids = qa.assign_unique_frame_uids(frames) if frames else []
+    global_dir_to_tiers = {}
+    for f in frames:
+        for parent_dir, tset in _build_dir_to_tiers_map(f["meta"].get("tiers") or {}).items():
+            global_dir_to_tiers.setdefault(parent_dir, set()).update(tset)
     dm_groups = {}  # (ch_norm, tier) -> list of exact-fraction records
 
     for f_idx, f in enumerate(frames):
@@ -438,6 +684,8 @@ def evaluate_grt1_png_alpha(
         name = f.get("_uid") or frame_uids[f_idx]
         source = f["source"]
         tiers = f["meta"].get("tiers") or {}
+        frame_dir_to_tiers = _build_dir_to_tiers_map(tiers)
+        frame_tier_keys = set(tiers.keys())
         seen_rel = set()
         depth_cache = {}  # (tier, dch) -> non_sky_mask or None
 
@@ -470,20 +718,18 @@ def evaluate_grt1_png_alpha(
         # 2. Also scan any unlisted PNGs on disk in dir mode or archive members in tar mode (zero-trust parity)
         if source[0] == "dir":
             fdir = Path(source[1])
-            for png_p in sorted(fdir.rglob("*.png")):
+            for png_p in _iter_dir_frame_pngs(fdir):
                 rel = png_p.relative_to(fdir).as_posix()
                 if rel not in seen_rel:
-                    parts = PurePosixPath(rel).parts
-                    tier_guess = parts[0] if len(parts) > 1 else ""
-                    rel_list.append((tier_guess, png_p.stem, rel, None, None))
+                    tier_guess = _infer_unlisted_png_tier(rel, frame_dir_to_tiers, global_dir_to_tiers, frame_tier_keys)
+                    rel_list.append((tier_guess, png_p.stem.lower(), rel, None, None))
                     seen_rel.add(rel)
         elif source[0] == "tar":
             tar_key = f["tar_prefix"] if "tar_prefix" in f else raw_name
             for rel, off, sz in tar_png_map.get((source[1], tar_key), ()):
                 if rel not in seen_rel:
-                    parts = PurePosixPath(rel).parts
-                    tier_guess = parts[0] if len(parts) > 1 else ""
-                    rel_list.append((tier_guess, PurePosixPath(rel).stem, rel, (source[1], off, sz), None))
+                    tier_guess = _infer_unlisted_png_tier(rel, frame_dir_to_tiers, global_dir_to_tiers, frame_tier_keys)
+                    rel_list.append((tier_guess, PurePosixPath(rel).stem.lower(), rel, (source[1], off, sz), None))
                     seen_rel.add(rel)
 
         for tier, ch, rel, tar_loc, item in rel_list:
@@ -693,7 +939,21 @@ def evaluate_grt1_png_alpha(
             # E. dynamic_mask / right_dynamic_mask: collect exact non-zero fractions for dataset-baseline dropout check
             is_dm = (ch in ("dynamic_mask", "right_dynamic_mask")) or (bname in DYNAMIC_MASK_NAMES)
             if is_dm:
-                if has_alpha:
+                ihdr = _png_ihdr_info(raw_bytes)
+                nz_mask = None
+                if ihdr is not None and ihdr[2] == 16:
+                    try:
+                        nz_mask = _dynamic_mask_nonzero_mask_16bit(raw_bytes)
+                    except Exception as exc:
+                        violations.append({
+                            "frame": name,
+                            "tier": tier,
+                            "channel": ch,
+                            "file": rel,
+                            "kind": "dynamic_mask_unreadable_16bit",
+                            "detail": f"{rel} 16-bit PNG 无损解码失败，拒绝静默降位统计: {exc}",
+                        })
+                elif has_alpha:
                     vis_dm = _rgba_over_black_rgb(arr)
                     nz_mask = np.any(vis_dm > 0, axis=-1)
                 else:
@@ -702,22 +962,26 @@ def evaluate_grt1_png_alpha(
                         nz_mask = np.any(arr > 0, axis=-1)
                     else:
                         nz_mask = (raw_dm > 0) if raw_dm.ndim == 2 else np.any(raw_dm > 0, axis=-1)
-                nz_count = int(nz_mask.sum())
-                tot_px = int(nz_mask.size)
-                if tot_px > 0:
-                    ch_norm = "right_dynamic_mask" if (ch == "right_dynamic_mask" or bname == "right_dynamic_mask.png") else "dynamic_mask"
-                    dm_groups.setdefault((ch_norm, tier), []).append({
-                        "frame": name,
-                        "tier": tier,
-                        "channel": ch,
-                        "file": rel,
-                        "nonzero_count": nz_count,
-                        "total_pixels": tot_px,
-                        "nonzero_frac": Fraction(nz_count, tot_px),
-                    })
+                if nz_mask is not None:
+                    nz_count = int(nz_mask.sum())
+                    tot_px = int(nz_mask.size)
+                    if tot_px > 0:
+                        ch_norm = "right_dynamic_mask" if (ch == "right_dynamic_mask" or bname == "right_dynamic_mask.png") else "dynamic_mask"
+                        dm_groups.setdefault((ch_norm, tier), []).append({
+                            "frame": name,
+                            "tier": tier,
+                            "channel": ch,
+                            "file": rel,
+                            "listed": (item is not None),
+                            "nonzero_count": nz_count,
+                            "total_pixels": tot_px,
+                            "nonzero_frac": Fraction(nz_count, tot_px),
+                        })
 
     # Dataset-wide dynamic_mask all-zero / severe-dropout check (exact rational comparisons, zero IEEE-754 drift).
-    # Gated on per-(channel, tier) median >= dynamic_mask_min_baseline_median so static empty scenes stay PASS.
+    # Compute the per-(channel, tier) median over ONE canonical sample per unique frame UID (preferring listed
+    # manifest entries) so extra unlisted copies in a frame directory cannot dilute the baseline; then evaluate
+    # EVERY mask record (both listed and extra unlisted copies) against that authoritative baseline.
     min_med_exact = Fraction(str(dynamic_mask_min_baseline_median))
     rel_ratio_exact = Fraction(str(dynamic_mask_dropout_rel_ratio))
     max_abs_exact = Fraction(str(dynamic_mask_dropout_max_abs_frac))
@@ -726,7 +990,23 @@ def evaluate_grt1_png_alpha(
     for ch_norm, tier in sorted(dm_groups):
         group = dm_groups[(ch_norm, tier)]
         dm_checked += len(group)
-        sorted_fracs = sorted(r["nonzero_frac"] for r in group)
+        by_frame = {}
+        for rec in group:
+            by_frame.setdefault(rec["frame"], []).append(rec)
+        canonical_fracs = []
+        for fuid in sorted(by_frame):
+            cands = by_frame[fuid]
+            cands_sorted = sorted(
+                cands,
+                key=lambda r: (
+                    0 if r["listed"] else 1,
+                    0 if r["channel"] == ch_norm else 1,
+                    len(PurePosixPath(r["file"]).parts),
+                    r["file"],
+                ),
+            )
+            canonical_fracs.append(cands_sorted[0]["nonzero_frac"])
+        sorted_fracs = sorted(canonical_fracs)
         m = len(sorted_fracs)
         med_exact = sorted_fracs[m // 2] if (m % 2 == 1) else (sorted_fracs[m // 2 - 1] + sorted_fracs[m // 2]) / 2
         dm_baselines[f"{ch_norm}@{tier}" if tier else ch_norm] = round(float(med_exact), 6)
