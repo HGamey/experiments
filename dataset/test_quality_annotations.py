@@ -2564,6 +2564,171 @@ class TestQualityAnnotations(unittest.TestCase):
             )
             self.assertEqual(int(nz_tr.sum()), 5)
 
+            # 6. Higher-tier unlisted mask MUST NOT be hijacked by a lower-tier ancestor directory:
+            #    80x40 files in tiers/, 160x80 visual in tiers/160x80/visual/, 160x80 mask in tiers/160x80/dynamic_mask.png;
+            #    remove ONLY frame 1001's 160x80 mask manifest entry -> MUST still resolve to 160x80 (dir/tar/tar.gz)!
+            ds_anc = td_p / "ds_ancestor_hijack"
+            lo_dm = np.zeros((40, 80), dtype=np.uint8)
+            lo_dm.reshape(-1)[:160] = 12  # 5.0%
+            buf_lo = io.BytesIO()
+            Image.fromarray(lo_dm, mode="L").save(buf_lo, format="PNG")
+            lo_dm_bytes = buf_lo.getvalue()
+            for i in range(12):
+                fnum = 1000 + i
+                fdir = ds_anc / f"abcd1234-{fnum}"
+                tm_lo = np.full((40, 80, 3), 80 + i * 5, dtype=np.uint8)
+                tm_hi = np.full((80, 160, 3), 80 + i * 5, dtype=np.uint8)
+                tl_b, tl_sha = _save_png_bytes(fdir / "tiers" / "tonemapped.png", tm_lo, mode="RGB")
+                (fdir / "tiers" / "dynamic_mask.png").write_bytes(lo_dm_bytes)
+                th_b, th_sha = _save_png_bytes(fdir / "tiers" / "160x80" / "visual" / "tonemapped.png", tm_hi, mode="RGB")
+                hi_bytes = zero_dm if i == 1 else healthy_dm
+                (fdir / "tiers" / "160x80" / "dynamic_mask.png").write_bytes(hi_bytes)
+                tiers_doc = {
+                    "80x40": {
+                        "tonemapped": {"file": "tiers/tonemapped.png", "size": [80, 40], "bytes": tl_b, "sha256": tl_sha},
+                        "dynamic_mask": {"file": "tiers/dynamic_mask.png", "size": [80, 40], "bytes": len(lo_dm_bytes), "sha256": hashlib.sha256(lo_dm_bytes).hexdigest()},
+                    },
+                    "160x80": {
+                        "tonemapped": {"file": "tiers/160x80/visual/tonemapped.png", "size": [160, 80], "bytes": th_b, "sha256": th_sha},
+                    },
+                }
+                if i != 1:
+                    tiers_doc["160x80"]["dynamic_mask"] = {
+                        "file": "tiers/160x80/dynamic_mask.png", "size": [160, 80],
+                        "bytes": len(hi_bytes), "sha256": hashlib.sha256(hi_bytes).hexdigest(),
+                    }
+                (fdir / "frame.json").write_text(json.dumps({
+                    "job": "abcd12345678", "frame": fnum, "segment": "burst-01",
+                    "engine_time_s": 1.0 + i * 0.1, "camera_pos": [float(i), 1.5, 2.0],
+                    "tiers": tiers_doc,
+                }), encoding="utf-8")
+            res_anc = _run_g1_all_formats(ds_anc, td_p / "pack_anc")
+            for kind, g1 in res_anc.items():
+                self.assertEqual(g1["status"], "FAIL", (kind, g1))
+                self.assertAlmostEqual(g1["dynamic_mask_baselines"]["dynamic_mask@160x80"], 0.05, places=6)
+                self.assertAlmostEqual(g1["dynamic_mask_baselines"]["dynamic_mask@80x40"], 0.05, places=6)
+                self.assertEqual(g1["frame_issues"], {"abcd1234-1001": ["dynamic_mask_all_zero"]}, (kind, g1))
+
+            # Explicit tier/size conflict (80x40 mask dropped unlisted inside 160x80/ dir) -> fail-closed ambiguous_tier!
+            ds_conf = td_p / "ds_tier_conflict"
+            for i in range(6):
+                fnum = 1000 + i
+                fdir = ds_conf / f"abcd1234-{fnum}"
+                tm_lo = np.full((40, 80, 3), 85 + i * 5, dtype=np.uint8)
+                tm_hi = np.full((80, 160, 3), 85 + i * 5, dtype=np.uint8)
+                tl_b, tl_sha = _save_png_bytes(fdir / "80x40" / "tonemapped.png", tm_lo, mode="RGB")
+                th_b, th_sha = _save_png_bytes(fdir / "160x80" / "tonemapped.png", tm_hi, mode="RGB")
+                tiers_doc = {
+                    "80x40": {"tonemapped": {"file": "80x40/tonemapped.png", "size": [80, 40], "bytes": tl_b, "sha256": tl_sha}},
+                    "160x80": {"tonemapped": {"file": "160x80/tonemapped.png", "size": [160, 80], "bytes": th_b, "sha256": th_sha}},
+                }
+                if i == 1:
+                    (fdir / "160x80" / "dynamic_mask.png").write_bytes(lo_dm_bytes)  # 80x40 image inside 160x80 dir!
+                else:
+                    (fdir / "160x80" / "dynamic_mask.png").write_bytes(healthy_dm)
+                    tiers_doc["160x80"]["dynamic_mask"] = {
+                        "file": "160x80/dynamic_mask.png", "size": [160, 80],
+                        "bytes": len(healthy_dm), "sha256": hashlib.sha256(healthy_dm).hexdigest(),
+                    }
+                (fdir / "frame.json").write_text(json.dumps({
+                    "job": "abcd12345678", "frame": fnum, "segment": "burst-01",
+                    "tiers": tiers_doc,
+                }), encoding="utf-8")
+            g1_conf = aa.evaluate_grt1_png_alpha(da.discover_frames([ds_conf], []))
+            self.assertEqual(g1_conf["status"], "FAIL", g1_conf)
+            self.assertIn("dynamic_mask_ambiguous_tier", g1_conf["frame_issues"].get("abcd1234-1001", []))
+
+            # 7. 16-bit PNG chunk CRC mismatch on frame 1001 MUST fail-closed (dir/tar/tar.gz)!
+            valid_rgb16 = _encode_png_16bit(rgb16_low, color_type=2, filter_type=0)
+            # Flip 1 bit in IDAT CRC (4 bytes immediately preceding the final 12-byte IEND chunk)
+            bad_crc_ba = bytearray(valid_rgb16)
+            bad_crc_ba[-13] ^= 0x01
+            bad_crc_rgb16 = bytes(bad_crc_ba)
+            ds_crc = td_p / "ds_rgb16_bad_crc"
+            for i in range(6):
+                fnum = 1000 + i
+                fdir = ds_crc / f"abcd1234-{fnum}"
+                _write_basic_frame(
+                    fdir, job="abcd12345678", fnum=fnum, tier_rel_dir="160x80", tier_key="160x80",
+                    dm_bytes=bad_crc_rgb16 if i == 1 else valid_rgb16, list_dm=True,
+                )
+            res_crc = _run_g1_all_formats(ds_crc, td_p / "pack_crc")
+            for kind, g1 in res_crc.items():
+                self.assertEqual(g1["status"], "FAIL", (kind, g1))
+                self.assertEqual(g1["frame_issues"], {"abcd1234-1001": ["dynamic_mask_unreadable_16bit"]}, (kind, g1))
+
+            # 8. Bounded 16-bit PNG decompression & budget checks (extra byte, trailing zlib stream, Adam7 extra, budget cap)
+            def _make_raw_rgb16_with_payload(w, h, idat_bytes, *, interlace=0):
+                ihdr = struct.pack(">IIBBBBB", w, h, 16, 2, 0, 0, interlace)
+                return b"".join([
+                    b"\x89PNG\r\n\x1a\n",
+                    _png_chunk(b"IHDR", ihdr),
+                    _png_chunk(b"IDAT", idat_bytes),
+                    _png_chunk(b"IEND", b""),
+                ])
+
+            exp_8x8 = aa._expected_png_16bit_decomp_len(8, 8, 3, 0)
+            # (a) +1 extra decompressed byte -> rejected
+            extra_png = _make_raw_rgb16_with_payload(8, 8, zlib.compress(bytes(exp_8x8 + 1)))
+            with self.assertRaises(ValueError):
+                aa._decode_png_16bit_exact(extra_png)
+            # (b) trailing concatenated zlib stream -> rejected (unused_data)
+            trailing_png = _make_raw_rgb16_with_payload(8, 8, zlib.compress(bytes(exp_8x8)) + zlib.compress(b"junk"))
+            with self.assertRaises(ValueError):
+                aa._decode_png_16bit_exact(trailing_png)
+            # (c) Adam7 +1 extra byte -> rejected before full allocation
+            exp_adam7 = aa._expected_png_16bit_decomp_len(9, 7, 3, 1)
+            extra_adam7 = _make_raw_rgb16_with_payload(9, 7, zlib.compress(bytes(exp_adam7 + 1)), interlace=1)
+            with self.assertRaises(ValueError):
+                aa._decode_png_16bit_exact(extra_adam7)
+            # (d) decoded byte budget cap -> rejected before decompression
+            valid_8x8 = _make_raw_rgb16_with_payload(8, 8, zlib.compress(bytes(exp_8x8)))
+            with self.assertRaises(ValueError):
+                aa._decode_png_16bit_exact(valid_8x8, max_decode_bytes=exp_8x8 - 1)
+
+            # 9. Truncated IDAT & 1-byte-short scanline MUST NOT crash --annotate-only --write-annotations (dir/tar/tar.gz)!
+            trunc_idat = valid_rgb16[:-20]
+            exp_160x80 = aa._expected_png_16bit_decomp_len(160, 80, 3, 0)
+            short_scan = _make_raw_rgb16_with_payload(160, 80, zlib.compress(bytes(exp_160x80 - 1)))
+            for case_label, bad_bytes in (("trunc_idat", trunc_idat), ("short_scanline", short_scan)):
+                ds_bad = td_p / f"ds_{case_label}"
+                for i in range(6):
+                    fnum = 1000 + i
+                    fdir = ds_bad / f"abcd1234-{fnum}"
+                    _write_basic_frame(
+                        fdir, job="abcd12345678", fnum=fnum, tier_rel_dir="160x80", tier_key="160x80",
+                        dm_bytes=bad_bytes if i == 1 else valid_rgb16, list_dm=True,
+                    )
+                for kind, path in _pack_variants(ds_bad, td_p / f"pack_{case_label}"):
+                    ann_out = td_p / f"ann_{case_label}_{kind.replace('.', '_')}.json"
+                    rep_out = td_p / f"rep_{case_label}_{kind.replace('.', '_')}.json"
+                    p_ann = subprocess.run(
+                        [
+                            sys.executable, str(HERE / "adversarial_audit.py"), str(path),
+                            "--annotate-only", "--write-annotations", str(ann_out), "--json", str(rep_out),
+                        ],
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(p_ann.returncode, 0, (case_label, kind, p_ann.stdout, p_ann.stderr))
+                    self.assertTrue(ann_out.is_file() and rep_out.is_file(), (case_label, kind))
+                    rep_doc = json.loads(rep_out.read_text(encoding="utf-8"))
+                    self.assertEqual(rep_doc["gates"]["G-RT1_png_alpha_blackblock"]["status"], "FAIL")
+                    ann_doc = qa.load_quality_annotations(ann_out)
+                    dm_bad_frames = [f["name"] for f in ann_doc["frames"] if "dynamic_mask_dropout" in f["flags"]]
+                    self.assertEqual(dm_bad_frames, ["abcd1234-1001"], (case_label, kind, dm_bad_frames))
+
+                    # Strict mode (without --annotate-only) MUST exit 1 and STILL write report/annotations!
+                    ann_strict = td_p / f"ann_strict_{case_label}_{kind.replace('.', '_')}.json"
+                    p_strict = subprocess.run(
+                        [
+                            sys.executable, str(HERE / "adversarial_audit.py"), str(path),
+                            "--write-annotations", str(ann_strict),
+                        ],
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(p_strict.returncode, 1, (case_label, kind, p_strict.stdout, p_strict.stderr))
+                    self.assertTrue(ann_strict.is_file(), (case_label, kind))
+
 
 if __name__ == "__main__":
     unittest.main()

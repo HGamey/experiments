@@ -89,6 +89,8 @@ VIOLATION_KIND_TO_TAG = {
     "dynamic_mask_all_zero": "dynamic_mask_dropout",
     "dynamic_mask_severe_dropout": "dynamic_mask_dropout",
     "dynamic_mask_unreadable_16bit": "dynamic_mask_dropout",
+    "dynamic_mask_corrupt_png": "dynamic_mask_dropout",
+    "dynamic_mask_ambiguous_tier": "dynamic_mask_dropout",
     "ui_layer_not_rgba": "world_text_or_ui",
     "ui_layer_3d_bleed_excessive_opacity": "world_text_or_ui",
     "ui_layer_all_transparent": "world_text_or_ui",
