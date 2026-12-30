@@ -175,7 +175,7 @@ class TestSpatialProximityFence(unittest.TestCase):
         self.assertEqual(spf.normalize_game_id("custom_game"), "custom_game")
 
         with tempfile.TemporaryDirectory() as td:
-            # UE4 cm + Z-up via camera_view row 1 & ue4_u4fv_triple match_mode
+            # UE4 cm + Z-up + floating_origin (UE4 World Origin Rebasing) via camera_view row 1 & ue4_u4fv_triple
             ds_ue4 = _build_posed_dataset(
                 Path(td) / "roco-test-compact",
                 game_id="com.tencent.nrc",
@@ -186,9 +186,23 @@ class TestSpatialProximityFence(unittest.TestCase):
             )
             sig_ue4 = spf.load_spatial_signatures_from_paths([ds_ue4])[0]
             self.assertEqual(sig_ue4["game_id"], "roco")
-            self.assertEqual(sig_ue4["coord_mode"], "global_world")
+            self.assertEqual(sig_ue4["coord_mode"], "floating_origin")
             self.assertEqual(sig_ue4["meters_per_unit"], 0.01)
             self.assertEqual(sig_ue4["up_axis"], 2)
+            self.assertEqual(aa.FLOATING_ORIGIN_GAMES, spf.FLOATING_ORIGIN_GAMES)
+            self.assertIn("roco", spf.FLOATING_ORIGIN_GAMES)
+
+            # Global-world game defaults to global_world
+            ds_yh = _build_posed_dataset(
+                Path(td) / "yh-test-compact",
+                game_id="com.hottagames.yh",
+                poses=[[10.0 + i * 0.5, 2.0, -5.0] for i in range(6)],
+                scene_kinds="warm_harbor",
+                up_axis=1,
+            )
+            sig_yh = spf.load_spatial_signatures_from_paths([ds_yh])[0]
+            self.assertEqual(sig_yh["game_id"], "yh")
+            self.assertEqual(sig_yh["coord_mode"], "global_world")
 
             # Unity meters + Y-up + floating_origin
             ds_gi = _build_posed_dataset(
@@ -216,6 +230,7 @@ class TestSpatialProximityFence(unittest.TestCase):
         (4) Direct same-spot recapture at 1.5m (even day/night low HSV) -> FAIL.
         """
         with tempfile.TemporaryDirectory() as td:
+            gw_meta = {"coord_mode": "global_world"}
             ds_lagoon_west = _build_posed_dataset(
                 Path(td) / "roco-west-cliff-lagoon-compact",
                 game_id="com.tencent.nrc",
@@ -223,6 +238,7 @@ class TestSpatialProximityFence(unittest.TestCase):
                 scene_kinds="lagoon_blue_a",
                 up_axis=2,
                 match_mode="ue4_u4fv_triple",
+                extra_camera_meta=gw_meta,
             )
             # Opposite shore ~14.1m away (1410 cm), dZ = 4.5m (< 12m), same blue-hour cove palette -> FAIL!
             ds_lagoon_east = _build_posed_dataset(
@@ -232,6 +248,7 @@ class TestSpatialProximityFence(unittest.TestCase):
                 scene_kinds="lagoon_blue_b",
                 up_axis=2,
                 match_mode="ue4_u4fv_triple",
+                extra_camera_meta=gw_meta,
             )
             # Adjacent distinct warm harbor pier ~9.6m away (960 cm), distinct palette & structure -> WARN, not FAIL!
             ds_warm_harbor = _build_posed_dataset(
@@ -241,6 +258,7 @@ class TestSpatialProximityFence(unittest.TestCase):
                 scene_kinds="warm_harbor",
                 up_axis=2,
                 match_mode="ue4_u4fv_triple",
+                extra_camera_meta=gw_meta,
             )
             # Upper academy plaza directly above lagoon (horiz ~0m, dZ = 18.0m >= 12m!) -> PASS!
             ds_upper_plaza = _build_posed_dataset(
@@ -250,6 +268,7 @@ class TestSpatialProximityFence(unittest.TestCase):
                 scene_kinds="lagoon_blue_a",
                 up_axis=2,
                 match_mode="ue4_u4fv_triple",
+                extra_camera_meta=gw_meta,
             )
             # Direct same-spot recapture at 1.5m (150 cm) even with completely different night/warm lighting -> FAIL!
             ds_same_spot = _build_posed_dataset(
@@ -259,6 +278,7 @@ class TestSpatialProximityFence(unittest.TestCase):
                 scene_kinds="warm_harbor",
                 up_axis=2,
                 match_mode="ue4_u4fv_triple",
+                extra_camera_meta=gw_meta,
             )
 
             sigs = {
@@ -421,6 +441,7 @@ class TestSpatialProximityFence(unittest.TestCase):
         """
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
+            gw_meta = {"coord_mode": "global_world"}
             ds_a = _build_posed_dataset(
                 td_p / "roco-cove-a-compact",
                 game_id="com.tencent.nrc",
@@ -428,6 +449,7 @@ class TestSpatialProximityFence(unittest.TestCase):
                 scene_kinds="lagoon_blue_a",
                 up_axis=2,
                 match_mode="ue4_u4fv_triple",
+                extra_camera_meta=gw_meta,
             )
             # 5.00004 m away (500.004 cm) with distinct palette -> rounds to 5.0000, strictly > 5.0m -> WARN, NOT FAIL!
             ds_edge = _build_posed_dataset(
@@ -437,6 +459,7 @@ class TestSpatialProximityFence(unittest.TestCase):
                 scene_kinds="warm_harbor",
                 up_axis=2,
                 match_mode="ue4_u4fv_triple",
+                extra_camera_meta=gw_meta,
             )
             # Opposite-shore collision at 14.1m with shared palette -> FAIL!
             ds_collide = _build_posed_dataset(
@@ -446,6 +469,7 @@ class TestSpatialProximityFence(unittest.TestCase):
                 scene_kinds="lagoon_blue_b",
                 up_axis=2,
                 match_mode="ue4_u4fv_triple",
+                extra_camera_meta=gw_meta,
             )
 
             # Pack ds_collide as a .tar archive to verify archive input support
@@ -769,6 +793,276 @@ class TestSpatialProximityFence(unittest.TestCase):
                 reference_datasets=[ds_yh_a],
             )
             self.assertEqual(g6_vo["status"], "FAIL", g6_vo)
+
+    def test_roco_floating_origin_world_origin_rebasing_and_zone_collision(self):
+        """UE4 World Origin Rebasing (roco in FLOATING_ORIGIN_GAMES):
+        (1) Opposite-shore same-lagoon collision (~14.1m, dZ=4.5m < 8m, matching palette + structure) -> FAIL (floating_origin_zone_collision), symmetric A<->B, both standalone & G-RT6;
+        (2) World-Origin-Rebased unrelated town/harbor (~3.4m apart, dZ=3.3m, distinct palette) -> PASS (0 false FAIL/WARN), both standalone & G-RT6;
+        (3) Terraced plaza separation (dZ=9.9m >= 8.0m, even with matching palette + structure) -> PASS;
+        (4) Same-spot recapture (0.30m apart, day/night structural match) -> FAIL (floating_origin_same_spot_recapture);
+        (5) Unrounded boundaries: 20.00004m -> PASS, dZ=8.00004m -> PASS, 19.99996m & dZ=7.99996m -> FAIL.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            ds_lagoon_a = _build_posed_dataset(
+                td_p / "roco-lagoon-west-compact",
+                game_id="com.tencent.nrc",
+                poses=[[4500.0 + i * 30.0, 2000.0 + i * 25.0, 200.0] for i in range(10)],
+                scene_kinds="lagoon_blue_a",
+                up_axis=2,
+                match_mode="ue4_u4fv_triple",
+            )
+            # Same-lagoon opposite shore (~14.1m away, dZ=4.5m < 8m, high HSV + Sobel + grad) -> FAIL!
+            ds_lagoon_b = _build_posed_dataset(
+                td_p / "roco-lagoon-east-compact",
+                game_id="com.tencent.nrc",
+                poses=[[4500.0 + i * 30.0, 670.0 + i * 25.0, 650.0] for i in range(10)],
+                scene_kinds="lagoon_blue_b",
+                up_axis=2,
+                match_mode="ue4_u4fv_triple",
+            )
+            # World-Origin-Rebased unrelated town (~3.44m apart, dZ=3.31m, distinct palette) -> PASS!
+            ds_rebased_town = _build_posed_dataset(
+                td_p / "roco-rebased-market-compact",
+                game_id="com.tencent.nrc",
+                poses=[[4500.0 + i * 30.0, 1910.0 + i * 25.0, 531.0] for i in range(10)],
+                scene_kinds="warm_harbor",
+                up_axis=2,
+                match_mode="ue4_u4fv_triple",
+            )
+            # Terraced vertical plaza (dZ=9.9m >= 8.0m, matching palette + structure) -> PASS!
+            ds_terrace = _build_posed_dataset(
+                td_p / "roco-upper-terrace-compact",
+                game_id="com.tencent.nrc",
+                poses=[[4500.0 + i * 30.0, 2000.0 + i * 25.0, 1190.0] for i in range(10)],
+                scene_kinds="lagoon_blue_a",
+                up_axis=2,
+                match_mode="ue4_u4fv_triple",
+            )
+            # Same-spot day/night recapture (0.30m apart) -> FAIL (floating_origin_same_spot_recapture)!
+            ds_lake_day = _build_posed_dataset(
+                td_p / "roco-lake-day-compact",
+                game_id="com.tencent.nrc",
+                poses=[[1000.0 + i * 20.0, 1000.0, 500.0] for i in range(10)],
+                scene_kinds="lake_day",
+                up_axis=2,
+                match_mode="ue4_u4fv_triple",
+            )
+            ds_lake_night = _build_posed_dataset(
+                td_p / "roco-lake-night-compact",
+                game_id="com.tencent.nrc",
+                poses=[[1000.0 + i * 20.0, 1000.0, 530.0] for i in range(10)],
+                scene_kinds="lake_night",
+                up_axis=2,
+                match_mode="ue4_u4fv_triple",
+            )
+
+            s_la, s_lb, s_town, s_terr, s_ld, s_ln = spf.load_spatial_signatures_from_paths(
+                [ds_lagoon_a, ds_lagoon_b, ds_rebased_town, ds_terrace, ds_lake_day, ds_lake_night]
+            )
+            self.assertEqual(s_la["coord_mode"], "floating_origin")
+
+            # (1) Opposite-shore lagoon collision -> FAIL (symmetric A<->B)
+            r_ab = spf.compare_spatial_proximity(s_la, s_lb)
+            r_ba = spf.compare_spatial_proximity(s_lb, s_la)
+            self.assertEqual(r_ab["status"], "FAIL", r_ab)
+            self.assertEqual(r_ba["status"], "FAIL", r_ba)
+            self.assertTrue(any("floating_origin_zone_collision" in r for r in r_ab["reasons"]), r_ab)
+            self.assertEqual(r_ab["min_dist_3d_m"], r_ba["min_dist_3d_m"])
+            g6_col = aa.evaluate_grt6_cross_dataset_dedup(
+                da.discover_frames([ds_lagoon_b], []),
+                dataset_id=ds_lagoon_b.name,
+                dataset_role="training",
+                reference_datasets=[ds_lagoon_a],
+            )
+            self.assertEqual(g6_col["status"], "FAIL", g6_col)
+
+            # (2) World-Origin-Rebased unrelated town at 3.44m -> PASS both standalone & G-RT6!
+            r_town = spf.compare_spatial_proximity(s_la, s_town)
+            self.assertEqual(r_town["status"], "PASS", r_town)
+            self.assertEqual(r_town["warnings"], [])
+            g6_town = aa.evaluate_grt6_cross_dataset_dedup(
+                da.discover_frames([ds_rebased_town], []),
+                dataset_id=ds_rebased_town.name,
+                dataset_role="training",
+                reference_datasets=[ds_lagoon_a],
+            )
+            self.assertEqual(g6_town["status"], "PASS", g6_town)
+
+            # (3) Terraced vertical separation (9.9m >= 8.0m) -> PASS!
+            r_terr = spf.compare_spatial_proximity(s_la, s_terr)
+            self.assertEqual(r_terr["status"], "PASS", r_terr)
+
+            # (4) Same-spot day/night recapture (0.30m) -> FAIL (floating_origin_same_spot_recapture)!
+            r_dn = spf.compare_spatial_proximity(s_ld, s_ln)
+            self.assertEqual(r_dn["status"], "FAIL", r_dn)
+            self.assertTrue(any("floating_origin_same_spot_recapture" in r for r in r_dn["reasons"]), r_dn)
+
+            # (5) Unrounded floating_origin_zone_collision boundaries (20.0m & 8.0m)
+            base_sig = dict(s_la, meters_per_unit=1.0, camera_positions=[[0.0, 0.0, 0.0]] * 6, camera_segments=["s1"] * 6)
+            sig_far = dict(base_sig, dataset_id="roco-far-2000004", camera_positions=[[20.00004, 0.0, 0.0]] * 6)
+            sig_vert = dict(base_sig, dataset_id="roco-vert-800004", camera_positions=[[5.0, 0.0, 8.00004]] * 6)
+            sig_in = dict(base_sig, dataset_id="roco-in-1999996", camera_positions=[[18.3, 0.0, 7.99996]] * 6)
+            self.assertEqual(spf.compare_spatial_proximity(base_sig, sig_far)["status"], "PASS")
+            self.assertEqual(spf.compare_spatial_proximity(base_sig, sig_vert)["status"], "PASS")
+            self.assertEqual(spf.compare_spatial_proximity(base_sig, sig_in)["status"], "FAIL")
+
+    def test_grt6_preserves_floating_origin_spatial_collision_in_mixed_catalog_both_orders(self):
+        """Regression test: G-RT6 _compare_signature_pair MUST NOT drop a corroborated floating-origin
+        spatial FAIL when a catalog entry carries spatial/HSV/Sobel/grad descriptors + semantic_embeddings
+        without visual_descriptors/robust_descriptors (both [B, C] and [C, B] orders and legacy coord_mode),
+        while still rejecting uncorroboratable entries with no comparable evidence under require_catalog_index."""
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            ds_a = _build_posed_dataset(
+                td_p / "roco-mixed-cand-a-compact",
+                game_id="com.tencent.nrc",
+                poses=[[4200.0 + 30.0 * i, 0.0, 200.0] for i in range(10)],
+                scene_kinds="lagoon_blue_a",
+                up_axis=2,
+                match_mode="ue4_u4fv_triple",
+            )
+            ds_b = _build_posed_dataset(
+                td_p / "roco-mixed-ref-b-compact",
+                game_id="com.tencent.nrc",
+                poses=[[5400.0 + 30.0 * i, 0.0, 200.0] for i in range(10)],
+                scene_kinds="lagoon_blue_b",
+                up_axis=2,
+                match_mode="ue4_u4fv_triple",
+            )
+            ds_c = _build_posed_dataset(
+                td_p / "roco-mixed-far-c-compact",
+                game_id="com.tencent.nrc",
+                poses=[[95000.0 + 30.0 * i, 95000.0, 200.0] for i in range(10)],
+                scene_kinds="warm_harbor",
+                up_axis=2,
+                match_mode="ue4_u4fv_triple",
+            )
+
+            sig_b_full = aa.extract_dataset_signature(da.discover_frames([ds_b], []), dataset_id=ds_b.name)
+            sig_c_full = aa.extract_dataset_signature(da.discover_frames([ds_c], []), dataset_id=ds_c.name)
+
+            # Strip visual/robust descriptors from B, keep spatial + HSV/Sobel/grad + semantic_embeddings
+            entry_b = dict(sig_b_full)
+            entry_b.pop("visual_descriptors", None)
+            entry_b.pop("robust_descriptors", None)
+            entry_b["semantic_embeddings"] = [[1.0, 0.0]]
+
+            entry_b_legacy = dict(entry_b, coord_mode="global_world")
+
+            # Also pure spatial+structural entry from spf.build_spatial_index (NO visual_descriptors, NO semantic_embeddings!)
+            entry_b_spatial_only = spf.build_spatial_index([ds_b])["datasets"][0]
+            entry_b_spatial_legacy = dict(entry_b_spatial_only, coord_mode="global_world")
+
+            frames_a = da.discover_frames([ds_a], [])
+            for tag, cat_entries in (
+                ("B_then_C", [entry_b, sig_c_full]),
+                ("C_then_B", [sig_c_full, entry_b]),
+                ("legacy_B_then_C", [entry_b_legacy, sig_c_full]),
+                ("legacy_C_then_B", [sig_c_full, entry_b_legacy]),
+                ("spatial_only_B_then_C", [entry_b_spatial_only, sig_c_full]),
+                ("spatial_only_C_then_B", [sig_c_full, entry_b_spatial_only]),
+                ("spatial_legacy_B_then_C", [entry_b_spatial_legacy, sig_c_full]),
+                ("spatial_legacy_C_then_B", [sig_c_full, entry_b_spatial_legacy]),
+            ):
+                cat_p = td_p / f"cat_{tag}.json"
+                cat_p.write_text(json.dumps({"schema": aa.CATALOG_SCHEMA, "datasets": cat_entries}), encoding="utf-8")
+                g6 = aa.evaluate_grt6_cross_dataset_dedup(
+                    frames_a,
+                    dataset_id=ds_a.name,
+                    dataset_role="training",
+                    catalog_index_path=cat_p,
+                    require_catalog_index=True,
+                )
+                self.assertEqual(g6["status"], "FAIL", f"{tag}: {g6}")
+                self.assertEqual(g6["compared_datasets"], 2, f"{tag}: {g6}")
+                self.assertEqual(g6["catalog_compared_datasets"], 2, f"{tag}: {g6}")
+                self.assertTrue(
+                    any("floating_origin_zone_collision" in r for v in g6["violations"] for r in (v.get("reasons") or [])),
+                    f"{tag}: {g6}",
+                )
+
+            # Floating-origin pose-only stub WITHOUT structural Sobel/grad descriptors & without visual/semantic MUST still be rejected!
+            entry_pose_only_stub = {
+                "dataset_id": "roco-pose-only-stub-compact",
+                "game_id": "roco",
+                "coord_mode": "floating_origin",
+                "meters_per_unit": 0.01,
+                "up_axis": 2,
+                "camera_positions": [[4200.0, 0.0, 200.0]] * 6,
+            }
+            ok_stub, _err_stub = aa._validate_catalog_entry(entry_pose_only_stub)
+            self.assertFalse(ok_stub)
+
+            # Corrupted pure-spatial B (wrong grad width 959, all-zero Sobel, all-zero grad, or legacy coord_mode)
+            # MUST fail-closed in BOTH mixed catalogs ([B_bad, C] / [C, B_bad]) AND audit_catalog_nxn([A, B_bad])!
+            sig_a_full = aa.extract_dataset_signature(frames_a, dataset_id=ds_a.name)
+            corrupt_variants = [
+                ("grad_959", dict(entry_b_spatial_only, grad_descriptors=[row[:-1] for row in entry_b_spatial_only["grad_descriptors"]])),
+                ("sobel_all_zero", dict(entry_b_spatial_only, sobel_z_descriptors=[[0] * spf.SPATIAL_SOBEL_Z_DIM for _ in entry_b_spatial_only["sobel_z_descriptors"]])),
+                ("grad_all_zero", dict(entry_b_spatial_only, grad_descriptors=[[0] * spf.SPATIAL_GRAD_DIM for _ in entry_b_spatial_only["grad_descriptors"]])),
+                ("legacy_sobel_zero", dict(entry_b_spatial_legacy, sobel_z_descriptors=[[0] * spf.SPATIAL_SOBEL_Z_DIM for _ in entry_b_spatial_legacy["sobel_z_descriptors"]])),
+            ]
+            for vname, bad_b in corrupt_variants:
+                for order_tag, entries in (("badB_C", [bad_b, sig_c_full]), ("C_badB", [sig_c_full, bad_b])):
+                    cp = td_p / f"cat_{vname}_{order_tag}.json"
+                    cp.write_text(json.dumps({"schema": aa.CATALOG_SCHEMA, "datasets": entries}), encoding="utf-8")
+                    g6_bad = aa.evaluate_grt6_cross_dataset_dedup(
+                        frames_a,
+                        dataset_id=ds_a.name,
+                        dataset_role="training",
+                        catalog_index_path=cp,
+                        require_catalog_index=True,
+                    )
+                    self.assertEqual(g6_bad["status"], "FAIL", f"{vname}/{order_tag}: {g6_bad}")
+                    self.assertIn("invalid_catalog_index_entry", {v["kind"] for v in g6_bad["violations"]}, f"{vname}/{order_tag}")
+                nxn_p = td_p / f"nxn_{vname}.json"
+                nxn_p.write_text(json.dumps({"schema": aa.CATALOG_SCHEMA, "datasets": [sig_a_full, bad_b]}), encoding="utf-8")
+                nxn_rep = aa.audit_catalog_nxn(nxn_p)
+                self.assertEqual(nxn_rep["verdict"], "FAIL", f"nxn {vname}: {nxn_rep}")
+                self.assertTrue(len(nxn_rep["invalid_entries"]) >= 1, f"nxn {vname}: {nxn_rep}")
+
+            # Partial flat frames (one zero row + valid non-zero rows) in pure-spatial B MUST still be accepted!
+            entry_b_partial_flat = dict(
+                entry_b_spatial_only,
+                sobel_z_descriptors=[[0] * spf.SPATIAL_SOBEL_Z_DIM] + list(entry_b_spatial_only["sobel_z_descriptors"][1:]),
+                grad_descriptors=[[0] * spf.SPATIAL_GRAD_DIM] + list(entry_b_spatial_only["grad_descriptors"][1:]),
+            )
+            ok_pf, err_pf = aa._validate_catalog_entry(entry_b_partial_flat)
+            self.assertTrue(ok_pf, err_pf)
+
+            # Full visual entry with valid 480/960 all-zero Sobel/grad (e.g. flat scene) MUST still remain valid via visual_descriptors!
+            entry_c_flat_vis = dict(
+                sig_c_full,
+                sobel_z_descriptors=[[0] * spf.SPATIAL_SOBEL_Z_DIM] * len(sig_c_full["sobel_z_descriptors"]),
+                grad_descriptors=[[0] * spf.SPATIAL_GRAD_DIM] * len(sig_c_full["grad_descriptors"]),
+            )
+            ok_fv, err_fv = aa._validate_catalog_entry(entry_c_flat_vis)
+            self.assertTrue(ok_fv, err_fv)
+
+            # Uncorroboratable entry (semantic_embeddings only, no poses or floating-origin poses without Sobel/grad)
+            # MUST still be uncomparable -> FAIL with no_comparable_catalog_entries under require_catalog_index=True!
+            entry_no_evidence = {
+                "dataset_id": "roco-uncorroboratable-compact",
+                "game_id": "roco",
+                "coord_mode": "floating_origin",
+                "meters_per_unit": 0.01,
+                "up_axis": 2,
+                "camera_positions": [[4200.0, 0.0, 200.0]] * 6,
+                "semantic_embeddings": [[1.0, 0.0]],
+            }
+            cat_uncomp = td_p / "cat_uncomp.json"
+            cat_uncomp.write_text(json.dumps({"schema": aa.CATALOG_SCHEMA, "datasets": [entry_no_evidence]}), encoding="utf-8")
+            g6_uncomp = aa.evaluate_grt6_cross_dataset_dedup(
+                frames_a,
+                dataset_id=ds_a.name,
+                dataset_role="training",
+                catalog_index_path=cat_uncomp,
+                require_catalog_index=True,
+            )
+            self.assertEqual(g6_uncomp["status"], "FAIL", g6_uncomp)
+            self.assertEqual(g6_uncomp["catalog_compared_datasets"], 0, g6_uncomp)
+            self.assertIn("no_comparable_catalog_entries", {v["kind"] for v in g6_uncomp["violations"]})
 
 
 if __name__ == "__main__":

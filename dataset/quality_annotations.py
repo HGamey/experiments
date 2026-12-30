@@ -14,6 +14,7 @@ Implements the non-destructive "annotate instead of drop" policy:
 import argparse
 import copy
 import json
+import math
 import os
 import re
 import sys
@@ -139,6 +140,7 @@ VIOLATION_KIND_TO_TAG = {
     "global_world_same_spot_overlap": "cross_set_overlap",
     "global_world_zone_collision": "cross_set_overlap",
     "floating_origin_same_spot_recapture": "cross_set_overlap",
+    "floating_origin_zone_collision": "cross_set_overlap",
     "local_or_indoor_same_spot_overlap": "cross_set_overlap",
     "missing_catalog_index": "catalog_index_invalid",
     "empty_or_invalid_catalog_index": "catalog_index_invalid",
@@ -390,6 +392,54 @@ def assign_unique_frame_uids(ordered_frames):
     return uids
 
 
+def _is_finite_number(v):
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return False
+    try:
+        return math.isfinite(float(v))
+    except (OverflowError, ValueError):
+        return False
+
+
+def evaluate_metadata_completeness(ordered_frames):
+    """Audit per-frame presence of finite ``engine_time_s`` and 3D ``camera_pos`` for truthful disclosure.
+
+    Never fails gates on its own; returns deterministic unique frame lists for any missing
+    ``engine_time_s`` or ``camera_pos`` entries so manifests and ``--write-annotations``
+    payloads always disclose metadata gaps explicitly.
+    """
+    total = len(ordered_frames)
+    uids = assign_unique_frame_uids(ordered_frames) if total > 0 else []
+    missing_et = []
+    missing_cp = []
+    for idx, f in enumerate(ordered_frames):
+        if not isinstance(f, dict):
+            continue
+        meta = f.get("meta") if isinstance(f.get("meta"), dict) else f
+        uid = str(f.get("_uid") or uids[idx]).strip()
+        et = meta.get("engine_time_s")
+        if et is None and meta is not f:
+            et = f.get("engine_time_s")
+        if not _is_finite_number(et):
+            missing_et.append(uid)
+        cp = meta.get("camera_pos")
+        if cp is None and meta is not f:
+            cp = f.get("camera_pos")
+        has_cp = (
+            isinstance(cp, (list, tuple))
+            and len(cp) == 3
+            and all(_is_finite_number(x) for x in cp)
+        )
+        if not has_cp:
+            missing_cp.append(uid)
+    return {
+        "missing_engine_time_frames": missing_et,
+        "missing_camera_pos_frames": missing_cp,
+        "missing_engine_time_count": len(missing_et),
+        "missing_camera_pos_count": len(missing_cp),
+    }
+
+
 def evaluate_channel_coverage(
     ordered_frames,
     *,
@@ -627,6 +677,7 @@ def build_quality_annotations(
         ordered_frames,
         missing_channel_reasons=missing_channel_reasons,
     )
+    meta_cov = evaluate_metadata_completeness(ordered_frames)
 
     # Build deterministic non-ambiguous lookup from frame identifier -> exact index in ordered_frames
     uids = assign_unique_frame_uids(ordered_frames)
@@ -778,6 +829,8 @@ def build_quality_annotations(
                 tag_frame_counts[(g, t)] = tag_frame_counts.get((g, t), 0) + 1
         rec["pass"] = passed_f
         rec["flags"] = flags
+        rec["quality_pass"] = passed_f
+        rec["quality_flags"] = list(flags)
         rec["failed_gates"] = fgates
         rec["reason_zh"] = _compose_frame_reason_zh(pairs)
         if fi in frame_partial_missing:
@@ -818,6 +871,8 @@ def build_quality_annotations(
             "present_channels": channel_cov["present_channels"],
             "missing_channels": channel_cov["missing_channels"],
             "unexplained_missing_channels": unexplained_ch,
+            "missing_engine_time_frames": meta_cov["missing_engine_time_frames"],
+            "missing_camera_pos_frames": meta_cov["missing_camera_pos_frames"],
             "total_frames": total_frames,
             "passed_frames": passed_frames,
             "flagged_frames": flagged_frames,
@@ -853,6 +908,8 @@ def validate_quality_annotations(doc):
         "baseline_channels",
         "present_channels",
         "unexplained_missing_channels",
+        "missing_engine_time_frames",
+        "missing_camera_pos_frames",
     ):
         if list_key in ds:
             val = ds[list_key]
@@ -890,8 +947,27 @@ def validate_quality_annotations(doc):
             raise QualityAnnotationError(f"quality_annotations.frames[{idx}].pass 必须为布尔值")
         if not isinstance(fr.get("flags"), list) or not all(isinstance(x, str) and x.strip() for x in fr["flags"]):
             raise QualityAnnotationError(f"quality_annotations.frames[{idx}].flags 必须为字符串列表")
+        if fr["pass"] is True and len(fr["flags"]) > 0:
+            raise QualityAnnotationError(
+                f"quality_annotations.frames[{idx}] 自相矛盾: pass=True 但 flags 非空 ({fr['flags']})"
+            )
+        if "quality_pass" in fr:
+            if not isinstance(fr["quality_pass"], bool) or fr["quality_pass"] != fr["pass"]:
+                raise QualityAnnotationError(f"quality_annotations.frames[{idx}].quality_pass 必须为布尔值且与 pass 一致")
+        if "quality_flags" in fr:
+            qf = fr["quality_flags"]
+            if (
+                not isinstance(qf, list)
+                or not all(isinstance(x, str) and x.strip() for x in qf)
+                or sorted(qf) != sorted(fr["flags"])
+            ):
+                raise QualityAnnotationError(f"quality_annotations.frames[{idx}].quality_flags 必须为字符串列表且与 flags 一致")
         if not isinstance(fr.get("failed_gates"), list) or not all(isinstance(x, str) and x.strip() for x in fr["failed_gates"]):
             raise QualityAnnotationError(f"quality_annotations.frames[{idx}].failed_gates 必须为非空字符串列表")
+        if fr["pass"] is True and len(fr["failed_gates"]) > 0:
+            raise QualityAnnotationError(
+                f"quality_annotations.frames[{idx}] 自相矛盾: pass=True 但 failed_gates 非空 ({fr['failed_gates']})"
+            )
         if not isinstance(fr.get("reason_zh"), str):
             raise QualityAnnotationError(f"quality_annotations.frames[{idx}].reason_zh 必须为字符串")
         if "missing_channels" in fr:
@@ -1078,6 +1154,10 @@ def _strip_resolved_channel_baseline_fields(target, *, is_frame_ann=False):
         out["reason_zh"] = reason
         if had_only_cb:
             out["pass"] = True
+        if "quality_flags" in out:
+            out["quality_flags"] = list(flags)
+        if "quality_pass" in out:
+            out["quality_pass"] = out["pass"]
         return out
 
     prev_flags = [str(x).strip() for x in (target.get("quality_flags") or []) if isinstance(x, str) and x.strip()]
@@ -1401,7 +1481,7 @@ def reconcile_frame_annotations(
         f_flags = sorted({str(x).strip() for x in (out_meta.get("quality_flags") or []) if isinstance(x, str) and x.strip()})
         f_gates = sorted({str(x).strip() for x in (out_meta.get("quality_failed_gates") or []) if isinstance(x, str) and x.strip()})
         f_reason = str(out_meta.get("quality_reason_zh") or "").strip()
-        f_pass = bool(out_meta.get("quality_pass", True)) and (len(f_flags) == 0)
+        f_pass = (out_meta.get("quality_pass") if isinstance(out_meta.get("quality_pass"), bool) else True) and (len(f_flags) == 0)
         out_meta["quality_pass"] = f_pass
         out_meta["quality_flags"] = f_flags
         out_meta["quality_failed_gates"] = f_gates
@@ -1425,6 +1505,8 @@ def reconcile_frame_annotations(
             "segment": str(seg_v) if seg_v is not None else None,
             "pass": f_pass,
             "flags": f_flags,
+            "quality_pass": f_pass,
+            "quality_flags": list(f_flags),
             "failed_gates": f_gates,
             "reason_zh": f_reason,
         }
@@ -1469,6 +1551,9 @@ def reconcile_frame_annotations(
         unexplained_ch=unexplained_ch,
         passed=ds_passed,
     )
+    meta_cov = evaluate_metadata_completeness(
+        [{"_uid": uids[idx], "meta": meta} for idx, (_fname, meta) in enumerate(frame_items)]
+    )
     rebuilt = {
         "schema": QUALITY_ANNOTATIONS_SCHEMA,
         "policy": (validated.get("policy") if validated else None) or POLICY_ANNOTATE_NO_DROP,
@@ -1486,6 +1571,8 @@ def reconcile_frame_annotations(
             "present_channels": channel_cov["present_channels"],
             "missing_channels": channel_cov["missing_channels"],
             "unexplained_missing_channels": unexplained_ch,
+            "missing_engine_time_frames": meta_cov["missing_engine_time_frames"],
+            "missing_camera_pos_frames": meta_cov["missing_camera_pos_frames"],
             "total_frames": len(frames_out),
             "passed_frames": len(frames_out) - flagged,
             "flagged_frames": flagged,
@@ -1499,6 +1586,8 @@ def reconcile_frame_annotations(
         "flagged_frames": flagged,
         "missing_channels": channel_cov["missing_channels"],
         "unexplained_missing_channels": unexplained_ch,
+        "missing_engine_time_frames": meta_cov["missing_engine_time_frames"],
+        "missing_camera_pos_frames": meta_cov["missing_camera_pos_frames"],
     }
     return updated_metas, rebuilt, stats
 
@@ -1588,6 +1677,17 @@ def apply_annotations_to_manifest(
                 "failed_gates": ["CHANNEL_BASELINE"],
                 "reason_zh": f"CHANNEL_BASELINE：{label_zh_for_tag('missing_channel_unexplained')}",
             })
+        # Always write explicit normalized per-frame quality_pass/quality_flags even when flagged_frames == 0
+        e_flags = sorted({str(x).strip() for x in (entry.get("quality_flags") or []) if isinstance(x, str) and x.strip()})
+        e_gates = sorted({str(x).strip() for x in (entry.get("quality_failed_gates") or []) if isinstance(x, str) and x.strip()})
+        e_reason = str(entry.get("quality_reason_zh") or "").strip()
+        e_pass = (entry.get("quality_pass") if isinstance(entry.get("quality_pass"), bool) else True) and (len(e_flags) == 0)
+        entry["quality_pass"] = e_pass
+        entry["quality_flags"] = e_flags
+        entry["quality_failed_gates"] = e_gates
+        entry["quality_reason_zh"] = e_reason
+
+    meta_cov = evaluate_metadata_completeness(frames)
 
     # Recompute exact frame-level tallies across all manifest frames (including pre-flagged frames)
     frame_flag_counts = {}
@@ -1642,6 +1742,8 @@ def apply_annotations_to_manifest(
     ds_meta["present_channels"] = channel_cov["present_channels"]
     ds_meta["missing_channels"] = channel_cov["missing_channels"]
     ds_meta["unexplained_missing_channels"] = unexplained_ch
+    ds_meta["missing_engine_time_frames"] = meta_cov["missing_engine_time_frames"]
+    ds_meta["missing_camera_pos_frames"] = meta_cov["missing_camera_pos_frames"]
     ds_meta["verdict"] = final_verdict
     ds_meta["passed"] = combined_passed
     ds_meta["total_frames"] = len(frames)
@@ -1678,6 +1780,8 @@ def apply_annotations_to_manifest(
         "unmatched_sample": unmatched_names[:10],
         "missing_channels": channel_cov["missing_channels"],
         "unexplained_missing_channels": unexplained_ch,
+        "missing_engine_time_frames": meta_cov["missing_engine_time_frames"],
+        "missing_camera_pos_frames": meta_cov["missing_camera_pos_frames"],
     }
     return doc, stats
 
