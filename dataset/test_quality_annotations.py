@@ -3136,6 +3136,114 @@ class TestQualityAnnotations(unittest.TestCase):
             res_uh = _run_g1_all_formats(ds_unk_hi, td_p / "pack_unk_hi")
             for kind, g1 in res_uh.items():
                 self.assertEqual(g1["status"], "PASS", (kind, g1))
+                self.assertAlmostEqual(g1["dynamic_mask_baselines"]["dynamic_mask@hi"], 0.05, places=6)
+
+            # 18. Unrelated frame adding an unknown tier ("extra": {} or size-less EXR) MUST NOT weaken
+            #     frame 1001's 64x32 rejection (dir/tar/tar.gz)!
+            for extra_kind in ("empty", "exr_nosize"):
+                ds_ex = td_p / f"ds_unrelated_extra_{extra_kind}"
+                for i in range(6):
+                    fnum = 1000 + i
+                    fdir = ds_ex / f"abcd1234-{fnum}"
+                    tm_lo = np.full((40, 80, 3), 85 + i * 5, dtype=np.uint8)
+                    tm_hi = np.full((80, 160, 3), 85 + i * 5, dtype=np.uint8)
+                    tl_b, tl_sha = _save_png_bytes(fdir / "80x40" / "tonemapped.png", tm_lo, mode="RGB")
+                    th_b, th_sha = _save_png_bytes(fdir / "160x80" / "tonemapped.png", tm_hi, mode="RGB")
+                    tiers_doc = {
+                        "80x40": {"tonemapped": {"file": "80x40/tonemapped.png", "size": [80, 40], "bytes": tl_b, "sha256": tl_sha}},
+                        "160x80": {"tonemapped": {"file": "160x80/tonemapped.png", "size": [160, 80], "bytes": th_b, "sha256": th_sha}},
+                    }
+                    if i == 1:
+                        p_m = fdir / "masks" / "dynamic_mask.png"
+                        p_m.parent.mkdir(parents=True, exist_ok=True)
+                        p_m.write_bytes(dm_64_bytes)
+                    else:
+                        (fdir / "160x80" / "dynamic_mask.png").write_bytes(healthy_dm)
+                        tiers_doc["160x80"]["dynamic_mask"] = {
+                            "file": "160x80/dynamic_mask.png", "size": [160, 80],
+                            "bytes": len(healthy_dm), "sha256": hashlib.sha256(healthy_dm).hexdigest(),
+                        }
+                    if i == 5:
+                        if extra_kind == "empty":
+                            tiers_doc["extra"] = {}
+                        else:
+                            exr_p = fdir / "extra" / "depth.exr"
+                            exr_p.parent.mkdir(parents=True, exist_ok=True)
+                            exr_p.write_bytes(b"fake-exr-placeholder")
+                            tiers_doc["extra"] = {"depth": {"file": "extra/depth.exr", "bytes": 20}}
+                    (fdir / "frame.json").write_text(json.dumps({
+                        "job": "abcd12345678", "frame": fnum, "segment": "burst-01",
+                        "tiers": tiers_doc,
+                    }), encoding="utf-8")
+                res_ex = _run_g1_all_formats(ds_ex, td_p / f"pack_ex_{extra_kind}")
+                for kind, g1 in res_ex.items():
+                    self.assertEqual(g1["status"], "FAIL", (extra_kind, kind, g1))
+                    self.assertEqual(g1["frame_issues"], {"abcd1234-1001": ["dynamic_mask_ambiguous_tier"]}, (extra_kind, kind, g1))
+
+            # 19. Corrupt/mismatched listed mask on frame 1000 (64x32 or 33-byte truncated header) when high tier
+            #     lacks manifest `size` MUST NOT pollute tier_sizes["160x80"] -> frame 1001 64x32 STILL rejected (dir/tar/tar.gz)!
+            trunc33_64 = dm_64_bytes[:33]
+            for f0_kind, f0_bytes in (("mismatched_64x32", dm_64_bytes), ("trunc33_64x32", trunc33_64)):
+                ds_pol = td_p / f"ds_mask_pollute_{f0_kind}"
+                for i in range(6):
+                    fnum = 1000 + i
+                    fdir = ds_pol / f"abcd1234-{fnum}"
+                    tm_lo = np.full((40, 80, 3), 85 + i * 5, dtype=np.uint8)
+                    tm_hi = np.full((80, 160, 3), 85 + i * 5, dtype=np.uint8)
+                    tl_b, tl_sha = _save_png_bytes(fdir / "80x40" / "tonemapped.png", tm_lo, mode="RGB")
+                    th_b, th_sha = _save_png_bytes(fdir / "160x80" / "tonemapped.png", tm_hi, mode="RGB")
+                    tiers_doc = {
+                        "80x40": {"tonemapped": {"file": "80x40/tonemapped.png", "size": [80, 40], "bytes": tl_b, "sha256": tl_sha}},
+                        "160x80": {"tonemapped": {"file": "160x80/tonemapped.png", "bytes": th_b, "sha256": th_sha}},
+                    }
+                    if i == 1:
+                        p_m = fdir / "masks" / "dynamic_mask.png"
+                        p_m.parent.mkdir(parents=True, exist_ok=True)
+                        p_m.write_bytes(dm_64_bytes)
+                    else:
+                        dmb = f0_bytes if i == 0 else healthy_dm
+                        (fdir / "160x80" / "dynamic_mask.png").write_bytes(dmb)
+                        tiers_doc["160x80"]["dynamic_mask"] = {
+                            "file": "160x80/dynamic_mask.png", "bytes": len(dmb),
+                            "sha256": hashlib.sha256(dmb).hexdigest(),
+                        }
+                    (fdir / "frame.json").write_text(json.dumps({
+                        "job": "abcd12345678", "frame": fnum, "segment": "burst-01",
+                        "tiers": tiers_doc,
+                    }), encoding="utf-8")
+                res_pol = _run_g1_all_formats(ds_pol, td_p / f"pack_pol_{f0_kind}")
+                for kind, g1 in res_pol.items():
+                    self.assertEqual(g1["status"], "FAIL", (f0_kind, kind, g1))
+                    self.assertIn("dynamic_mask_ambiguous_tier", g1["frame_issues"].get("abcd1234-1001", []), (f0_kind, kind, g1))
+                    if f0_kind == "trunc33_64x32":
+                        self.assertIn("dynamic_mask_corrupt_png", g1["frame_issues"].get("abcd1234-1000", []), (f0_kind, kind, g1))
+
+            # 20. Sole unknown-size candidate tier (lo={(80,40)}, hi={}): moving frame 1001's all-zero 160x80 mask
+            #     between masks/, frame root, and hi/ MUST deterministically group into `hi` and catch 1001 (dir/tar/tar.gz)!
+            for loc_lbl, rel_1001 in (("masks", "masks/dynamic_mask.png"), ("root", "dynamic_mask.png"), ("hi", "hi/dynamic_mask.png")):
+                ds_su = td_p / f"ds_sole_unknown_{loc_lbl}"
+                for i in range(6):
+                    fnum = 1000 + i
+                    fdir = ds_su / f"abcd1234-{fnum}"
+                    tm_lo = np.full((40, 80, 3), 85 + i * 5, dtype=np.uint8)
+                    tl_b, tl_sha = _save_png_bytes(fdir / "lo" / "tonemapped.png", tm_lo, mode="RGB")
+                    tiers_doc = {
+                        "lo": {"tonemapped": {"file": "lo/tonemapped.png", "size": [80, 40], "bytes": tl_b, "sha256": tl_sha}},
+                        "hi": {},
+                    }
+                    p_m = fdir / (rel_1001 if i == 1 else "masks/dynamic_mask.png")
+                    p_m.parent.mkdir(parents=True, exist_ok=True)
+                    p_m.write_bytes(zero_dm if i == 1 else healthy_dm)
+                    (fdir / "frame.json").write_text(json.dumps({
+                        "job": "abcd12345678", "frame": fnum, "segment": "burst-01",
+                        "tiers": tiers_doc,
+                    }), encoding="utf-8")
+                res_su = _run_g1_all_formats(ds_su, td_p / f"pack_su_{loc_lbl}")
+                for kind, g1 in res_su.items():
+                    self.assertEqual(g1["status"], "FAIL", (loc_lbl, kind, g1))
+                    self.assertEqual(list(g1["dynamic_mask_baselines"].keys()), ["dynamic_mask@hi"], (loc_lbl, kind, g1))
+                    self.assertAlmostEqual(g1["dynamic_mask_baselines"]["dynamic_mask@hi"], 0.05, places=6)
+                    self.assertEqual(g1["frame_issues"], {"abcd1234-1001": ["dynamic_mask_all_zero"]}, (loc_lbl, kind, g1))
 
 
 if __name__ == "__main__":

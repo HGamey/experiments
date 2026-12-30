@@ -698,15 +698,25 @@ def _read_png_header_33(source, rel_posix):
     return b""
 
 
-def _build_tier_sizes_map(frames):
-    """Map declared tier name -> set of declared/observed (width, height) tuples across all frames.
+def _is_dynamic_mask_item(ch, rel):
+    ch_l = str(ch or "").lower()
+    bname = PurePosixPath(str(rel or "")).name.lower()
+    return ch_l in ("dynamic_mask", "right_dynamic_mask") or bname in DYNAMIC_MASK_NAMES
 
-    Evidence priority per declared tier:
-      1. Explicit manifest ``size: [w, h]`` entries across all frames.
-      2. For any tier still missing explicit sizes, observed IHDR ``(w, h)`` of its listed PNGs.
-      3. For any tier still missing sizes, unambiguous ``<W>x<H>`` tier key names.
+
+def _build_tier_sizes_map(frames):
+    """Map declared tier name -> set of authoritative (width, height) tuples across all frames.
+
+    Runs in O(total_entries) time with strict source precedence so suspect/corrupt masks
+    cannot pollute authoritative tier dimensions:
+      1. Explicit manifest ``size: [w, h]`` on non-mask channels (e.g. ``tonemapped``).
+      2. For tiers still missing sizes, observed 33-byte PNG IHDR ``(w, h)`` of listed
+         non-mask PNGs, plus unambiguous ``<W>x<H>`` tier key names.
+      3. Only for pure-mask legacy tiers lacking all of the above (no non-mask explicit size,
+         no non-mask PNG, non-``WxH`` key), explicit mask ``size`` or fully valid mask PNGs.
     """
-    smap = {}
+    nonmask_explicit = {}
+    mask_explicit = {}
     all_tiers = set()
     for f in frames or ():
         tiers = (f.get("meta") or {}).get("tiers") or {}
@@ -714,7 +724,7 @@ def _build_tier_sizes_map(frames):
             all_tiers.add(tier)
             if not isinstance(members, dict):
                 continue
-            for item in members.values():
+            for ch, item in members.items():
                 if not isinstance(item, dict):
                     continue
                 sz = item.get("size")
@@ -722,32 +732,39 @@ def _build_tier_sizes_map(frames):
                     try:
                         w, h = int(sz[0]), int(sz[1])
                         if w > 0 and h > 0:
-                            smap.setdefault(tier, set()).add((w, h))
+                            rel = str(item.get("file") or "")
+                            if _is_dynamic_mask_item(ch, rel):
+                                mask_explicit.setdefault(tier, set()).add((w, h))
+                            else:
+                                nonmask_explicit.setdefault(tier, set()).add((w, h))
                     except Exception:
                         pass
 
-    missing_tiers = {t for t in all_tiers if not smap.get(t)}
-    if missing_tiers:
+    smap = {t: set(sizes) for t, sizes in nonmask_explicit.items() if sizes}
+
+    # Priority 2a: linear scan over each frame's own tiers for listed NON-MASK PNG headers
+    missing_after_p1 = {t for t in all_tiers if not smap.get(t)}
+    if missing_after_p1:
         for f in frames or ():
             source = f.get("source")
             if not source:
                 continue
             tiers = (f.get("meta") or {}).get("tiers") or {}
-            for tier in missing_tiers:
-                members = tiers.get(tier)
-                if not isinstance(members, dict):
+            for tier, members in tiers.items():
+                if tier not in missing_after_p1 or not isinstance(members, dict):
                     continue
-                for item in members.values():
+                for ch, item in members.items():
                     if not isinstance(item, dict) or not item.get("file"):
                         continue
                     rel = PurePosixPath(str(item["file"])).as_posix()
-                    if not rel.lower().endswith(".png"):
+                    if not rel.lower().endswith(".png") or _is_dynamic_mask_item(ch, rel):
                         continue
                     hdr = _read_png_header_33(source, rel)
                     info = _png_ihdr_info(hdr)
                     if info is not None and info[0] > 0 and info[1] > 0:
                         smap.setdefault(tier, set()).add((info[0], info[1]))
 
+    # Priority 2b: unambiguous WxH tier key names for any tier still missing sizes
     for tier in all_tiers:
         if smap.get(tier):
             continue
@@ -756,6 +773,41 @@ def _build_tier_sizes_map(frames):
             w, h = int(m.group(1)), int(m.group(2))
             if w > 0 and h > 0:
                 smap.setdefault(tier, set()).add((w, h))
+
+    # Priority 3: pure-mask legacy tiers only (no non-mask size/PNG and non-WxH key)
+    missing_after_p2 = {t for t in all_tiers if not smap.get(t)}
+    for tier in list(missing_after_p2):
+        if mask_explicit.get(tier):
+            smap[tier] = set(mask_explicit[tier])
+            missing_after_p2.discard(tier)
+    if missing_after_p2:
+        for f in frames or ():
+            source = f.get("source")
+            if not source:
+                continue
+            tiers = (f.get("meta") or {}).get("tiers") or {}
+            for tier, members in tiers.items():
+                if tier not in missing_after_p2 or not isinstance(members, dict):
+                    continue
+                for ch, item in members.items():
+                    if not isinstance(item, dict) or not item.get("file"):
+                        continue
+                    rel = PurePosixPath(str(item["file"])).as_posix()
+                    if not rel.lower().endswith(".png") or not _is_dynamic_mask_item(ch, rel):
+                        continue
+                    try:
+                        raw_b = da._read_member_bytes(source, rel)
+                        ihdr_ok = _check_png_ihdr_budget(raw_b)
+                        if ihdr_ok is None:
+                            continue
+                        # Verify complete decodable PNG (reject truncated 33-byte headers)
+                        if ihdr_ok[2] == 16:
+                            _decode_png_16bit_exact(raw_b)
+                        else:
+                            _decode_png_pil(raw_b)
+                        smap.setdefault(tier, set()).add((ihdr_ok[0], ihdr_ok[1]))
+                    except Exception:
+                        continue
 
     return smap
 
@@ -795,6 +847,7 @@ def _infer_unlisted_png_tier(
     parts = pp.parts[:-1]
     fallback = parts[0] if parts else ""
     all_tiers = set(frame_tier_keys) | set(global_tier_keys)
+    candidates = set(frame_tier_keys) if frame_tier_keys else set(global_tier_keys)
 
     ancestors = []
     cur = pp.parent
@@ -861,7 +914,7 @@ def _infer_unlisted_png_tier(
             if len(tset) == 1:
                 cand = next(iter(tset))
                 if _tier_contradicts_size(cand, tier_sizes, img_size):
-                    size_hits = sorted(_narrow_tiers_by_size(all_tiers, tier_sizes, img_size))
+                    size_hits = sorted(_narrow_tiers_by_size(candidates, tier_sizes, img_size))
                     if len(size_hits) == 1:
                         return size_hits[0], None
                     return fallback, f"{rel} 祖先目录 {anc!r} 对应档位 {cand!r} 与实际尺寸 {list(img_size)} 冲突"
@@ -871,17 +924,20 @@ def _infer_unlisted_png_tier(
                 return next(iter(narrowed)), None
             return fallback, f"{rel} 祖先目录 {anc!r} 同时包含多个档位 {sorted(tset)}，无法唯一归属"
 
-    # 5. Unique declared tier matching actual image dimensions (only when img_size was supplied)
+    # 5. Partition current frame's declared candidate tiers by size evidence (only when img_size was supplied)
     if img_size:
-        size_hits = sorted(_narrow_tiers_by_size(all_tiers, tier_sizes, img_size))
-        if len(size_hits) == 1:
-            return size_hits[0], None
-        if len(size_hits) > 1:
-            return fallback, f"{rel} 实际尺寸 {list(img_size)} 同时匹配多个档位 {size_hits}，无法唯一归属"
-        # Only reject as size-mismatched when EVERY declared tier has known size evidence,
-        # preventing false positives when some declared tiers lack size metadata/images.
-        if all_tiers and all(tier_sizes.get(t) for t in all_tiers):
-            return fallback, f"{rel} 实际尺寸 {list(img_size)} 与全集任何已声明档位尺寸均不匹配"
+        matched = sorted(t for t in candidates if tier_sizes.get(t) and img_size in tier_sizes[t])
+        unknown = sorted(t for t in candidates if not tier_sizes.get(t))
+        if len(matched) == 1:
+            return matched[0], None
+        if len(matched) >= 2:
+            return fallback, f"{rel} 实际尺寸 {list(img_size)} 同时匹配多个档位 {matched}，无法唯一归属"
+        if len(unknown) == 1:
+            # All other candidate tiers on this frame are ruled out by size; deterministically assign to the sole unknown tier.
+            return unknown[0], None
+        if not unknown and candidates:
+            # Every candidate tier on this frame has known size evidence and none matched -> fail-closed!
+            return fallback, f"{rel} 实际尺寸 {list(img_size)} 与当前帧任何已声明档位尺寸均不匹配"
 
     return fallback, None
 
