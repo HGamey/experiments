@@ -3540,6 +3540,108 @@ class TestQualityAnnotations(unittest.TestCase):
             for kind, g1 in res_vrfp.items():
                 self.assertEqual(g1["status"], "PASS", (kind, g1))
 
+            # 26. Corresponding-eye primary tonemapped MUST take precedence over auxiliary channels
+            #     (ui_layer.png / thumbnail.png) for BOTH listed and unlisted masks, left & right eyes (dir/tar/tar.gz):
+            #     (a) Leak prevention: frame 1000 has 160x80 tonemapped (no size) + 128x64 aux (ui_layer or thumbnail)
+            #         + 128x64 zero mask (listed or unlisted) -> 1000 isolated & 1001 zero mask caught!
+            ui_128 = np.zeros((64, 128, 4), dtype=np.uint8)
+            ui_128[:8, :16] = [255, 255, 255, 128]
+            thumb_128 = np.full((64, 128, 3), 120, dtype=np.uint8)
+
+            for aux_kind, dm_listed, is_right_eye, rev_frames in (
+                ("ui_layer", True, False, False),
+                ("thumbnail", True, False, False),
+                ("thumbnail", False, False, False),
+                ("thumbnail", True, False, True),
+                ("ui_layer", True, True, False),
+            ):
+                tag = f"{aux_kind}_{'L' if dm_listed else 'U'}_{'R' if is_right_eye else 'L'}_{'rev' if rev_frames else 'fwd'}"
+                ds_aux = td_p / f"ds_aux_primary_{tag}"
+                tm_ch = "right_tonemapped" if is_right_eye else "tonemapped"
+                dm_ch = "right_dynamic_mask" if is_right_eye else "dynamic_mask"
+                ui_ch = "right_ui_layer" if is_right_eye else "ui_layer"
+                frame_indices = [2, 1, 0] if rev_frames else [0, 1, 2]
+                for i in frame_indices:
+                    fnum = 1000 + i
+                    fdir = ds_aux / f"abcd1234-{fnum}"
+                    tm_hi = np.full((80, 160, 3), 85 + i * 5, dtype=np.uint8)
+                    th_b, th_sha = _save_png_bytes(fdir / "160x80" / f"{tm_ch}.png", tm_hi, mode="RGB")
+                    tm_ent = {"file": f"160x80/{tm_ch}.png", "bytes": th_b, "sha256": th_sha}
+                    if i != 0:
+                        tm_ent["size"] = [160, 80]
+                    tier_map = {tm_ch: tm_ent}
+                    if i == 0:
+                        if aux_kind == "ui_layer":
+                            ab, asha = _save_png_bytes(fdir / "160x80" / f"{ui_ch}.png", ui_128, mode="RGBA")
+                            tier_map[ui_ch] = {"file": f"160x80/{ui_ch}.png", "bytes": ab, "sha256": asha}
+                        else:
+                            ab, asha = _save_png_bytes(fdir / "160x80" / "thumbnail.png", thumb_128, mode="RGB")
+                            tier_map["thumbnail"] = {"file": "160x80/thumbnail.png", "bytes": ab, "sha256": asha}
+                        (fdir / "160x80" / f"{dm_ch}.png").write_bytes(dm_128_zero)
+                        if dm_listed:
+                            tier_map[dm_ch] = {
+                                "file": f"160x80/{dm_ch}.png", "bytes": len(dm_128_zero),
+                                "sha256": hashlib.sha256(dm_128_zero).hexdigest(),
+                            }
+                    elif i == 1:
+                        (fdir / "160x80" / f"{dm_ch}.png").write_bytes(zero_dm)
+                    else:
+                        (fdir / "160x80" / f"{dm_ch}.png").write_bytes(healthy_dm)
+                        tier_map[dm_ch] = {
+                            "file": f"160x80/{dm_ch}.png", "size": [160, 80],
+                            "bytes": len(healthy_dm), "sha256": hashlib.sha256(healthy_dm).hexdigest(),
+                        }
+                    (fdir / "frame.json").write_text(json.dumps({
+                        "job": "abcd12345678", "frame": fnum, "segment": "burst-01",
+                        "tiers": {"160x80": tier_map},
+                    }), encoding="utf-8")
+                res_aux = _run_g1_all_formats(ds_aux, td_p / f"pack_aux_{tag}")
+                for kind, g1 in res_aux.items():
+                    self.assertEqual(g1["status"], "FAIL", (tag, kind, g1))
+                    self.assertAlmostEqual(g1["dynamic_mask_baselines"][f"{dm_ch}@160x80"], 0.025, places=6)
+                    self.assertIn("dynamic_mask_ambiguous_tier", g1["frame_issues"].get("abcd1234-1000", []), (tag, kind, g1))
+                    self.assertEqual(g1["frame_issues"].get("abcd1234-1001"), ["dynamic_mask_all_zero"], (tag, kind, g1))
+
+            #     (b) Zero false positive: thumbnail.png carries explicit size=[128, 64] while 160x80 tonemapped
+            #         and 160x80 healthy mask have no explicit size -> tonemapped IHDR still wins -> PASS (dir/tar/tar.gz)!
+            ds_thumb_fp = td_p / "ds_thumb_size_no_fp"
+            for i in range(3):
+                fnum = 1000 + i
+                fdir = ds_thumb_fp / f"abcd1234-{fnum}"
+                tm_hi = np.full((80, 160, 3), 85 + i * 5, dtype=np.uint8)
+                th_b, th_sha = _save_png_bytes(fdir / "160x80" / "tonemapped.png", tm_hi, mode="RGB")
+                (fdir / "160x80" / "dynamic_mask.png").write_bytes(healthy_dm)
+                tier_map = {
+                    "tonemapped": {"file": "160x80/tonemapped.png", "bytes": th_b, "sha256": th_sha},
+                    "dynamic_mask": {"file": "160x80/dynamic_mask.png", "bytes": len(healthy_dm), "sha256": hashlib.sha256(healthy_dm).hexdigest()},
+                }
+                if i == 0:
+                    ab, asha = _save_png_bytes(fdir / "160x80" / "thumbnail.png", thumb_128, mode="RGB")
+                    tier_map["thumbnail"] = {"file": "160x80/thumbnail.png", "size": [128, 64], "bytes": ab, "sha256": asha}
+                (fdir / "frame.json").write_text(json.dumps({
+                    "job": "abcd12345678", "frame": fnum, "segment": "burst-01",
+                    "tiers": {"160x80": tier_map},
+                }), encoding="utf-8")
+            res_tfp = _run_g1_all_formats(ds_thumb_fp, td_p / "pack_tfp")
+            for kind, g1 in res_tfp.items():
+                self.assertEqual(g1["status"], "PASS", (kind, g1))
+
+            #     (c) Single-pass zero-duplicate header read check: 3 no-size frames read tonemapped header once each (3 reads total, not 6!)
+            orig_hdr = aa._read_png_header_33
+            hdr_calls = []
+
+            def _spy_hdr(src, rel_p):
+                hdr_calls.append((src[1], rel_p))
+                return orig_hdr(src, rel_p)
+
+            try:
+                aa._read_png_header_33 = _spy_hdr
+                g1_once = aa.evaluate_grt1_png_alpha(da.discover_frames([ds_thumb_fp], []))
+            finally:
+                aa._read_png_header_33 = orig_hdr
+            self.assertEqual(g1_once["status"], "PASS", g1_once)
+            self.assertEqual(len(hdr_calls), 3, hdr_calls)
+
 
 if __name__ == "__main__":
     unittest.main()

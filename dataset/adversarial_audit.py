@@ -698,96 +698,225 @@ def _read_png_header_33(source, rel_posix):
     return b""
 
 
+_AUX_SIZE_EXCLUDED_CHANNELS = frozenset({
+    "dynamic_mask",
+    "right_dynamic_mask",
+    "ui_layer",
+    "right_ui_layer",
+    "ui",
+    "right_ui",
+    "thumbnail",
+    "thumb",
+    "preview",
+    "right_thumbnail",
+    "right_thumb",
+    "right_preview",
+})
+
+
 def _is_dynamic_mask_item(ch, rel):
     ch_l = str(ch or "").lower()
     bname = PurePosixPath(str(rel or "")).name.lower()
     return ch_l in ("dynamic_mask", "right_dynamic_mask") or bname in DYNAMIC_MASK_NAMES
 
 
-def _build_tier_sizes_map(frames):
-    """Map declared tier name -> set of authoritative (width, height) tuples across all frames.
+def _is_aux_size_excluded_item(ch, rel, item=None):
+    """Return True for auxiliary/sidecar channels that must never override or relax primary render dimensions."""
+    ch_l = str(ch or "").lower()
+    pp = PurePosixPath(str(rel or ""))
+    bname = pp.name.lower()
+    stem = pp.stem.lower()
+    if ch_l in _AUX_SIZE_EXCLUDED_CHANNELS or stem in _AUX_SIZE_EXCLUDED_CHANNELS:
+        return True
+    if bname in DYNAMIC_MASK_NAMES or bname in ALPHA_EXEMPT_NAMES:
+        return True
+    if ch_l.endswith("_alpha") or bname.endswith("_alpha.png"):
+        return True
+    if isinstance(item, dict) and bool(item.get("raw_channel")):
+        return True
+    return False
 
-    Runs in O(total_entries) time with strict source precedence so suspect/corrupt masks
-    cannot pollute authoritative tier dimensions:
-      1. Explicit manifest ``size: [w, h]`` on non-mask channels (e.g. ``tonemapped``).
-      2. For tiers still missing sizes, observed 33-byte PNG IHDR ``(w, h)`` of listed
-         non-mask PNGs, plus unambiguous ``<W>x<H>`` tier key names.
-      3. Only for pure-mask legacy tiers lacking all of the above (no non-mask explicit size,
-         no non-mask PNG, non-``WxH`` key), explicit mask ``size`` or fully valid mask PNGs.
+
+def _extract_item_explicit_size(item):
+    sz = item.get("size") if isinstance(item, dict) else None
+    if isinstance(sz, list) and len(sz) == 2:
+        try:
+            w, h = int(sz[0]), int(sz[1])
+            if w > 0 and h > 0:
+                return (w, h)
+        except Exception:
+            pass
+    return None
+
+
+def _read_png_ihdr_size_cached(source, rel, hdr_cache):
+    """Return (w, h) from 33-byte PNG IHDR using per-frame header cache (at most 1 read per file)."""
+    if not source or not rel or not rel.lower().endswith(".png"):
+        return None
+    if rel in hdr_cache:
+        return hdr_cache[rel]
+    hdr = _read_png_header_33(source, rel)
+    info = _png_ihdr_info(hdr)
+    res = (info[0], info[1]) if (info is not None and info[0] > 0 and info[1] > 0) else None
+    hdr_cache[rel] = res
+    return res
+
+
+def _resolve_frame_tier_eye_sizes(source, members, *, is_right, hdr_cache):
+    """Resolve authoritative (w, h) set for one tier on one frame for the requested eye.
+
+    Precedence:
+      1. Corresponding-eye primary ``tonemapped`` (``right_tonemapped`` when ``is_right``):
+         explicit manifest ``size`` first, else its readable 33-byte PNG IHDR (never skipped
+         merely because an auxiliary channel such as ``thumbnail`` or ``ui_layer`` carries ``size``).
+      2. If ``is_right`` and ``right_tonemapped`` is absent/unreadable, left ``tonemapped`` (explicit size then IHDR).
+      3. Non-auxiliary core render channels (excluding masks, UI, thumbnails, previews, and ``*_alpha`` sidecars):
+         explicit manifest ``size`` first, else readable 33-byte PNG IHDR.
     """
-    nonmask_explicit = {}
-    mask_explicit = {}
+    if not isinstance(members, dict):
+        return set()
+
+    primary_order = ("right_tonemapped", "tonemapped") if is_right else ("tonemapped",)
+    for prim_ch in primary_order:
+        prim_items = []
+        for ch, item in members.items():
+            if not isinstance(item, dict):
+                continue
+            ch_l = str(ch or "").lower()
+            rel = PurePosixPath(str(item.get("file") or "")).as_posix() if item.get("file") else ""
+            if ch_l == prim_ch or PurePosixPath(rel).name.lower() == f"{prim_ch}.png":
+                prim_items.append((rel, item))
+        if not prim_items:
+            continue
+        exp = {s for _, it in prim_items for s in (_extract_item_explicit_size(it),) if s is not None}
+        if exp:
+            return exp
+        ihdrs = {s for rel, _ in prim_items for s in (_read_png_ihdr_size_cached(source, rel, hdr_cache),) if s is not None}
+        if ihdrs:
+            return ihdrs
+
+    core_items = []
+    for ch, item in members.items():
+        if not isinstance(item, dict):
+            continue
+        rel = PurePosixPath(str(item.get("file") or "")).as_posix() if item.get("file") else ""
+        if _is_aux_size_excluded_item(ch, rel, item):
+            continue
+        core_items.append((rel, item))
+    if core_items:
+        exp = {s for _, it in core_items for s in (_extract_item_explicit_size(it),) if s is not None}
+        if exp:
+            return exp
+        ihdrs = {s for rel, _ in core_items for s in (_read_png_ihdr_size_cached(source, rel, hdr_cache),) if s is not None}
+        if ihdrs:
+            return ihdrs
+
+    return set()
+
+
+class _LayeredTierSizes:
+    """Zero-copy read-only lookup preferring per-frame tier sizes with O(1) fallback to global tier sizes."""
+
+    __slots__ = ("_frame", "_global")
+
+    def __init__(self, frame_map, global_map):
+        self._frame = frame_map
+        self._global = global_map
+
+    def get(self, tier, default=None):
+        val = self._frame.get(tier)
+        if val:
+            return val
+        return self._global.get(tier, default)
+
+    def __getitem__(self, tier):
+        val = self._frame.get(tier)
+        if val:
+            return val
+        return self._global[tier]
+
+
+def _build_all_tier_sizes(frames):
+    """Build per-frame and aggregated global authoritative tier size maps in a single linear pass.
+
+    Returns ``(frame_left_maps, frame_right_maps, global_left_map, global_right_map)`` with zero
+    duplicate PNG header reads across frame-level and global-level lookups.
+    """
+    frame_left_maps = []
+    frame_right_maps = []
+    global_left = {}
+    global_right = {}
+    mask_explicit_left = {}
+    mask_explicit_right = {}
     all_tiers = set()
+
     for f in frames or ():
+        source = f.get("source")
         tiers = (f.get("meta") or {}).get("tiers") or {}
+        hdr_cache = {}
+        fl = {}
+        fr = {}
         for tier, members in tiers.items():
             all_tiers.add(tier)
             if not isinstance(members, dict):
                 continue
+            lsz = _resolve_frame_tier_eye_sizes(source, members, is_right=False, hdr_cache=hdr_cache)
+            if lsz:
+                fl[tier] = lsz
+                global_left.setdefault(tier, set()).update(lsz)
+            # Only compute separate right-eye map when tier contains any right_* member; otherwise alias lsz
+            has_right_member = any(str(ch or "").lower().startswith("right_") for ch in members)
+            rsz = _resolve_frame_tier_eye_sizes(source, members, is_right=True, hdr_cache=hdr_cache) if has_right_member else lsz
+            if rsz:
+                fr[tier] = rsz
+                global_right.setdefault(tier, set()).update(rsz)
             for ch, item in members.items():
                 if not isinstance(item, dict):
                     continue
-                sz = item.get("size")
-                if isinstance(sz, list) and len(sz) == 2:
-                    try:
-                        w, h = int(sz[0]), int(sz[1])
-                        if w > 0 and h > 0:
-                            rel = str(item.get("file") or "")
-                            if _is_dynamic_mask_item(ch, rel):
-                                mask_explicit.setdefault(tier, set()).add((w, h))
-                            else:
-                                nonmask_explicit.setdefault(tier, set()).add((w, h))
-                    except Exception:
-                        pass
-
-    smap = {t: set(sizes) for t, sizes in nonmask_explicit.items() if sizes}
-
-    # Priority 2a: linear scan over each frame's own tiers for listed NON-MASK PNG headers
-    missing_after_p1 = {t for t in all_tiers if not smap.get(t)}
-    if missing_after_p1:
-        for f in frames or ():
-            source = f.get("source")
-            if not source:
-                continue
-            tiers = (f.get("meta") or {}).get("tiers") or {}
-            for tier, members in tiers.items():
-                if tier not in missing_after_p1 or not isinstance(members, dict):
+                rel = str(item.get("file") or "")
+                if not _is_dynamic_mask_item(ch, rel):
                     continue
-                for ch, item in members.items():
-                    if not isinstance(item, dict) or not item.get("file"):
-                        continue
-                    rel = PurePosixPath(str(item["file"])).as_posix()
-                    if not rel.lower().endswith(".png") or _is_dynamic_mask_item(ch, rel):
-                        continue
-                    hdr = _read_png_header_33(source, rel)
-                    info = _png_ihdr_info(hdr)
-                    if info is not None and info[0] > 0 and info[1] > 0:
-                        smap.setdefault(tier, set()).add((info[0], info[1]))
+                msz = _extract_item_explicit_size(item)
+                if msz is not None:
+                    ch_l = str(ch or "").lower()
+                    bname = PurePosixPath(rel).name.lower()
+                    if ch_l == "right_dynamic_mask" or bname == "right_dynamic_mask.png":
+                        mask_explicit_right.setdefault(tier, set()).add(msz)
+                    else:
+                        mask_explicit_left.setdefault(tier, set()).add(msz)
+        frame_left_maps.append(fl)
+        frame_right_maps.append(fr)
 
     # Priority 2b: unambiguous WxH tier key names for any tier still missing sizes
-    for tier in all_tiers:
-        if smap.get(tier):
-            continue
-        m = _TIER_WH_RE.match(str(tier).strip())
-        if m:
-            w, h = int(m.group(1)), int(m.group(2))
-            if w > 0 and h > 0:
-                smap.setdefault(tier, set()).add((w, h))
+    for gmap in (global_left, global_right):
+        for tier in all_tiers:
+            if gmap.get(tier):
+                continue
+            m = _TIER_WH_RE.match(str(tier).strip())
+            if m:
+                w, h = int(m.group(1)), int(m.group(2))
+                if w > 0 and h > 0:
+                    gmap.setdefault(tier, set()).add((w, h))
 
-    # Priority 3: pure-mask legacy tiers only (no non-mask size/PNG and non-WxH key)
-    missing_after_p2 = {t for t in all_tiers if not smap.get(t)}
-    for tier in list(missing_after_p2):
-        if mask_explicit.get(tier):
-            smap[tier] = set(mask_explicit[tier])
-            missing_after_p2.discard(tier)
-    if missing_after_p2:
+    # Priority 3: pure-mask legacy tiers only (no primary/core size/PNG and non-WxH key)
+    for gmap, mexp, want_right in (
+        (global_left, mask_explicit_left, False),
+        (global_right, mask_explicit_right, True),
+    ):
+        missing = {t for t in all_tiers if not gmap.get(t)}
+        for tier in list(missing):
+            if mexp.get(tier):
+                gmap[tier] = set(mexp[tier])
+                missing.discard(tier)
+        if not missing:
+            continue
         for f in frames or ():
             source = f.get("source")
             if not source:
                 continue
             tiers = (f.get("meta") or {}).get("tiers") or {}
             for tier, members in tiers.items():
-                if tier not in missing_after_p2 or not isinstance(members, dict):
+                if tier not in missing or not isinstance(members, dict):
                     continue
                 for ch, item in members.items():
                     if not isinstance(item, dict) or not item.get("file"):
@@ -795,70 +924,25 @@ def _build_tier_sizes_map(frames):
                     rel = PurePosixPath(str(item["file"])).as_posix()
                     if not rel.lower().endswith(".png") or not _is_dynamic_mask_item(ch, rel):
                         continue
+                    ch_l = str(ch or "").lower()
+                    bname = PurePosixPath(rel).name.lower()
+                    is_r_mask = (ch_l == "right_dynamic_mask" or bname == "right_dynamic_mask.png")
+                    if is_r_mask != want_right:
+                        continue
                     try:
                         raw_b = da._read_member_bytes(source, rel)
                         ihdr_ok = _check_png_ihdr_budget(raw_b)
                         if ihdr_ok is None:
                             continue
-                        # Verify complete decodable PNG (reject truncated 33-byte headers)
                         if ihdr_ok[2] == 16:
                             _decode_png_16bit_exact(raw_b)
                         else:
                             _decode_png_pil(raw_b)
-                        smap.setdefault(tier, set()).add((ihdr_ok[0], ihdr_ok[1]))
+                        gmap.setdefault(tier, set()).add((ihdr_ok[0], ihdr_ok[1]))
                     except Exception:
                         continue
 
-    return smap
-
-
-def _build_frame_tier_sizes(frame):
-    """Build per-frame authoritative tier -> set((w, h)) from THIS frame's own non-mask entries.
-
-    Precedence per tier ``t`` declared on ``frame``:
-      1. Explicit manifest ``size: [w, h]`` on non-mask channels of ``frame.tiers[t]``.
-      2. If empty for tier ``t`` on this frame, 33-byte PNG IHDR of listed non-mask PNGs of ``frame.tiers[t]``.
-    """
-    source = frame.get("source")
-    tiers = (frame.get("meta") or {}).get("tiers") or {}
-    fmap = {}
-    for tier, members in tiers.items():
-        if not isinstance(members, dict):
-            continue
-        explicit_sizes = set()
-        for ch, item in members.items():
-            if not isinstance(item, dict):
-                continue
-            rel = str(item.get("file") or "")
-            if _is_dynamic_mask_item(ch, rel):
-                continue
-            sz = item.get("size")
-            if isinstance(sz, list) and len(sz) == 2:
-                try:
-                    w, h = int(sz[0]), int(sz[1])
-                    if w > 0 and h > 0:
-                        explicit_sizes.add((w, h))
-                except Exception:
-                    pass
-        if explicit_sizes:
-            fmap[tier] = explicit_sizes
-            continue
-        if not source:
-            continue
-        ihdr_sizes = set()
-        for ch, item in members.items():
-            if not isinstance(item, dict) or not item.get("file"):
-                continue
-            rel = PurePosixPath(str(item["file"])).as_posix()
-            if not rel.lower().endswith(".png") or _is_dynamic_mask_item(ch, rel):
-                continue
-            hdr = _read_png_header_33(source, rel)
-            info = _png_ihdr_info(hdr)
-            if info is not None and info[0] > 0 and info[1] > 0:
-                ihdr_sizes.add((info[0], info[1]))
-        if ihdr_sizes:
-            fmap[tier] = ihdr_sizes
-    return fmap
+    return frame_left_maps, frame_right_maps, global_left, global_right
 
 
 def _narrow_tiers_by_size(candidates, tier_sizes, img_size):
@@ -1045,8 +1129,8 @@ def evaluate_grt1_png_alpha(
         global_tier_keys.update(ftiers.keys())
         for parent_dir, tset in _build_dir_to_tiers_map(ftiers).items():
             global_dir_to_tiers.setdefault(parent_dir, set()).update(tset)
-    global_tier_sizes = _build_tier_sizes_map(frames)
-    dm_groups = {}  # (ch_norm, tier) -> list of exact-fraction records
+    frame_left_sizes, frame_right_sizes, global_left_sizes, global_right_sizes = _build_all_tier_sizes(frames)
+    dm_groups = {}  # (ch_norm, tier, size_subkey) -> list of exact-fraction records
     dm_checked = 0
 
     for f_idx, f in enumerate(frames):
@@ -1056,11 +1140,8 @@ def evaluate_grt1_png_alpha(
         tiers = f["meta"].get("tiers") or {}
         frame_dir_to_tiers = _build_dir_to_tiers_map(tiers)
         frame_tier_keys = set(tiers.keys())
-        frame_tier_sizes = _build_frame_tier_sizes(f)
-        effective_tier_sizes = dict(global_tier_sizes)
-        for t_key, t_szs in frame_tier_sizes.items():
-            if t_szs:
-                effective_tier_sizes[t_key] = t_szs
+        effective_left_sizes = _LayeredTierSizes(frame_left_sizes[f_idx], global_left_sizes)
+        effective_right_sizes = _LayeredTierSizes(frame_right_sizes[f_idx], global_right_sizes)
         seen_rel = set()
         depth_cache = {}  # (tier, dch) -> non_sky_mask or None
 
@@ -1119,6 +1200,8 @@ def evaluate_grt1_png_alpha(
             ihdr = _png_ihdr_info(raw_bytes)
             img_size = (ihdr[0], ihdr[1]) if (ihdr is not None and ihdr[0] > 0 and ihdr[1] > 0) else None
             is_dm = (ch in ("dynamic_mask", "right_dynamic_mask")) or (bname in DYNAMIC_MASK_NAMES)
+            is_right_dm = (ch == "right_dynamic_mask" or bname == "right_dynamic_mask.png")
+            eff_sizes_for_eye = effective_right_sizes if is_right_dm else effective_left_sizes
             tier_conflict = None
             if tier is None:
                 # Non-mask channels strictly preserve path/directory tier ownership (never reassigned by own size)
@@ -1128,11 +1211,11 @@ def evaluate_grt1_png_alpha(
                     global_dir_to_tiers,
                     frame_tier_keys,
                     global_tier_keys,
-                    effective_tier_sizes,
+                    eff_sizes_for_eye,
                     img_size=(img_size if is_dm else None),
                 )
-            elif is_dm and _tier_contradicts_size(tier, effective_tier_sizes, img_size):
-                tier_conflict = f"{rel} 归属档位 {tier!r} 但实际尺寸 {list(img_size)} 与本帧该档位权威尺寸冲突"
+            elif is_dm and _tier_contradicts_size(tier, eff_sizes_for_eye, img_size):
+                tier_conflict = f"{rel} 归属档位 {tier!r} 但实际尺寸 {list(img_size)} 与本帧对应眼主图权威尺寸冲突"
 
             # A. ui_layer.png / right_ui_layer.png: NO unconditional exemption — enforce RGBA & block 3D bleed / empty matte
             if bname in ALPHA_EXEMPT_NAMES:
@@ -1411,7 +1494,7 @@ def evaluate_grt1_png_alpha(
                         ch_norm = "right_dynamic_mask" if (ch == "right_dynamic_mask" or bname == "right_dynamic_mask.png") else "dynamic_mask"
                         # Structured 3-tuple key: known-size tiers use size_subkey=None; unknown-size tiers use (w, h).
                         # Avoids string-concatenation collisions with literal tier names such as "hi@160x80".
-                        size_subkey = (img_size if (not effective_tier_sizes.get(tier) and img_size is not None) else None)
+                        size_subkey = (img_size if (not eff_sizes_for_eye.get(tier) and img_size is not None) else None)
                         dm_groups.setdefault((ch_norm, tier, size_subkey), []).append({
                             "frame": name,
                             "tier": tier,
