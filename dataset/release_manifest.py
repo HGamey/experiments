@@ -574,7 +574,7 @@ def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst
         frame.update(present_ns=ts, interval_ns=dt, elapsed_ns=ts - first)
     for key in ("engine_dt_s", "engine_smooth_dt_s", "engine_time_s"):
         val = replay.get(key)
-        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and (val > 0 or key == "engine_time_s"):
+        if qa._is_finite_number(val) and (float(val) > 0 or key == "engine_time_s"):
             frame[key] = float(val)
     wall = replay.get("wall_ns")
     if isinstance(wall, int) and not isinstance(wall, bool) and wall > 0:
@@ -591,7 +591,7 @@ def capture_frame(root, path, replay, entry, channels, heights, is_beauty, burst
         if (
             isinstance(arr, list)
             and len(arr) == length
-            and all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in arr)
+            and all(qa._is_finite_number(x) for x in arr)
         ):
             frame[key] = [float(x) for x in arr]
     cam_meta = replay.get("camera_meta")

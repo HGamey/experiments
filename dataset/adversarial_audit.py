@@ -2049,8 +2049,10 @@ def evaluate_grt5_intradataset_dedup(
         for u in low_motion_window_frames:
             _add_g5_issue(u, "low_motion_window")
     if "sample_100pct_static_trash" in triggered_g5:
-        for u in (near_dup_frames or cross_time_dup_frames):
-            _add_g5_issue(u, "sample_100pct_static_trash")
+        static_trash_set = set(near_dup_frames) | set(cross_time_dup_frames)
+        for _f, u, _th in items:
+            if u in static_trash_set:
+                _add_g5_issue(u, "sample_100pct_static_trash")
 
     out_g5 = {
         "gate": "G-RT5",
@@ -2420,8 +2422,32 @@ def _compare_signature_pair(
     }
 
 
+def _validate_finite_matrix(mat, *, min_width=1, exact_width=None):
+    """Return (is_nonempty_valid, err_reason) for an optional 2D numeric descriptor matrix."""
+    if mat is None:
+        return False, None
+    if not isinstance(mat, list):
+        return False, "not_list"
+    if len(mat) == 0:
+        return False, None
+    first_len = None
+    for row in mat:
+        if not isinstance(row, list) or len(row) < min_width:
+            return False, "invalid_row"
+        if exact_width is not None and len(row) != exact_width:
+            return False, f"width_mismatch:{len(row)}!={exact_width}"
+        if first_len is None:
+            first_len = len(row)
+        elif len(row) != first_len:
+            return False, "ragged_matrix"
+        if not all(qa._is_finite_number(v) for v in row):
+            return False, "non_finite_value"
+    return True, None
+
+
 def _validate_catalog_entry(entry, *, expected_vis_dim=None):
-    """Validate that a catalog index entry has a non-empty dataset_id and at least one real comparable visual/semantic signature."""
+    """Validate that a catalog index entry has a non-empty dataset_id and at least one real comparable
+    visual, semantic, or corroborated 3D spatial signature (rejecting stubs, ragged/bad dims & non-finite values)."""
     if not isinstance(entry, dict):
         return False, "entry_not_object"
     oid = entry.get("dataset_id")
@@ -2429,22 +2455,12 @@ def _validate_catalog_entry(entry, *, expected_vis_dim=None):
         return False, "missing_dataset_id"
     vis = entry.get("visual_descriptors")
     has_vis = False
-    if isinstance(vis, list) and len(vis) > 0:
-        first_len = None
-        all_ok = True
-        for vec in vis:
-            if not isinstance(vec, list) or len(vec) < 3:
-                all_ok = False
-                break
-            if first_len is None:
-                first_len = len(vec)
-            elif len(vec) != first_len:
-                all_ok = False
-                break
-            if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in vec):
-                all_ok = False
-                break
-        if all_ok:
+    if vis is not None:
+        ok_vis, vis_err = _validate_finite_matrix(vis, min_width=3)
+        if vis_err is not None:
+            return False, f"invalid_visual_descriptors:{vis_err}"
+        if ok_vis:
+            first_len = len(vis[0])
             dshape = entry.get("descriptor_shape")
             if isinstance(dshape, list) and len(dshape) == 3 and all(isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in dshape):
                 shape_dim = dshape[0] * dshape[1] * dshape[2]
@@ -2453,19 +2469,43 @@ def _validate_catalog_entry(entry, *, expected_vis_dim=None):
             req_dim = expected_vis_dim if expected_vis_dim is not None else (9 * 16 * 3)
             if first_len != req_dim:
                 return False, f"visual_descriptor_dim_mismatch:{first_len}!={req_dim}"
-        has_vis = all_ok
+            has_vis = True
+
     sem = entry.get("semantic_embeddings")
-    has_sem = (
-        isinstance(sem, list)
-        and len(sem) > 0
-        and all(
-            isinstance(vec, list)
-            and len(vec) > 0
-            and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in vec)
-            for vec in sem
-        )
-    )
-    if not (has_vis or has_sem):
+    has_sem = False
+    if sem is not None:
+        ok_sem, sem_err = _validate_finite_matrix(sem, min_width=1)
+        if sem_err is not None:
+            return False, f"invalid_semantic_embeddings:{sem_err}"
+        has_sem = ok_sem
+
+    # Validate optional spatial + structural descriptors (allows spf.build_spatial_index entries without visual_descriptors)
+    has_spatial = False
+    ok_sob, sob_err = _validate_finite_matrix(entry.get("sobel_z_descriptors"), min_width=1)
+    if sob_err is not None:
+        return False, f"invalid_sobel_z_descriptors:{sob_err}"
+    ok_grad, grad_err = _validate_finite_matrix(entry.get("grad_descriptors"), min_width=1)
+    if grad_err is not None:
+        return False, f"invalid_grad_descriptors:{grad_err}"
+    _ok_hsv, hsv_err = _validate_finite_matrix(entry.get("hsv_descriptors"), min_width=32, exact_width=32)
+    if hsv_err is not None:
+        return False, f"invalid_hsv_descriptors:{hsv_err}"
+
+    cam_pos = entry.get("camera_positions")
+    if isinstance(cam_pos, list) and len(cam_pos) > 0:
+        ok_sp, sp_err = spf.validate_spatial_index_entry(entry)
+        if not ok_sp:
+            return False, f"invalid_spatial_entry:{sp_err}"
+        gid = spf.normalize_game_id(entry.get("game_id"))
+        cm = str(entry.get("coord_mode") or ("floating_origin" if gid in FLOATING_ORIGIN_GAMES else "global_world")).lower()
+        if cm == "floating_origin" or gid in FLOATING_ORIGIN_GAMES:
+            has_spatial = ok_sob and ok_grad
+        else:
+            has_spatial = True
+    elif cam_pos is not None and not isinstance(cam_pos, list):
+        return False, "invalid_camera_positions"
+
+    if not (has_vis or has_sem or has_spatial):
         return False, "missing_comparable_signature"
     return True, None
 

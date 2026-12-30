@@ -2014,6 +2014,65 @@ class TestQualityAnnotations(unittest.TestCase):
             self.assertEqual(g10_big["status"], "FAIL")
             self.assertIn("invalid_engine_time_s", {v["kind"] for v in g10_big["violations"]})
 
+            # (4) 100%-static sample dataset MUST tag ALL duplicate follower frames 1001..1007 regardless of segment partitioning!
+            expected_static_followers = [f"abcd1234-{1000 + i}" for i in range(1, 8)]
+            for seg_label, seg_pattern in (
+                ("all_same", list("AAAAAAAA")),
+                ("all_solo", list("ABCDEFGH")),
+                ("mixed_head_pair", list("AABCDEFG")),
+                ("mixed_pairs", list("AABBCCDD")),
+            ):
+                ds_samp = td_p / f"roco-sample-static-{seg_label}-compact"
+                for i, seg_ch in enumerate(seg_pattern):
+                    fdir = ds_samp / f"abcd1234-{1000 + i}"
+                    arr = np.full((90, 160, 3), 90, dtype=np.uint8)
+                    nb, sha = _save_png_bytes(fdir / "160x90" / "tonemapped.png", arr, mode="RGB")
+                    (fdir / "frame.json").write_text(json.dumps({
+                        "job": "abcd12345678",
+                        "frame": 1000 + i,
+                        "segment": f"seg-{seg_ch}",
+                        "tiers": {"160x90": {"tonemapped": {"file": "160x90/tonemapped.png", "size": [160, 90], "bytes": nb, "sha256": sha}}},
+                    }), encoding="utf-8")
+                ann_samp_p = td_p / f"ann_samp_{seg_label}.json"
+                p_samp = subprocess.run(
+                    [
+                        sys.executable, str(HERE / "adversarial_audit.py"), str(ds_samp),
+                        "--dataset-role", "sample",
+                        "--annotate-only", "--write-annotations", str(ann_samp_p),
+                    ],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(p_samp.returncode, 0, f"{seg_label}: {p_samp.stdout + p_samp.stderr}")
+                ann_samp = qa.load_quality_annotations(ann_samp_p)
+                flagged_static = [f["name"] for f in ann_samp["frames"] if "static_or_duplicate" in f["flags"]]
+                self.assertEqual(flagged_static, expected_static_followers, f"{seg_label}: {flagged_static}")
+                # First anchor frame stays unflagged for static_or_duplicate
+                self.assertNotIn("static_or_duplicate", ann_samp["frames"][0]["flags"], seg_label)
+
+            # (5) release_manifest.capture_frame handles huge integer 10**309 without OverflowError
+            import release_manifest as rm
+            raw_root = td_p / "abcd12345678"
+            raw_dir = raw_root / "gi_replay_big"
+            raw_dir.mkdir(parents=True)
+            raw_file = raw_dir / "f0000000001_replay_t_a1_4x4.raw"
+            raw_file.write_bytes(bytes(4 * 4 * 4))
+            replay_p = raw_dir / "f0000000001.replay.json"
+            replay_doc = {
+                "frame": 1,
+                "fence_ok": True,
+                "engine_time_s": huge_int,
+                "camera_pos": [0, 0, huge_int],
+                "files": [raw_file.name],
+            }
+            replay_p.write_text(json.dumps(replay_doc), encoding="utf-8")
+            cap_frame, _cap_rec = rm.capture_frame(
+                raw_root, replay_p, replay_doc, {}, ("tonemapped",), [4],
+                False, False, "s0", {}, None, job_id="abcd12345678",
+            )
+            self.assertIsNotNone(cap_frame)
+            self.assertNotIn("engine_time_s", cap_frame)
+            self.assertNotIn("camera_pos", cap_frame)
+
 
 if __name__ == "__main__":
     unittest.main()
