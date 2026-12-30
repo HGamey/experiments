@@ -813,6 +813,10 @@ def _infer_unlisted_png_tier(
         size_hits = sorted(_narrow_tiers_by_size(all_tiers, tier_sizes, img_size))
         if len(size_hits) == 1:
             return size_hits[0], None
+        if len(size_hits) > 1:
+            return fallback, f"{rel} 实际尺寸 {list(img_size)} 同时匹配多个档位 {size_hits}，无法唯一归属"
+        if any(tier_sizes.get(t) for t in all_tiers):
+            return fallback, f"{rel} 实际尺寸 {list(img_size)} 与全集任何已声明档位尺寸均不匹配"
 
     return fallback, None
 
@@ -862,7 +866,7 @@ def evaluate_grt1_png_alpha(
             global_dir_to_tiers.setdefault(parent_dir, set()).update(tset)
     global_tier_sizes = _build_tier_sizes_map(frames)
     dm_groups = {}  # (ch_norm, tier) -> list of exact-fraction records
-    dm_extra_checked = 0
+    dm_checked = 0
 
     for f_idx, f in enumerate(frames):
         raw_name = f["name"]
@@ -1041,6 +1045,8 @@ def evaluate_grt1_png_alpha(
                 continue
 
             # C. All other PNGs: strictly forbid RGBA / alpha channel
+            if is_dm:
+                dm_checked += 1
             if is_dm and tier_conflict:
                 violations.append({
                     "frame": name,
@@ -1052,7 +1058,9 @@ def evaluate_grt1_png_alpha(
                 })
             if is_dm:
                 try:
-                    _check_png_ihdr_budget(raw_bytes)
+                    ihdr_checked = _check_png_ihdr_budget(raw_bytes)
+                    if ihdr_checked is None:
+                        raise ValueError("缺少合法 PNG 签名或 IHDR 块")
                 except Exception as exc:
                     dm_err_kind = "dynamic_mask_unreadable_16bit" if (ihdr is not None and ihdr[2] == 16) else "dynamic_mask_corrupt_png"
                     violations.append({
@@ -1061,9 +1069,8 @@ def evaluate_grt1_png_alpha(
                         "channel": ch,
                         "file": rel,
                         "kind": dm_err_kind,
-                        "detail": f"{rel} 动态掩码 PNG 超出像素/字节解码预算，拒绝解码: {exc}",
+                        "detail": f"{rel} 动态掩码非合法 PNG 或超出像素/字节解码预算，拒绝解码: {exc}",
                     })
-                    dm_extra_checked += 1
                     continue
             try:
                 orig_mode, has_alpha, arr = _decode_png_pil(raw_bytes)
@@ -1078,7 +1085,6 @@ def evaluate_grt1_png_alpha(
                         "kind": dm_err_kind,
                         "detail": f"{rel} 动态掩码 PNG 损坏或截断，无法解码: {exc}",
                     })
-                    dm_extra_checked += 1
                     continue
                 raise
             if has_alpha:
@@ -1212,22 +1218,19 @@ def evaluate_grt1_png_alpha(
                 if nz_mask is not None:
                     nz_count = int(nz_mask.sum())
                     tot_px = int(nz_mask.size)
-                    if tot_px > 0:
-                        if tier_conflict:
-                            # Already flagged as dynamic_mask_ambiguous_tier; NEVER pollute any tier's baseline!
-                            dm_extra_checked += 1
-                        else:
-                            ch_norm = "right_dynamic_mask" if (ch == "right_dynamic_mask" or bname == "right_dynamic_mask.png") else "dynamic_mask"
-                            dm_groups.setdefault((ch_norm, tier), []).append({
-                                "frame": name,
-                                "tier": tier,
-                                "channel": ch,
-                                "file": rel,
-                                "listed": (item is not None),
-                                "nonzero_count": nz_count,
-                                "total_pixels": tot_px,
-                                "nonzero_frac": Fraction(nz_count, tot_px),
-                            })
+                    if tot_px > 0 and not tier_conflict:
+                        # Conflicting records are already flagged as dynamic_mask_ambiguous_tier and MUST NOT pollute baselines.
+                        ch_norm = "right_dynamic_mask" if (ch == "right_dynamic_mask" or bname == "right_dynamic_mask.png") else "dynamic_mask"
+                        dm_groups.setdefault((ch_norm, tier), []).append({
+                            "frame": name,
+                            "tier": tier,
+                            "channel": ch,
+                            "file": rel,
+                            "listed": (item is not None),
+                            "nonzero_count": nz_count,
+                            "total_pixels": tot_px,
+                            "nonzero_frac": Fraction(nz_count, tot_px),
+                        })
 
     # Dataset-wide dynamic_mask all-zero / severe-dropout check (exact rational comparisons, zero IEEE-754 drift).
     # Compute the per-(channel, tier) median over ONE canonical sample per unique frame UID (preferring listed
@@ -1236,11 +1239,9 @@ def evaluate_grt1_png_alpha(
     min_med_exact = Fraction(str(dynamic_mask_min_baseline_median))
     rel_ratio_exact = Fraction(str(dynamic_mask_dropout_rel_ratio))
     max_abs_exact = Fraction(str(dynamic_mask_dropout_max_abs_frac))
-    dm_checked = dm_extra_checked
     dm_baselines = {}
     for ch_norm, tier in sorted(dm_groups):
         group = dm_groups[(ch_norm, tier)]
-        dm_checked += len(group)
         by_frame = {}
         for rec in group:
             by_frame.setdefault(rec["frame"], []).append(rec)

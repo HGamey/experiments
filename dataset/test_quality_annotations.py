@@ -2918,8 +2918,118 @@ class TestQualityAnnotations(unittest.TestCase):
 
                 self.assertEqual(g1_b["status"], "FAIL", (ilace, g1_b))
                 self.assertEqual(g1_b["frame_issues"], {"abcd1234-1000": ["dynamic_mask_unreadable_16bit"]}, (ilace, g1_b))
+                self.assertEqual(g1_b["dynamic_mask_checked"], 1, (ilace, g1_b))
                 self.assertNotIn((9, 7), decoded_sizes, (ilace, decoded_sizes))
                 self.assertIn((8, 6), decoded_sizes, (ilace, decoded_sizes))
+
+            # 14. Unrecognized 64x32 unlisted mask placed at frame root, masks/, or 64x32/ (no dir match!)
+            #     MUST STILL fail-closed as dynamic_mask_ambiguous_tier and NEVER create a clean baseline (dir/tar/tar.gz)!
+            for loc_label, rel_dm in (("root", "dynamic_mask.png"), ("masks", "masks/dynamic_mask.png"), ("64x32", "64x32/dynamic_mask.png")):
+                ds_u64 = td_p / f"ds_u64_{loc_label}"
+                for i in range(6):
+                    fnum = 1000 + i
+                    fdir = ds_u64 / f"abcd1234-{fnum}"
+                    tm_lo = np.full((40, 80, 3), 85 + i * 5, dtype=np.uint8)
+                    tm_hi = np.full((80, 160, 3), 85 + i * 5, dtype=np.uint8)
+                    tl_b, tl_sha = _save_png_bytes(fdir / "80x40" / "tonemapped.png", tm_lo, mode="RGB")
+                    th_b, th_sha = _save_png_bytes(fdir / "160x80" / "tonemapped.png", tm_hi, mode="RGB")
+                    tiers_doc = {
+                        "80x40": {"tonemapped": {"file": "80x40/tonemapped.png", "size": [80, 40], "bytes": tl_b, "sha256": tl_sha}},
+                        "160x80": {"tonemapped": {"file": "160x80/tonemapped.png", "size": [160, 80], "bytes": th_b, "sha256": th_sha}},
+                    }
+                    if i == 1:
+                        p_u64 = fdir / rel_dm
+                        p_u64.parent.mkdir(parents=True, exist_ok=True)
+                        p_u64.write_bytes(dm_64_bytes)
+                    else:
+                        (fdir / "160x80" / "dynamic_mask.png").write_bytes(healthy_dm)
+                        tiers_doc["160x80"]["dynamic_mask"] = {
+                            "file": "160x80/dynamic_mask.png", "size": [160, 80],
+                            "bytes": len(healthy_dm), "sha256": hashlib.sha256(healthy_dm).hexdigest(),
+                        }
+                    (fdir / "frame.json").write_text(json.dumps({
+                        "job": "abcd12345678", "frame": fnum, "segment": "burst-01",
+                        "tiers": tiers_doc,
+                    }), encoding="utf-8")
+                res_u64 = _run_g1_all_formats(ds_u64, td_p / f"pack_u64_{loc_label}")
+                for kind, g1 in res_u64.items():
+                    self.assertEqual(g1["status"], "FAIL", (loc_label, kind, g1))
+                    self.assertEqual(g1["frame_issues"], {"abcd1234-1001": ["dynamic_mask_ambiguous_tier"]}, (loc_label, kind, g1))
+                    self.assertEqual(list(g1["dynamic_mask_baselines"].keys()), ["dynamic_mask@160x80"], (loc_label, kind, g1))
+
+            # 15. Non-PNG content (BMP bytes disguised as .png) MUST fail-closed as dynamic_mask_corrupt_png
+            #     BEFORE Pillow auto-detection, for both normal 160x80 (dir/tar/tar.gz) and shrunk-budget 9x7!
+            bmp_arr = np.zeros((80, 160), dtype=np.uint8)
+            bmp_arr.reshape(-1)[:640] = 12
+            buf_bmp = io.BytesIO()
+            Image.fromarray(bmp_arr, mode="L").save(buf_bmp, format="BMP")
+            bmp_160_bytes = buf_bmp.getvalue()
+
+            ds_bmp = td_p / "ds_bmp_disguised"
+            for i in range(6):
+                fnum = 1000 + i
+                fdir = ds_bmp / f"abcd1234-{fnum}"
+                _write_basic_frame(
+                    fdir, job="abcd12345678", fnum=fnum, tier_rel_dir="160x80", tier_key="160x80",
+                    dm_bytes=bmp_160_bytes if i == 1 else healthy_dm, list_dm=(i != 1),
+                )
+            res_bmp = _run_g1_all_formats(ds_bmp, td_p / "pack_bmp")
+            for kind, g1 in res_bmp.items():
+                self.assertEqual(g1["status"], "FAIL", (kind, g1))
+                self.assertEqual(g1["frame_issues"], {"abcd1234-1001": ["dynamic_mask_corrupt_png"]}, (kind, g1))
+                self.assertEqual(g1["dynamic_mask_checked"], 6, (kind, g1))
+
+            # 9x7 BMP disguised as .png under MAX_IMAGE_PIXELS=62 MUST NEVER reach Pillow decode!
+            buf_bmp9 = io.BytesIO()
+            Image.fromarray(np.zeros((7, 9), dtype=np.uint8), mode="L").save(buf_bmp9, format="BMP")
+            bmp_9x7_bytes = buf_bmp9.getvalue()
+            ds_bmp9 = td_p / "ds_bmp_9x7"
+            fdir_b9 = ds_bmp9 / "abcd1234-1000"
+            tm_small = np.full((6, 8, 3), 120, dtype=np.uint8)
+            ts_b, ts_sha = _save_png_bytes(fdir_b9 / "8x6" / "tonemapped.png", tm_small, mode="RGB")
+            (fdir_b9 / "8x6" / "dynamic_mask.png").write_bytes(bmp_9x7_bytes)
+            (fdir_b9 / "frame.json").write_text(json.dumps({
+                "job": "abcd12345678", "frame": 1000, "segment": "burst-01",
+                "tiers": {"8x6": {"tonemapped": {"file": "8x6/tonemapped.png", "size": [8, 6], "bytes": ts_b, "sha256": ts_sha}}},
+            }), encoding="utf-8")
+            orig_limit = Image.MAX_IMAGE_PIXELS
+            orig_decode = aa._decode_png_pil
+            bmp_pil_calls = []
+
+            def _spy_bmp_decode(raw_b):
+                bmp_pil_calls.append(raw_b[:2])
+                return orig_decode(raw_b)
+
+            try:
+                Image.MAX_IMAGE_PIXELS = 62
+                aa._decode_png_pil = _spy_bmp_decode
+                g1_b9 = aa.evaluate_grt1_png_alpha(da.discover_frames([ds_bmp9], []))
+            finally:
+                Image.MAX_IMAGE_PIXELS = orig_limit
+                aa._decode_png_pil = orig_decode
+            self.assertEqual(g1_b9["status"], "FAIL", g1_b9)
+            self.assertEqual(g1_b9["frame_issues"], {"abcd1234-1000": ["dynamic_mask_corrupt_png"]}, g1_b9)
+            self.assertEqual(g1_b9["dynamic_mask_checked"], 1, g1_b9)
+            self.assertNotIn(b"BM", bmp_pil_calls, bmp_pil_calls)
+
+            # 16. Single-frame RGB16 dynamic_mask_checked MUST be uniformly 1 regardless of failure stage
+            #     (IDAT truncation vs IDAT CRC mismatch vs missing IEND)!
+            no_iend_rgb16 = valid_rgb16[:-12]
+            for stg_label, stg_bytes in (
+                ("trunc_idat", trunc_idat),
+                ("bad_crc", bad_crc_rgb16),
+                ("missing_iend", no_iend_rgb16),
+            ):
+                ds_stg = td_p / f"ds_dm_cnt_{stg_label}"
+                fdir_s = ds_stg / "abcd1234-1000"
+                _write_basic_frame(
+                    fdir_s, job="abcd12345678", fnum=1000, tier_rel_dir="160x80", tier_key="160x80",
+                    dm_bytes=stg_bytes, list_dm=True,
+                )
+                g1_s = aa.evaluate_grt1_png_alpha(da.discover_frames([ds_stg], []))
+                self.assertEqual(g1_s["status"], "FAIL", (stg_label, g1_s))
+                self.assertEqual(g1_s["dynamic_mask_checked"], 1, (stg_label, g1_s))
+                self.assertEqual(g1_s["frame_issues"], {"abcd1234-1000": ["dynamic_mask_unreadable_16bit"]}, (stg_label, g1_s))
 
 
 if __name__ == "__main__":
