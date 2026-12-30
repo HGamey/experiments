@@ -25,11 +25,13 @@ import os
 import random
 import re
 import shutil
+import struct
 import sys
 import tempfile
 import time
 import urllib.error
 import urllib.request
+import zlib
 from fractions import Fraction
 from pathlib import Path, PurePosixPath
 
@@ -70,6 +72,11 @@ DEFAULT_ALBEDO_MAX_BLACK_BLOB_FRAC = 0.10
 DEFAULT_ALBEDO_MAX_BLACK_FRAC = 0.25
 DEFAULT_TM_MAX_BLACK_BLOB_FRAC = 0.12
 DEFAULT_TM_MAX_BLACK_FRAC = 0.35
+DEFAULT_DYNAMIC_MASK_MIN_BASELINE_MEDIAN = 0.003
+DEFAULT_DYNAMIC_MASK_DROPOUT_REL_RATIO = 0.10
+DEFAULT_DYNAMIC_MASK_DROPOUT_MAX_ABS_FRAC = 0.002
+DYNAMIC_MASK_NAMES = frozenset({"dynamic_mask.png", "right_dynamic_mask.png"})
+MAX_PNG_16BIT_DECODE_BYTES = 512 * 1024 * 1024
 
 # G-RT2 defaults
 DEFAULT_EXPECTED_DEPTH_CONVENTION = "reverse_z"
@@ -391,6 +398,731 @@ def _decode_png_raw_pil(raw_bytes):
         return im.mode, np.asarray(im)
 
 
+_PNG_SIG = b"\x89PNG\r\n\x1a\n"
+_ADAM7_PASSES = (
+    (0, 0, 8, 8),
+    (4, 0, 8, 8),
+    (0, 4, 4, 8),
+    (2, 0, 4, 4),
+    (0, 2, 2, 4),
+    (1, 0, 2, 2),
+    (0, 1, 1, 2),
+)
+
+
+def _png_ihdr_info(raw_bytes):
+    """Return (width, height, bit_depth, color_type, interlace) if raw_bytes has a valid PNG IHDR, else None."""
+    if len(raw_bytes) < 33 or raw_bytes[:8] != _PNG_SIG:
+        return None
+    clen = int.from_bytes(raw_bytes[8:12], "big")
+    if clen != 13 or raw_bytes[12:16] != b"IHDR":
+        return None
+    w, h, bd, ct, comp, filt, interlace = struct.unpack(">IIBBBBB", raw_bytes[16:29])
+    if comp != 0 or filt != 0:
+        return None
+    return (w, h, bd, ct, interlace)
+
+
+def _png_unfilter_subimage(buf, offset, w, h, bpp):
+    """Unfilter a PNG scanline block of shape (h, w) with ``bpp`` bytes per pixel."""
+    row_bytes = w * bpp
+    stride = 1 + row_bytes
+    end = offset + h * stride
+    if end > len(buf):
+        raise ValueError("truncated PNG IDAT payload")
+    raw = np.frombuffer(buf, dtype=np.uint8, count=h * stride, offset=offset).reshape(h, stride)
+    recon = np.empty((h, row_bytes), dtype=np.uint8)
+    for y in range(h):
+        ftype = int(raw[y, 0])
+        scan = raw[y, 1:]
+        if ftype == 0:
+            recon[y] = scan
+        elif ftype == 1:
+            recon[y] = (
+                (np.cumsum(scan.reshape(w, bpp), axis=0, dtype=np.uint32) & 0xFF)
+                .astype(np.uint8)
+                .reshape(row_bytes)
+            )
+        elif ftype == 2:
+            if y == 0:
+                recon[y] = scan
+            else:
+                recon[y] = ((scan.astype(np.uint16) + recon[y - 1].astype(np.uint16)) & 0xFF).astype(np.uint8)
+        elif ftype == 3:
+            row = bytearray(scan.tobytes())
+            prev = recon[y - 1].tobytes() if y > 0 else bytes(row_bytes)
+            for i in range(row_bytes):
+                left = row[i - bpp] if i >= bpp else 0
+                up = prev[i]
+                row[i] = (row[i] + ((left + up) >> 1)) & 0xFF
+            recon[y] = np.frombuffer(row, dtype=np.uint8)
+        elif ftype == 4:
+            row = bytearray(scan.tobytes())
+            prev = recon[y - 1].tobytes() if y > 0 else bytes(row_bytes)
+            for i in range(row_bytes):
+                a = row[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                p = a + b - c
+                pa = abs(p - a)
+                pb = abs(p - b)
+                pc = abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                row[i] = (row[i] + pr) & 0xFF
+            recon[y] = np.frombuffer(row, dtype=np.uint8)
+        else:
+            raise ValueError(f"unsupported PNG filter type {ftype}")
+    return recon, end
+
+
+def _expected_png_16bit_decomp_len(w, h, spp, interlace):
+    """Return exact expected decompressed byte count for a 16-bit PNG (non-interlaced or Adam7)."""
+    bpp = spp * 2
+    if interlace == 0:
+        return h * (1 + w * bpp)
+    total = 0
+    for x0, y0, dx, dy in _ADAM7_PASSES:
+        pw = (w - x0 + dx - 1) // dx if w > x0 else 0
+        ph = (h - y0 + dy - 1) // dy if h > y0 else 0
+        if pw > 0 and ph > 0:
+            total += ph * (1 + pw * bpp)
+    return total
+
+
+def _check_png_ihdr_budget(raw_bytes, *, max_decode_bytes=MAX_PNG_16BIT_DECODE_BYTES):
+    """Validate PNG IHDR dimensions, pixel limit, and decoded byte budget before any pixel decoding.
+
+    Returns ``(w, h, bd, ct, interlace, expected_16bit_len_or_None)`` if ``raw_bytes`` has a valid PNG IHDR,
+    or ``None`` if ``raw_bytes`` does not start with a valid PNG IHDR. Raises ``ValueError`` when pixel or
+    byte budgets are exceeded.
+    """
+    info = _png_ihdr_info(raw_bytes)
+    if info is None:
+        return None
+    w, h, bd, ct, interlace = info
+    if w <= 0 or h <= 0:
+        raise ValueError(f"invalid PNG dimensions {w}x{h}")
+    max_pixels = (
+        int(Image.MAX_IMAGE_PIXELS)
+        if isinstance(Image.MAX_IMAGE_PIXELS, int) and Image.MAX_IMAGE_PIXELS > 0
+        else 89_478_485
+    )
+    total_pixels = w * h
+    if total_pixels > max_pixels:
+        raise ValueError(f"PNG exceeds pixel budget ({total_pixels} > {max_pixels})")
+    budget = int(max_decode_bytes)
+    if bd == 16:
+        spp_map = {0: 1, 2: 3, 4: 2, 6: 4}
+        if ct not in spp_map:
+            raise ValueError(f"unsupported 16-bit PNG color_type={ct}")
+        if interlace not in (0, 1):
+            raise ValueError(f"unsupported PNG interlace={interlace}")
+        expected_len = _expected_png_16bit_decomp_len(w, h, spp_map[ct], interlace)
+        if expected_len <= 0 or expected_len > budget:
+            raise ValueError(f"16-bit PNG exceeds decoded byte budget ({expected_len} > {budget})")
+        return (w, h, bd, ct, interlace, expected_len)
+    est_bytes = total_pixels * 4
+    if est_bytes > budget:
+        raise ValueError(f"PNG exceeds decoded byte budget ({est_bytes} > {budget})")
+    return (w, h, bd, ct, interlace, None)
+
+
+def _decode_png_16bit_exact(raw_bytes, *, max_decode_bytes=MAX_PNG_16BIT_DECODE_BYTES):
+    """Losslessly decode a 16-bit PNG (color_type 0/2/4/6, interlace 0/1, optional tRNS).
+
+    Enforces per-chunk CRC-32 verification, pixel & byte budgets, and bounded zlib decompression
+    before allocating full image arrays. Returns ``(color_type, u16_hwc, trns_bytes)``.
+    """
+    checked = _check_png_ihdr_budget(raw_bytes, max_decode_bytes=max_decode_bytes)
+    if checked is None:
+        raise ValueError("invalid PNG IHDR")
+    w, h, bd, ct, interlace, expected_len = checked
+    if bd != 16:
+        raise ValueError(f"expected bit_depth=16, got {bd}")
+    spp_map = {0: 1, 2: 3, 4: 2, 6: 4}
+    spp = spp_map[ct]
+
+    idat_parts = []
+    trns = None
+    pos = 8
+    n = len(raw_bytes)
+    seen_iend = False
+    while pos + 12 <= n:
+        clen = int.from_bytes(raw_bytes[pos : pos + 4], "big")
+        ctype = raw_bytes[pos + 4 : pos + 8]
+        data_start = pos + 8
+        data_end = data_start + clen
+        if data_end + 4 > n:
+            raise ValueError(f"truncated PNG chunk {ctype!r}")
+        cdata = raw_bytes[data_start:data_end]
+        crc_expected = int.from_bytes(raw_bytes[data_end : data_end + 4], "big")
+        crc_actual = zlib.crc32(ctype + cdata) & 0xFFFFFFFF
+        if crc_actual != crc_expected:
+            raise ValueError(
+                f"PNG chunk {ctype!r} CRC mismatch (expected {crc_expected:#010x}, got {crc_actual:#010x})"
+            )
+        if ctype == b"IDAT":
+            idat_parts.append(cdata)
+        elif ctype == b"tRNS":
+            trns = cdata
+        elif ctype == b"IEND":
+            seen_iend = True
+            break
+        pos = data_end + 4
+    if not seen_iend or not idat_parts:
+        raise ValueError("missing PNG IDAT or IEND")
+
+    # Bounded zlib decompression strictly capped at expected_len + 1 before allocating image buffers
+    decomp = zlib.decompressobj()
+    idat_blob = b"".join(idat_parts)
+    raw_decomp = decomp.decompress(idat_blob, expected_len + 1)
+    if decomp.unconsumed_tail or len(raw_decomp) > expected_len:
+        raise ValueError("16-bit PNG IDAT decompressed output exceeds expected length")
+    if not decomp.eof:
+        raise ValueError("truncated 16-bit PNG zlib stream (missing EOF)")
+    if decomp.unused_data:
+        raise ValueError("trailing compressed data in 16-bit PNG IDAT stream")
+    if len(raw_decomp) != expected_len:
+        raise ValueError(f"16-bit PNG decoded length mismatch (expected {expected_len}, got {len(raw_decomp)})")
+
+    bpp = spp * 2
+    if interlace == 0:
+        recon, end = _png_unfilter_subimage(raw_decomp, 0, w, h, bpp)
+        if end != len(raw_decomp):
+            raise ValueError("trailing bytes in PNG IDAT")
+        u16 = np.frombuffer(recon.tobytes(), dtype=">u2").reshape(h, w, spp).astype(np.uint16, copy=False)
+        return ct, u16, trns
+
+    out = np.zeros((h, w, spp), dtype=np.uint16)
+    off = 0
+    for x0, y0, dx, dy in _ADAM7_PASSES:
+        pw = (w - x0 + dx - 1) // dx if w > x0 else 0
+        ph = (h - y0 + dy - 1) // dy if h > y0 else 0
+        if pw == 0 or ph == 0:
+            continue
+        recon, off = _png_unfilter_subimage(raw_decomp, off, pw, ph, bpp)
+        sub = np.frombuffer(recon.tobytes(), dtype=">u2").reshape(ph, pw, spp).astype(np.uint16, copy=False)
+        out[y0::dy, x0::dx, :] = sub
+    if off != len(raw_decomp):
+        raise ValueError("trailing bytes in interlaced PNG IDAT")
+    return ct, out, trns
+
+
+def _dynamic_mask_nonzero_mask_16bit(raw_bytes):
+    """Compute exact non-zero pixel boolean mask for a 16-bit PNG without 8-bit truncation."""
+    ct, u16, trns = _decode_png_16bit_exact(raw_bytes)
+    if ct == 0:
+        nz = u16[..., 0] > 0
+        if trns is not None:
+            if len(trns) != 2:
+                raise ValueError(f"invalid Gray16 tRNS length {len(trns)}")
+            (tg,) = struct.unpack(">H", trns)
+            nz = nz & (u16[..., 0] != tg)
+        return nz
+    if ct == 2:
+        nz = np.any(u16 > 0, axis=-1)
+        if trns is not None:
+            if len(trns) != 6:
+                raise ValueError(f"invalid RGB16 tRNS length {len(trns)}")
+            tr, tg, tb = struct.unpack(">HHH", trns)
+            is_tr = (u16[..., 0] == tr) & (u16[..., 1] == tg) & (u16[..., 2] == tb)
+            nz = nz & ~is_tr
+        return nz
+    if ct == 4:
+        g = u16[..., 0].astype(np.uint32)
+        a = u16[..., 1].astype(np.uint32)
+        return ((g * a + 32767) // 65535) > 0
+    if ct == 6:
+        rgb = u16[..., :3].astype(np.uint32)
+        a = u16[..., 3:4].astype(np.uint32)
+        comp = (rgb * a + 32767) // 65535
+        return np.any(comp > 0, axis=-1)
+    raise ValueError(f"unsupported 16-bit PNG color_type={ct}")
+
+
+def _iter_dir_frame_pngs(fdir):
+    """Return all .png files (case-insensitive) directly owned by frame directory ``fdir``.
+
+    Prunes any nested subdirectory that contains its own ``frame.json`` so child frames are
+    never attributed to an enclosing parent frame (matching uncompressed ``.tar`` ownership).
+    """
+    fdir = Path(fdir)
+    found = []
+    for dirpath, dirnames, filenames in os.walk(fdir):
+        dp = Path(dirpath)
+        dirnames[:] = sorted(d for d in dirnames if not (dp / d / "frame.json").is_file())
+        for fn in sorted(filenames):
+            if fn.lower().endswith(".png"):
+                p = dp / fn
+                if p.is_file():
+                    found.append(p)
+    found.sort(key=lambda p: p.relative_to(fdir).as_posix())
+    return found
+
+
+def _build_dir_to_tiers_map(tiers):
+    """Map normalized parent directory (relative to frame root) -> set of declared tier names."""
+    dmap = {}
+    for tier, members in (tiers or {}).items():
+        if not isinstance(members, dict):
+            continue
+        for item in members.values():
+            if not isinstance(item, dict) or not item.get("file"):
+                continue
+            parent = PurePosixPath(str(item["file"])).parent.as_posix()
+            parent = "" if parent == "." else parent
+            dmap.setdefault(parent, set()).add(tier)
+    return dmap
+
+
+_TIER_WH_RE = re.compile(r"^(\d+)[xX](\d+)$")
+
+
+def _read_png_header_33(source, rel_posix):
+    """Read at most the first 33 bytes (PNG signature + IHDR) of a listed frame member."""
+    try:
+        if source[0] == "dir":
+            p = Path(source[1]) / rel_posix
+            with open(p, "rb") as fh:
+                return fh.read(33)
+        if source[0] == "tar":
+            loc = source[2].get(rel_posix)
+            if loc is None:
+                return b""
+            off, sz = loc
+            with open(source[1], "rb") as tf:
+                tf.seek(off)
+                return tf.read(min(33, sz))
+    except Exception:
+        return b""
+    return b""
+
+
+_AUX_SIZE_EXCLUDED_CHANNELS = frozenset({
+    "dynamic_mask",
+    "right_dynamic_mask",
+    "ui_layer",
+    "right_ui_layer",
+    "ui",
+    "right_ui",
+    "thumbnail",
+    "thumb",
+    "preview",
+    "right_thumbnail",
+    "right_thumb",
+    "right_preview",
+})
+
+
+def _is_dynamic_mask_item(ch, rel):
+    ch_l = str(ch or "").lower()
+    bname = PurePosixPath(str(rel or "")).name.lower()
+    return ch_l in ("dynamic_mask", "right_dynamic_mask") or bname in DYNAMIC_MASK_NAMES
+
+
+def _is_aux_size_excluded_item(ch, rel, item=None):
+    """Return True for auxiliary/sidecar channels that must never override or relax primary render dimensions."""
+    ch_l = str(ch or "").lower()
+    ch_base = ch_l[6:] if ch_l.startswith("right_") else (ch_l[5:] if ch_l.startswith("left_") else ch_l)
+    pp = PurePosixPath(str(rel or ""))
+    bname = pp.name.lower()
+    stem = pp.stem.lower()
+    stem_base = stem[6:] if stem.startswith("right_") else (stem[5:] if stem.startswith("left_") else stem)
+    if (
+        ch_l in _AUX_SIZE_EXCLUDED_CHANNELS
+        or ch_base in _AUX_SIZE_EXCLUDED_CHANNELS
+        or stem in _AUX_SIZE_EXCLUDED_CHANNELS
+        or stem_base in _AUX_SIZE_EXCLUDED_CHANNELS
+    ):
+        return True
+    if bname in DYNAMIC_MASK_NAMES or bname in ALPHA_EXEMPT_NAMES:
+        return True
+    if ch_l.endswith("_alpha") or bname.endswith("_alpha.png"):
+        return True
+    if isinstance(item, dict) and bool(item.get("raw_channel")):
+        return True
+    return False
+
+
+def _item_is_right_eye(ch, rel=""):
+    ch_l = str(ch or "").lower()
+    if ch_l.startswith("right_"):
+        return True
+    bname = PurePosixPath(str(rel or "")).name.lower() if rel else ""
+    return bname.startswith("right_")
+
+
+def _extract_item_explicit_size(item):
+    sz = item.get("size") if isinstance(item, dict) else None
+    if isinstance(sz, list) and len(sz) == 2:
+        try:
+            w, h = int(sz[0]), int(sz[1])
+            if w > 0 and h > 0:
+                return (w, h)
+        except Exception:
+            pass
+    return None
+
+
+def _read_png_ihdr_size_cached(source, rel, hdr_cache):
+    """Return (w, h) from 33-byte PNG IHDR using per-frame header cache (at most 1 read per file)."""
+    if not source or not rel or not rel.lower().endswith(".png"):
+        return None
+    if rel in hdr_cache:
+        return hdr_cache[rel]
+    hdr = _read_png_header_33(source, rel)
+    info = _png_ihdr_info(hdr)
+    res = (info[0], info[1]) if (info is not None and info[0] > 0 and info[1] > 0) else None
+    hdr_cache[rel] = res
+    return res
+
+
+def _resolve_frame_tier_eye_sizes(source, members, *, is_right, hdr_cache):
+    """Resolve authoritative (w, h) set for one tier on one frame for the requested eye.
+
+    Precedence:
+      1. Corresponding-eye canonical primary key ``tonemapped`` (``right_tonemapped`` when ``is_right``):
+         explicit manifest ``size`` first, else its readable 33-byte PNG IHDR. Only if the canonical
+         key is absent/unusable, fall back to non-auxiliary same-eye items named ``<prim>.png``.
+      2. If ``is_right`` and ``right_tonemapped`` is absent/unusable, left ``tonemapped`` with the same rules.
+      3. Non-auxiliary core render channels (same-eye preferred; excluding masks, UI, thumbnails,
+         previews, and ``*_alpha``/``raw_channel`` sidecars): explicit ``size`` first, else readable PNG IHDR.
+    """
+    if not isinstance(members, dict):
+        return set()
+
+    def _resolve_items_size(items):
+        if not items:
+            return set()
+        exp = {s for _, it in items for s in (_extract_item_explicit_size(it),) if s is not None}
+        if exp:
+            return exp
+        return {s for rel, _ in items for s in (_read_png_ihdr_size_cached(source, rel, hdr_cache),) if s is not None}
+
+    primary_order = ("right_tonemapped", "tonemapped") if is_right else ("tonemapped",)
+    for prim_ch in primary_order:
+        prim_key_items = []
+        prim_fname_items = []
+        for ch, item in members.items():
+            if not isinstance(item, dict):
+                continue
+            ch_l = str(ch or "").lower()
+            rel = PurePosixPath(str(item.get("file") or "")).as_posix() if item.get("file") else ""
+            bname = PurePosixPath(rel).name.lower() if rel else ""
+            if ch_l == prim_ch:
+                if not item.get("raw_channel") and not bname.endswith("_alpha.png"):
+                    prim_key_items.append((rel, item))
+                continue
+            if _is_aux_size_excluded_item(ch, rel, item):
+                continue
+            if bname == f"{prim_ch}.png":
+                if prim_ch == "tonemapped" and ch_l.startswith("right_"):
+                    continue
+                if prim_ch == "right_tonemapped" and (ch_l == "tonemapped" or ch_l.startswith("left_")):
+                    continue
+                prim_fname_items.append((rel, item))
+        res = _resolve_items_size(prim_key_items)
+        if res:
+            return res
+        res = _resolve_items_size(prim_fname_items)
+        if res:
+            return res
+
+    right_core = []
+    left_core = []
+    for ch, item in members.items():
+        if not isinstance(item, dict):
+            continue
+        rel = PurePosixPath(str(item.get("file") or "")).as_posix() if item.get("file") else ""
+        if _is_aux_size_excluded_item(ch, rel, item):
+            continue
+        if _item_is_right_eye(ch, rel):
+            right_core.append((rel, item))
+        else:
+            left_core.append((rel, item))
+    for group in ((right_core, left_core) if is_right else (left_core,)):
+        res = _resolve_items_size(group)
+        if res:
+            return res
+
+    return set()
+
+
+class _LayeredTierSizes:
+    """Zero-copy read-only lookup preferring per-frame tier sizes with O(1) fallback to global tier sizes."""
+
+    __slots__ = ("_frame", "_global")
+
+    def __init__(self, frame_map, global_map):
+        self._frame = frame_map
+        self._global = global_map
+
+    def get(self, tier, default=None):
+        val = self._frame.get(tier)
+        if val:
+            return val
+        return self._global.get(tier, default)
+
+    def __getitem__(self, tier):
+        val = self._frame.get(tier)
+        if val:
+            return val
+        return self._global[tier]
+
+
+def _build_all_tier_sizes(frames):
+    """Build per-frame and aggregated global authoritative tier size maps in a single linear pass.
+
+    Returns ``(frame_left_maps, frame_right_maps, global_left_map, global_right_map)`` with zero
+    duplicate PNG header reads across frame-level and global-level lookups.
+    """
+    frame_left_maps = []
+    frame_right_maps = []
+    global_left = {}
+    global_right = {}
+    mask_explicit_left = {}
+    mask_explicit_right = {}
+    all_tiers = set()
+
+    for f in frames or ():
+        source = f.get("source")
+        tiers = (f.get("meta") or {}).get("tiers") or {}
+        hdr_cache = {}
+        fl = {}
+        fr = {}
+        for tier, members in tiers.items():
+            all_tiers.add(tier)
+            if not isinstance(members, dict):
+                continue
+            lsz = _resolve_frame_tier_eye_sizes(source, members, is_right=False, hdr_cache=hdr_cache)
+            if lsz:
+                fl[tier] = lsz
+                global_left.setdefault(tier, set()).update(lsz)
+            # Only compute separate right-eye map when tier contains any right_* key or filename; otherwise alias lsz
+            has_right_member = any(
+                _item_is_right_eye(ch, item.get("file") if isinstance(item, dict) else "")
+                for ch, item in members.items()
+            )
+            rsz = _resolve_frame_tier_eye_sizes(source, members, is_right=True, hdr_cache=hdr_cache) if has_right_member else lsz
+            if rsz:
+                fr[tier] = rsz
+                global_right.setdefault(tier, set()).update(rsz)
+            for ch, item in members.items():
+                if not isinstance(item, dict):
+                    continue
+                rel = str(item.get("file") or "")
+                if not _is_dynamic_mask_item(ch, rel):
+                    continue
+                msz = _extract_item_explicit_size(item)
+                if msz is not None:
+                    ch_l = str(ch or "").lower()
+                    bname = PurePosixPath(rel).name.lower()
+                    if ch_l == "right_dynamic_mask" or bname == "right_dynamic_mask.png":
+                        mask_explicit_right.setdefault(tier, set()).add(msz)
+                    else:
+                        mask_explicit_left.setdefault(tier, set()).add(msz)
+        frame_left_maps.append(fl)
+        frame_right_maps.append(fr)
+
+    # Priority 2b: unambiguous WxH tier key names for any tier still missing sizes
+    for gmap in (global_left, global_right):
+        for tier in all_tiers:
+            if gmap.get(tier):
+                continue
+            m = _TIER_WH_RE.match(str(tier).strip())
+            if m:
+                w, h = int(m.group(1)), int(m.group(2))
+                if w > 0 and h > 0:
+                    gmap.setdefault(tier, set()).add((w, h))
+
+    # Priority 3: pure-mask legacy tiers only (no primary/core size/PNG and non-WxH key)
+    for gmap, mexp, want_right in (
+        (global_left, mask_explicit_left, False),
+        (global_right, mask_explicit_right, True),
+    ):
+        missing = {t for t in all_tiers if not gmap.get(t)}
+        for tier in list(missing):
+            if mexp.get(tier):
+                gmap[tier] = set(mexp[tier])
+                missing.discard(tier)
+        if not missing:
+            continue
+        for f in frames or ():
+            source = f.get("source")
+            if not source:
+                continue
+            tiers = (f.get("meta") or {}).get("tiers") or {}
+            for tier, members in tiers.items():
+                if tier not in missing or not isinstance(members, dict):
+                    continue
+                for ch, item in members.items():
+                    if not isinstance(item, dict) or not item.get("file"):
+                        continue
+                    rel = PurePosixPath(str(item["file"])).as_posix()
+                    if not rel.lower().endswith(".png") or not _is_dynamic_mask_item(ch, rel):
+                        continue
+                    ch_l = str(ch or "").lower()
+                    bname = PurePosixPath(rel).name.lower()
+                    is_r_mask = (ch_l == "right_dynamic_mask" or bname == "right_dynamic_mask.png")
+                    if is_r_mask != want_right:
+                        continue
+                    try:
+                        raw_b = da._read_member_bytes(source, rel)
+                        ihdr_ok = _check_png_ihdr_budget(raw_b)
+                        if ihdr_ok is None:
+                            continue
+                        if ihdr_ok[2] == 16:
+                            _decode_png_16bit_exact(raw_b)
+                        else:
+                            _decode_png_pil(raw_b)
+                        gmap.setdefault(tier, set()).add((ihdr_ok[0], ihdr_ok[1]))
+                    except Exception:
+                        continue
+
+    return frame_left_maps, frame_right_maps, global_left, global_right
+
+
+def _narrow_tiers_by_size(candidates, tier_sizes, img_size):
+    """Filter candidate tiers to those matching declared (w, h) when img_size is known."""
+    if not img_size or not candidates:
+        return set(candidates)
+    return {t for t in candidates if img_size in tier_sizes.get(t, ())}
+
+
+def _tier_contradicts_size(tier, tier_sizes, img_size):
+    """Return True when ``tier`` has declared reference sizes and ``img_size`` matches none of them."""
+    if not img_size:
+        return False
+    ts = tier_sizes.get(tier)
+    return bool(ts) and (img_size not in ts)
+
+
+def _infer_unlisted_png_tier(
+    rel,
+    frame_dir_to_tiers,
+    global_dir_to_tiers,
+    frame_tier_keys,
+    global_tier_keys,
+    tier_sizes,
+    *,
+    img_size=None,
+):
+    """Infer ``(tier, conflict_detail)`` for an unlisted PNG without letting distant ancestors
+    override closer/exact directory evidence.
+
+    When ``img_size`` is ``None`` (used for all non-mask channels such as ``ui_layer.png``),
+    pure path/directory ownership is preserved without reassigning tiers by image dimensions.
+    """
+    pp = PurePosixPath(rel)
+    parts = pp.parts[:-1]
+    fallback = parts[0] if parts else ""
+    all_tiers = set(frame_tier_keys) | set(global_tier_keys)
+    candidates = set(frame_tier_keys) if frame_tier_keys else set(global_tier_keys)
+    # For dynamic_mask (img_size supplied), never let another frame's undeclared tiers
+    # hijack global directory/path/subtree/ancestor lookups when this frame declares tiers.
+    restrict_global = (img_size is not None) and bool(frame_tier_keys)
+    allowed = set(frame_tier_keys) if restrict_global else None
+
+    ancestors = []
+    cur = pp.parent
+    while True:
+        s = cur.as_posix()
+        s = "" if s == "." else s
+        ancestors.append(s)
+        if not s:
+            break
+        cur = cur.parent
+
+    exact_parent = ancestors[0]
+
+    # 1. Exact parent directory match: frame-local first, then dataset-global (intersected with allowed for masks)
+    for is_global, dmap in ((False, frame_dir_to_tiers), (True, global_dir_to_tiers)):
+        tset = dmap.get(exact_parent)
+        if tset and is_global and allowed is not None:
+            tset = tset & allowed
+        if tset:
+            if len(tset) == 1:
+                cand = next(iter(tset))
+                if _tier_contradicts_size(cand, tier_sizes, img_size):
+                    return cand, f"{rel} 所在目录 {exact_parent!r} 对应档位 {cand!r} 与实际尺寸 {list(img_size)} 冲突"
+                return cand, None
+            narrowed = _narrow_tiers_by_size(tset, tier_sizes, img_size)
+            if len(narrowed) == 1:
+                return next(iter(narrowed)), None
+            return fallback, f"{rel} 所在目录 {exact_parent!r} 同时包含多个档位 {sorted(tset)}，无法唯一归属"
+
+    # 2. Explicit tier name component in directory path, cross-checked against actual image size
+    path_pool = candidates if restrict_global else all_tiers
+    unique_path_tiers = sorted({p for p in parts if p in path_pool})
+    if len(unique_path_tiers) == 1:
+        cand = unique_path_tiers[0]
+        if _tier_contradicts_size(cand, tier_sizes, img_size):
+            return cand, f"{rel} 路径片段指向档位 {cand!r} 但实际尺寸 {list(img_size)} 与该档位声明尺寸冲突"
+        return cand, None
+    if len(unique_path_tiers) > 1:
+        narrowed = _narrow_tiers_by_size(unique_path_tiers, tier_sizes, img_size)
+        if len(narrowed) == 1:
+            return next(iter(narrowed)), None
+        return fallback, f"{rel} 路径包含多个冲突档位片段 {unique_path_tiers}，无法唯一归属"
+
+    # 3. Direct descendant subtree match under exact_parent (e.g. unlisted in tiers/hi/ while listed in tiers/hi/visual/)
+    if exact_parent:
+        sub_prefix = exact_parent + "/"
+        for is_global, dmap in ((False, frame_dir_to_tiers), (True, global_dir_to_tiers)):
+            sub_tiers = set()
+            for dpath, tset in dmap.items():
+                if dpath.startswith(sub_prefix):
+                    sub_tiers.update(tset)
+            if is_global and allowed is not None:
+                sub_tiers &= allowed
+            if len(sub_tiers) == 1:
+                cand = next(iter(sub_tiers))
+                if not _tier_contradicts_size(cand, tier_sizes, img_size):
+                    return cand, None
+            elif len(sub_tiers) > 1:
+                narrowed = _narrow_tiers_by_size(sub_tiers, tier_sizes, img_size)
+                if len(narrowed) == 1:
+                    return next(iter(narrowed)), None
+
+    # 4. Level-by-level ancestor walk (closest ancestor first; frame-local then global at each depth)
+    for anc in ancestors[1:]:
+        for is_global, dmap in ((False, frame_dir_to_tiers), (True, global_dir_to_tiers)):
+            tset = dmap.get(anc)
+            if tset and is_global and allowed is not None:
+                tset = tset & allowed
+            if not tset:
+                continue
+            if len(tset) == 1:
+                cand = next(iter(tset))
+                if _tier_contradicts_size(cand, tier_sizes, img_size):
+                    size_hits = sorted(_narrow_tiers_by_size(candidates, tier_sizes, img_size))
+                    if len(size_hits) == 1:
+                        return size_hits[0], None
+                    return fallback, f"{rel} 祖先目录 {anc!r} 对应档位 {cand!r} 与实际尺寸 {list(img_size)} 冲突"
+                return cand, None
+            narrowed = _narrow_tiers_by_size(tset, tier_sizes, img_size)
+            if len(narrowed) == 1:
+                return next(iter(narrowed)), None
+            return fallback, f"{rel} 祖先目录 {anc!r} 同时包含多个档位 {sorted(tset)}，无法唯一归属"
+
+    # 5. Partition current frame's declared candidate tiers by size evidence (only when img_size was supplied)
+    if img_size:
+        matched = sorted(t for t in candidates if tier_sizes.get(t) and img_size in tier_sizes[t])
+        unknown = sorted(t for t in candidates if not tier_sizes.get(t))
+        if len(matched) == 1:
+            return matched[0], None
+        if len(matched) >= 2:
+            return fallback, f"{rel} 实际尺寸 {list(img_size)} 同时匹配多个档位 {matched}，无法唯一归属"
+        if len(unknown) == 1:
+            # All other candidate tiers on this frame are ruled out by size; deterministically assign to the sole unknown tier.
+            return unknown[0], None
+        if not unknown and candidates:
+            # Every candidate tier on this frame has known size evidence and none matched -> fail-closed!
+            return fallback, f"{rel} 实际尺寸 {list(img_size)} 与当前帧任何已声明档位尺寸均不匹配"
+
+    return fallback, None
+
+
 def _collect_frame_issues(violations):
     """Build untruncated {frame_name: [kind, ...]} map from a gate's full violations list."""
     issues = {}
@@ -418,17 +1150,35 @@ def evaluate_grt1_png_alpha(
     albedo_max_black_frac=DEFAULT_ALBEDO_MAX_BLACK_FRAC,
     tm_max_black_blob_frac=DEFAULT_TM_MAX_BLACK_BLOB_FRAC,
     tm_max_black_frac=DEFAULT_TM_MAX_BLACK_FRAC,
+    dynamic_mask_min_baseline_median=DEFAULT_DYNAMIC_MASK_MIN_BASELINE_MEDIAN,
+    dynamic_mask_dropout_rel_ratio=DEFAULT_DYNAMIC_MASK_DROPOUT_REL_RATIO,
+    dynamic_mask_dropout_max_abs_frac=DEFAULT_DYNAMIC_MASK_DROPOUT_MAX_ABS_FRAC,
 ):
-    """Zero-tolerance PNG Alpha / ui_layer 3D bleed / degenerate sidecar / non-sky pure-black hole gate."""
+    """Zero-tolerance PNG Alpha / ui_layer 3D bleed / degenerate sidecar / non-sky pure-black hole / dynamic_mask dropout gate."""
     checked = 0
     violations = []
     tar_png_map = _tar_unlisted_pngs_by_frame(frames)
-
+    frame_uids = qa.assign_unique_frame_uids(frames) if frames else []
+    global_dir_to_tiers = {}
+    global_tier_keys = set()
     for f in frames:
+        ftiers = f["meta"].get("tiers") or {}
+        global_tier_keys.update(ftiers.keys())
+        for parent_dir, tset in _build_dir_to_tiers_map(ftiers).items():
+            global_dir_to_tiers.setdefault(parent_dir, set()).update(tset)
+    frame_left_sizes, frame_right_sizes, global_left_sizes, global_right_sizes = _build_all_tier_sizes(frames)
+    dm_groups = {}  # (ch_norm, tier, size_subkey) -> list of exact-fraction records
+    dm_checked = 0
+
+    for f_idx, f in enumerate(frames):
         raw_name = f["name"]
-        name = f.get("_uid") or raw_name
+        name = f.get("_uid") or frame_uids[f_idx]
         source = f["source"]
         tiers = f["meta"].get("tiers") or {}
+        frame_dir_to_tiers = _build_dir_to_tiers_map(tiers)
+        frame_tier_keys = set(tiers.keys())
+        effective_left_sizes = _LayeredTierSizes(frame_left_sizes[f_idx], global_left_sizes)
+        effective_right_sizes = _LayeredTierSizes(frame_right_sizes[f_idx], global_right_sizes)
         seen_rel = set()
         depth_cache = {}  # (tier, dch) -> non_sky_mask or None
 
@@ -461,20 +1211,16 @@ def evaluate_grt1_png_alpha(
         # 2. Also scan any unlisted PNGs on disk in dir mode or archive members in tar mode (zero-trust parity)
         if source[0] == "dir":
             fdir = Path(source[1])
-            for png_p in sorted(fdir.rglob("*.png")):
+            for png_p in _iter_dir_frame_pngs(fdir):
                 rel = png_p.relative_to(fdir).as_posix()
                 if rel not in seen_rel:
-                    parts = PurePosixPath(rel).parts
-                    tier_guess = parts[0] if len(parts) > 1 else ""
-                    rel_list.append((tier_guess, png_p.stem, rel, None, None))
+                    rel_list.append((None, png_p.stem.lower(), rel, None, None))
                     seen_rel.add(rel)
         elif source[0] == "tar":
             tar_key = f["tar_prefix"] if "tar_prefix" in f else raw_name
             for rel, off, sz in tar_png_map.get((source[1], tar_key), ()):
                 if rel not in seen_rel:
-                    parts = PurePosixPath(rel).parts
-                    tier_guess = parts[0] if len(parts) > 1 else ""
-                    rel_list.append((tier_guess, PurePosixPath(rel).stem, rel, (source[1], off, sz), None))
+                    rel_list.append((None, PurePosixPath(rel).stem.lower(), rel, (source[1], off, sz), None))
                     seen_rel.add(rel)
 
         for tier, ch, rel, tar_loc, item in rel_list:
@@ -487,6 +1233,26 @@ def evaluate_grt1_png_alpha(
                     raw_bytes = tf.read(sz)
             else:
                 raw_bytes = da._read_member_bytes(source, rel)
+
+            ihdr = _png_ihdr_info(raw_bytes)
+            img_size = (ihdr[0], ihdr[1]) if (ihdr is not None and ihdr[0] > 0 and ihdr[1] > 0) else None
+            is_dm = (ch in ("dynamic_mask", "right_dynamic_mask")) or (bname in DYNAMIC_MASK_NAMES)
+            is_right_dm = (ch == "right_dynamic_mask" or bname == "right_dynamic_mask.png")
+            eff_sizes_for_eye = effective_right_sizes if is_right_dm else effective_left_sizes
+            tier_conflict = None
+            if tier is None:
+                # Non-mask channels strictly preserve path/directory tier ownership (never reassigned by own size)
+                tier, tier_conflict = _infer_unlisted_png_tier(
+                    rel,
+                    frame_dir_to_tiers,
+                    global_dir_to_tiers,
+                    frame_tier_keys,
+                    global_tier_keys,
+                    eff_sizes_for_eye,
+                    img_size=(img_size if is_dm else None),
+                )
+            elif is_dm and _tier_contradicts_size(tier, eff_sizes_for_eye, img_size):
+                tier_conflict = f"{rel} 归属档位 {tier!r} 但实际尺寸 {list(img_size)} 与本帧对应眼主图权威尺寸冲突"
 
             # A. ui_layer.png / right_ui_layer.png: NO unconditional exemption — enforce RGBA & block 3D bleed / empty matte
             if bname in ALPHA_EXEMPT_NAMES:
@@ -587,7 +1353,48 @@ def evaluate_grt1_png_alpha(
                 continue
 
             # C. All other PNGs: strictly forbid RGBA / alpha channel
-            orig_mode, has_alpha, arr = _decode_png_pil(raw_bytes)
+            if is_dm:
+                dm_checked += 1
+            if is_dm and tier_conflict:
+                violations.append({
+                    "frame": name,
+                    "tier": tier,
+                    "channel": ch,
+                    "file": rel,
+                    "kind": "dynamic_mask_ambiguous_tier",
+                    "detail": tier_conflict,
+                })
+            if is_dm:
+                try:
+                    ihdr_checked = _check_png_ihdr_budget(raw_bytes)
+                    if ihdr_checked is None:
+                        raise ValueError("缺少合法 PNG 签名或 IHDR 块")
+                except Exception as exc:
+                    dm_err_kind = "dynamic_mask_unreadable_16bit" if (ihdr is not None and ihdr[2] == 16) else "dynamic_mask_corrupt_png"
+                    violations.append({
+                        "frame": name,
+                        "tier": tier,
+                        "channel": ch,
+                        "file": rel,
+                        "kind": dm_err_kind,
+                        "detail": f"{rel} 动态掩码非合法 PNG 或超出像素/字节解码预算，拒绝解码: {exc}",
+                    })
+                    continue
+            try:
+                orig_mode, has_alpha, arr = _decode_png_pil(raw_bytes)
+            except Exception as exc:
+                if is_dm:
+                    dm_err_kind = "dynamic_mask_unreadable_16bit" if (ihdr is not None and ihdr[2] == 16) else "dynamic_mask_corrupt_png"
+                    violations.append({
+                        "frame": name,
+                        "tier": tier,
+                        "channel": ch,
+                        "file": rel,
+                        "kind": dm_err_kind,
+                        "detail": f"{rel} 动态掩码 PNG 损坏或截断，无法解码: {exc}",
+                    })
+                    continue
+                raise
             if has_alpha:
                 rgb = arr[..., :3]
                 alpha = arr[..., 3]
@@ -681,13 +1488,149 @@ def evaluate_grt1_png_alpha(
                                     ),
                                 })
 
+            # E. dynamic_mask / right_dynamic_mask: collect exact non-zero fractions for dataset-baseline dropout check
+            if is_dm:
+                nz_mask = None
+                if ihdr is not None and ihdr[2] == 16:
+                    try:
+                        nz_mask = _dynamic_mask_nonzero_mask_16bit(raw_bytes)
+                    except Exception as exc:
+                        violations.append({
+                            "frame": name,
+                            "tier": tier,
+                            "channel": ch,
+                            "file": rel,
+                            "kind": "dynamic_mask_unreadable_16bit",
+                            "detail": f"{rel} 16-bit PNG 无损解码失败，拒绝静默降位统计: {exc}",
+                        })
+                elif has_alpha:
+                    vis_dm = _rgba_over_black_rgb(arr)
+                    nz_mask = np.any(vis_dm > 0, axis=-1)
+                else:
+                    try:
+                        raw_mode, raw_dm = _decode_png_raw_pil(raw_bytes)
+                    except Exception as exc:
+                        violations.append({
+                            "frame": name,
+                            "tier": tier,
+                            "channel": ch,
+                            "file": rel,
+                            "kind": "dynamic_mask_corrupt_png",
+                            "detail": f"{rel} 动态掩码 PNG 原始解码失败: {exc}",
+                        })
+                    else:
+                        if raw_mode == "P":
+                            nz_mask = np.any(arr > 0, axis=-1)
+                        else:
+                            nz_mask = (raw_dm > 0) if raw_dm.ndim == 2 else np.any(raw_dm > 0, axis=-1)
+                if nz_mask is not None:
+                    nz_count = int(nz_mask.sum())
+                    tot_px = int(nz_mask.size)
+                    if tot_px > 0 and not tier_conflict:
+                        # Conflicting records are already flagged as dynamic_mask_ambiguous_tier and MUST NOT pollute baselines.
+                        ch_norm = "right_dynamic_mask" if (ch == "right_dynamic_mask" or bname == "right_dynamic_mask.png") else "dynamic_mask"
+                        # Structured 3-tuple key: known-size tiers use size_subkey=None; unknown-size tiers use (w, h).
+                        # Avoids string-concatenation collisions with literal tier names such as "hi@160x80".
+                        size_subkey = (img_size if (not eff_sizes_for_eye.get(tier) and img_size is not None) else None)
+                        dm_groups.setdefault((ch_norm, tier, size_subkey), []).append({
+                            "frame": name,
+                            "tier": tier,
+                            "channel": ch,
+                            "file": rel,
+                            "listed": (item is not None),
+                            "nonzero_count": nz_count,
+                            "total_pixels": tot_px,
+                            "nonzero_frac": Fraction(nz_count, tot_px),
+                        })
+
+    # Dataset-wide dynamic_mask all-zero / severe-dropout check (exact rational comparisons, zero IEEE-754 drift).
+    # Compute the per-(channel, tier, size_subkey) median over ONE canonical sample per unique frame UID (preferring listed
+    # manifest entries) so extra unlisted copies in a frame directory cannot dilute the baseline; then evaluate
+    # EVERY mask record (both listed and extra unlisted copies) against that authoritative baseline.
+    min_med_exact = Fraction(str(dynamic_mask_min_baseline_median))
+    rel_ratio_exact = Fraction(str(dynamic_mask_dropout_rel_ratio))
+    max_abs_exact = Fraction(str(dynamic_mask_dropout_max_abs_frac))
+    dm_baselines = {}
+    for gkey in sorted(dm_groups, key=lambda k: (k[0], k[1], 0 if k[2] is None else 1, k[2] or (0, 0))):
+        ch_norm, tier, size_subkey = gkey
+        group = dm_groups[gkey]
+        by_frame = {}
+        for rec in group:
+            by_frame.setdefault(rec["frame"], []).append(rec)
+        canonical_fracs = []
+        for fuid in sorted(by_frame):
+            cands = by_frame[fuid]
+            cands_sorted = sorted(
+                cands,
+                key=lambda r: (
+                    0 if r["listed"] else 1,
+                    0 if r["channel"] == ch_norm else 1,
+                    len(PurePosixPath(r["file"]).parts),
+                    r["file"],
+                ),
+            )
+            canonical_fracs.append(cands_sorted[0]["nonzero_frac"])
+        sorted_fracs = sorted(canonical_fracs)
+        m = len(sorted_fracs)
+        med_exact = sorted_fracs[m // 2] if (m % 2 == 1) else (sorted_fracs[m // 2 - 1] + sorted_fracs[m // 2]) / 2
+        if size_subkey is None:
+            base_key = f"{ch_norm}@{tier}" if tier else ch_norm
+        else:
+            w_s, h_s = size_subkey
+            base_key = f"{ch_norm}@{tier}[size={w_s}x{h_s}]" if tier else f"{ch_norm}[size={w_s}x{h_s}]"
+        report_key = base_key
+        if report_key in dm_baselines:
+            suffix = 2
+            while f"{base_key}#{suffix}" in dm_baselines:
+                suffix += 1
+            report_key = f"{base_key}#{suffix}"
+        dm_baselines[report_key] = round(float(med_exact), 6)
+        if med_exact < min_med_exact:
+            continue
+        rel_floor_exact = rel_ratio_exact * med_exact
+        for rec in group:
+            nz_exact = rec["nonzero_frac"]
+            if rec["nonzero_count"] == 0:
+                violations.append({
+                    "frame": rec["frame"],
+                    "tier": rec["tier"],
+                    "channel": rec["channel"],
+                    "file": rec["file"],
+                    "kind": "dynamic_mask_all_zero",
+                    "nonzero_pixels": 0,
+                    "nonzero_frac": 0.0,
+                    "baseline_median_frac": round(float(med_exact), 6),
+                    "detail": (
+                        f"{rec['file']} 动态掩码全零退化 (0.0000%, 同集同档中位基线={float(med_exact)*100:.2f}%)"
+                    ),
+                })
+            elif nz_exact < rel_floor_exact and nz_exact < max_abs_exact:
+                violations.append({
+                    "frame": rec["frame"],
+                    "tier": rec["tier"],
+                    "channel": rec["channel"],
+                    "file": rec["file"],
+                    "kind": "dynamic_mask_severe_dropout",
+                    "nonzero_pixels": rec["nonzero_count"],
+                    "nonzero_frac": round(float(nz_exact), 6),
+                    "baseline_median_frac": round(float(med_exact), 6),
+                    "detail": (
+                        f"{rec['file']} 动态掩码骤降掉帧 ({float(nz_exact)*100:.4f}% < "
+                        f"同集同档中位基线 {float(med_exact)*100:.2f}% 的 {float(rel_ratio_exact)*100:.0f}% "
+                        f"且 < {float(max_abs_exact)*100:.2f}%)"
+                    ),
+                })
+
     out = {
         "gate": "G-RT1",
         "status": "PASS" if (checked > 0 and not violations) else "FAIL",
         "checked_pngs": checked,
+        "dynamic_mask_checked": dm_checked,
         "violation_count": len(violations),
         "violations": violations[:50],
     }
+    if dm_baselines:
+        out["dynamic_mask_baselines"] = dm_baselines
     fi = _collect_frame_issues(violations)
     if fi:
         out["frame_issues"] = fi
