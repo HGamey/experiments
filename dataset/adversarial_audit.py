@@ -723,10 +723,17 @@ def _is_dynamic_mask_item(ch, rel):
 def _is_aux_size_excluded_item(ch, rel, item=None):
     """Return True for auxiliary/sidecar channels that must never override or relax primary render dimensions."""
     ch_l = str(ch or "").lower()
+    ch_base = ch_l[6:] if ch_l.startswith("right_") else (ch_l[5:] if ch_l.startswith("left_") else ch_l)
     pp = PurePosixPath(str(rel or ""))
     bname = pp.name.lower()
     stem = pp.stem.lower()
-    if ch_l in _AUX_SIZE_EXCLUDED_CHANNELS or stem in _AUX_SIZE_EXCLUDED_CHANNELS:
+    stem_base = stem[6:] if stem.startswith("right_") else (stem[5:] if stem.startswith("left_") else stem)
+    if (
+        ch_l in _AUX_SIZE_EXCLUDED_CHANNELS
+        or ch_base in _AUX_SIZE_EXCLUDED_CHANNELS
+        or stem in _AUX_SIZE_EXCLUDED_CHANNELS
+        or stem_base in _AUX_SIZE_EXCLUDED_CHANNELS
+    ):
         return True
     if bname in DYNAMIC_MASK_NAMES or bname in ALPHA_EXEMPT_NAMES:
         return True
@@ -735,6 +742,14 @@ def _is_aux_size_excluded_item(ch, rel, item=None):
     if isinstance(item, dict) and bool(item.get("raw_channel")):
         return True
     return False
+
+
+def _item_is_right_eye(ch, rel=""):
+    ch_l = str(ch or "").lower()
+    if ch_l.startswith("right_"):
+        return True
+    bname = PurePosixPath(str(rel or "")).name.lower() if rel else ""
+    return bname.startswith("right_")
 
 
 def _extract_item_explicit_size(item):
@@ -766,50 +781,66 @@ def _resolve_frame_tier_eye_sizes(source, members, *, is_right, hdr_cache):
     """Resolve authoritative (w, h) set for one tier on one frame for the requested eye.
 
     Precedence:
-      1. Corresponding-eye primary ``tonemapped`` (``right_tonemapped`` when ``is_right``):
-         explicit manifest ``size`` first, else its readable 33-byte PNG IHDR (never skipped
-         merely because an auxiliary channel such as ``thumbnail`` or ``ui_layer`` carries ``size``).
-      2. If ``is_right`` and ``right_tonemapped`` is absent/unreadable, left ``tonemapped`` (explicit size then IHDR).
-      3. Non-auxiliary core render channels (excluding masks, UI, thumbnails, previews, and ``*_alpha`` sidecars):
-         explicit manifest ``size`` first, else readable 33-byte PNG IHDR.
+      1. Corresponding-eye canonical primary key ``tonemapped`` (``right_tonemapped`` when ``is_right``):
+         explicit manifest ``size`` first, else its readable 33-byte PNG IHDR. Only if the canonical
+         key is absent/unusable, fall back to non-auxiliary same-eye items named ``<prim>.png``.
+      2. If ``is_right`` and ``right_tonemapped`` is absent/unusable, left ``tonemapped`` with the same rules.
+      3. Non-auxiliary core render channels (same-eye preferred; excluding masks, UI, thumbnails,
+         previews, and ``*_alpha``/``raw_channel`` sidecars): explicit ``size`` first, else readable PNG IHDR.
     """
     if not isinstance(members, dict):
         return set()
 
+    def _resolve_items_size(items):
+        if not items:
+            return set()
+        exp = {s for _, it in items for s in (_extract_item_explicit_size(it),) if s is not None}
+        if exp:
+            return exp
+        return {s for rel, _ in items for s in (_read_png_ihdr_size_cached(source, rel, hdr_cache),) if s is not None}
+
     primary_order = ("right_tonemapped", "tonemapped") if is_right else ("tonemapped",)
     for prim_ch in primary_order:
-        prim_items = []
+        prim_key_items = []
+        prim_fname_items = []
         for ch, item in members.items():
             if not isinstance(item, dict):
                 continue
             ch_l = str(ch or "").lower()
             rel = PurePosixPath(str(item.get("file") or "")).as_posix() if item.get("file") else ""
-            if ch_l == prim_ch or PurePosixPath(rel).name.lower() == f"{prim_ch}.png":
-                prim_items.append((rel, item))
-        if not prim_items:
-            continue
-        exp = {s for _, it in prim_items for s in (_extract_item_explicit_size(it),) if s is not None}
-        if exp:
-            return exp
-        ihdrs = {s for rel, _ in prim_items for s in (_read_png_ihdr_size_cached(source, rel, hdr_cache),) if s is not None}
-        if ihdrs:
-            return ihdrs
+            if _is_aux_size_excluded_item(ch, rel, item):
+                continue
+            if ch_l == prim_ch:
+                prim_key_items.append((rel, item))
+            elif PurePosixPath(rel).name.lower() == f"{prim_ch}.png":
+                if prim_ch == "tonemapped" and ch_l.startswith("right_"):
+                    continue
+                if prim_ch == "right_tonemapped" and (ch_l == "tonemapped" or ch_l.startswith("left_")):
+                    continue
+                prim_fname_items.append((rel, item))
+        res = _resolve_items_size(prim_key_items)
+        if res:
+            return res
+        res = _resolve_items_size(prim_fname_items)
+        if res:
+            return res
 
-    core_items = []
+    right_core = []
+    left_core = []
     for ch, item in members.items():
         if not isinstance(item, dict):
             continue
         rel = PurePosixPath(str(item.get("file") or "")).as_posix() if item.get("file") else ""
         if _is_aux_size_excluded_item(ch, rel, item):
             continue
-        core_items.append((rel, item))
-    if core_items:
-        exp = {s for _, it in core_items for s in (_extract_item_explicit_size(it),) if s is not None}
-        if exp:
-            return exp
-        ihdrs = {s for rel, _ in core_items for s in (_read_png_ihdr_size_cached(source, rel, hdr_cache),) if s is not None}
-        if ihdrs:
-            return ihdrs
+        if _item_is_right_eye(ch, rel):
+            right_core.append((rel, item))
+        else:
+            left_core.append((rel, item))
+    for group in ((right_core, left_core) if is_right else (left_core,)):
+        res = _resolve_items_size(group)
+        if res:
+            return res
 
     return set()
 
@@ -864,8 +895,11 @@ def _build_all_tier_sizes(frames):
             if lsz:
                 fl[tier] = lsz
                 global_left.setdefault(tier, set()).update(lsz)
-            # Only compute separate right-eye map when tier contains any right_* member; otherwise alias lsz
-            has_right_member = any(str(ch or "").lower().startswith("right_") for ch in members)
+            # Only compute separate right-eye map when tier contains any right_* key or filename; otherwise alias lsz
+            has_right_member = any(
+                _item_is_right_eye(ch, item.get("file") if isinstance(item, dict) else "")
+                for ch, item in members.items()
+            )
             rsz = _resolve_frame_tier_eye_sizes(source, members, is_right=True, hdr_cache=hdr_cache) if has_right_member else lsz
             if rsz:
                 fr[tier] = rsz

@@ -3642,6 +3642,162 @@ class TestQualityAnnotations(unittest.TestCase):
             self.assertEqual(g1_once["status"], "PASS", g1_once)
             self.assertEqual(len(hdr_calls), 3, hdr_calls)
 
+            # 27. Auxiliary thumbnail sharing a primary filename (160x80/thumb/tonemapped.png or
+            #     160x80/thumb/right_tonemapped.png) MUST NEVER override or relax canonical primary
+            #     tonemapped/right_tonemapped dimensions (full strict CLI across dir/tar/tar.gz):
+            #     - Leakage checks: both left & right eyes, thumbnail with/without explicit size,
+            #       frame 1000 128x64 zero mask listed/unlisted -> exit 1, median 2.5%,
+            #       frame 1000 dynamic_mask_ambiguous_tier & frame 1001 dynamic_mask_all_zero annotated.
+            #     - Reverse control: all 12 frames healthy 160x80 masks + frame 1000 thumbnail at
+            #       160x80/thumb/[right_]tonemapped.png with size=[128, 64] -> exit 0, PASS, median 5.0%, 0 flagged.
+            ds_far_mono = td_p / "ds_far_mono_r11"
+            _build_clean_redteam_dataset(ds_far_mono, n_frames=12, hi_size=(160, 80), seed_offset=410, cam_origin=(50000.0, 1.5, 50000.0))
+            cat_mono = td_p / "cat_mono_r11.json"
+            aa.build_catalog_index([ds_far_mono], out_path=cat_mono)
+
+            ds_far_stereo = td_p / "ds_far_stereo_r11"
+            _build_clean_redteam_dataset(ds_far_stereo, n_frames=12, hi_size=(160, 80), seed_offset=510, stereo=True, cam_origin=(60000.0, 1.5, 60000.0))
+            cat_stereo = td_p / "cat_stereo_r11.json"
+            aa.build_catalog_index([ds_far_stereo], out_path=cat_stereo)
+
+            for is_right_eye, thumb_has_size, dm0_listed in (
+                (False, False, True),
+                (False, True, False),
+                (True, False, True),
+                (True, True, False),
+            ):
+                r11_tag = f"{'R' if is_right_eye else 'L'}_sz{int(thumb_has_size)}_lst{int(dm0_listed)}"
+                ds_r11 = td_p / f"ds_r11_leak_{r11_tag}"
+                _build_clean_redteam_dataset(ds_r11, n_frames=12, hi_size=(160, 80), seed_offset=70, stereo=is_right_eye)
+                tm_ch = "right_tonemapped" if is_right_eye else "tonemapped"
+                dm_ch = "right_dynamic_mask" if is_right_eye else "dynamic_mask"
+                cat_use = cat_stereo if is_right_eye else cat_mono
+                for i in range(3):
+                    fdir = ds_r11 / f"abcd1234-{1000 + i}"
+                    fj_p = fdir / "frame.json"
+                    fj = json.loads(fj_p.read_text(encoding="utf-8"))
+                    tmap = fj["tiers"]["160x80"]
+                    if i == 0:
+                        tmap[tm_ch].pop("size", None)
+                        tb, tsha = _save_png_bytes(fdir / "160x80" / "thumb" / f"{tm_ch}.png", thumb_128, mode="RGB")
+                        thumb_ent = {"file": f"160x80/thumb/{tm_ch}.png", "bytes": tb, "sha256": tsha}
+                        if thumb_has_size:
+                            thumb_ent["size"] = [128, 64]
+                        tmap["thumbnail"] = thumb_ent
+                        (fdir / "160x80" / f"{dm_ch}.png").write_bytes(dm_128_zero)
+                        if dm0_listed:
+                            tmap[dm_ch] = {
+                                "file": f"160x80/{dm_ch}.png", "bytes": len(dm_128_zero),
+                                "sha256": hashlib.sha256(dm_128_zero).hexdigest(),
+                            }
+                    elif i == 1:
+                        (fdir / "160x80" / f"{dm_ch}.png").write_bytes(zero_dm)
+                    else:
+                        (fdir / "160x80" / f"{dm_ch}.png").write_bytes(healthy_dm)
+                        tmap[dm_ch] = {
+                            "file": f"160x80/{dm_ch}.png", "size": [160, 80],
+                            "bytes": len(healthy_dm), "sha256": hashlib.sha256(healthy_dm).hexdigest(),
+                        }
+                    fj_p.write_text(json.dumps(fj), encoding="utf-8")
+
+                for kind, path in _pack_variants(ds_r11, td_p / f"pack_r11_{r11_tag}"):
+                    out_ann = td_p / f"ann_r11_{r11_tag}_{kind.replace('.', '_')}.json"
+                    out_rep = td_p / f"rep_r11_{r11_tag}_{kind.replace('.', '_')}.json"
+                    proc = subprocess.run(
+                        [
+                            sys.executable, str(HERE / "adversarial_audit.py"), str(path),
+                            "--catalog-index", str(cat_use), "--require-catalog-index",
+                            "--write-annotations", str(out_ann), "--json", str(out_rep),
+                        ],
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(proc.returncode, 1, (r11_tag, kind, proc.stdout, proc.stderr))
+                    rep_doc = json.loads(out_rep.read_text(encoding="utf-8"))
+                    g1_doc = rep_doc["gates"]["G-RT1_png_alpha_blackblock"]
+                    self.assertEqual(g1_doc["status"], "FAIL", (r11_tag, kind, g1_doc))
+                    self.assertAlmostEqual(g1_doc["dynamic_mask_baselines"][f"{dm_ch}@160x80"], 0.025, places=6)
+                    self.assertIn("dynamic_mask_ambiguous_tier", g1_doc["frame_issues"].get("abcd1234-1000", []), (r11_tag, kind, g1_doc))
+                    self.assertEqual(g1_doc["frame_issues"].get("abcd1234-1001"), ["dynamic_mask_all_zero"], (r11_tag, kind, g1_doc))
+                    ann_doc = qa.load_quality_annotations(out_ann)
+                    by_name = {fr["name"]: fr for fr in ann_doc["frames"]}
+                    self.assertFalse(by_name["abcd1234-1000"]["pass"], (r11_tag, kind, by_name["abcd1234-1000"]))
+                    self.assertIn("dynamic_mask_dropout", by_name["abcd1234-1000"]["flags"])
+                    self.assertFalse(by_name["abcd1234-1001"]["pass"], (r11_tag, kind, by_name["abcd1234-1001"]))
+                    self.assertIn("dynamic_mask_dropout", by_name["abcd1234-1001"]["flags"])
+                    self.assertTrue(by_name["abcd1234-1002"]["pass"], (r11_tag, kind, by_name["abcd1234-1002"]))
+
+            # Reverse control: 12 healthy 160x80 masks + frame 1000 thumbnail at thumb/[right_]tonemapped.png with size=[128,64] -> PASS!
+            for is_right_eye in (False, True):
+                rc_tag = "R" if is_right_eye else "L"
+                ds_rc = td_p / f"ds_r11_revctrl_{rc_tag}"
+                _build_clean_redteam_dataset(ds_rc, n_frames=12, hi_size=(160, 80), seed_offset=90, stereo=is_right_eye)
+                tm_ch = "right_tonemapped" if is_right_eye else "tonemapped"
+                dm_ch = "right_dynamic_mask" if is_right_eye else "dynamic_mask"
+                cat_use = cat_stereo if is_right_eye else cat_mono
+                for i in range(12):
+                    fdir = ds_rc / f"abcd1234-{1000 + i}"
+                    fj_p = fdir / "frame.json"
+                    fj = json.loads(fj_p.read_text(encoding="utf-8"))
+                    tmap = fj["tiers"]["160x80"]
+                    (fdir / "160x80" / f"{dm_ch}.png").write_bytes(healthy_dm)
+                    tmap[dm_ch] = {
+                        "file": f"160x80/{dm_ch}.png", "size": [160, 80],
+                        "bytes": len(healthy_dm), "sha256": hashlib.sha256(healthy_dm).hexdigest(),
+                    }
+                    if i == 0:
+                        tmap[tm_ch].pop("size", None)
+                        tb, tsha = _save_png_bytes(fdir / "160x80" / "thumb" / f"{tm_ch}.png", thumb_128, mode="RGB")
+                        tmap["thumbnail"] = {
+                            "file": f"160x80/thumb/{tm_ch}.png", "size": [128, 64], "bytes": tb, "sha256": tsha,
+                        }
+                    fj_p.write_text(json.dumps(fj), encoding="utf-8")
+                for kind, path in _pack_variants(ds_rc, td_p / f"pack_r11_rc_{rc_tag}"):
+                    out_ann = td_p / f"ann_r11_rc_{rc_tag}_{kind.replace('.', '_')}.json"
+                    out_rep = td_p / f"rep_r11_rc_{rc_tag}_{kind.replace('.', '_')}.json"
+                    proc = subprocess.run(
+                        [
+                            sys.executable, str(HERE / "adversarial_audit.py"), str(path),
+                            "--catalog-index", str(cat_use), "--require-catalog-index",
+                            "--write-annotations", str(out_ann), "--json", str(out_rep),
+                        ],
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(proc.returncode, 0, (rc_tag, kind, proc.stdout, proc.stderr))
+                    rep_doc = json.loads(out_rep.read_text(encoding="utf-8"))
+                    self.assertEqual(rep_doc["verdict"], "PASS", (rc_tag, kind, rep_doc.get("failed_gates")))
+                    g1_doc = rep_doc["gates"]["G-RT1_png_alpha_blackblock"]
+                    self.assertEqual(g1_doc["status"], "PASS", (rc_tag, kind, g1_doc))
+                    self.assertAlmostEqual(g1_doc["dynamic_mask_baselines"][f"{dm_ch}@160x80"], 0.05, places=6)
+                    ann_doc = qa.load_quality_annotations(out_ann)
+                    self.assertEqual(ann_doc["dataset"]["failed_gates"], [], (rc_tag, kind, ann_doc["dataset"]))
+                    self.assertEqual(ann_doc["dataset"]["flagged_frames"], 0, (rc_tag, kind, ann_doc["dataset"]))
+                    self.assertTrue(all(fr["pass"] and fr["flags"] == [] for fr in ann_doc["frames"]))
+
+            # 28. Right-eye filename fallback consistency: non-aux key stereo_rgb -> right_tonemapped.png (128x64)
+            #     with left tonemapped (160x80) and unlisted right_dynamic_mask.png (128x64) -> G-RT1 PASS (0 conflicts)!
+            ds_srgb = td_p / "ds_r11_stereo_rgb_fname"
+            for i in range(3):
+                fnum = 1000 + i
+                fdir = ds_srgb / f"abcd1234-{fnum}"
+                tm_l = np.full((80, 160, 3), 85 + i * 5, dtype=np.uint8)
+                tm_r = np.full((64, 128, 3), 95 + i * 5, dtype=np.uint8)
+                lb, lsha = _save_png_bytes(fdir / "160x80" / "tonemapped.png", tm_l, mode="RGB")
+                rb, rsha = _save_png_bytes(fdir / "160x80" / "right_tonemapped.png", tm_r, mode="RGB")
+                (fdir / "160x80" / "right_dynamic_mask.png").write_bytes(dm_128_ok)
+                (fdir / "frame.json").write_text(json.dumps({
+                    "job": "abcd12345678", "frame": fnum, "segment": "burst-01",
+                    "tiers": {
+                        "160x80": {
+                            "tonemapped": {"file": "160x80/tonemapped.png", "bytes": lb, "sha256": lsha},
+                            "stereo_rgb": {"file": "160x80/right_tonemapped.png", "bytes": rb, "sha256": rsha},
+                        },
+                    },
+                }), encoding="utf-8")
+            res_srgb = _run_g1_all_formats(ds_srgb, td_p / "pack_r11_srgb")
+            for kind, g1 in res_srgb.items():
+                self.assertEqual(g1["status"], "PASS", (kind, g1))
+                self.assertAlmostEqual(g1["dynamic_mask_baselines"]["right_dynamic_mask@160x80"], 410 / (128 * 64), places=5)
+
 
 if __name__ == "__main__":
     unittest.main()
