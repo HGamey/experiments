@@ -2729,6 +2729,198 @@ class TestQualityAnnotations(unittest.TestCase):
                     self.assertEqual(p_strict.returncode, 1, (case_label, kind, p_strict.stdout, p_strict.stderr))
                     self.assertTrue(ann_strict.is_file(), (case_label, kind))
 
+            # 10. Conflicting dynamic_mask records MUST NEVER pollute any tier's authoritative baseline (dir/tar/tar.gz):
+            #     (a) Forward: 1000..1002 listed 160x80 = 640/0/640 (5% baseline -> 1001 all-zero) +
+            #         1003..1004 unlisted 80x40 all-zero inside 160x80/ -> MUST flag 1001 AND 1003..1004!
+            lo_zero_dm = np.zeros((40, 80), dtype=np.uint8)
+            buf_lo_z = io.BytesIO()
+            Image.fromarray(lo_zero_dm, mode="L").save(buf_lo_z, format="PNG")
+            lo_zero_bytes = buf_lo_z.getvalue()
+
+            ds_conf_fwd = td_p / "ds_conf_fwd"
+            for i in range(5):
+                fnum = 1000 + i
+                fdir = ds_conf_fwd / f"abcd1234-{fnum}"
+                tm_lo = np.full((40, 80, 3), 85 + i * 5, dtype=np.uint8)
+                tm_hi = np.full((80, 160, 3), 85 + i * 5, dtype=np.uint8)
+                tl_b, tl_sha = _save_png_bytes(fdir / "80x40" / "tonemapped.png", tm_lo, mode="RGB")
+                th_b, th_sha = _save_png_bytes(fdir / "160x80" / "tonemapped.png", tm_hi, mode="RGB")
+                tiers_doc = {
+                    "80x40": {"tonemapped": {"file": "80x40/tonemapped.png", "size": [80, 40], "bytes": tl_b, "sha256": tl_sha}},
+                    "160x80": {"tonemapped": {"file": "160x80/tonemapped.png", "size": [160, 80], "bytes": th_b, "sha256": th_sha}},
+                }
+                if i < 3:
+                    dmb = zero_dm if i == 1 else healthy_dm
+                    (fdir / "160x80" / "dynamic_mask.png").write_bytes(dmb)
+                    tiers_doc["160x80"]["dynamic_mask"] = {
+                        "file": "160x80/dynamic_mask.png", "size": [160, 80],
+                        "bytes": len(dmb), "sha256": hashlib.sha256(dmb).hexdigest(),
+                    }
+                else:
+                    # Conflicting 80x40 all-zero mask dropped unlisted inside 160x80/
+                    (fdir / "160x80" / "dynamic_mask.png").write_bytes(lo_zero_bytes)
+                (fdir / "frame.json").write_text(json.dumps({
+                    "job": "abcd12345678", "frame": fnum, "segment": "burst-01",
+                    "tiers": tiers_doc,
+                }), encoding="utf-8")
+            res_cf = _run_g1_all_formats(ds_conf_fwd, td_p / "pack_conf_fwd")
+            for kind, g1 in res_cf.items():
+                self.assertEqual(g1["status"], "FAIL", (kind, g1))
+                self.assertAlmostEqual(g1["dynamic_mask_baselines"]["dynamic_mask@160x80"], 0.05, places=6)
+                self.assertEqual(g1["frame_issues"], {
+                    "abcd1234-1001": ["dynamic_mask_all_zero"],
+                    "abcd1234-1003": ["dynamic_mask_ambiguous_tier"],
+                    "abcd1234-1004": ["dynamic_mask_ambiguous_tier"],
+                }, (kind, g1))
+
+            #     (b) Reverse: 1000..1002 listed 160x80 static all-zero (0/0/0) +
+            #         1003..1006 unlisted 80x40 5% masks inside 160x80/ -> 1000..1002 MUST NOT be falsely flagged!
+            ds_conf_rev = td_p / "ds_conf_rev"
+            for i in range(7):
+                fnum = 1000 + i
+                fdir = ds_conf_rev / f"abcd1234-{fnum}"
+                tm_lo = np.full((40, 80, 3), 85 + i * 5, dtype=np.uint8)
+                tm_hi = np.full((80, 160, 3), 85 + i * 5, dtype=np.uint8)
+                tl_b, tl_sha = _save_png_bytes(fdir / "80x40" / "tonemapped.png", tm_lo, mode="RGB")
+                th_b, th_sha = _save_png_bytes(fdir / "160x80" / "tonemapped.png", tm_hi, mode="RGB")
+                tiers_doc = {
+                    "80x40": {"tonemapped": {"file": "80x40/tonemapped.png", "size": [80, 40], "bytes": tl_b, "sha256": tl_sha}},
+                    "160x80": {"tonemapped": {"file": "160x80/tonemapped.png", "size": [160, 80], "bytes": th_b, "sha256": th_sha}},
+                }
+                if i < 3:
+                    (fdir / "160x80" / "dynamic_mask.png").write_bytes(zero_dm)
+                    tiers_doc["160x80"]["dynamic_mask"] = {
+                        "file": "160x80/dynamic_mask.png", "size": [160, 80],
+                        "bytes": len(zero_dm), "sha256": hashlib.sha256(zero_dm).hexdigest(),
+                    }
+                else:
+                    (fdir / "160x80" / "dynamic_mask.png").write_bytes(lo_dm_bytes)
+                (fdir / "frame.json").write_text(json.dumps({
+                    "job": "abcd12345678", "frame": fnum, "segment": "burst-01",
+                    "tiers": tiers_doc,
+                }), encoding="utf-8")
+            res_cr = _run_g1_all_formats(ds_conf_rev, td_p / "pack_conf_rev")
+            for kind, g1 in res_cr.items():
+                self.assertEqual(g1["status"], "FAIL", (kind, g1))
+                self.assertAlmostEqual(g1["dynamic_mask_baselines"]["dynamic_mask@160x80"], 0.0, places=6)
+                self.assertEqual(g1["frame_issues"], {
+                    f"abcd1234-{1000 + k}": ["dynamic_mask_ambiguous_tier"] for k in range(3, 7)
+                }, (kind, g1))
+
+            # 11. Non-mask unlisted ui_layer.png under hi/overlays/ shrunk to 80x40 MUST stay bound to hi/
+            #     and trigger ui_layer_size_mismatch (NEVER reassigned to 80x40 by own size!) across dir/tar/tar.gz.
+            ui_hi = np.zeros((80, 160, 4), dtype=np.uint8)
+            ui_hi[:12, :30] = [255, 255, 255, 255]  # small opaque HUD (<15%), >85% transparent
+            ui_lo = np.zeros((40, 80, 4), dtype=np.uint8)
+            ui_lo[:6, :15] = [255, 255, 255, 255]
+            ds_ui = td_p / "ds_ui_size_reg"
+            for i in range(6):
+                fnum = 1000 + i
+                fdir = ds_ui / f"abcd1234-{fnum}"
+                tm_lo = np.full((40, 80, 3), 90 + i * 5, dtype=np.uint8)
+                tm_hi = np.full((80, 160, 3), 90 + i * 5, dtype=np.uint8)
+                tl_b, tl_sha = _save_png_bytes(fdir / "80x40" / "tonemapped.png", tm_lo, mode="RGB")
+                th_b, th_sha = _save_png_bytes(fdir / "hi" / "tonemapped.png", tm_hi, mode="RGB")
+                tiers_doc = {
+                    "80x40": {"tonemapped": {"file": "80x40/tonemapped.png", "size": [80, 40], "bytes": tl_b, "sha256": tl_sha}},
+                    "160x80": {"tonemapped": {"file": "hi/tonemapped.png", "size": [160, 80], "bytes": th_b, "sha256": th_sha}},
+                }
+                if i == 1:
+                    # Unlisted 80x40 ui_layer inside hi/overlays/ -> MUST still check against 160x80 -> ui_layer_size_mismatch!
+                    _save_png_bytes(fdir / "hi" / "overlays" / "ui_layer.png", ui_lo, mode="RGBA")
+                else:
+                    ub, usha = _save_png_bytes(fdir / "hi" / "ui_layer.png", ui_hi, mode="RGBA")
+                    tiers_doc["160x80"]["ui_layer"] = {
+                        "file": "hi/ui_layer.png", "size": [160, 80], "bytes": ub, "sha256": usha,
+                    }
+                (fdir / "frame.json").write_text(json.dumps({
+                    "job": "abcd12345678", "frame": fnum, "segment": "burst-01",
+                    "tiers": tiers_doc,
+                }), encoding="utf-8")
+            res_ui = _run_g1_all_formats(ds_ui, td_p / "pack_ui")
+            for kind, g1 in res_ui.items():
+                self.assertEqual(g1["status"], "FAIL", (kind, g1))
+                self.assertEqual(g1["frame_issues"], {"abcd1234-1001": ["ui_layer_size_mismatch"]}, (kind, g1))
+
+            # 12. Unlisted 64x32 mask (matching NO declared tier size!) inside 160x80/ MUST fail-closed (dir/tar/tar.gz)
+            dm_64 = np.zeros((32, 64), dtype=np.uint8)
+            dm_64.reshape(-1)[:100] = 12
+            buf_64 = io.BytesIO()
+            Image.fromarray(dm_64, mode="L").save(buf_64, format="PNG")
+            dm_64_bytes = buf_64.getvalue()
+            ds_64 = td_p / "ds_64x32_conflict"
+            for i in range(6):
+                fnum = 1000 + i
+                fdir = ds_64 / f"abcd1234-{fnum}"
+                tm_lo = np.full((40, 80, 3), 85 + i * 5, dtype=np.uint8)
+                tm_hi = np.full((80, 160, 3), 85 + i * 5, dtype=np.uint8)
+                tl_b, tl_sha = _save_png_bytes(fdir / "80x40" / "tonemapped.png", tm_lo, mode="RGB")
+                th_b, th_sha = _save_png_bytes(fdir / "160x80" / "tonemapped.png", tm_hi, mode="RGB")
+                tiers_doc = {
+                    "80x40": {"tonemapped": {"file": "80x40/tonemapped.png", "size": [80, 40], "bytes": tl_b, "sha256": tl_sha}},
+                    "160x80": {"tonemapped": {"file": "160x80/tonemapped.png", "size": [160, 80], "bytes": th_b, "sha256": th_sha}},
+                }
+                if i == 1:
+                    (fdir / "160x80" / "dynamic_mask.png").write_bytes(dm_64_bytes)
+                else:
+                    (fdir / "160x80" / "dynamic_mask.png").write_bytes(healthy_dm)
+                    tiers_doc["160x80"]["dynamic_mask"] = {
+                        "file": "160x80/dynamic_mask.png", "size": [160, 80],
+                        "bytes": len(healthy_dm), "sha256": hashlib.sha256(healthy_dm).hexdigest(),
+                    }
+                (fdir / "frame.json").write_text(json.dumps({
+                    "job": "abcd12345678", "frame": fnum, "segment": "burst-01",
+                    "tiers": tiers_doc,
+                }), encoding="utf-8")
+            res_64 = _run_g1_all_formats(ds_64, td_p / "pack_64")
+            for kind, g1 in res_64.items():
+                self.assertEqual(g1["status"], "FAIL", (kind, g1))
+                self.assertEqual(g1["frame_issues"], {"abcd1234-1001": ["dynamic_mask_ambiguous_tier"]}, (kind, g1))
+
+            # 13. Shared IHDR pixel budget pre-check MUST reject 9x7 RGB16 (63 px > MAX_IMAGE_PIXELS=62)
+            #     BEFORE Pillow ever decodes pixels (both non-interlaced and Adam7)!
+            rgb16_9x7 = np.zeros((7, 9, 3), dtype=np.uint16)
+            rgb16_9x7[0, :4, 0] = 1
+            for ilace in (0, 1):
+                ds_bud = td_p / f"ds_budget_ilace_{ilace}"
+                dm_over = _encode_png_16bit(rgb16_9x7, color_type=2, filter_type=0, interlace=ilace)
+                fdir = ds_bud / "abcd1234-1000"
+                tm_small = np.full((6, 8, 3), 120, dtype=np.uint8)  # 48 px <= 62
+                ts_b, ts_sha = _save_png_bytes(fdir / "8x6" / "tonemapped.png", tm_small, mode="RGB")
+                (fdir / "8x6" / "dynamic_mask.png").write_bytes(dm_over)
+                (fdir / "frame.json").write_text(json.dumps({
+                    "job": "abcd12345678", "frame": 1000, "segment": "burst-01",
+                    "tiers": {
+                        "8x6": {
+                            "tonemapped": {"file": "8x6/tonemapped.png", "size": [8, 6], "bytes": ts_b, "sha256": ts_sha},
+                            "dynamic_mask": {"file": "8x6/dynamic_mask.png", "size": [9, 7], "bytes": len(dm_over), "sha256": hashlib.sha256(dm_over).hexdigest()},
+                        }
+                    },
+                }), encoding="utf-8")
+
+                orig_limit = Image.MAX_IMAGE_PIXELS
+                orig_decode = aa._decode_png_pil
+                decoded_sizes = []
+
+                def _spy_decode(raw_b):
+                    info = aa._png_ihdr_info(raw_b)
+                    if info is not None:
+                        decoded_sizes.append((info[0], info[1]))
+                    return orig_decode(raw_b)
+
+                try:
+                    Image.MAX_IMAGE_PIXELS = 62
+                    aa._decode_png_pil = _spy_decode
+                    g1_b = aa.evaluate_grt1_png_alpha(da.discover_frames([ds_bud], []))
+                finally:
+                    Image.MAX_IMAGE_PIXELS = orig_limit
+                    aa._decode_png_pil = orig_decode
+
+                self.assertEqual(g1_b["status"], "FAIL", (ilace, g1_b))
+                self.assertEqual(g1_b["frame_issues"], {"abcd1234-1000": ["dynamic_mask_unreadable_16bit"]}, (ilace, g1_b))
+                self.assertNotIn((9, 7), decoded_sizes, (ilace, decoded_sizes))
+                self.assertIn((8, 6), decoded_sizes, (ilace, decoded_sizes))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -489,26 +489,19 @@ def _expected_png_16bit_decomp_len(w, h, spp, interlace):
     return total
 
 
-def _decode_png_16bit_exact(raw_bytes, *, max_decode_bytes=MAX_PNG_16BIT_DECODE_BYTES):
-    """Losslessly decode a 16-bit PNG (color_type 0/2/4/6, interlace 0/1, optional tRNS).
+def _check_png_ihdr_budget(raw_bytes, *, max_decode_bytes=MAX_PNG_16BIT_DECODE_BYTES):
+    """Validate PNG IHDR dimensions, pixel limit, and decoded byte budget before any pixel decoding.
 
-    Enforces per-chunk CRC-32 verification, pixel & byte budgets, and bounded zlib decompression
-    before allocating full image arrays. Returns ``(color_type, u16_hwc, trns_bytes)``.
+    Returns ``(w, h, bd, ct, interlace, expected_16bit_len_or_None)`` if ``raw_bytes`` has a valid PNG IHDR,
+    or ``None`` if ``raw_bytes`` does not start with a valid PNG IHDR. Raises ``ValueError`` when pixel or
+    byte budgets are exceeded.
     """
     info = _png_ihdr_info(raw_bytes)
     if info is None:
-        raise ValueError("invalid PNG IHDR")
+        return None
     w, h, bd, ct, interlace = info
-    if bd != 16:
-        raise ValueError(f"expected bit_depth=16, got {bd}")
-    spp_map = {0: 1, 2: 3, 4: 2, 6: 4}
-    if ct not in spp_map:
-        raise ValueError(f"unsupported 16-bit PNG color_type={ct}")
-    if interlace not in (0, 1):
-        raise ValueError(f"unsupported PNG interlace={interlace}")
     if w <= 0 or h <= 0:
         raise ValueError(f"invalid PNG dimensions {w}x{h}")
-
     max_pixels = (
         int(Image.MAX_IMAGE_PIXELS)
         if isinstance(Image.MAX_IMAGE_PIXELS, int) and Image.MAX_IMAGE_PIXELS > 0
@@ -516,12 +509,38 @@ def _decode_png_16bit_exact(raw_bytes, *, max_decode_bytes=MAX_PNG_16BIT_DECODE_
     )
     total_pixels = w * h
     if total_pixels > max_pixels:
-        raise ValueError(f"16-bit PNG exceeds pixel budget ({total_pixels} > {max_pixels})")
+        raise ValueError(f"PNG exceeds pixel budget ({total_pixels} > {max_pixels})")
+    budget = int(max_decode_bytes)
+    if bd == 16:
+        spp_map = {0: 1, 2: 3, 4: 2, 6: 4}
+        if ct not in spp_map:
+            raise ValueError(f"unsupported 16-bit PNG color_type={ct}")
+        if interlace not in (0, 1):
+            raise ValueError(f"unsupported PNG interlace={interlace}")
+        expected_len = _expected_png_16bit_decomp_len(w, h, spp_map[ct], interlace)
+        if expected_len <= 0 or expected_len > budget:
+            raise ValueError(f"16-bit PNG exceeds decoded byte budget ({expected_len} > {budget})")
+        return (w, h, bd, ct, interlace, expected_len)
+    est_bytes = total_pixels * 4
+    if est_bytes > budget:
+        raise ValueError(f"PNG exceeds decoded byte budget ({est_bytes} > {budget})")
+    return (w, h, bd, ct, interlace, None)
 
+
+def _decode_png_16bit_exact(raw_bytes, *, max_decode_bytes=MAX_PNG_16BIT_DECODE_BYTES):
+    """Losslessly decode a 16-bit PNG (color_type 0/2/4/6, interlace 0/1, optional tRNS).
+
+    Enforces per-chunk CRC-32 verification, pixel & byte budgets, and bounded zlib decompression
+    before allocating full image arrays. Returns ``(color_type, u16_hwc, trns_bytes)``.
+    """
+    checked = _check_png_ihdr_budget(raw_bytes, max_decode_bytes=max_decode_bytes)
+    if checked is None:
+        raise ValueError("invalid PNG IHDR")
+    w, h, bd, ct, interlace, expected_len = checked
+    if bd != 16:
+        raise ValueError(f"expected bit_depth=16, got {bd}")
+    spp_map = {0: 1, 2: 3, 4: 2, 6: 4}
     spp = spp_map[ct]
-    expected_len = _expected_png_16bit_decomp_len(w, h, spp, interlace)
-    if expected_len <= 0 or expected_len > int(max_decode_bytes):
-        raise ValueError(f"16-bit PNG exceeds decoded byte budget ({expected_len} > {int(max_decode_bytes)})")
 
     idat_parts = []
     trns = None
@@ -685,14 +704,12 @@ def _narrow_tiers_by_size(candidates, tier_sizes, img_size):
     return {t for t in candidates if img_size in tier_sizes.get(t, ())}
 
 
-def _tier_contradicts_size(tier, tier_sizes, img_size, all_tiers):
-    """Return True if tier has declared sizes excluding img_size while another declared tier matches img_size."""
+def _tier_contradicts_size(tier, tier_sizes, img_size):
+    """Return True when ``tier`` has declared reference sizes and ``img_size`` matches none of them."""
     if not img_size:
         return False
     ts = tier_sizes.get(tier)
-    if not ts or img_size in ts:
-        return False
-    return any(t != tier and img_size in tier_sizes.get(t, ()) for t in all_tiers)
+    return bool(ts) and (img_size not in ts)
 
 
 def _infer_unlisted_png_tier(
@@ -707,6 +724,9 @@ def _infer_unlisted_png_tier(
 ):
     """Infer ``(tier, conflict_detail)`` for an unlisted PNG without letting distant ancestors
     override closer/exact directory evidence.
+
+    When ``img_size`` is ``None`` (used for all non-mask channels such as ``ui_layer.png``),
+    pure path/directory ownership is preserved without reassigning tiers by image dimensions.
     """
     pp = PurePosixPath(rel)
     parts = pp.parts[:-1]
@@ -731,7 +751,7 @@ def _infer_unlisted_png_tier(
         if tset:
             if len(tset) == 1:
                 cand = next(iter(tset))
-                if _tier_contradicts_size(cand, tier_sizes, img_size, all_tiers):
+                if _tier_contradicts_size(cand, tier_sizes, img_size):
                     return cand, f"{rel} 所在目录 {exact_parent!r} 对应档位 {cand!r} 与实际尺寸 {list(img_size)} 冲突"
                 return cand, None
             narrowed = _narrow_tiers_by_size(tset, tier_sizes, img_size)
@@ -743,8 +763,8 @@ def _infer_unlisted_png_tier(
     unique_path_tiers = sorted({p for p in parts if p in all_tiers})
     if len(unique_path_tiers) == 1:
         cand = unique_path_tiers[0]
-        if _tier_contradicts_size(cand, tier_sizes, img_size, all_tiers):
-            return cand, f"{rel} 路径片段指向档位 {cand!r} 但实际尺寸 {list(img_size)} 与其他档位冲突"
+        if _tier_contradicts_size(cand, tier_sizes, img_size):
+            return cand, f"{rel} 路径片段指向档位 {cand!r} 但实际尺寸 {list(img_size)} 与该档位声明尺寸冲突"
         return cand, None
     if len(unique_path_tiers) > 1:
         narrowed = _narrow_tiers_by_size(unique_path_tiers, tier_sizes, img_size)
@@ -762,7 +782,7 @@ def _infer_unlisted_png_tier(
                     sub_tiers.update(tset)
             if len(sub_tiers) == 1:
                 cand = next(iter(sub_tiers))
-                if not _tier_contradicts_size(cand, tier_sizes, img_size, all_tiers):
+                if not _tier_contradicts_size(cand, tier_sizes, img_size):
                     return cand, None
             elif len(sub_tiers) > 1:
                 narrowed = _narrow_tiers_by_size(sub_tiers, tier_sizes, img_size)
@@ -777,7 +797,7 @@ def _infer_unlisted_png_tier(
                 continue
             if len(tset) == 1:
                 cand = next(iter(tset))
-                if _tier_contradicts_size(cand, tier_sizes, img_size, all_tiers):
+                if _tier_contradicts_size(cand, tier_sizes, img_size):
                     size_hits = sorted(_narrow_tiers_by_size(all_tiers, tier_sizes, img_size))
                     if len(size_hits) == 1:
                         return size_hits[0], None
@@ -788,7 +808,7 @@ def _infer_unlisted_png_tier(
                 return next(iter(narrowed)), None
             return fallback, f"{rel} 祖先目录 {anc!r} 同时包含多个档位 {sorted(tset)}，无法唯一归属"
 
-    # 5. Unique declared tier matching actual image dimensions
+    # 5. Unique declared tier matching actual image dimensions (only when img_size was supplied)
     if img_size:
         size_hits = sorted(_narrow_tiers_by_size(all_tiers, tier_sizes, img_size))
         if len(size_hits) == 1:
@@ -842,6 +862,7 @@ def evaluate_grt1_png_alpha(
             global_dir_to_tiers.setdefault(parent_dir, set()).update(tset)
     global_tier_sizes = _build_tier_sizes_map(frames)
     dm_groups = {}  # (ch_norm, tier) -> list of exact-fraction records
+    dm_extra_checked = 0
 
     for f_idx, f in enumerate(frames):
         raw_name = f["name"]
@@ -907,8 +928,10 @@ def evaluate_grt1_png_alpha(
 
             ihdr = _png_ihdr_info(raw_bytes)
             img_size = (ihdr[0], ihdr[1]) if (ihdr is not None and ihdr[0] > 0 and ihdr[1] > 0) else None
+            is_dm = (ch in ("dynamic_mask", "right_dynamic_mask")) or (bname in DYNAMIC_MASK_NAMES)
             tier_conflict = None
             if tier is None:
+                # Non-mask channels strictly preserve path/directory tier ownership (never reassigned by own size)
                 tier, tier_conflict = _infer_unlisted_png_tier(
                     rel,
                     frame_dir_to_tiers,
@@ -916,7 +939,7 @@ def evaluate_grt1_png_alpha(
                     frame_tier_keys,
                     global_tier_keys,
                     global_tier_sizes,
-                    img_size=img_size,
+                    img_size=(img_size if is_dm else None),
                 )
 
             # A. ui_layer.png / right_ui_layer.png: NO unconditional exemption — enforce RGBA & block 3D bleed / empty matte
@@ -1018,7 +1041,6 @@ def evaluate_grt1_png_alpha(
                 continue
 
             # C. All other PNGs: strictly forbid RGBA / alpha channel
-            is_dm = (ch in ("dynamic_mask", "right_dynamic_mask")) or (bname in DYNAMIC_MASK_NAMES)
             if is_dm and tier_conflict:
                 violations.append({
                     "frame": name,
@@ -1028,6 +1050,21 @@ def evaluate_grt1_png_alpha(
                     "kind": "dynamic_mask_ambiguous_tier",
                     "detail": tier_conflict,
                 })
+            if is_dm:
+                try:
+                    _check_png_ihdr_budget(raw_bytes)
+                except Exception as exc:
+                    dm_err_kind = "dynamic_mask_unreadable_16bit" if (ihdr is not None and ihdr[2] == 16) else "dynamic_mask_corrupt_png"
+                    violations.append({
+                        "frame": name,
+                        "tier": tier,
+                        "channel": ch,
+                        "file": rel,
+                        "kind": dm_err_kind,
+                        "detail": f"{rel} 动态掩码 PNG 超出像素/字节解码预算，拒绝解码: {exc}",
+                    })
+                    dm_extra_checked += 1
+                    continue
             try:
                 orig_mode, has_alpha, arr = _decode_png_pil(raw_bytes)
             except Exception as exc:
@@ -1041,6 +1078,7 @@ def evaluate_grt1_png_alpha(
                         "kind": dm_err_kind,
                         "detail": f"{rel} 动态掩码 PNG 损坏或截断，无法解码: {exc}",
                     })
+                    dm_extra_checked += 1
                     continue
                 raise
             if has_alpha:
@@ -1175,17 +1213,21 @@ def evaluate_grt1_png_alpha(
                     nz_count = int(nz_mask.sum())
                     tot_px = int(nz_mask.size)
                     if tot_px > 0:
-                        ch_norm = "right_dynamic_mask" if (ch == "right_dynamic_mask" or bname == "right_dynamic_mask.png") else "dynamic_mask"
-                        dm_groups.setdefault((ch_norm, tier), []).append({
-                            "frame": name,
-                            "tier": tier,
-                            "channel": ch,
-                            "file": rel,
-                            "listed": (item is not None),
-                            "nonzero_count": nz_count,
-                            "total_pixels": tot_px,
-                            "nonzero_frac": Fraction(nz_count, tot_px),
-                        })
+                        if tier_conflict:
+                            # Already flagged as dynamic_mask_ambiguous_tier; NEVER pollute any tier's baseline!
+                            dm_extra_checked += 1
+                        else:
+                            ch_norm = "right_dynamic_mask" if (ch == "right_dynamic_mask" or bname == "right_dynamic_mask.png") else "dynamic_mask"
+                            dm_groups.setdefault((ch_norm, tier), []).append({
+                                "frame": name,
+                                "tier": tier,
+                                "channel": ch,
+                                "file": rel,
+                                "listed": (item is not None),
+                                "nonzero_count": nz_count,
+                                "total_pixels": tot_px,
+                                "nonzero_frac": Fraction(nz_count, tot_px),
+                            })
 
     # Dataset-wide dynamic_mask all-zero / severe-dropout check (exact rational comparisons, zero IEEE-754 drift).
     # Compute the per-(channel, tier) median over ONE canonical sample per unique frame UID (preferring listed
@@ -1194,7 +1236,7 @@ def evaluate_grt1_png_alpha(
     min_med_exact = Fraction(str(dynamic_mask_min_baseline_median))
     rel_ratio_exact = Fraction(str(dynamic_mask_dropout_rel_ratio))
     max_abs_exact = Fraction(str(dynamic_mask_dropout_max_abs_frac))
-    dm_checked = 0
+    dm_checked = dm_extra_checked
     dm_baselines = {}
     for ch_norm, tier in sorted(dm_groups):
         group = dm_groups[(ch_norm, tier)]
