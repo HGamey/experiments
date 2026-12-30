@@ -70,6 +70,10 @@ DEFAULT_ALBEDO_MAX_BLACK_BLOB_FRAC = 0.10
 DEFAULT_ALBEDO_MAX_BLACK_FRAC = 0.25
 DEFAULT_TM_MAX_BLACK_BLOB_FRAC = 0.12
 DEFAULT_TM_MAX_BLACK_FRAC = 0.35
+DEFAULT_DYNAMIC_MASK_MIN_BASELINE_MEDIAN = 0.003
+DEFAULT_DYNAMIC_MASK_DROPOUT_REL_RATIO = 0.10
+DEFAULT_DYNAMIC_MASK_DROPOUT_MAX_ABS_FRAC = 0.002
+DYNAMIC_MASK_NAMES = frozenset({"dynamic_mask.png", "right_dynamic_mask.png"})
 
 # G-RT2 defaults
 DEFAULT_EXPECTED_DEPTH_CONVENTION = "reverse_z"
@@ -418,15 +422,20 @@ def evaluate_grt1_png_alpha(
     albedo_max_black_frac=DEFAULT_ALBEDO_MAX_BLACK_FRAC,
     tm_max_black_blob_frac=DEFAULT_TM_MAX_BLACK_BLOB_FRAC,
     tm_max_black_frac=DEFAULT_TM_MAX_BLACK_FRAC,
+    dynamic_mask_min_baseline_median=DEFAULT_DYNAMIC_MASK_MIN_BASELINE_MEDIAN,
+    dynamic_mask_dropout_rel_ratio=DEFAULT_DYNAMIC_MASK_DROPOUT_REL_RATIO,
+    dynamic_mask_dropout_max_abs_frac=DEFAULT_DYNAMIC_MASK_DROPOUT_MAX_ABS_FRAC,
 ):
-    """Zero-tolerance PNG Alpha / ui_layer 3D bleed / degenerate sidecar / non-sky pure-black hole gate."""
+    """Zero-tolerance PNG Alpha / ui_layer 3D bleed / degenerate sidecar / non-sky pure-black hole / dynamic_mask dropout gate."""
     checked = 0
     violations = []
     tar_png_map = _tar_unlisted_pngs_by_frame(frames)
+    frame_uids = qa.assign_unique_frame_uids(frames) if frames else []
+    dm_groups = {}  # (ch_norm, tier) -> list of exact-fraction records
 
-    for f in frames:
+    for f_idx, f in enumerate(frames):
         raw_name = f["name"]
-        name = f.get("_uid") or raw_name
+        name = f.get("_uid") or frame_uids[f_idx]
         source = f["source"]
         tiers = f["meta"].get("tiers") or {}
         seen_rel = set()
@@ -681,13 +690,92 @@ def evaluate_grt1_png_alpha(
                                     ),
                                 })
 
+            # E. dynamic_mask / right_dynamic_mask: collect exact non-zero fractions for dataset-baseline dropout check
+            is_dm = (ch in ("dynamic_mask", "right_dynamic_mask")) or (bname in DYNAMIC_MASK_NAMES)
+            if is_dm:
+                if has_alpha:
+                    vis_dm = _rgba_over_black_rgb(arr)
+                    nz_mask = np.any(vis_dm > 0, axis=-1)
+                else:
+                    raw_mode, raw_dm = _decode_png_raw_pil(raw_bytes)
+                    if raw_mode == "P":
+                        nz_mask = np.any(arr > 0, axis=-1)
+                    else:
+                        nz_mask = (raw_dm > 0) if raw_dm.ndim == 2 else np.any(raw_dm > 0, axis=-1)
+                nz_count = int(nz_mask.sum())
+                tot_px = int(nz_mask.size)
+                if tot_px > 0:
+                    ch_norm = "right_dynamic_mask" if (ch == "right_dynamic_mask" or bname == "right_dynamic_mask.png") else "dynamic_mask"
+                    dm_groups.setdefault((ch_norm, tier), []).append({
+                        "frame": name,
+                        "tier": tier,
+                        "channel": ch,
+                        "file": rel,
+                        "nonzero_count": nz_count,
+                        "total_pixels": tot_px,
+                        "nonzero_frac": Fraction(nz_count, tot_px),
+                    })
+
+    # Dataset-wide dynamic_mask all-zero / severe-dropout check (exact rational comparisons, zero IEEE-754 drift).
+    # Gated on per-(channel, tier) median >= dynamic_mask_min_baseline_median so static empty scenes stay PASS.
+    min_med_exact = Fraction(str(dynamic_mask_min_baseline_median))
+    rel_ratio_exact = Fraction(str(dynamic_mask_dropout_rel_ratio))
+    max_abs_exact = Fraction(str(dynamic_mask_dropout_max_abs_frac))
+    dm_checked = 0
+    dm_baselines = {}
+    for ch_norm, tier in sorted(dm_groups):
+        group = dm_groups[(ch_norm, tier)]
+        dm_checked += len(group)
+        sorted_fracs = sorted(r["nonzero_frac"] for r in group)
+        m = len(sorted_fracs)
+        med_exact = sorted_fracs[m // 2] if (m % 2 == 1) else (sorted_fracs[m // 2 - 1] + sorted_fracs[m // 2]) / 2
+        dm_baselines[f"{ch_norm}@{tier}" if tier else ch_norm] = round(float(med_exact), 6)
+        if med_exact < min_med_exact:
+            continue
+        rel_floor_exact = rel_ratio_exact * med_exact
+        for rec in group:
+            nz_exact = rec["nonzero_frac"]
+            if rec["nonzero_count"] == 0:
+                violations.append({
+                    "frame": rec["frame"],
+                    "tier": rec["tier"],
+                    "channel": rec["channel"],
+                    "file": rec["file"],
+                    "kind": "dynamic_mask_all_zero",
+                    "nonzero_pixels": 0,
+                    "nonzero_frac": 0.0,
+                    "baseline_median_frac": round(float(med_exact), 6),
+                    "detail": (
+                        f"{rec['file']} 动态掩码全零退化 (0.0000%, 同集同档中位基线={float(med_exact)*100:.2f}%)"
+                    ),
+                })
+            elif nz_exact < rel_floor_exact and nz_exact < max_abs_exact:
+                violations.append({
+                    "frame": rec["frame"],
+                    "tier": rec["tier"],
+                    "channel": rec["channel"],
+                    "file": rec["file"],
+                    "kind": "dynamic_mask_severe_dropout",
+                    "nonzero_pixels": rec["nonzero_count"],
+                    "nonzero_frac": round(float(nz_exact), 6),
+                    "baseline_median_frac": round(float(med_exact), 6),
+                    "detail": (
+                        f"{rec['file']} 动态掩码骤降掉帧 ({float(nz_exact)*100:.4f}% < "
+                        f"同集同档中位基线 {float(med_exact)*100:.2f}% 的 {float(rel_ratio_exact)*100:.0f}% "
+                        f"且 < {float(max_abs_exact)*100:.2f}%)"
+                    ),
+                })
+
     out = {
         "gate": "G-RT1",
         "status": "PASS" if (checked > 0 and not violations) else "FAIL",
         "checked_pngs": checked,
+        "dynamic_mask_checked": dm_checked,
         "violation_count": len(violations),
         "violations": violations[:50],
     }
+    if dm_baselines:
+        out["dynamic_mask_baselines"] = dm_baselines
     fi = _collect_frame_issues(violations)
     if fi:
         out["frame_issues"] = fi

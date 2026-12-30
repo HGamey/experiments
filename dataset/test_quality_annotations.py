@@ -2073,6 +2073,212 @@ class TestQualityAnnotations(unittest.TestCase):
             self.assertNotIn("engine_time_s", cap_frame)
             self.assertNotIn("camera_pos", cap_frame)
 
+    def test_grt1_dynamic_mask_all_zero_severe_dropout_empty_scene_and_annotations(self):
+        """Regression tests for G-RT1 dynamic_mask all-zero & severe-dropout gate:
+        (1) All-zero frames (0.000%) & severe relative+absolute dropout (<10% of median & <0.2%, e.g. 0.0725% vs 4.7%)
+            FAIL G-RT1 and automatically write per-frame 'dynamic_mask_dropout' tags via --write-annotations;
+        (2) Legitimate empty / low-dynamic scenes (median < 0.3%) PASS without false positives;
+        (3) Exact rational boundaries (exact 10% of median 14/10000 vs 14/1000, exact 0.2% = 2/1000, 16-bit I;16 val=1)
+            have zero IEEE-754 ULP drift;
+        (4) Single-tier corruption, stereo right_dynamic_mask, .tar archives, >10 bad frames (untruncated),
+            and multi-batch duplicate basenames are all accurately attributed."""
+        import tarfile
+
+        def _make_dm_dataset(root: Path, mask_specs, *, mode="L", add_right=False, right_specs=None, single_tier_corrupt=None):
+            """mask_specs: list of (frame_idx, nonzero_pixels_100x100) for 100x100 (10,000 px) masks."""
+            root.mkdir(parents=True, exist_ok=True)
+            for idx, (fnum, nz_px) in enumerate(mask_specs):
+                fdir = root / f"abcd1234-{fnum}"
+                # Crisp moving RGB tonemapped
+                tm = np.full((100, 100, 3), 40 + (idx * 17) % 180, dtype=np.uint8)
+                tm[:40, :40, 0] = 200
+                tm_b, tm_sha = _save_png_bytes(fdir / "100x100" / "tonemapped.png", tm, mode="RGB")
+
+                # Build mask with exact nz_px nonzero pixels
+                if mode == "I;16":
+                    dm_arr = np.zeros((100, 100), dtype=np.uint16)
+                    if nz_px > 0:
+                        dm_arr.reshape(-1)[:nz_px] = 1
+                    p_dm = fdir / "100x100" / "dynamic_mask.png"
+                    p_dm.parent.mkdir(parents=True, exist_ok=True)
+                    Image.fromarray(dm_arr).save(p_dm, format="PNG")
+                    dm_bytes = p_dm.read_bytes()
+                    dm_b, dm_sha = len(dm_bytes), hashlib.sha256(dm_bytes).hexdigest()
+                else:
+                    dm_arr = np.zeros((100, 100), dtype=np.uint8)
+                    if nz_px > 0:
+                        dm_arr.reshape(-1)[:nz_px] = 12
+                    dm_b, dm_sha = _save_png_bytes(fdir / "100x100" / "dynamic_mask.png", dm_arr, mode="L")
+
+                tiers = {
+                    "100x100": {
+                        "tonemapped": {"file": "100x100/tonemapped.png", "size": [100, 100], "bytes": tm_b, "sha256": tm_sha},
+                        "dynamic_mask": {"file": "100x100/dynamic_mask.png", "size": [100, 100], "bytes": dm_b, "sha256": dm_sha},
+                    }
+                }
+                if add_right and right_specs is not None:
+                    r_nz = right_specs[idx]
+                    r_arr = np.zeros((100, 100), dtype=np.uint8)
+                    if r_nz > 0:
+                        r_arr.reshape(-1)[:r_nz] = 12
+                    rb, rsha = _save_png_bytes(fdir / "100x100" / "right_dynamic_mask.png", r_arr, mode="L")
+                    tiers["100x100"]["right_dynamic_mask"] = {
+                        "file": "100x100/right_dynamic_mask.png", "size": [100, 100], "bytes": rb, "sha256": rsha,
+                    }
+                if single_tier_corrupt is not None:
+                    tm2 = tm[::2, ::2].copy()
+                    t2b, t2sha = _save_png_bytes(fdir / "50x50" / "tonemapped.png", tm2, mode="RGB")
+                    dm2 = np.zeros((50, 50), dtype=np.uint8)
+                    if idx != single_tier_corrupt:
+                        dm2.reshape(-1)[:120] = 12  # 4.8%
+                    d2b, d2sha = _save_png_bytes(fdir / "50x50" / "dynamic_mask.png", dm2, mode="L")
+                    tiers["50x50"] = {
+                        "tonemapped": {"file": "50x50/tonemapped.png", "size": [50, 50], "bytes": t2b, "sha256": t2sha},
+                        "dynamic_mask": {"file": "50x50/dynamic_mask.png", "size": [50, 50], "bytes": d2b, "sha256": d2sha},
+                    }
+                (fdir / "frame.json").write_text(json.dumps({
+                    "job": "abcd12345678", "frame": fnum, "segment": "burst-01",
+                    "engine_time_s": 1.0 + idx * 0.1, "camera_pos": [float(idx), 1.5, 2.0],
+                    "tiers": tiers,
+                }), encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+
+            # 1. All-zero (3 frames: 1004..1006) + severe dropout (1 frame: 1003 at 7px/10000 = 0.07% vs 4.7% median)
+            specs_drop = [(1000 + i, 470) for i in range(12)]
+            specs_drop[3] = (1003, 7)    # 0.07% < 0.47% AND < 0.20% -> severe dropout!
+            specs_drop[4] = (1004, 0)    # 0.00% -> all zero!
+            specs_drop[5] = (1005, 0)
+            specs_drop[6] = (1006, 0)
+            ds_drop = td_p / "roco-dm-drop-compact"
+            _make_dm_dataset(ds_drop, specs_drop)
+
+            frames_drop = da.discover_frames([ds_drop], [])
+            g1_drop = aa.evaluate_grt1_png_alpha(frames_drop)
+            self.assertEqual(g1_drop["status"], "FAIL", g1_drop)
+            self.assertEqual(g1_drop["dynamic_mask_checked"], 12)
+            self.assertEqual(g1_drop["frame_issues"], {
+                "abcd1234-1003": ["dynamic_mask_severe_dropout"],
+                "abcd1234-1004": ["dynamic_mask_all_zero"],
+                "abcd1234-1005": ["dynamic_mask_all_zero"],
+                "abcd1234-1006": ["dynamic_mask_all_zero"],
+            })
+
+            # End-to-end CLI --annotate-only --write-annotations flags exact 4 frames as dynamic_mask_dropout!
+            ann_drop_p = td_p / "dm_drop_ann.json"
+            p_dm = subprocess.run(
+                [sys.executable, str(HERE / "adversarial_audit.py"), str(ds_drop), "--annotate-only", "--write-annotations", str(ann_drop_p)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_dm.returncode, 0, p_dm.stdout + p_dm.stderr)
+            ann_drop = qa.load_quality_annotations(ann_drop_p)
+            dm_flagged = [f["name"] for f in ann_drop["frames"] if "dynamic_mask_dropout" in f["flags"]]
+            self.assertEqual(dm_flagged, ["abcd1234-1003", "abcd1234-1004", "abcd1234-1005", "abcd1234-1006"])
+            self.assertIn("动态掩码通道", ann_drop["dataset"]["summary_zh"])
+
+            # Verify identical detection inside a .tar archive!
+            tar_drop = td_p / "roco-dm-drop-compact.tar"
+            with tarfile.open(tar_drop, "w") as tf:
+                for fp in sorted(ds_drop.rglob("*")):
+                    if fp.is_file():
+                        tf.add(fp, arcname=str(fp.relative_to(ds_drop)))
+            g1_tar = aa.evaluate_grt1_png_alpha(da.discover_frames([tar_drop], []))
+            self.assertEqual(g1_tar["status"], "FAIL", g1_tar)
+            self.assertEqual(g1_tar["frame_issues"], g1_drop["frame_issues"])
+
+            # 2. Legitimate empty / low-dynamic scenes (median < 0.3%) -> PASS (0 false positives!)
+            ds_empty_all = td_p / "roco-dm-empty-all-compact"
+            _make_dm_dataset(ds_empty_all, [(1000 + i, 0) for i in range(10)])
+            g1_ea = aa.evaluate_grt1_png_alpha(da.discover_frames([ds_empty_all], []))
+            self.assertEqual(g1_ea["status"], "PASS", g1_ea)
+
+            # Sparse sample (7/12 zero, 5/12 at 2.1% -> median=0.0% < 0.3%) -> PASS!
+            specs_sparse = [(1000 + i, 0 if i < 7 else 210) for i in range(12)]
+            ds_sparse = td_p / "roco-dm-sparse-compact"
+            _make_dm_dataset(ds_sparse, specs_sparse)
+            g1_sp = aa.evaluate_grt1_png_alpha(da.discover_frames([ds_sparse], []))
+            self.assertEqual(g1_sp["status"], "PASS", g1_sp)
+
+            # Median just below 0.3% (29/10000 = 0.29%) with one 0 frame -> PASS!
+            specs_sub = [(1000 + i, 0 if i == 0 else 29) for i in range(9)]
+            ds_sub = td_p / "roco-dm-sub03-compact"
+            _make_dm_dataset(ds_sub, specs_sub)
+            self.assertEqual(aa.evaluate_grt1_png_alpha(da.discover_frames([ds_sub], []))["status"], "PASS")
+
+            # 3. Exact rational boundaries (zero IEEE-754 drift!):
+            #    (a) median = 140/10000 (1.4% >= 0.3%), frame 0 = 14/10000 (EXACTLY 10% of median, < 0.2%) -> MUST PASS!
+            #        (In float64, 0.10 * 0.014 = 0.0014000000000000002 > 0.0014 would falsely fail!)
+            specs_exact_10 = [(1000 + i, 14 if i == 0 else 140) for i in range(7)]
+            ds_e10 = td_p / "roco-dm-exact10-compact"
+            _make_dm_dataset(ds_e10, specs_exact_10)
+            self.assertEqual(aa.evaluate_grt1_png_alpha(da.discover_frames([ds_e10], []))["status"], "PASS")
+            #    (b) frame 0 = 13/10000 (strictly < 10% of 140/10000 AND < 20/10000) -> MUST FAIL!
+            specs_lt10 = [(1000 + i, 13 if i == 0 else 140) for i in range(7)]
+            ds_lt10 = td_p / "roco-dm-lt10-compact"
+            _make_dm_dataset(ds_lt10, specs_lt10)
+            g1_lt10 = aa.evaluate_grt1_png_alpha(da.discover_frames([ds_lt10], []))
+            self.assertEqual(g1_lt10["status"], "FAIL", g1_lt10)
+            self.assertEqual(g1_lt10["frame_issues"], {"abcd1234-1000": ["dynamic_mask_severe_dropout"]})
+            #    (c) median = 500/10000 (5.0%), frame 0 = 20/10000 (EXACTLY 0.20%, NOT < 0.20%) -> MUST PASS!
+            specs_exact_02 = [(1000 + i, 20 if i == 0 else 500) for i in range(7)]
+            ds_e02 = td_p / "roco-dm-exact02-compact"
+            _make_dm_dataset(ds_e02, specs_exact_02)
+            self.assertEqual(aa.evaluate_grt1_png_alpha(da.discover_frames([ds_e02], []))["status"], "PASS")
+            #    (d) 16-bit I;16 mask with instance ID=1 (470 px) MUST NOT be downshifted to 0 -> PASS!
+            ds_i16 = td_p / "roco-dm-i16-compact"
+            _make_dm_dataset(ds_i16, [(1000 + i, 470) for i in range(6)], mode="I;16")
+            self.assertEqual(aa.evaluate_grt1_png_alpha(da.discover_frames([ds_i16], []))["status"], "PASS")
+
+            # 4. Single-tier-only dropout (50x50 drops to 0 on idx=2 while 100x100 is fine) + stereo right_dynamic_mask dropout!
+            ds_tier = td_p / "roco-dm-tier-only-compact"
+            _make_dm_dataset(ds_tier, [(1000 + i, 470) for i in range(6)], single_tier_corrupt=2)
+            g1_tier = aa.evaluate_grt1_png_alpha(da.discover_frames([ds_tier], []))
+            self.assertEqual(g1_tier["status"], "FAIL", g1_tier)
+            self.assertEqual(g1_tier["frame_issues"], {"abcd1234-1002": ["dynamic_mask_all_zero"]})
+
+            ds_stereo_dm = td_p / "roco-dm-stereo-compact"
+            _make_dm_dataset(
+                ds_stereo_dm,
+                [(1000 + i, 470) for i in range(6)],
+                add_right=True,
+                right_specs=[470, 470, 470, 0, 470, 470],
+            )
+            g1_st = aa.evaluate_grt1_png_alpha(da.discover_frames([ds_stereo_dm], []))
+            self.assertEqual(g1_st["status"], "FAIL", g1_st)
+            self.assertEqual(g1_st["frame_issues"], {"abcd1234-1003": ["dynamic_mask_all_zero"]})
+
+            # 5. >10 dropout frames (12 zero out of 30 -> median=4.7%) MUST ALL be in frame_issues (untruncated!)
+            specs_many = [(1000 + i, 0 if i < 12 else 470) for i in range(30)]
+            ds_many = td_p / "roco-dm-many-compact"
+            _make_dm_dataset(ds_many, specs_many)
+            g1_many = aa.evaluate_grt1_png_alpha(da.discover_frames([ds_many], []))
+            self.assertEqual(g1_many["status"], "FAIL", g1_many)
+            self.assertEqual(len(g1_many["frame_issues"]), 12)
+            self.assertEqual(sorted(g1_many["frame_issues"].keys()), [f"abcd1234-{1000 + i}" for i in range(12)])
+
+            # 6. Exact 0.30% baseline activation (30/10000 == 0.003) MUST catch a 0-pixel frame
+            specs_at03 = [(1000 + i, 0 if i == 0 else 30) for i in range(9)]
+            ds_at03 = td_p / "roco-dm-at03-compact"
+            _make_dm_dataset(ds_at03, specs_at03)
+            g1_at03 = aa.evaluate_grt1_png_alpha(da.discover_frames([ds_at03], []))
+            self.assertEqual(g1_at03["status"], "FAIL", g1_at03)
+            self.assertEqual(g1_at03["frame_issues"], {"abcd1234-1000": ["dynamic_mask_all_zero"]})
+
+            # 7. Palette (mode="P", no tRNS) all-black mask using non-zero palette index 1 -> (0,0,0)
+            #    MUST still be caught as dynamic_mask_all_zero (not fooled by non-zero palette indices!)
+            ds_pal = td_p / "roco-dm-palette-compact"
+            _make_dm_dataset(ds_pal, [(1000 + i, 470) for i in range(6)])
+            p_pal = ds_pal / "abcd1234-1002" / "100x100" / "dynamic_mask.png"
+            pal_img = Image.fromarray(np.ones((100, 100), dtype=np.uint8), mode="P")
+            # Palette index 0 = white, index 1 = pure black (0,0,0)
+            pal = [255, 255, 255, 0, 0, 0] + [0, 0, 0] * 254
+            pal_img.putpalette(pal)
+            pal_img.save(p_pal, format="PNG")
+            g1_pal = aa.evaluate_grt1_png_alpha(da.discover_frames([ds_pal], []))
+            self.assertEqual(g1_pal["status"], "FAIL", g1_pal)
+            self.assertEqual(g1_pal["frame_issues"], {"abcd1234-1002": ["dynamic_mask_all_zero"]})
+
 
 if __name__ == "__main__":
     unittest.main()

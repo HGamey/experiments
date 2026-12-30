@@ -49,6 +49,7 @@ class QualityAnnotationError(Exception):
 TAG_LABELS_ZH = {
     "alpha_channel_defect": "RGBA/Alpha 通道异常或黑块风险",
     "black_hole_or_blank": "非天空局部纯黑洞或全黑画面",
+    "dynamic_mask_dropout": "动态掩码通道全零或主体骤降掉帧",
     "world_text_or_ui": "UI/HUD 泄漏或透明层异常",
     "depth_corrupt": "深度通道损坏/NaN/越界或常值",
     "depth_convention_mismatch": "深度方向约定冲突/未声明或跨平台反向",
@@ -85,6 +86,8 @@ VIOLATION_KIND_TO_TAG = {
     "alpha_sidecar_size_mismatch": "alpha_channel_defect",
     "consumer_all_black": "black_hole_or_blank",
     "local_pure_black_hole": "black_hole_or_blank",
+    "dynamic_mask_all_zero": "dynamic_mask_dropout",
+    "dynamic_mask_severe_dropout": "dynamic_mask_dropout",
     "ui_layer_not_rgba": "world_text_or_ui",
     "ui_layer_3d_bleed_excessive_opacity": "world_text_or_ui",
     "ui_layer_all_transparent": "world_text_or_ui",
