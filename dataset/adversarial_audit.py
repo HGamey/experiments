@@ -2481,13 +2481,15 @@ def _validate_catalog_entry(entry, *, expected_vis_dim=None):
 
     # Validate optional spatial + structural descriptors (allows spf.build_spatial_index entries without visual_descriptors)
     has_spatial = False
-    ok_sob, sob_err = _validate_finite_matrix(entry.get("sobel_z_descriptors"), min_width=1)
+    sob_raw = entry.get("sobel_z_descriptors")
+    grad_raw = entry.get("grad_descriptors")
+    ok_sob, sob_err = _validate_finite_matrix(sob_raw, min_width=spf.SPATIAL_SOBEL_Z_DIM, exact_width=spf.SPATIAL_SOBEL_Z_DIM)
     if sob_err is not None:
         return False, f"invalid_sobel_z_descriptors:{sob_err}"
-    ok_grad, grad_err = _validate_finite_matrix(entry.get("grad_descriptors"), min_width=1)
+    ok_grad, grad_err = _validate_finite_matrix(grad_raw, min_width=spf.SPATIAL_GRAD_DIM, exact_width=spf.SPATIAL_GRAD_DIM)
     if grad_err is not None:
         return False, f"invalid_grad_descriptors:{grad_err}"
-    _ok_hsv, hsv_err = _validate_finite_matrix(entry.get("hsv_descriptors"), min_width=32, exact_width=32)
+    _ok_hsv, hsv_err = _validate_finite_matrix(entry.get("hsv_descriptors"), min_width=spf.SPATIAL_HSV_DIM, exact_width=spf.SPATIAL_HSV_DIM)
     if hsv_err is not None:
         return False, f"invalid_hsv_descriptors:{hsv_err}"
 
@@ -2499,7 +2501,12 @@ def _validate_catalog_entry(entry, *, expected_vis_dim=None):
         gid = spf.normalize_game_id(entry.get("game_id"))
         cm = str(entry.get("coord_mode") or ("floating_origin" if gid in FLOATING_ORIGIN_GAMES else "global_world")).lower()
         if cm == "floating_origin" or gid in FLOATING_ORIGIN_GAMES:
-            has_spatial = ok_sob and ok_grad
+            has_spatial = (
+                ok_sob
+                and ok_grad
+                and (spf._unit_rows(sob_raw, expected_dim=spf.SPATIAL_SOBEL_Z_DIM) is not None)
+                and (spf._unit_rows(grad_raw, expected_dim=spf.SPATIAL_GRAD_DIM) is not None)
+            )
         else:
             has_spatial = True
     elif cam_pos is not None and not isinstance(cam_pos, list):

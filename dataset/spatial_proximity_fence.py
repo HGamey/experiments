@@ -41,6 +41,9 @@ if str(HERE) not in sys.path:
 import delivery_audit as da  # noqa: E402
 
 SPATIAL_INDEX_SCHEMA = "hgamey.spatial_proximity_index.v1"
+SPATIAL_HSV_DIM = 32
+SPATIAL_SOBEL_Z_DIM = 30 * 16
+SPATIAL_GRAD_DIM = 2 * 30 * 16
 
 # Canonical game aliases -> normalized short game key
 GAME_ID_ALIASES = {

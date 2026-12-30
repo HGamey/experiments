@@ -994,6 +994,52 @@ class TestSpatialProximityFence(unittest.TestCase):
             ok_stub, _err_stub = aa._validate_catalog_entry(entry_pose_only_stub)
             self.assertFalse(ok_stub)
 
+            # Corrupted pure-spatial B (wrong grad width 959, all-zero Sobel, all-zero grad, or legacy coord_mode)
+            # MUST fail-closed in BOTH mixed catalogs ([B_bad, C] / [C, B_bad]) AND audit_catalog_nxn([A, B_bad])!
+            sig_a_full = aa.extract_dataset_signature(frames_a, dataset_id=ds_a.name)
+            corrupt_variants = [
+                ("grad_959", dict(entry_b_spatial_only, grad_descriptors=[row[:-1] for row in entry_b_spatial_only["grad_descriptors"]])),
+                ("sobel_all_zero", dict(entry_b_spatial_only, sobel_z_descriptors=[[0] * spf.SPATIAL_SOBEL_Z_DIM for _ in entry_b_spatial_only["sobel_z_descriptors"]])),
+                ("grad_all_zero", dict(entry_b_spatial_only, grad_descriptors=[[0] * spf.SPATIAL_GRAD_DIM for _ in entry_b_spatial_only["grad_descriptors"]])),
+                ("legacy_sobel_zero", dict(entry_b_spatial_legacy, sobel_z_descriptors=[[0] * spf.SPATIAL_SOBEL_Z_DIM for _ in entry_b_spatial_legacy["sobel_z_descriptors"]])),
+            ]
+            for vname, bad_b in corrupt_variants:
+                for order_tag, entries in (("badB_C", [bad_b, sig_c_full]), ("C_badB", [sig_c_full, bad_b])):
+                    cp = td_p / f"cat_{vname}_{order_tag}.json"
+                    cp.write_text(json.dumps({"schema": aa.CATALOG_SCHEMA, "datasets": entries}), encoding="utf-8")
+                    g6_bad = aa.evaluate_grt6_cross_dataset_dedup(
+                        frames_a,
+                        dataset_id=ds_a.name,
+                        dataset_role="training",
+                        catalog_index_path=cp,
+                        require_catalog_index=True,
+                    )
+                    self.assertEqual(g6_bad["status"], "FAIL", f"{vname}/{order_tag}: {g6_bad}")
+                    self.assertIn("invalid_catalog_index_entry", {v["kind"] for v in g6_bad["violations"]}, f"{vname}/{order_tag}")
+                nxn_p = td_p / f"nxn_{vname}.json"
+                nxn_p.write_text(json.dumps({"schema": aa.CATALOG_SCHEMA, "datasets": [sig_a_full, bad_b]}), encoding="utf-8")
+                nxn_rep = aa.audit_catalog_nxn(nxn_p)
+                self.assertEqual(nxn_rep["verdict"], "FAIL", f"nxn {vname}: {nxn_rep}")
+                self.assertTrue(len(nxn_rep["invalid_entries"]) >= 1, f"nxn {vname}: {nxn_rep}")
+
+            # Partial flat frames (one zero row + valid non-zero rows) in pure-spatial B MUST still be accepted!
+            entry_b_partial_flat = dict(
+                entry_b_spatial_only,
+                sobel_z_descriptors=[[0] * spf.SPATIAL_SOBEL_Z_DIM] + list(entry_b_spatial_only["sobel_z_descriptors"][1:]),
+                grad_descriptors=[[0] * spf.SPATIAL_GRAD_DIM] + list(entry_b_spatial_only["grad_descriptors"][1:]),
+            )
+            ok_pf, err_pf = aa._validate_catalog_entry(entry_b_partial_flat)
+            self.assertTrue(ok_pf, err_pf)
+
+            # Full visual entry with valid 480/960 all-zero Sobel/grad (e.g. flat scene) MUST still remain valid via visual_descriptors!
+            entry_c_flat_vis = dict(
+                sig_c_full,
+                sobel_z_descriptors=[[0] * spf.SPATIAL_SOBEL_Z_DIM] * len(sig_c_full["sobel_z_descriptors"]),
+                grad_descriptors=[[0] * spf.SPATIAL_GRAD_DIM] * len(sig_c_full["grad_descriptors"]),
+            )
+            ok_fv, err_fv = aa._validate_catalog_entry(entry_c_flat_vis)
+            self.assertTrue(ok_fv, err_fv)
+
             # Uncorroboratable entry (semantic_embeddings only, no poses or floating-origin poses without Sobel/grad)
             # MUST still be uncomparable -> FAIL with no_comparable_catalog_entries under require_catalog_index=True!
             entry_no_evidence = {
