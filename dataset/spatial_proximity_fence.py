@@ -118,7 +118,12 @@ def strip_archive_suffix(name):
 
 
 def _is_finite_number(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return False
+    try:
+        return math.isfinite(float(v))
+    except (OverflowError, ValueError):
+        return False
 
 
 def parse_valid_rigid_view_matrix(cv):

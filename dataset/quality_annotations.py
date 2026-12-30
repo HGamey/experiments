@@ -393,7 +393,12 @@ def assign_unique_frame_uids(ordered_frames):
 
 
 def _is_finite_number(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return False
+    try:
+        return math.isfinite(float(v))
+    except (OverflowError, ValueError):
+        return False
 
 
 def evaluate_metadata_completeness(ordered_frames):
@@ -942,6 +947,10 @@ def validate_quality_annotations(doc):
             raise QualityAnnotationError(f"quality_annotations.frames[{idx}].pass 必须为布尔值")
         if not isinstance(fr.get("flags"), list) or not all(isinstance(x, str) and x.strip() for x in fr["flags"]):
             raise QualityAnnotationError(f"quality_annotations.frames[{idx}].flags 必须为字符串列表")
+        if fr["pass"] is True and len(fr["flags"]) > 0:
+            raise QualityAnnotationError(
+                f"quality_annotations.frames[{idx}] 自相矛盾: pass=True 但 flags 非空 ({fr['flags']})"
+            )
         if "quality_pass" in fr:
             if not isinstance(fr["quality_pass"], bool) or fr["quality_pass"] != fr["pass"]:
                 raise QualityAnnotationError(f"quality_annotations.frames[{idx}].quality_pass 必须为布尔值且与 pass 一致")
@@ -955,6 +964,10 @@ def validate_quality_annotations(doc):
                 raise QualityAnnotationError(f"quality_annotations.frames[{idx}].quality_flags 必须为字符串列表且与 flags 一致")
         if not isinstance(fr.get("failed_gates"), list) or not all(isinstance(x, str) and x.strip() for x in fr["failed_gates"]):
             raise QualityAnnotationError(f"quality_annotations.frames[{idx}].failed_gates 必须为非空字符串列表")
+        if fr["pass"] is True and len(fr["failed_gates"]) > 0:
+            raise QualityAnnotationError(
+                f"quality_annotations.frames[{idx}] 自相矛盾: pass=True 但 failed_gates 非空 ({fr['failed_gates']})"
+            )
         if not isinstance(fr.get("reason_zh"), str):
             raise QualityAnnotationError(f"quality_annotations.frames[{idx}].reason_zh 必须为字符串")
         if "missing_channels" in fr:

@@ -907,6 +907,97 @@ class TestSpatialProximityFence(unittest.TestCase):
             self.assertEqual(spf.compare_spatial_proximity(base_sig, sig_vert)["status"], "PASS")
             self.assertEqual(spf.compare_spatial_proximity(base_sig, sig_in)["status"], "FAIL")
 
+    def test_grt6_preserves_floating_origin_spatial_collision_in_mixed_catalog_both_orders(self):
+        """Regression test: G-RT6 _compare_signature_pair MUST NOT drop a corroborated floating-origin
+        spatial FAIL when a catalog entry carries spatial/HSV/Sobel/grad descriptors + semantic_embeddings
+        without visual_descriptors/robust_descriptors (both [B, C] and [C, B] orders and legacy coord_mode),
+        while still rejecting uncorroboratable entries with no comparable evidence under require_catalog_index."""
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            ds_a = _build_posed_dataset(
+                td_p / "roco-mixed-cand-a-compact",
+                game_id="com.tencent.nrc",
+                poses=[[4200.0 + 30.0 * i, 0.0, 200.0] for i in range(10)],
+                scene_kinds="lagoon_blue_a",
+                up_axis=2,
+                match_mode="ue4_u4fv_triple",
+            )
+            ds_b = _build_posed_dataset(
+                td_p / "roco-mixed-ref-b-compact",
+                game_id="com.tencent.nrc",
+                poses=[[5400.0 + 30.0 * i, 0.0, 200.0] for i in range(10)],
+                scene_kinds="lagoon_blue_b",
+                up_axis=2,
+                match_mode="ue4_u4fv_triple",
+            )
+            ds_c = _build_posed_dataset(
+                td_p / "roco-mixed-far-c-compact",
+                game_id="com.tencent.nrc",
+                poses=[[95000.0 + 30.0 * i, 95000.0, 200.0] for i in range(10)],
+                scene_kinds="warm_harbor",
+                up_axis=2,
+                match_mode="ue4_u4fv_triple",
+            )
+
+            sig_b_full = aa.extract_dataset_signature(da.discover_frames([ds_b], []), dataset_id=ds_b.name)
+            sig_c_full = aa.extract_dataset_signature(da.discover_frames([ds_c], []), dataset_id=ds_c.name)
+
+            # Strip visual/robust descriptors from B, keep spatial + HSV/Sobel/grad + semantic_embeddings
+            entry_b = dict(sig_b_full)
+            entry_b.pop("visual_descriptors", None)
+            entry_b.pop("robust_descriptors", None)
+            entry_b["semantic_embeddings"] = [[1.0, 0.0]]
+
+            entry_b_legacy = dict(entry_b, coord_mode="global_world")
+
+            frames_a = da.discover_frames([ds_a], [])
+            for tag, cat_entries in (
+                ("B_then_C", [entry_b, sig_c_full]),
+                ("C_then_B", [sig_c_full, entry_b]),
+                ("legacy_B_then_C", [entry_b_legacy, sig_c_full]),
+                ("legacy_C_then_B", [sig_c_full, entry_b_legacy]),
+            ):
+                cat_p = td_p / f"cat_{tag}.json"
+                cat_p.write_text(json.dumps({"schema": aa.CATALOG_SCHEMA, "datasets": cat_entries}), encoding="utf-8")
+                g6 = aa.evaluate_grt6_cross_dataset_dedup(
+                    frames_a,
+                    dataset_id=ds_a.name,
+                    dataset_role="training",
+                    catalog_index_path=cat_p,
+                    require_catalog_index=True,
+                )
+                self.assertEqual(g6["status"], "FAIL", f"{tag}: {g6}")
+                self.assertEqual(g6["compared_datasets"], 2, f"{tag}: {g6}")
+                self.assertEqual(g6["catalog_compared_datasets"], 2, f"{tag}: {g6}")
+                self.assertTrue(
+                    any("floating_origin_zone_collision" in r for v in g6["violations"] for r in (v.get("reasons") or [])),
+                    f"{tag}: {g6}",
+                )
+
+            # Uncorroboratable entry (semantic_embeddings only, no poses or floating-origin poses without Sobel/grad)
+            # MUST still be uncomparable -> FAIL with no_comparable_catalog_entries under require_catalog_index=True!
+            entry_no_evidence = {
+                "dataset_id": "roco-uncorroboratable-compact",
+                "game_id": "roco",
+                "coord_mode": "floating_origin",
+                "meters_per_unit": 0.01,
+                "up_axis": 2,
+                "camera_positions": [[4200.0, 0.0, 200.0]] * 6,
+                "semantic_embeddings": [[1.0, 0.0]],
+            }
+            cat_uncomp = td_p / "cat_uncomp.json"
+            cat_uncomp.write_text(json.dumps({"schema": aa.CATALOG_SCHEMA, "datasets": [entry_no_evidence]}), encoding="utf-8")
+            g6_uncomp = aa.evaluate_grt6_cross_dataset_dedup(
+                frames_a,
+                dataset_id=ds_a.name,
+                dataset_role="training",
+                catalog_index_path=cat_uncomp,
+                require_catalog_index=True,
+            )
+            self.assertEqual(g6_uncomp["status"], "FAIL", g6_uncomp)
+            self.assertEqual(g6_uncomp["catalog_compared_datasets"], 0, g6_uncomp)
+            self.assertIn("no_comparable_catalog_entries", {v["kind"] for v in g6_uncomp["violations"]})
+
 
 if __name__ == "__main__":
     unittest.main()

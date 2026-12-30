@@ -1870,7 +1870,7 @@ class TestQualityAnnotations(unittest.TestCase):
             self.assertEqual(rel_doc["quality_annotations"]["missing_engine_time_frames"], ["abcd1234-102"])
             self.assertEqual(rel_doc["quality_annotations"]["missing_camera_pos_frames"], ["abcd1234-103"])
 
-            # 4. Contradictory quality_pass / quality_flags in annotations JSON MUST be rejected fail-closed!
+            # 4. Contradictory quality_pass / quality_flags / pass+flags in annotations JSON MUST be rejected fail-closed!
             bad_ann = json.loads(ann_clean_p.read_text(encoding="utf-8"))
             bad_ann["frames"][0]["quality_pass"] = False
             with self.assertRaises(qa.QualityAnnotationError):
@@ -1879,6 +1879,140 @@ class TestQualityAnnotations(unittest.TestCase):
             bad_ann2["frames"][0]["quality_flags"] = ["wall_clip"]
             with self.assertRaises(qa.QualityAnnotationError):
                 qa.validate_quality_annotations(bad_ann2)
+            # Even when pass == quality_pass == True AND flags == quality_flags == ["wall_clip"], reject contradiction!
+            bad_ann3 = json.loads(ann_clean_p.read_text(encoding="utf-8"))
+            bad_ann3["frames"][0]["pass"] = True
+            bad_ann3["frames"][0]["quality_pass"] = True
+            bad_ann3["frames"][0]["flags"] = ["wall_clip"]
+            bad_ann3["frames"][0]["quality_flags"] = ["wall_clip"]
+            with self.assertRaises(qa.QualityAnnotationError):
+                qa.validate_quality_annotations(bad_ann3)
+            # Legacy v1 annotation (without quality_pass/quality_flags aliases) with pass=True & non-empty flags -> reject!
+            bad_legacy = json.loads(ann_clean_p.read_text(encoding="utf-8"))
+            for fr in bad_legacy["frames"]:
+                fr.pop("quality_pass", None)
+                fr.pop("quality_flags", None)
+            # Clean legacy without aliases MUST still pass validation
+            qa.validate_quality_annotations(bad_legacy)
+            bad_legacy["frames"][0]["flags"] = ["wall_clip"]
+            with self.assertRaises(qa.QualityAnnotationError):
+                qa.validate_quality_annotations(bad_legacy)
+
+    def test_grt5_segment_isolated_sliding_window_orphan_segments_and_bigint_metadata(self):
+        """Regression tests for R2 findings:
+        (1) Two clean 6-frame segments whose boundary pairs are repeats ([0,24,48,72,96,96] + [120,120,144,168,192,216])
+            MUST NOT stitch a fake cross-segment low_motion_window (both same-job multi-segment and multi-job
+            duplicate frame numbers), and --write-annotations produces 0 false static_or_duplicate tags;
+        (2) 8 identical single-frame segments MUST have intra_segment_pairs=0 and max_consecutive_low_mae_run=0
+            (no fallback cross-segment frozen_frame_run), while cross-time clustering still flags duplicates;
+        (3) Huge integer 10**309 in engine_time_s / camera_pos[2] MUST NOT raise OverflowError in
+            evaluate_metadata_completeness or build_quality_annotations (disclosed as missing metadata instead)."""
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+
+            # (1a) Two 6-frame segments in the same job: seg-a [0,24,48,72,96,96], seg-b [120,120,144,168,192,216]
+            luma_seq = [0, 24, 48, 72, 96, 96, 120, 120, 144, 168, 192, 216]
+            ds_two_seg = td_p / "roco-two-seg-window-compact"
+            for i, val in enumerate(luma_seq):
+                seg = "burst-01" if i < 6 else "burst-02"
+                fdir = ds_two_seg / f"abcd1234-{1000 + i}"
+                arr = np.full((90, 160, 3), val, dtype=np.uint8)
+                nb, sha = _save_png_bytes(fdir / "160x90" / "tonemapped.png", arr, mode="RGB")
+                (fdir / "frame.json").write_text(json.dumps({
+                    "job": "abcd12345678",
+                    "frame": 1000 + i,
+                    "segment": seg,
+                    "engine_time_s": 1.0 + i * 0.1,
+                    "camera_pos": [float(i), 1.5, 2.0],
+                    "tiers": {"160x90": {"tonemapped": {"file": "160x90/tonemapped.png", "size": [160, 90], "bytes": nb, "sha256": sha}}},
+                }), encoding="utf-8")
+
+            frames_two = da.discover_frames([ds_two_seg], [])
+            g5_two = aa.evaluate_grt5_intradataset_dedup(frames_two, dataset_role="training")
+            self.assertEqual(g5_two["status"], "PASS", g5_two)
+            self.assertEqual(g5_two["intra_segment_pairs"], 10)
+            self.assertEqual(g5_two["near_dup_count"], 2)
+            self.assertNotIn("frame_issues", g5_two)
+
+            # End-to-end --annotate-only --write-annotations: 0 static_or_duplicate tags on 1005 / 1007!
+            ann_two = td_p / "two_seg_ann.json"
+            p_two = subprocess.run(
+                [sys.executable, str(HERE / "adversarial_audit.py"), str(ds_two_seg), "--annotate-only", "--write-annotations", str(ann_two)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_two.returncode, 0, p_two.stdout + p_two.stderr)
+            ann_two_doc = qa.load_quality_annotations(ann_two)
+            static_flagged = [f["name"] for f in ann_two_doc["frames"] if "static_or_duplicate" in f["flags"]]
+            self.assertEqual(static_flagged, [], ann_two_doc["frames"])
+
+            # (1b) Same pattern across two distinct jobs sharing duplicate frame numbers 0..5 -> still PASS!
+            ds_two_job = td_p / "roco-two-job-dupnum-compact"
+            for i, val in enumerate(luma_seq):
+                job_id = "aaaa11110001" if i < 6 else "bbbb22220002"
+                fnum = i if i < 6 else (i - 6)
+                fdir = ds_two_job / f"{job_id[:8]}-{fnum}"
+                arr = np.full((90, 160, 3), val, dtype=np.uint8)
+                nb, sha = _save_png_bytes(fdir / "160x90" / "tonemapped.png", arr, mode="RGB")
+                (fdir / "frame.json").write_text(json.dumps({
+                    "job": job_id,
+                    "frame": fnum,
+                    "segment": "burst-01",
+                    "tiers": {"160x90": {"tonemapped": {"file": "160x90/tonemapped.png", "size": [160, 90], "bytes": nb, "sha256": sha}}},
+                }), encoding="utf-8")
+            g5_two_job = aa.evaluate_grt5_intradataset_dedup(da.discover_frames([ds_two_job], []), dataset_role="training")
+            self.assertEqual(g5_two_job["status"], "PASS", g5_two_job)
+            self.assertEqual(g5_two_job["intra_segment_pairs"], 10)
+
+            # (2) 8 identical single-frame segments -> intra_segment_pairs=0, max_consecutive_low_mae_run=0,
+            #     NO frozen_frame_run / excessive_near_duplicates, caught cleanly by excessive_cross_time_duplicates!
+            ds_orphans = td_p / "roco-8-single-segs-compact"
+            for i in range(8):
+                fdir = ds_orphans / f"abcd1234-{2000 + i}"
+                arr = np.full((90, 160, 3), 80, dtype=np.uint8)
+                nb, sha = _save_png_bytes(fdir / "160x90" / "tonemapped.png", arr, mode="RGB")
+                (fdir / "frame.json").write_text(json.dumps({
+                    "job": "abcd12345678",
+                    "frame": 2000 + i,
+                    "segment": f"solo-{i}",
+                    "tiers": {"160x90": {"tonemapped": {"file": "160x90/tonemapped.png", "size": [160, 90], "bytes": nb, "sha256": sha}}},
+                }), encoding="utf-8")
+            g5_orph = aa.evaluate_grt5_intradataset_dedup(da.discover_frames([ds_orphans], []), dataset_role="training")
+            self.assertEqual(g5_orph["status"], "FAIL", g5_orph)
+            self.assertEqual(g5_orph["intra_segment_pairs"], 0)
+            self.assertEqual(g5_orph["max_consecutive_low_mae_run"], 0)
+            self.assertEqual(g5_orph["near_dup_frames"], [])
+            kinds_orph = {v["kind"] for v in g5_orph["violations"]}
+            self.assertNotIn("frozen_frame_run", kinds_orph)
+            self.assertNotIn("excessive_near_duplicates", kinds_orph)
+            self.assertIn("excessive_cross_time_duplicates", kinds_orph)
+            self.assertEqual(len(g5_orph["frame_issues"]), 7)
+
+            # (3) Huge JSON integer 10**309 in engine_time_s / camera_pos[2] MUST NOT crash with OverflowError!
+            huge_int = 10 ** 309
+            big_frames = [
+                {
+                    "name": "abcd1234-0", "job": "abcd12345678", "frame": 0, "segment": "s0",
+                    "meta": {"job": "abcd12345678", "frame": 0, "engine_time_s": huge_int, "camera_pos": [1.0, 2.0, 3.0], "tiers": {"160x90": {"tonemapped": {}}}},
+                },
+                {
+                    "name": "abcd1234-1", "job": "abcd12345678", "frame": 1, "segment": "s0",
+                    "meta": {"job": "abcd12345678", "frame": 1, "engine_time_s": 1.0, "camera_pos": [1.0, 2.0, huge_int], "tiers": {"160x90": {"tonemapped": {}}}},
+                },
+                {
+                    "name": "abcd1234-2", "job": "abcd12345678", "frame": 2, "segment": "s0",
+                    "meta": {"job": "abcd12345678", "frame": 2, "engine_time_s": 1.1, "camera_pos": [1.5, 2.0, 3.0], "tiers": {"160x90": {"tonemapped": {}}}},
+                },
+            ]
+            meta_cov = qa.evaluate_metadata_completeness(big_frames)
+            self.assertEqual(meta_cov["missing_engine_time_frames"], ["abcd1234-0"])
+            self.assertEqual(meta_cov["missing_camera_pos_frames"], ["abcd1234-1"])
+            ann_big = qa.build_quality_annotations({}, big_frames, dataset_id="bigint-test", verdict="PASS")
+            self.assertEqual(ann_big["dataset"]["missing_engine_time_frames"], ["abcd1234-0"])
+            self.assertEqual(ann_big["dataset"]["missing_camera_pos_frames"], ["abcd1234-1"])
+            # G-RT10 also handles 10**309 cleanly as invalid_engine_time_s (no OverflowError!)
+            g10_big = aa.evaluate_grt10_segment_time_integrity(big_frames, dataset_id="bigint-test", dataset_role="training")
+            self.assertEqual(g10_big["status"], "FAIL")
+            self.assertIn("invalid_engine_time_s", {v["kind"] for v in g10_big["violations"]})
 
 
 if __name__ == "__main__":

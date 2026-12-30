@@ -1838,9 +1838,11 @@ def evaluate_grt5_intradataset_dedup(
     thumbs = [th for _, _, th in items]
     max_allowed_frozen_run = max(5, int(round(0.08 * n)))
 
-    # 1. Strictly intra-segment adj_MAE (never compute across segment/job boundaries)
+    # 1. Strictly intra-segment adj_MAE, grouped per contiguous (segment, job) run
+    #    (never compute adj_MAE, frozen runs, or sliding windows across segment/job boundaries)
+    seg_pair_runs = []
+    cur_seg_pairs = []
     adj_maes = []
-    adj_pair_uids = []
     near_dup_frames = []
     near_dup_seen = set()
     frozen_run_frames = []
@@ -1863,12 +1865,15 @@ def evaluate_grt5_intradataset_dedup(
             and str(f_curr.get("job") or "") == str(f_prev.get("job") or "")
         )
         if not same_seg:
+            if cur_seg_pairs:
+                seg_pair_runs.append(cur_seg_pairs)
+                cur_seg_pairs = []
             _flush_frozen_run(cur_run_uids)
             cur_run_uids = []
             continue
         m = float(np.abs(th_curr - th_prev).mean())
         adj_maes.append(m)
-        adj_pair_uids.append(uid_curr)
+        cur_seg_pairs.append((m, uid_curr))
         if m < near_dup_mae and uid_curr not in near_dup_seen:
             near_dup_seen.add(uid_curr)
             near_dup_frames.append(uid_curr)
@@ -1879,53 +1884,48 @@ def evaluate_grt5_intradataset_dedup(
         else:
             _flush_frozen_run(cur_run_uids)
             cur_run_uids = []
+    if cur_seg_pairs:
+        seg_pair_runs.append(cur_seg_pairs)
     _flush_frozen_run(cur_run_uids)
 
-    # Fallback if every frame was in its own segment (still caught by G-RT10 for training)
-    if not adj_maes:
-        cur_run_uids = []
-        for i in range(1, n):
-            uid_curr = items[i][1]
-            m = float(np.abs(thumbs[i] - thumbs[i - 1]).mean())
-            adj_maes.append(m)
-            adj_pair_uids.append(uid_curr)
-            if m < near_dup_mae and uid_curr not in near_dup_seen:
-                near_dup_seen.add(uid_curr)
-                near_dup_frames.append(uid_curr)
-            if m < frozen_run_mae:
-                cur_run_uids.append(uid_curr)
-                if len(cur_run_uids) > max_frozen_run:
-                    max_frozen_run = len(cur_run_uids)
-            else:
-                _flush_frozen_run(cur_run_uids)
-                cur_run_uids = []
-        _flush_frozen_run(cur_run_uids)
+    if adj_maes:
+        adj_med = float(np.median(adj_maes))
+        adj_mean = float(np.mean(adj_maes))
+        adj_min = float(np.min(adj_maes))
+        near_dup_cnt = sum(1 for m in adj_maes if m < near_dup_mae)
+        near_dup_ratio = near_dup_cnt / float(len(adj_maes))
+    else:
+        adj_med = None
+        adj_mean = None
+        adj_min = None
+        near_dup_cnt = 0
+        near_dup_ratio = 0.0
 
-    adj_med = float(np.median(adj_maes))
-    adj_mean = float(np.mean(adj_maes))
-    adj_min = float(np.min(adj_maes))
-    near_dup_cnt = sum(1 for m in adj_maes if m < near_dup_mae)
-    near_dup_ratio = near_dup_cnt / float(len(adj_maes))
-
-    # Worst 20% contiguous sliding window mean adj_MAE (catches 35-40% frozen tails)
+    # Worst 20% contiguous sliding window mean adj_MAE evaluated strictly within each (segment, job) run
     worst_window_mae = None
     low_motion_window_frames = []
-    if len(adj_maes) >= 5:
-        win = max(2, int(round(0.20 * len(adj_maes))))
-        csum = np.cumsum(np.concatenate([[0.0], np.asarray(adj_maes, dtype=np.float64)]))
+    seen_lw = set()
+    for seg_pairs in seg_pair_runs:
+        if len(seg_pairs) < 5:
+            continue
+        seg_maes = [m for m, _ in seg_pairs]
+        seg_uids = [u for _, u in seg_pairs]
+        win = max(2, int(round(0.20 * len(seg_maes))))
+        csum = np.cumsum(np.concatenate([[0.0], np.asarray(seg_maes, dtype=np.float64)]))
         win_means = (csum[win:] - csum[:-win]) / float(win)
-        worst_window_mae = float(win_means.min())
-        if worst_window_mae < min_worst_window_mae:
+        seg_worst = float(win_means.min())
+        if worst_window_mae is None or seg_worst < worst_window_mae:
+            worst_window_mae = seg_worst
+        if seg_worst < min_worst_window_mae:
             failing_pair_idxs = set()
             for k_win, wm in enumerate(win_means):
                 if float(wm) < min_worst_window_mae:
                     failing_pair_idxs.update(range(k_win, k_win + win))
-            low_idxs = [idx_p for idx_p in sorted(failing_pair_idxs) if adj_maes[idx_p] < near_dup_mae]
+            low_idxs = [idx_p for idx_p in sorted(failing_pair_idxs) if seg_maes[idx_p] < near_dup_mae]
             if not low_idxs:
                 low_idxs = sorted(failing_pair_idxs)
-            seen_lw = set()
             for idx_p in low_idxs:
-                u = adj_pair_uids[idx_p]
+                u = seg_uids[idx_p]
                 if u not in seen_lw:
                     seen_lw.add(u)
                     low_motion_window_frames.append(u)
@@ -1965,22 +1965,27 @@ def evaluate_grt5_intradataset_dedup(
     violations = []
     if dataset_role == "sample":
         # Samples are NO LONGER unconditionally exempted from 100%-static trash unless explicitly declared static_showcase
-        if not static_showcase and adj_med < 0.002 and full_unique_count <= 1:
+        eff_sample_med = (
+            adj_med
+            if adj_med is not None
+            else float(np.median([float(np.abs(thumbs[i] - thumbs[i - 1]).mean()) for i in range(1, n)]))
+        )
+        if not static_showcase and eff_sample_med < 0.002 and full_unique_count <= 1:
             violations.append({
                 "kind": "sample_100pct_static_trash",
-                "adj_mae_median": round(adj_med, 5),
+                "adj_mae_median": round(eff_sample_med, 5),
                 "full_unique_count": full_unique_count,
                 "detail": "samples/ 数据集 100% 完全静止重复且未声明 static_showcase 合同",
             })
     else:
-        if adj_med < min_adj_mae_median:
+        if adj_med is not None and adj_med < min_adj_mae_median:
             violations.append({
                 "kind": "static_or_near_static",
                 "adj_mae_median": round(adj_med, 5),
                 "threshold": min_adj_mae_median,
                 "detail": f"段内相邻帧 adj_MAE 中位数 {adj_med:.5f} < {min_adj_mae_median}（静止/近静止灌水）",
             })
-        if near_dup_ratio > max_near_dup_ratio:
+        if adj_maes and near_dup_ratio > max_near_dup_ratio:
             violations.append({
                 "kind": "excessive_near_duplicates",
                 "near_dup_count": near_dup_cnt,
@@ -2044,7 +2049,7 @@ def evaluate_grt5_intradataset_dedup(
         for u in low_motion_window_frames:
             _add_g5_issue(u, "low_motion_window")
     if "sample_100pct_static_trash" in triggered_g5:
-        for u in near_dup_frames:
+        for u in (near_dup_frames or cross_time_dup_frames):
             _add_g5_issue(u, "sample_100pct_static_trash")
 
     out_g5 = {
@@ -2053,9 +2058,9 @@ def evaluate_grt5_intradataset_dedup(
         "dataset_role": dataset_role,
         "frames_checked": n,
         "intra_segment_pairs": len(adj_maes),
-        "adj_mae_min": round(adj_min, 5),
-        "adj_mae_median": round(adj_med, 5),
-        "adj_mae_mean": round(adj_mean, 5),
+        "adj_mae_min": round(adj_min, 5) if adj_min is not None else None,
+        "adj_mae_median": round(adj_med, 5) if adj_med is not None else None,
+        "adj_mae_mean": round(adj_mean, 5) if adj_mean is not None else None,
         "near_dup_count": near_dup_cnt,
         "near_dup_ratio": round(near_dup_ratio, 4),
         "near_dup_frames": near_dup_frames,
@@ -2371,11 +2376,29 @@ def _compare_signature_pair(
     if spatial_res is not None and spatial_res["status"] == "FAIL":
         reasons.extend(spatial_res["reasons"])
 
+    spatial_compared = (
+        isinstance(spatial_res, dict)
+        and not spatial_res.get("incompatible_up_axis")
+        and (
+            spatial_res.get("status") == "FAIL"
+            or (
+                spatial_res.get("min_dist_3d_m") is not None
+                and (
+                    not is_floating
+                    or (
+                        spatial_res.get("sobel_z_p90") is not None
+                        and spatial_res.get("grad_p90") is not None
+                    )
+                )
+            )
+        )
+    )
     computed_any = (
         (vis_min_mae is not None)
         or (rob_min_dist is not None)
         or (sem_ov is not None)
         or (not is_floating and cam_min_dist is not None)
+        or spatial_compared
     )
     if not computed_any:
         return None  # No real comparable distance was computed (e.g. descriptor dimension mismatch)
@@ -4656,7 +4679,7 @@ def evaluate_grt10_segment_time_integrity(
             fno = fr.get("frame")
             if "engine_time_s" in fr["meta"]:
                 ts = fr["meta"].get("engine_time_s")
-                if not (isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(float(ts))):
+                if not qa._is_finite_number(ts):
                     violations.append({
                         "kind": "invalid_engine_time_s",
                         "segment": seg,
