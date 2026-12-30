@@ -3139,7 +3139,7 @@ class TestQualityAnnotations(unittest.TestCase):
             res_uh = _run_g1_all_formats(ds_unk_hi, td_p / "pack_unk_hi")
             for kind, g1 in res_uh.items():
                 self.assertEqual(g1["status"], "PASS", (kind, g1))
-                self.assertAlmostEqual(g1["dynamic_mask_baselines"]["dynamic_mask@hi@160x80"], 0.05, places=6)
+                self.assertAlmostEqual(g1["dynamic_mask_baselines"]["dynamic_mask@hi[size=160x80]"], 0.05, places=6)
 
             # 18. Unrelated frame adding an unknown tier ("extra": {} or size-less EXR) MUST NOT weaken
             #     frame 1001's 64x32 rejection (dir/tar/tar.gz)!
@@ -3244,8 +3244,8 @@ class TestQualityAnnotations(unittest.TestCase):
                 res_su = _run_g1_all_formats(ds_su, td_p / f"pack_su_{loc_lbl}")
                 for kind, g1 in res_su.items():
                     self.assertEqual(g1["status"], "FAIL", (loc_lbl, kind, g1))
-                    self.assertEqual(list(g1["dynamic_mask_baselines"].keys()), ["dynamic_mask@hi@160x80"], (loc_lbl, kind, g1))
-                    self.assertAlmostEqual(g1["dynamic_mask_baselines"]["dynamic_mask@hi@160x80"], 0.05, places=6)
+                    self.assertEqual(list(g1["dynamic_mask_baselines"].keys()), ["dynamic_mask@hi[size=160x80]"], (loc_lbl, kind, g1))
+                    self.assertAlmostEqual(g1["dynamic_mask_baselines"]["dynamic_mask@hi[size=160x80]"], 0.05, places=6)
                     self.assertEqual(g1["frame_issues"], {"abcd1234-1001": ["dynamic_mask_all_zero"]}, (loc_lbl, kind, g1))
 
             # 21. Unknown-size tier with BOTH 160x80 and 64x32 copies per frame MUST bucket by actual (w, h):
@@ -3285,8 +3285,8 @@ class TestQualityAnnotations(unittest.TestCase):
                 res_sw = _run_g1_all_formats(ds_sw, td_p / f"pack_sw_{swap_lbl}")
                 for kind, g1 in res_sw.items():
                     self.assertEqual(g1["status"], "FAIL", (swap_lbl, kind, g1))
-                    self.assertAlmostEqual(g1["dynamic_mask_baselines"]["dynamic_mask@hi@160x80"], 0.05, places=6)
-                    self.assertAlmostEqual(g1["dynamic_mask_baselines"]["dynamic_mask@hi@64x32"], 0.0, places=6)
+                    self.assertAlmostEqual(g1["dynamic_mask_baselines"]["dynamic_mask@hi[size=160x80]"], 0.05, places=6)
+                    self.assertAlmostEqual(g1["dynamic_mask_baselines"]["dynamic_mask@hi[size=64x32]"], 0.0, places=6)
                     self.assertEqual(g1["frame_issues"], {"abcd1234-1001": ["dynamic_mask_all_zero"]}, (swap_lbl, kind, g1))
 
             # 22. Global lookup intersection with frame_tier_keys: frame 1011 registering undeclared tier at
@@ -3387,6 +3387,158 @@ class TestQualityAnnotations(unittest.TestCase):
                         "abcd1234-1000": ["dynamic_mask_ambiguous_tier"],
                         "abcd1234-1001": ["dynamic_mask_all_zero"],
                     }, (sz_lbl, kind, g1))
+
+            # 24. Structured 3-tuple dm_groups key MUST NEVER collide with literal tier names like "hi@160x80"
+            #     (forward, reverse, AND reversed manifest tier order, across dir/tar/tar.gz)!
+            for col_lbl, hi_all_zero, lit_all_zero, rev_order in (
+                ("fwd_normal_order", False, True, False),
+                ("fwd_rev_order", False, True, True),
+                ("rev_no_fp", True, False, False),
+            ):
+                ds_col = td_p / f"ds_tier_name_collision_{col_lbl}"
+                for i in range(6):
+                    fnum = 1000 + i
+                    fdir = ds_col / f"abcd1234-{fnum}"
+                    tm_lo = np.full((40, 80, 3), 85 + i * 5, dtype=np.uint8)
+                    tm_hi = np.full((80, 160, 3), 85 + i * 5, dtype=np.uint8)
+                    tl_b, tl_sha = _save_png_bytes(fdir / "base" / "tonemapped.png", tm_lo, mode="RGB")
+                    th_b, th_sha = _save_png_bytes(fdir / "lit" / "tonemapped.png", tm_hi, mode="RGB")
+                    exr_p = fdir / "hi" / "depth.exr"
+                    exr_p.parent.mkdir(parents=True, exist_ok=True)
+                    exr_p.write_bytes(b"fake-exr")
+                    # Unlisted 160x80 mask in hi/ (unknown-size tier)
+                    hi_dm_b = zero_dm if (hi_all_zero or i == 1) else healthy_dm
+                    (fdir / "hi" / "dynamic_mask.png").write_bytes(hi_dm_b)
+                    # Listed 160x80 mask in literal tier named "hi@160x80"
+                    lit_dm_b = zero_dm if lit_all_zero else healthy_dm
+                    (fdir / "lit" / "dynamic_mask.png").write_bytes(lit_dm_b)
+                    pairs = [
+                        ("base", {"tonemapped": {"file": "base/tonemapped.png", "bytes": tl_b, "sha256": tl_sha}}),
+                        ("hi", {"depth": {"file": "hi/depth.exr", "bytes": 8}}),
+                        ("hi@160x80", {
+                            "tonemapped": {"file": "lit/tonemapped.png", "size": [160, 80], "bytes": th_b, "sha256": th_sha},
+                            "dynamic_mask": {"file": "lit/dynamic_mask.png", "size": [160, 80], "bytes": len(lit_dm_b), "sha256": hashlib.sha256(lit_dm_b).hexdigest()},
+                        }),
+                    ]
+                    if rev_order:
+                        pairs = list(reversed(pairs))
+                    (fdir / "frame.json").write_text(json.dumps({
+                        "job": "abcd12345678", "frame": fnum, "segment": "burst-01",
+                        "tiers": dict(pairs),
+                    }), encoding="utf-8")
+                res_col = _run_g1_all_formats(ds_col, td_p / f"pack_col_{col_lbl}")
+                for kind, g1 in res_col.items():
+                    self.assertIn("dynamic_mask@hi@160x80", g1["dynamic_mask_baselines"], (col_lbl, kind, g1))
+                    self.assertIn("dynamic_mask@hi[size=160x80]", g1["dynamic_mask_baselines"], (col_lbl, kind, g1))
+                    if hi_all_zero:
+                        self.assertEqual(g1["status"], "PASS", (col_lbl, kind, g1))
+                        self.assertAlmostEqual(g1["dynamic_mask_baselines"]["dynamic_mask@hi@160x80"], 0.05, places=6)
+                        self.assertAlmostEqual(g1["dynamic_mask_baselines"]["dynamic_mask@hi[size=160x80]"], 0.0, places=6)
+                    else:
+                        self.assertEqual(g1["status"], "FAIL", (col_lbl, kind, g1))
+                        self.assertAlmostEqual(g1["dynamic_mask_baselines"]["dynamic_mask@hi@160x80"], 0.0, places=6)
+                        self.assertAlmostEqual(g1["dynamic_mask_baselines"]["dynamic_mask@hi[size=160x80]"], 0.05, places=6)
+                        self.assertEqual(g1["frame_issues"], {"abcd1234-1001": ["dynamic_mask_all_zero"]}, (col_lbl, kind, g1))
+
+            # 25. Per-frame tier size evidence takes precedence over global same-name tier sizes (dir/tar/tar.gz):
+            #     (a) Leak test: frame 1000 hi=160x80 lists 128x64 zero mask, frame 1001 unlisted 160x80 zero,
+            #         frame 1002 listed 160x80 5%, frame 1003 hi=128x64 (no mask) -> 1000 STILL isolated & 1001 caught
+            #         (both with explicit size, without any explicit size, and with swapped tier order)!
+            dm_128_z_arr = np.zeros((64, 128), dtype=np.uint8)
+            buf_128z = io.BytesIO()
+            Image.fromarray(dm_128_z_arr, mode="L").save(buf_128z, format="PNG")
+            dm_128_zero = buf_128z.getvalue()
+
+            dm_128_ok_arr = np.zeros((64, 128), dtype=np.uint8)
+            dm_128_ok_arr.reshape(-1)[:410] = 12  # ~5.0% of 8192
+            buf_128ok = io.BytesIO()
+            Image.fromarray(dm_128_ok_arr, mode="L").save(buf_128ok, format="PNG")
+            dm_128_ok = buf_128ok.getvalue()
+
+            for vr_lbl, keep_sz, swap_ord in (("with_size", True, False), ("no_size", False, False), ("swapped_order", True, True)):
+                ds_vr = td_p / f"ds_var_res_leak_{vr_lbl}"
+                for i in range(4):
+                    fnum = 1000 + i
+                    fdir = ds_vr / f"abcd1234-{fnum}"
+                    tm_lo = np.full((40, 80, 3), 85 + i * 5, dtype=np.uint8)
+                    tl_b, tl_sha = _save_png_bytes(fdir / "base" / "tonemapped.png", tm_lo, mode="RGB")
+                    if i == 3:
+                        tm_hi = np.full((64, 128, 3), 85 + i * 5, dtype=np.uint8)
+                        hi_wh = [128, 64]
+                    else:
+                        tm_hi = np.full((80, 160, 3), 85 + i * 5, dtype=np.uint8)
+                        hi_wh = [160, 80]
+                    th_b, th_sha = _save_png_bytes(fdir / "hi" / "tonemapped.png", tm_hi, mode="RGB")
+                    lo_ent = {"file": "base/tonemapped.png", "bytes": tl_b, "sha256": tl_sha}
+                    hi_ent = {"file": "hi/tonemapped.png", "bytes": th_b, "sha256": th_sha}
+                    if keep_sz:
+                        lo_ent["size"] = [80, 40]
+                        hi_ent["size"] = hi_wh
+                    hi_map = {"tonemapped": hi_ent}
+                    if i == 0:
+                        (fdir / "hi" / "dynamic_mask.png").write_bytes(dm_128_zero)
+                        dm_e = {"file": "hi/dynamic_mask.png", "bytes": len(dm_128_zero), "sha256": hashlib.sha256(dm_128_zero).hexdigest()}
+                        if keep_sz:
+                            dm_e["size"] = [128, 64]
+                        hi_map["dynamic_mask"] = dm_e
+                    elif i == 1:
+                        (fdir / "hi" / "dynamic_mask.png").write_bytes(zero_dm)  # unlisted 160x80 zero
+                    elif i == 2:
+                        (fdir / "hi" / "dynamic_mask.png").write_bytes(healthy_dm)
+                        dm_e = {"file": "hi/dynamic_mask.png", "bytes": len(healthy_dm), "sha256": hashlib.sha256(healthy_dm).hexdigest()}
+                        if keep_sz:
+                            dm_e["size"] = [160, 80]
+                        hi_map["dynamic_mask"] = dm_e
+                    pairs = [("base", {"tonemapped": lo_ent}), ("hi", hi_map)]
+                    if swap_ord:
+                        pairs = list(reversed(pairs))
+                    (fdir / "frame.json").write_text(json.dumps({
+                        "job": "abcd12345678", "frame": fnum, "segment": "burst-01",
+                        "tiers": dict(pairs),
+                    }), encoding="utf-8")
+                res_vr = _run_g1_all_formats(ds_vr, td_p / f"pack_vr_{vr_lbl}")
+                for kind, g1 in res_vr.items():
+                    self.assertEqual(g1["status"], "FAIL", (vr_lbl, kind, g1))
+                    self.assertAlmostEqual(g1["dynamic_mask_baselines"]["dynamic_mask@hi"], 0.025, places=6)
+                    self.assertEqual(g1["frame_issues"], {
+                        "abcd1234-1000": ["dynamic_mask_ambiguous_tier"],
+                        "abcd1234-1001": ["dynamic_mask_all_zero"],
+                    }, (vr_lbl, kind, g1))
+
+            #     (b) Zero false positive: frame 1005 hi has readable 128x64 tonemapped (explicit size removed!)
+            #         + healthy 128x64 mask while frames 1000..1004 have 160x80 hi with explicit size -> PASS!
+            ds_vrfp = td_p / "ds_var_res_no_fp"
+            for i in range(6):
+                fnum = 1000 + i
+                fdir = ds_vrfp / f"abcd1234-{fnum}"
+                tm_lo = np.full((40, 80, 3), 85 + i * 5, dtype=np.uint8)
+                tl_b, tl_sha = _save_png_bytes(fdir / "base" / "tonemapped.png", tm_lo, mode="RGB")
+                if i == 5:
+                    tm_hi = np.full((64, 128, 3), 85 + i * 5, dtype=np.uint8)
+                    th_b, th_sha = _save_png_bytes(fdir / "hi" / "tonemapped.png", tm_hi, mode="RGB")
+                    (fdir / "hi" / "dynamic_mask.png").write_bytes(dm_128_ok)
+                    hi_map = {
+                        "tonemapped": {"file": "hi/tonemapped.png", "bytes": th_b, "sha256": th_sha},  # no explicit size!
+                        "dynamic_mask": {"file": "hi/dynamic_mask.png", "size": [128, 64], "bytes": len(dm_128_ok), "sha256": hashlib.sha256(dm_128_ok).hexdigest()},
+                    }
+                else:
+                    tm_hi = np.full((80, 160, 3), 85 + i * 5, dtype=np.uint8)
+                    th_b, th_sha = _save_png_bytes(fdir / "hi" / "tonemapped.png", tm_hi, mode="RGB")
+                    (fdir / "hi" / "dynamic_mask.png").write_bytes(healthy_dm)
+                    hi_map = {
+                        "tonemapped": {"file": "hi/tonemapped.png", "size": [160, 80], "bytes": th_b, "sha256": th_sha},
+                        "dynamic_mask": {"file": "hi/dynamic_mask.png", "size": [160, 80], "bytes": len(healthy_dm), "sha256": hashlib.sha256(healthy_dm).hexdigest()},
+                    }
+                (fdir / "frame.json").write_text(json.dumps({
+                    "job": "abcd12345678", "frame": fnum, "segment": "burst-01",
+                    "tiers": {
+                        "base": {"tonemapped": {"file": "base/tonemapped.png", "size": [80, 40], "bytes": tl_b, "sha256": tl_sha}},
+                        "hi": hi_map,
+                    },
+                }), encoding="utf-8")
+            res_vrfp = _run_g1_all_formats(ds_vrfp, td_p / "pack_vrfp")
+            for kind, g1 in res_vrfp.items():
+                self.assertEqual(g1["status"], "PASS", (kind, g1))
 
 
 if __name__ == "__main__":

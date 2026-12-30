@@ -812,6 +812,55 @@ def _build_tier_sizes_map(frames):
     return smap
 
 
+def _build_frame_tier_sizes(frame):
+    """Build per-frame authoritative tier -> set((w, h)) from THIS frame's own non-mask entries.
+
+    Precedence per tier ``t`` declared on ``frame``:
+      1. Explicit manifest ``size: [w, h]`` on non-mask channels of ``frame.tiers[t]``.
+      2. If empty for tier ``t`` on this frame, 33-byte PNG IHDR of listed non-mask PNGs of ``frame.tiers[t]``.
+    """
+    source = frame.get("source")
+    tiers = (frame.get("meta") or {}).get("tiers") or {}
+    fmap = {}
+    for tier, members in tiers.items():
+        if not isinstance(members, dict):
+            continue
+        explicit_sizes = set()
+        for ch, item in members.items():
+            if not isinstance(item, dict):
+                continue
+            rel = str(item.get("file") or "")
+            if _is_dynamic_mask_item(ch, rel):
+                continue
+            sz = item.get("size")
+            if isinstance(sz, list) and len(sz) == 2:
+                try:
+                    w, h = int(sz[0]), int(sz[1])
+                    if w > 0 and h > 0:
+                        explicit_sizes.add((w, h))
+                except Exception:
+                    pass
+        if explicit_sizes:
+            fmap[tier] = explicit_sizes
+            continue
+        if not source:
+            continue
+        ihdr_sizes = set()
+        for ch, item in members.items():
+            if not isinstance(item, dict) or not item.get("file"):
+                continue
+            rel = PurePosixPath(str(item["file"])).as_posix()
+            if not rel.lower().endswith(".png") or _is_dynamic_mask_item(ch, rel):
+                continue
+            hdr = _read_png_header_33(source, rel)
+            info = _png_ihdr_info(hdr)
+            if info is not None and info[0] > 0 and info[1] > 0:
+                ihdr_sizes.add((info[0], info[1]))
+        if ihdr_sizes:
+            fmap[tier] = ihdr_sizes
+    return fmap
+
+
 def _narrow_tiers_by_size(candidates, tier_sizes, img_size):
     """Filter candidate tiers to those matching declared (w, h) when img_size is known."""
     if not img_size or not candidates:
@@ -1007,6 +1056,11 @@ def evaluate_grt1_png_alpha(
         tiers = f["meta"].get("tiers") or {}
         frame_dir_to_tiers = _build_dir_to_tiers_map(tiers)
         frame_tier_keys = set(tiers.keys())
+        frame_tier_sizes = _build_frame_tier_sizes(f)
+        effective_tier_sizes = dict(global_tier_sizes)
+        for t_key, t_szs in frame_tier_sizes.items():
+            if t_szs:
+                effective_tier_sizes[t_key] = t_szs
         seen_rel = set()
         depth_cache = {}  # (tier, dch) -> non_sky_mask or None
 
@@ -1074,11 +1128,11 @@ def evaluate_grt1_png_alpha(
                     global_dir_to_tiers,
                     frame_tier_keys,
                     global_tier_keys,
-                    global_tier_sizes,
+                    effective_tier_sizes,
                     img_size=(img_size if is_dm else None),
                 )
-            elif is_dm and _tier_contradicts_size(tier, global_tier_sizes, img_size):
-                tier_conflict = f"{rel} 归属档位 {tier!r} 但实际尺寸 {list(img_size)} 与该档位权威尺寸冲突"
+            elif is_dm and _tier_contradicts_size(tier, effective_tier_sizes, img_size):
+                tier_conflict = f"{rel} 归属档位 {tier!r} 但实际尺寸 {list(img_size)} 与本帧该档位权威尺寸冲突"
 
             # A. ui_layer.png / right_ui_layer.png: NO unconditional exemption — enforce RGBA & block 3D bleed / empty matte
             if bname in ALPHA_EXEMPT_NAMES:
@@ -1355,13 +1409,10 @@ def evaluate_grt1_png_alpha(
                     if tot_px > 0 and not tier_conflict:
                         # Conflicting records are already flagged as dynamic_mask_ambiguous_tier and MUST NOT pollute baselines.
                         ch_norm = "right_dynamic_mask" if (ch == "right_dynamic_mask" or bname == "right_dynamic_mask.png") else "dynamic_mask"
-                        # For tiers lacking authoritative size evidence, bucket by actual (w, h) so different-resolution
-                        # copies in the same frame cannot hijack or dilute another resolution's baseline.
-                        if not global_tier_sizes.get(tier) and img_size is not None:
-                            group_tier = f"{tier}@{img_size[0]}x{img_size[1]}" if tier else f"{img_size[0]}x{img_size[1]}"
-                        else:
-                            group_tier = tier
-                        dm_groups.setdefault((ch_norm, group_tier), []).append({
+                        # Structured 3-tuple key: known-size tiers use size_subkey=None; unknown-size tiers use (w, h).
+                        # Avoids string-concatenation collisions with literal tier names such as "hi@160x80".
+                        size_subkey = (img_size if (not effective_tier_sizes.get(tier) and img_size is not None) else None)
+                        dm_groups.setdefault((ch_norm, tier, size_subkey), []).append({
                             "frame": name,
                             "tier": tier,
                             "channel": ch,
@@ -1373,15 +1424,16 @@ def evaluate_grt1_png_alpha(
                         })
 
     # Dataset-wide dynamic_mask all-zero / severe-dropout check (exact rational comparisons, zero IEEE-754 drift).
-    # Compute the per-(channel, tier) median over ONE canonical sample per unique frame UID (preferring listed
+    # Compute the per-(channel, tier, size_subkey) median over ONE canonical sample per unique frame UID (preferring listed
     # manifest entries) so extra unlisted copies in a frame directory cannot dilute the baseline; then evaluate
     # EVERY mask record (both listed and extra unlisted copies) against that authoritative baseline.
     min_med_exact = Fraction(str(dynamic_mask_min_baseline_median))
     rel_ratio_exact = Fraction(str(dynamic_mask_dropout_rel_ratio))
     max_abs_exact = Fraction(str(dynamic_mask_dropout_max_abs_frac))
     dm_baselines = {}
-    for ch_norm, tier in sorted(dm_groups):
-        group = dm_groups[(ch_norm, tier)]
+    for gkey in sorted(dm_groups, key=lambda k: (k[0], k[1], 0 if k[2] is None else 1, k[2] or (0, 0))):
+        ch_norm, tier, size_subkey = gkey
+        group = dm_groups[gkey]
         by_frame = {}
         for rec in group:
             by_frame.setdefault(rec["frame"], []).append(rec)
@@ -1401,7 +1453,18 @@ def evaluate_grt1_png_alpha(
         sorted_fracs = sorted(canonical_fracs)
         m = len(sorted_fracs)
         med_exact = sorted_fracs[m // 2] if (m % 2 == 1) else (sorted_fracs[m // 2 - 1] + sorted_fracs[m // 2]) / 2
-        dm_baselines[f"{ch_norm}@{tier}" if tier else ch_norm] = round(float(med_exact), 6)
+        if size_subkey is None:
+            base_key = f"{ch_norm}@{tier}" if tier else ch_norm
+        else:
+            w_s, h_s = size_subkey
+            base_key = f"{ch_norm}@{tier}[size={w_s}x{h_s}]" if tier else f"{ch_norm}[size={w_s}x{h_s}]"
+        report_key = base_key
+        if report_key in dm_baselines:
+            suffix = 2
+            while f"{base_key}#{suffix}" in dm_baselines:
+                suffix += 1
+            report_key = f"{base_key}#{suffix}"
+        dm_baselines[report_key] = round(float(med_exact), 6)
         if med_exact < min_med_exact:
             continue
         rel_floor_exact = rel_ratio_exact * med_exact
