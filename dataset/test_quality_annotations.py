@@ -3798,6 +3798,99 @@ class TestQualityAnnotations(unittest.TestCase):
                 self.assertEqual(g1["status"], "PASS", (kind, g1))
                 self.assertAlmostEqual(g1["dynamic_mask_baselines"]["right_dynamic_mask@160x80"], 410 / (128 * 64), places=5)
 
+            # 29. Canonical primary channel key (tonemapped / right_tonemapped) named preview.png / right_preview.png
+            #     on a non-WxH tier ("hi") MUST NOT be filtered out by aux filename heuristics!
+            #     Full strict CLI across dir/.tar/.tar.gz for both mono (left) and stereo (right), with & without explicit size.
+            for is_right_eye, keep_tm_size in ((False, True), (False, False), (True, True)):
+                p_tag = f"{'R' if is_right_eye else 'L'}_sz{int(keep_tm_size)}"
+                ds_prev = td_p / f"ds_r12_prim_preview_{p_tag}"
+                _build_clean_redteam_dataset(ds_prev, n_frames=12, hi_size=(160, 80), seed_offset=110, stereo=is_right_eye)
+                dm_ch = "right_dynamic_mask" if is_right_eye else "dynamic_mask"
+                cat_use = cat_stereo if is_right_eye else cat_mono
+                for i in range(12):
+                    fdir = ds_prev / f"abcd1234-{1000 + i}"
+                    fj_p = fdir / "frame.json"
+                    fj = json.loads(fj_p.read_text(encoding="utf-8"))
+                    old_hi = fj["tiers"].pop("160x80")
+                    hi_dir = fdir / "hi"
+                    hi_dir.mkdir(parents=True, exist_ok=True)
+                    new_hi = {}
+                    # Move canonical primary tonemapped -> hi/preview.png (and right_tonemapped -> hi/right_preview.png)
+                    src_l = fdir / old_hi["tonemapped"]["file"]
+                    dst_l = hi_dir / "preview.png"
+                    dst_l.write_bytes(src_l.read_bytes())
+                    src_l.unlink()
+                    l_ent = dict(old_hi["tonemapped"])
+                    l_ent["file"] = "hi/preview.png"
+                    if not keep_tm_size:
+                        l_ent.pop("size", None)
+                    new_hi["tonemapped"] = l_ent
+                    # Keep depth EXR on hi tier (without explicit size) so G-RT2/G-RT8 stay valid for full CLI
+                    for dkey in ("depth", "right_depth"):
+                        if dkey in old_hi:
+                            src_d = fdir / old_hi[dkey]["file"]
+                            dst_d = hi_dir / src_d.name
+                            dst_d.write_bytes(src_d.read_bytes())
+                            src_d.unlink()
+                            d_ent = dict(old_hi[dkey])
+                            d_ent["file"] = f"hi/{dst_d.name}"
+                            d_ent.pop("size", None)
+                            new_hi[dkey] = d_ent
+                    if is_right_eye and "right_tonemapped" in old_hi:
+                        src_r = fdir / old_hi["right_tonemapped"]["file"]
+                        dst_r = hi_dir / "right_preview.png"
+                        dst_r.write_bytes(src_r.read_bytes())
+                        src_r.unlink()
+                        r_ent = dict(old_hi["right_tonemapped"])
+                        r_ent["file"] = "hi/right_preview.png"
+                        if not keep_tm_size:
+                            r_ent.pop("size", None)
+                        new_hi["right_tonemapped"] = r_ent
+                    # Clean up remaining unused files under old 160x80/ directory
+                    shutil.rmtree(fdir / "160x80", ignore_errors=True)
+                    if i == 0:
+                        (hi_dir / f"{dm_ch}.png").write_bytes(dm_128_zero)
+                        new_hi[dm_ch] = {
+                            "file": f"hi/{dm_ch}.png", "size": [128, 64],
+                            "bytes": len(dm_128_zero), "sha256": hashlib.sha256(dm_128_zero).hexdigest(),
+                        }
+                    elif i == 1:
+                        (hi_dir / f"{dm_ch}.png").write_bytes(zero_dm)
+                    elif i == 2:
+                        (hi_dir / f"{dm_ch}.png").write_bytes(healthy_dm)
+                        new_hi[dm_ch] = {
+                            "file": f"hi/{dm_ch}.png", "size": [160, 80],
+                            "bytes": len(healthy_dm), "sha256": hashlib.sha256(healthy_dm).hexdigest(),
+                        }
+                    fj["tiers"]["hi"] = new_hi
+                    fj_p.write_text(json.dumps(fj), encoding="utf-8")
+
+                for kind, path in _pack_variants(ds_prev, td_p / f"pack_r12_{p_tag}"):
+                    out_ann = td_p / f"ann_r12_{p_tag}_{kind.replace('.', '_')}.json"
+                    out_rep = td_p / f"rep_r12_{p_tag}_{kind.replace('.', '_')}.json"
+                    proc = subprocess.run(
+                        [
+                            sys.executable, str(HERE / "adversarial_audit.py"), str(path),
+                            "--catalog-index", str(cat_use), "--require-catalog-index",
+                            "--write-annotations", str(out_ann), "--json", str(out_rep),
+                        ],
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(proc.returncode, 1, (p_tag, kind, proc.stdout, proc.stderr))
+                    rep_doc = json.loads(out_rep.read_text(encoding="utf-8"))
+                    g1_doc = rep_doc["gates"]["G-RT1_png_alpha_blackblock"]
+                    self.assertEqual(g1_doc["status"], "FAIL", (p_tag, kind, g1_doc))
+                    self.assertAlmostEqual(g1_doc["dynamic_mask_baselines"][f"{dm_ch}@hi"], 0.025, places=6)
+                    self.assertIn("dynamic_mask_ambiguous_tier", g1_doc["frame_issues"].get("abcd1234-1000", []), (p_tag, kind, g1_doc))
+                    self.assertEqual(g1_doc["frame_issues"].get("abcd1234-1001"), ["dynamic_mask_all_zero"], (p_tag, kind, g1_doc))
+                    ann_doc = qa.load_quality_annotations(out_ann)
+                    by_name = {fr["name"]: fr for fr in ann_doc["frames"]}
+                    self.assertFalse(by_name["abcd1234-1000"]["pass"], (p_tag, kind, by_name["abcd1234-1000"]))
+                    self.assertIn("dynamic_mask_dropout", by_name["abcd1234-1000"]["flags"])
+                    self.assertFalse(by_name["abcd1234-1001"]["pass"], (p_tag, kind, by_name["abcd1234-1001"]))
+                    self.assertIn("dynamic_mask_dropout", by_name["abcd1234-1001"]["flags"])
+                    self.assertTrue(by_name["abcd1234-1002"]["pass"], (p_tag, kind, by_name["abcd1234-1002"]))
+
 
 if __name__ == "__main__":
     unittest.main()

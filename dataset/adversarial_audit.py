@@ -808,11 +808,14 @@ def _resolve_frame_tier_eye_sizes(source, members, *, is_right, hdr_cache):
                 continue
             ch_l = str(ch or "").lower()
             rel = PurePosixPath(str(item.get("file") or "")).as_posix() if item.get("file") else ""
+            bname = PurePosixPath(rel).name.lower() if rel else ""
+            if ch_l == prim_ch:
+                if not item.get("raw_channel") and not bname.endswith("_alpha.png"):
+                    prim_key_items.append((rel, item))
+                continue
             if _is_aux_size_excluded_item(ch, rel, item):
                 continue
-            if ch_l == prim_ch:
-                prim_key_items.append((rel, item))
-            elif PurePosixPath(rel).name.lower() == f"{prim_ch}.png":
+            if bname == f"{prim_ch}.png":
                 if prim_ch == "tonemapped" and ch_l.startswith("right_"):
                     continue
                 if prim_ch == "right_tonemapped" and (ch_l == "tonemapped" or ch_l.startswith("left_")):
