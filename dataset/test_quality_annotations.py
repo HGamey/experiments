@@ -2887,14 +2887,17 @@ class TestQualityAnnotations(unittest.TestCase):
                 fdir = ds_bud / "abcd1234-1000"
                 tm_small = np.full((6, 8, 3), 120, dtype=np.uint8)  # 48 px <= 62
                 ts_b, ts_sha = _save_png_bytes(fdir / "8x6" / "tonemapped.png", tm_small, mode="RGB")
-                (fdir / "8x6" / "dynamic_mask.png").write_bytes(dm_over)
+                (fdir / "9x7").mkdir(parents=True, exist_ok=True)
+                (fdir / "9x7" / "dynamic_mask.png").write_bytes(dm_over)
                 (fdir / "frame.json").write_text(json.dumps({
                     "job": "abcd12345678", "frame": 1000, "segment": "burst-01",
                     "tiers": {
                         "8x6": {
                             "tonemapped": {"file": "8x6/tonemapped.png", "size": [8, 6], "bytes": ts_b, "sha256": ts_sha},
-                            "dynamic_mask": {"file": "8x6/dynamic_mask.png", "size": [9, 7], "bytes": len(dm_over), "sha256": hashlib.sha256(dm_over).hexdigest()},
-                        }
+                        },
+                        "9x7": {
+                            "dynamic_mask": {"file": "9x7/dynamic_mask.png", "size": [9, 7], "bytes": len(dm_over), "sha256": hashlib.sha256(dm_over).hexdigest()},
+                        },
                     },
                 }), encoding="utf-8")
 
@@ -3136,7 +3139,7 @@ class TestQualityAnnotations(unittest.TestCase):
             res_uh = _run_g1_all_formats(ds_unk_hi, td_p / "pack_unk_hi")
             for kind, g1 in res_uh.items():
                 self.assertEqual(g1["status"], "PASS", (kind, g1))
-                self.assertAlmostEqual(g1["dynamic_mask_baselines"]["dynamic_mask@hi"], 0.05, places=6)
+                self.assertAlmostEqual(g1["dynamic_mask_baselines"]["dynamic_mask@hi@160x80"], 0.05, places=6)
 
             # 18. Unrelated frame adding an unknown tier ("extra": {} or size-less EXR) MUST NOT weaken
             #     frame 1001's 64x32 rejection (dir/tar/tar.gz)!
@@ -3241,9 +3244,149 @@ class TestQualityAnnotations(unittest.TestCase):
                 res_su = _run_g1_all_formats(ds_su, td_p / f"pack_su_{loc_lbl}")
                 for kind, g1 in res_su.items():
                     self.assertEqual(g1["status"], "FAIL", (loc_lbl, kind, g1))
-                    self.assertEqual(list(g1["dynamic_mask_baselines"].keys()), ["dynamic_mask@hi"], (loc_lbl, kind, g1))
-                    self.assertAlmostEqual(g1["dynamic_mask_baselines"]["dynamic_mask@hi"], 0.05, places=6)
+                    self.assertEqual(list(g1["dynamic_mask_baselines"].keys()), ["dynamic_mask@hi@160x80"], (loc_lbl, kind, g1))
+                    self.assertAlmostEqual(g1["dynamic_mask_baselines"]["dynamic_mask@hi@160x80"], 0.05, places=6)
                     self.assertEqual(g1["frame_issues"], {"abcd1234-1001": ["dynamic_mask_all_zero"]}, (loc_lbl, kind, g1))
+
+            # 21. Unknown-size tier with BOTH 160x80 and 64x32 copies per frame MUST bucket by actual (w, h):
+            #     symmetric under swapping masks/ <-> root, ONLY frame 1001 is flagged (dir/tar/tar.gz)!
+            dm_64_zero = np.zeros((32, 64), dtype=np.uint8)
+            buf_64z = io.BytesIO()
+            Image.fromarray(dm_64_zero, mode="L").save(buf_64z, format="PNG")
+            dm_64_zero_bytes = buf_64z.getvalue()
+
+            for swap_lbl, rel_160, rel_64 in (
+                ("160_in_masks_64_in_root", "masks/dynamic_mask.png", "dynamic_mask.png"),
+                ("160_in_root_64_in_masks", "dynamic_mask.png", "masks/dynamic_mask.png"),
+            ):
+                ds_sw = td_p / f"ds_unk_res_bucket_{swap_lbl}"
+                for i in range(6):
+                    fnum = 1000 + i
+                    fdir = ds_sw / f"abcd1234-{fnum}"
+                    tm_lo = np.full((40, 80, 3), 85 + i * 5, dtype=np.uint8)
+                    tl_b, tl_sha = _save_png_bytes(fdir / "base" / "tonemapped.png", tm_lo, mode="RGB")
+                    exr_p = fdir / "hi" / "depth.exr"
+                    exr_p.parent.mkdir(parents=True, exist_ok=True)
+                    exr_p.write_bytes(b"fake-exr")
+                    tiers_doc = {
+                        "base": {"tonemapped": {"file": "base/tonemapped.png", "bytes": tl_b, "sha256": tl_sha}},
+                        "hi": {"depth": {"file": "hi/depth.exr", "bytes": 8}},
+                    }
+                    p160 = fdir / rel_160
+                    p160.parent.mkdir(parents=True, exist_ok=True)
+                    p160.write_bytes(zero_dm if i == 1 else healthy_dm)
+                    p64 = fdir / rel_64
+                    p64.parent.mkdir(parents=True, exist_ok=True)
+                    p64.write_bytes(dm_64_zero_bytes)
+                    (fdir / "frame.json").write_text(json.dumps({
+                        "job": "abcd12345678", "frame": fnum, "segment": "burst-01",
+                        "tiers": tiers_doc,
+                    }), encoding="utf-8")
+                res_sw = _run_g1_all_formats(ds_sw, td_p / f"pack_sw_{swap_lbl}")
+                for kind, g1 in res_sw.items():
+                    self.assertEqual(g1["status"], "FAIL", (swap_lbl, kind, g1))
+                    self.assertAlmostEqual(g1["dynamic_mask_baselines"]["dynamic_mask@hi@160x80"], 0.05, places=6)
+                    self.assertAlmostEqual(g1["dynamic_mask_baselines"]["dynamic_mask@hi@64x32"], 0.0, places=6)
+                    self.assertEqual(g1["frame_issues"], {"abcd1234-1001": ["dynamic_mask_all_zero"]}, (swap_lbl, kind, g1))
+
+            # 22. Global lookup intersection with frame_tier_keys: frame 1011 registering undeclared tier at
+            #     root (`depth.exr`), `masks/depth.exr`, `masks/nested/depth.exr`, or `"masks": {}` MUST NOT
+            #     hijack frame 1001's unlisted `masks/dynamic_mask.png` (both 64x32 conflict AND 160x80 all-zero)!
+            for hijack_lbl in ("root_exr", "masks_exr", "masks_nested_exr", "masks_empty_tier"):
+                for probe_lbl, probe_b, exp_kind in (
+                    ("64x32", dm_64_bytes, "dynamic_mask_ambiguous_tier"),
+                    ("160_zero", zero_dm, "dynamic_mask_all_zero"),
+                ):
+                    ds_hj = td_p / f"ds_hj_{hijack_lbl}_{probe_lbl}"
+                    for i in range(6):
+                        fnum = 1000 + i
+                        fdir = ds_hj / f"abcd1234-{fnum}"
+                        tm_lo = np.full((40, 80, 3), 85 + i * 5, dtype=np.uint8)
+                        tm_hi = np.full((80, 160, 3), 85 + i * 5, dtype=np.uint8)
+                        tl_b, tl_sha = _save_png_bytes(fdir / "80x40" / "tonemapped.png", tm_lo, mode="RGB")
+                        th_b, th_sha = _save_png_bytes(fdir / "160x80" / "tonemapped.png", tm_hi, mode="RGB")
+                        tiers_doc = {
+                            "80x40": {"tonemapped": {"file": "80x40/tonemapped.png", "size": [80, 40], "bytes": tl_b, "sha256": tl_sha}},
+                            "160x80": {"tonemapped": {"file": "160x80/tonemapped.png", "size": [160, 80], "bytes": th_b, "sha256": th_sha}},
+                        }
+                        if i == 1:
+                            p_m = fdir / "masks" / "dynamic_mask.png"
+                            p_m.parent.mkdir(parents=True, exist_ok=True)
+                            p_m.write_bytes(probe_b)
+                        else:
+                            (fdir / "160x80" / "dynamic_mask.png").write_bytes(healthy_dm)
+                            tiers_doc["160x80"]["dynamic_mask"] = {
+                                "file": "160x80/dynamic_mask.png", "size": [160, 80],
+                                "bytes": len(healthy_dm), "sha256": hashlib.sha256(healthy_dm).hexdigest(),
+                            }
+                        if i == 5:
+                            if hijack_lbl == "root_exr":
+                                (fdir / "depth.exr").write_bytes(b"fake-exr")
+                                tiers_doc["extra"] = {"depth": {"file": "depth.exr", "bytes": 8}}
+                            elif hijack_lbl == "masks_exr":
+                                (fdir / "masks").mkdir(parents=True, exist_ok=True)
+                                (fdir / "masks" / "depth.exr").write_bytes(b"fake-exr")
+                                tiers_doc["extra"] = {"depth": {"file": "masks/depth.exr", "bytes": 8}}
+                            elif hijack_lbl == "masks_nested_exr":
+                                (fdir / "masks" / "nested").mkdir(parents=True, exist_ok=True)
+                                (fdir / "masks" / "nested" / "depth.exr").write_bytes(b"fake-exr")
+                                tiers_doc["extra"] = {"depth": {"file": "masks/nested/depth.exr", "bytes": 8}}
+                            else:
+                                tiers_doc["masks"] = {}
+                        (fdir / "frame.json").write_text(json.dumps({
+                            "job": "abcd12345678", "frame": fnum, "segment": "burst-01",
+                            "tiers": tiers_doc,
+                        }), encoding="utf-8")
+                    res_hj = _run_g1_all_formats(ds_hj, td_p / f"pack_hj_{hijack_lbl}_{probe_lbl}")
+                    for kind, g1 in res_hj.items():
+                        self.assertEqual(g1["status"], "FAIL", (hijack_lbl, probe_lbl, kind, g1))
+                        self.assertEqual(g1["frame_issues"], {"abcd1234-1001": [exp_kind]}, (hijack_lbl, probe_lbl, kind, g1))
+
+            # 23. Listed 64x32 all-zero mask on frame 1000 inside 160x80 tier MUST be flagged as
+            #     dynamic_mask_ambiguous_tier and excluded from 160x80 median so frame 1001 all-zero is STILL caught
+            #     (both with explicit manifest size and with manifest size removed, across dir/tar/tar.gz)!
+            for sz_lbl, keep_size in (("with_size", True), ("no_size", False)):
+                ds_lm = td_p / f"ds_listed_mismatch_{sz_lbl}"
+                for i in range(3):
+                    fnum = 1000 + i
+                    fdir = ds_lm / f"abcd1234-{fnum}"
+                    tm_lo = np.full((40, 80, 3), 85 + i * 5, dtype=np.uint8)
+                    tm_hi = np.full((80, 160, 3), 85 + i * 5, dtype=np.uint8)
+                    tl_b, tl_sha = _save_png_bytes(fdir / "80x40" / "tonemapped.png", tm_lo, mode="RGB")
+                    th_b, th_sha = _save_png_bytes(fdir / "160x80" / "tonemapped.png", tm_hi, mode="RGB")
+                    hi_tm = {"file": "160x80/tonemapped.png", "bytes": th_b, "sha256": th_sha}
+                    if keep_size:
+                        hi_tm["size"] = [160, 80]
+                    tiers_doc = {
+                        "80x40": {"tonemapped": {"file": "80x40/tonemapped.png", "size": [80, 40], "bytes": tl_b, "sha256": tl_sha}},
+                        "160x80": {"tonemapped": hi_tm},
+                    }
+                    if i == 0:
+                        (fdir / "160x80" / "dynamic_mask.png").write_bytes(dm_64_zero_bytes)
+                        dm_ent = {"file": "160x80/dynamic_mask.png", "bytes": len(dm_64_zero_bytes), "sha256": hashlib.sha256(dm_64_zero_bytes).hexdigest()}
+                        if keep_size:
+                            dm_ent["size"] = [64, 32]
+                        tiers_doc["160x80"]["dynamic_mask"] = dm_ent
+                    elif i == 1:
+                        (fdir / "160x80" / "dynamic_mask.png").write_bytes(zero_dm)  # unlisted 160x80 all-zero
+                    else:
+                        (fdir / "160x80" / "dynamic_mask.png").write_bytes(healthy_dm)
+                        dm_ent = {"file": "160x80/dynamic_mask.png", "bytes": len(healthy_dm), "sha256": hashlib.sha256(healthy_dm).hexdigest()}
+                        if keep_size:
+                            dm_ent["size"] = [160, 80]
+                        tiers_doc["160x80"]["dynamic_mask"] = dm_ent
+                    (fdir / "frame.json").write_text(json.dumps({
+                        "job": "abcd12345678", "frame": fnum, "segment": "burst-01",
+                        "tiers": tiers_doc,
+                    }), encoding="utf-8")
+                res_lm = _run_g1_all_formats(ds_lm, td_p / f"pack_lm_{sz_lbl}")
+                for kind, g1 in res_lm.items():
+                    self.assertEqual(g1["status"], "FAIL", (sz_lbl, kind, g1))
+                    self.assertAlmostEqual(g1["dynamic_mask_baselines"]["dynamic_mask@160x80"], 0.025, places=6)
+                    self.assertEqual(g1["frame_issues"], {
+                        "abcd1234-1000": ["dynamic_mask_ambiguous_tier"],
+                        "abcd1234-1001": ["dynamic_mask_all_zero"],
+                    }, (sz_lbl, kind, g1))
 
 
 if __name__ == "__main__":

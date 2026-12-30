@@ -848,6 +848,10 @@ def _infer_unlisted_png_tier(
     fallback = parts[0] if parts else ""
     all_tiers = set(frame_tier_keys) | set(global_tier_keys)
     candidates = set(frame_tier_keys) if frame_tier_keys else set(global_tier_keys)
+    # For dynamic_mask (img_size supplied), never let another frame's undeclared tiers
+    # hijack global directory/path/subtree/ancestor lookups when this frame declares tiers.
+    restrict_global = (img_size is not None) and bool(frame_tier_keys)
+    allowed = set(frame_tier_keys) if restrict_global else None
 
     ancestors = []
     cur = pp.parent
@@ -861,9 +865,11 @@ def _infer_unlisted_png_tier(
 
     exact_parent = ancestors[0]
 
-    # 1. Exact parent directory match: frame-local first, then dataset-global
-    for dmap in (frame_dir_to_tiers, global_dir_to_tiers):
+    # 1. Exact parent directory match: frame-local first, then dataset-global (intersected with allowed for masks)
+    for is_global, dmap in ((False, frame_dir_to_tiers), (True, global_dir_to_tiers)):
         tset = dmap.get(exact_parent)
+        if tset and is_global and allowed is not None:
+            tset = tset & allowed
         if tset:
             if len(tset) == 1:
                 cand = next(iter(tset))
@@ -876,7 +882,8 @@ def _infer_unlisted_png_tier(
             return fallback, f"{rel} 所在目录 {exact_parent!r} 同时包含多个档位 {sorted(tset)}，无法唯一归属"
 
     # 2. Explicit tier name component in directory path, cross-checked against actual image size
-    unique_path_tiers = sorted({p for p in parts if p in all_tiers})
+    path_pool = candidates if restrict_global else all_tiers
+    unique_path_tiers = sorted({p for p in parts if p in path_pool})
     if len(unique_path_tiers) == 1:
         cand = unique_path_tiers[0]
         if _tier_contradicts_size(cand, tier_sizes, img_size):
@@ -891,11 +898,13 @@ def _infer_unlisted_png_tier(
     # 3. Direct descendant subtree match under exact_parent (e.g. unlisted in tiers/hi/ while listed in tiers/hi/visual/)
     if exact_parent:
         sub_prefix = exact_parent + "/"
-        for dmap in (frame_dir_to_tiers, global_dir_to_tiers):
+        for is_global, dmap in ((False, frame_dir_to_tiers), (True, global_dir_to_tiers)):
             sub_tiers = set()
             for dpath, tset in dmap.items():
                 if dpath.startswith(sub_prefix):
                     sub_tiers.update(tset)
+            if is_global and allowed is not None:
+                sub_tiers &= allowed
             if len(sub_tiers) == 1:
                 cand = next(iter(sub_tiers))
                 if not _tier_contradicts_size(cand, tier_sizes, img_size):
@@ -907,8 +916,10 @@ def _infer_unlisted_png_tier(
 
     # 4. Level-by-level ancestor walk (closest ancestor first; frame-local then global at each depth)
     for anc in ancestors[1:]:
-        for dmap in (frame_dir_to_tiers, global_dir_to_tiers):
+        for is_global, dmap in ((False, frame_dir_to_tiers), (True, global_dir_to_tiers)):
             tset = dmap.get(anc)
+            if tset and is_global and allowed is not None:
+                tset = tset & allowed
             if not tset:
                 continue
             if len(tset) == 1:
@@ -1066,6 +1077,8 @@ def evaluate_grt1_png_alpha(
                     global_tier_sizes,
                     img_size=(img_size if is_dm else None),
                 )
+            elif is_dm and _tier_contradicts_size(tier, global_tier_sizes, img_size):
+                tier_conflict = f"{rel} 归属档位 {tier!r} 但实际尺寸 {list(img_size)} 与该档位权威尺寸冲突"
 
             # A. ui_layer.png / right_ui_layer.png: NO unconditional exemption — enforce RGBA & block 3D bleed / empty matte
             if bname in ALPHA_EXEMPT_NAMES:
@@ -1342,7 +1355,13 @@ def evaluate_grt1_png_alpha(
                     if tot_px > 0 and not tier_conflict:
                         # Conflicting records are already flagged as dynamic_mask_ambiguous_tier and MUST NOT pollute baselines.
                         ch_norm = "right_dynamic_mask" if (ch == "right_dynamic_mask" or bname == "right_dynamic_mask.png") else "dynamic_mask"
-                        dm_groups.setdefault((ch_norm, tier), []).append({
+                        # For tiers lacking authoritative size evidence, bucket by actual (w, h) so different-resolution
+                        # copies in the same frame cannot hijack or dilute another resolution's baseline.
+                        if not global_tier_sizes.get(tier) and img_size is not None:
+                            group_tier = f"{tier}@{img_size[0]}x{img_size[1]}" if tier else f"{img_size[0]}x{img_size[1]}"
+                        else:
+                            group_tier = tier
+                        dm_groups.setdefault((ch_norm, group_tier), []).append({
                             "frame": name,
                             "tier": tier,
                             "channel": ch,
